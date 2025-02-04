@@ -37,6 +37,7 @@ doc-valid-idents = [
   "UV_ONLY_INSTALL_WORKSPACE",
   "UV_PREVIEW",
   "UV_SHOW_RESOLUTION",
+  "UV_SYSTEM_PYTHON",
   "UV_VENV_CLEAR",
   "UV_VENV_SEED",
   "..",                       # Include the defaults

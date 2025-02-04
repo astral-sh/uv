@@ -39,7 +39,8 @@ use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::SupportedEnvironments;
 use uv_python_types::{
-    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonDownloads, PythonPreference,
+    PythonVersion, Target,
 };
 use uv_redacted::SafeUrl;
 use uv_settings::{
@@ -49,7 +50,7 @@ use uv_settings::{
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
     ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
 };
-use uv_static::EnvVars;
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDependency};
@@ -1650,7 +1651,7 @@ pub struct PythonFindSettings {
     pub show_version: bool,
     pub resolve_links: bool,
     pub no_project: bool,
-    pub system: bool,
+    pub environment_preference: EnvironmentPreference,
     pub python_downloads_json_url: Option<String>,
 }
 
@@ -1666,11 +1667,22 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
+            r#virtual,
             system,
             no_system,
-            script: _,
+            script,
             python_downloads_json_url,
         } = args;
+
+        let environment_preference = if r#virtual {
+            EnvironmentPreference::OnlyVirtual
+        } else if no_system || script.is_some() {
+            EnvironmentPreference::Any
+        } else {
+            let system = system
+                || parse_boolish_environment_variable(EnvVars::UV_SYSTEM_PYTHON)? == Some(true);
+            EnvironmentPreference::from_system_flag(system, false)
+        };
 
         let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
@@ -1694,7 +1706,7 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
-            system: flag(system, no_system, "system")?.unwrap_or_default(),
+            environment_preference,
             python_downloads_json_url,
         })
     }

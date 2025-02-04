@@ -744,16 +744,33 @@ fn python_find_venv() {
     [PYTHON-3.11]
     ");
 
-    // Unless, `--no-system` is included
-    // TODO(zanieb): Report this as a bug upstream — this should be allowed.
-    uv_snapshot!(context.filters(), context.python_find().arg("--no-system").env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--no-system", "--show-version"])
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--virtual", "--show-version"])
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+
+    // Python 3.11 is installed, but the virtual environment uses 3.12.
+    uv_snapshot!(context.filters(), context.python_find().args(["--virtual", "3.11"]), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: the argument '--no-system' cannot be used with '--system'
+    error: No interpreter found for Python 3.11 in virtual environments
+    ");
 
-    Usage: uv python find --cache-dir [CACHE_DIR] [REQUEST]
-
-    For more information, try '--help'.
+    uv_snapshot!(context.filters(), context.python_find().args(["--virtual", "--no-virtual"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
     ");
 
     // We should find virtual environments from a child directory
@@ -1194,7 +1211,8 @@ fn python_find_script() {
     Checked in [TIME]
     ");
 
-    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
+    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py")
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [CACHE_DIR]/environments-[VERSION]/foo-[HASH]/[BIN]/[PYTHON]
