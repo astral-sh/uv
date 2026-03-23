@@ -2282,7 +2282,8 @@
             "wheel-variants",
             "http2-keep-alive",
             "proxy-index",
-            "pypi-attestations"
+            "pypi-attestations",
+            "system-certs-default"
           ]
         },
         {
