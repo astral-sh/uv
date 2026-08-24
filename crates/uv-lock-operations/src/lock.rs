@@ -22,7 +22,7 @@ use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictKind, SupportedEnvironments};
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
-use uv_requirements::{ExtrasResolver, script_extra_build_requires};
+use uv_requirements::{Error as RequirementsError, ExtrasResolver, script_extra_build_requires};
 use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::locked_requirements::{LockedRequirements, read_lock_requirements};
 use uv_resolve_operations::loggers::{ResolveLogger, SummaryResolveLogger};
@@ -37,8 +37,8 @@ use uv_workspace::WorkspaceCache;
 
 use crate::lock_target::find_lock_format_error;
 use crate::{
-    LockError, LockMismatchReason, LockTarget, LockValidationError, MissingLockfileSource,
-    ValidatedLock,
+    LockError, LockMismatchReason, LockRequirementsError, LockTarget, LockValidationError,
+    MissingLockfileSource, ValidatedLock,
 };
 
 /// The result of running a lock operation.
@@ -935,12 +935,36 @@ async fn do_lock(
                     }),
             );
 
+            let with_mismatch = |error: ResolveError| {
+                if let LockMode::Locked(..) = mode
+                    && let ResolveError::Requirements(
+                        requirements_error @ (RequirementsError::Dist(..)
+                        | RequirementsError::Distribution(_)),
+                    ) = &error
+                    && let Some(ValidatedLock::Preferable(
+                        _,
+                        LockMismatchReason::Satisfaction(reason),
+                    )) = &existing_lock
+                    && let LockSatisfactionError::MismatchedPackageRequirements(..) =
+                        reason.as_ref()
+                {
+                    let is_user_failure = requirements_error.is_user_failure();
+                    return LockError::ResolveWithMismatch(Box::new(LockRequirementsError {
+                        error,
+                        reason: format!("The lockfile needs to be updated: {reason}"),
+                        is_user_failure,
+                    }));
+                }
+                error.into()
+            };
+
             // Expand the available extras for each workspace member.
             let member_requirements = ExtrasResolver::new(&hasher, state.index(), database)
                 .with_reporter(Arc::new(ResolverReporter::from(printer)))
                 .resolve(target.members_requirements())
                 .await
-                .map_err(ResolveError::from)?;
+                .map_err(ResolveError::from)
+                .map_err(with_mismatch)?;
             let workspace_members = member_requirements
                 .iter()
                 .map(|requirement| (requirement.name.clone(), requirement.source.clone()))
@@ -994,7 +1018,8 @@ async fn do_lock(
                 Box::new(SummaryResolveLogger),
                 printer,
             )
-            .await?;
+            .await
+            .map_err(with_mismatch)?;
 
             // Print the success message after completing resolution.
             logger.on_complete(resolution.len(), start, printer)?;
