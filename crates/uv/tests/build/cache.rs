@@ -912,6 +912,99 @@ fn archive_cache_distinguishes_executable_bits() -> Result<()> {
     Ok(())
 }
 
+/// Reusing a native library or executable from the cache should preserve its inode
+/// even when the filesystem can't clone files.
+#[test]
+fn binary_payloads_default_to_hardlinks() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    context.pip_install().arg(&wheel).assert().success();
+
+    let linked = hardlinked_payload_files(&context)?;
+    assert!(linked.contains(&PathBuf::from("binary_payload/plain.so")));
+    assert!(linked.contains(&PathBuf::from("binary_payload/tool")));
+    assert!(!linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/RECORD")));
+    Ok(())
+}
+
+/// On a copy-on-write filesystem, only executables and native libraries outside
+/// `.dist-info` should share inodes with the cached wheel.
+///
+/// Requires `UV_INTERNAL__TEST_COW_FS`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_payloads_default_on_cow_fs() -> Result<()> {
+    let Some(context) = uv_test::test_context!("3.12").with_cache_on_cow_fs()? else {
+        return Ok(());
+    };
+    let Some(context) = context.with_working_dir_on_cow_fs()? else {
+        return Ok(());
+    };
+    context.venv().assert().success();
+    let wheel = binary_payload_wheel(&context)?;
+    context.pip_install().arg(&wheel).assert().success();
+
+    assert_eq!(
+        hardlinked_payload_files(&context)?,
+        [
+            "binary_payload/native.DLL",
+            "binary_payload/native.dylib",
+            "binary_payload/native.pyd",
+            "binary_payload/native.so",
+            "binary_payload/plain.so",
+            "binary_payload/tool",
+            "binary_payload/versioned.so.1",
+            "binary_payload/versioned.so.1.2",
+        ]
+        .map(PathBuf::from)
+    );
+    Ok(())
+}
+
+/// Explicit clone mode should isolate even binaries from the cache.
+///
+/// Requires `UV_INTERNAL__TEST_COW_FS`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_payloads_explicit_clone() -> Result<()> {
+    let Some(context) = uv_test::test_context!("3.12").with_cache_on_cow_fs()? else {
+        return Ok(());
+    };
+    let Some(context) = context.with_working_dir_on_cow_fs()? else {
+        return Ok(());
+    };
+    context.venv().assert().success();
+    let wheel = binary_payload_wheel(&context)?;
+    context
+        .pip_install()
+        .args(["--link-mode", "clone"])
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    assert!(hardlinked_payload_files(&context)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn binary_payloads_explicit_hardlink() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    context
+        .pip_install()
+        .args(["--link-mode", "hardlink"])
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    let linked = hardlinked_payload_files(&context)?;
+    assert!(linked.contains(&PathBuf::from("binary_payload/native.so")));
+    assert!(linked.contains(&PathBuf::from("binary_payload/module.py")));
+    assert!(linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/ignored.so")));
+    assert!(!linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/RECORD")));
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_use_archive_file_store() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -932,6 +1025,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    assert!(hardlinked_payload_files(&context)?.is_empty());
     let objects = context.cache_files(CacheBucket::Files)?;
     let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
         .next()
@@ -1053,6 +1147,24 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     );
 
     Ok(())
+}
+
+fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
+    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+        .next()
+        .transpose()?
+        .context("missing cached archive")?
+        .path();
+    let mut linked = Vec::new();
+    for cached in context.cache_files(CacheBucket::Archive)? {
+        let relative = cached.strip_prefix(&archive)?;
+        let installed = context.site_packages().join(relative);
+        assert!(installed.is_file(), "missing {}", installed.display());
+        if uv_fs::is_same_file_allow_missing(&cached, &installed) == Some(true) {
+            linked.push(relative.to_path_buf());
+        }
+    }
+    Ok(linked)
 }
 
 fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {

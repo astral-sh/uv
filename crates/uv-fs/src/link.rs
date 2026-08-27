@@ -798,19 +798,29 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Atomically replace `dst` with a hardlink to `src`. If the link cannot be created,
+/// leave `dst` intact and return `false` so the caller can choose a fallback.
+pub fn try_hardlink_atomic(src: &Path, dst: &Path) -> io::Result<bool> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing link parent"))?;
+    let Ok(temp_file) =
+        tempfile::Builder::new().make_in(parent, |temp_path| try_hardlink_file(src, temp_path))
+    else {
+        return Ok(false);
+    };
+    // `persist` resets Windows file attributes, which are shared with the source.
+    fs_err::rename(temp_file.path(), dst)?;
+    Ok(true)
+}
+
 /// Atomically overwrite an existing file with a hard link.
 fn atomic_hardlink_overwrite(
     src: &Path,
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
-    // TODO(zanieb): Consider propagating an error instead of panicking if `dst` has no parent.
-    if let Ok(temp_file) = tempfile::Builder::new().make_in(
-        dst.parent().expect("Link path must have a parent"),
-        |temp_path| try_hardlink_file(src, temp_path),
-    ) {
-        // `persist` resets Windows file attributes, which are shared with the source.
-        fs_err::rename(temp_file.path(), dst)?;
+    if try_hardlink_atomic(src, dst)? {
         Ok(state.mode_working())
     } else {
         debug!(
