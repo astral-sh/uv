@@ -13,7 +13,7 @@ use uv_python_types::{
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
-use uv_warnings::{warn_user, warn_user_once_with_chain};
+use uv_warnings::warn_user_once_with_chain;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_command_support::ExitStatus;
@@ -105,7 +105,7 @@ pub async fn find(
 
     // Warn if the discovered Python version is incompatible with the current workspace
     if let Err(err) = project_python.check(python.interpreter()) {
-        warn_user!("{err}");
+        err.warn_user();
     }
 
     if show_version {

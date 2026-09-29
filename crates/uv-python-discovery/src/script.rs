@@ -293,7 +293,7 @@ impl ScriptInterpreter {
             && let Err(err) =
                 validate_script_requires_python(&interpreter, &requires_python, &source)
         {
-            warn_user!("{err}");
+            err.warn_user();
         }
 
         Ok(Self::Interpreter(RequestedInterpreter::new(
