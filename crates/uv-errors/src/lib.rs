@@ -750,9 +750,9 @@ mod tests {
         #[derive(Debug, thiserror::Error)]
         #[error("{}", indoc! {"
             There is no command `foobar` for `uv`. Did you mean one of:
-                auth
-                run
-                init"
+            - auth
+            - run
+            - init"
         })]
         struct Suggestions;
 
@@ -771,9 +771,9 @@ mod tests {
         assert_snapshot!(output, @r"
         error: There is no command `foobar` for `uv`. Did
                you mean one of:
-                   auth
-                   run
-                   init
+               - auth
+               - run
+               - init
         ");
     }
 
