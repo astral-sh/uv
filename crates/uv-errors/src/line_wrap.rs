@@ -33,21 +33,16 @@ pub(crate) fn get_wrap_width(width_override: Option<usize>) -> Option<usize> {
     None
 }
 
-/// Wraps text at word boundaries with proper indentation.
+/// Indent each non-empty line, including continuations wrapped at word boundaries.
 ///
 /// Based on miette's `wrap()` implementation from:
 /// <https://github.com/zkat/miette/blob/v7.2.0/src/handlers/graphical.rs#L876-L909>
-pub(crate) fn wrap_text(
-    text: &str,
-    width: Option<usize>,
-    initial_indent: &str,
-    subsequent_indent: &str,
-    authored_line_indent: &str,
-) -> String {
+pub(crate) fn wrap_text(text: &str, width: Option<usize>, indent: usize) -> String {
+    let indent = " ".repeat(indent);
     let options = width.map(|width| {
         textwrap::Options::new(width)
-            .initial_indent(initial_indent)
-            .subsequent_indent(subsequent_indent)
+            .initial_indent(&indent)
+            .subsequent_indent(&indent)
             .break_words(false)
             .word_separator(textwrap::WordSeparator::AsciiSpace)
             .word_splitter(textwrap::WordSplitter::NoHyphenation)
@@ -64,20 +59,10 @@ pub(crate) fn wrap_text(
             continue;
         }
 
-        let line_indent = if index == 0 {
-            initial_indent
-        } else {
-            authored_line_indent
-        };
         if let Some(options) = &options {
-            // Preserve authored line breaks and wrap each line independently. A caller may
-            // separately indent authored lines to keep nested diagnostic content aligned.
-            wrapped.push_str(&textwrap::fill(
-                line,
-                options.clone().initial_indent(line_indent),
-            ));
+            wrapped.push_str(&textwrap::fill(line, options));
         } else {
-            wrapped.push_str(line_indent);
+            wrapped.push_str(&indent);
             wrapped.push_str(line);
         }
     }

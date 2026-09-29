@@ -10440,8 +10440,8 @@ fn lock_requires_python_disjoint() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Found conflicting Python requirements:
-    - child: ==3.10
-    - project: >=3.12
+           - child: ==3.10
+           - project: >=3.12
     ");
 
     Ok(())
@@ -13444,11 +13444,11 @@ async fn lock_core_metadata_hash() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/basic_package-0.1.0-py3-none-any.whl.metadata`
 
-    Expected:
-      sha256:1c9f243a45631766eacd673ad9f6a1672ad847c7495a387c3b8d6c9b0572e00b
+           Expected:
+             sha256:1c9f243a45631766eacd673ad9f6a1672ad847c7495a387c3b8d6c9b0572e00b
 
-    Computed:
-      sha256:987ad54f0d53537fb7157c700260deaa18346f43db7968cf0327de594d631205
+           Computed:
+             sha256:987ad54f0d53537fb7157c700260deaa18346f43db7968cf0327de594d631205
     ");
 
     // The cached index response must retain the expected sidecar hashes.
@@ -13457,11 +13457,11 @@ async fn lock_core_metadata_hash() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/basic_package-0.1.0-py3-none-any.whl.metadata`
 
-    Expected:
-      sha256:1c9f243a45631766eacd673ad9f6a1672ad847c7495a387c3b8d6c9b0572e00b
+           Expected:
+             sha256:1c9f243a45631766eacd673ad9f6a1672ad847c7495a387c3b8d6c9b0572e00b
 
-    Computed:
-      sha256:987ad54f0d53537fb7157c700260deaa18346f43db7968cf0327de594d631205
+           Computed:
+             sha256:987ad54f0d53537fb7157c700260deaa18346f43db7968cf0327de594d631205
     ");
 
     // Serve the genuine metadata without refreshing the sidecar cache.
@@ -33566,7 +33566,7 @@ fn lock_request_requires_python() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: The Python request from `.python-version` resolved to Python 3.12.[X], which is incompatible with the project's Python requirement: `>=3.8, <=3.10` (from `project.requires-python`)
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+           Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     Ok(())

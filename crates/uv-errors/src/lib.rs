@@ -360,8 +360,7 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
     let width = get_wrap_width(width_override);
 
     let main_msg = err.to_string();
-    let main_padding = " ".repeat(level.len() + 2);
-    let wrapped_main = wrap_text(&main_msg, width, &main_padding, &main_padding, "");
+    let wrapped_main = wrap_text(&main_msg, width, level.len() + ": ".len());
     writeln!(
         &mut stream,
         "{}{} {}",
@@ -374,7 +373,7 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
         let msg = source.to_string();
         // Reserve the display width of the prefix before wrapping the message. Authored lines
         // retain their own indentation beneath it.
-        let wrapped = wrap_text(&msg, width.map(|width| width.saturating_sub(9)), "", "", "");
+        let wrapped = wrap_text(&msg, width.map(|width| width.saturating_sub(9)), 0);
 
         let mut lines = wrapped.lines();
         if let Some(first) = lines.next() {
@@ -772,9 +771,42 @@ mod tests {
         assert_snapshot!(output, @r"
         error: There is no command `foobar` for `uv`. Did
                you mean one of:
-            auth
-            run
-            init
+                   auth
+                   run
+                   init
+        ");
+    }
+
+    #[test]
+    fn format_multiline_warning() {
+        let error = anyhow!(indoc! {"
+            Requirements conflict:
+            - foo==1.0
+              - bar>=2
+
+            Select compatible requirements."
+        });
+        let mut output = String::new();
+        write_error_chain_with_options(
+            error.as_ref(),
+            &Hints::from("Check the dependency versions."),
+            ErrorOptions::default()
+                .with_level("warning")
+                .with_color(AnsiColors::Yellow)
+                .with_width_override(80)
+                .with_stream(&mut output),
+        )
+        .unwrap();
+        let output = anstream::adapter::strip_str(&output);
+
+        assert_snapshot!(output, @"
+        warning: Requirements conflict:
+                 - foo==1.0
+                   - bar>=2
+
+                 Select compatible requirements.
+
+        hint: Check the dependency versions.
         ");
     }
 
