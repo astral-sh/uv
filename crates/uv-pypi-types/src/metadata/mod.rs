@@ -6,17 +6,20 @@ mod pyproject_toml;
 mod requires_dist;
 
 use std::borrow::Cow;
-use std::str::Utf8Error;
+use std::convert::Infallible;
+use std::fmt::{self, Display};
+use std::path::Path;
+use std::str::{FromStr, Utf8Error};
 
 use astral_mail_headers::{DecodeError, Message};
 use thiserror::Error;
 
 use uv_macros::DebugNoInline;
-use uv_normalize::InvalidNameError;
-use uv_pep440::{VersionParseError, VersionSpecifiersParseError};
-use uv_pep508::Pep508Error;
+use uv_normalize::{InvalidNameError, PackageName};
+use uv_pep440::{Version, VersionParseError, VersionSpecifiersParseError};
+use uv_pep508::{Pep508Error, Pep508Url, Requirement};
 
-use crate::VerbatimParsedUrl;
+use crate::{LenientRequirement, VerbatimParsedUrl};
 
 pub use build_requires::BuildRequires;
 pub use metadata_resolver::ResolutionMetadata;
@@ -49,6 +52,8 @@ pub enum MetadataError {
     #[error(transparent)]
     Pep508Error(#[from] Box<Pep508Error<VerbatimParsedUrl>>),
     #[error(transparent)]
+    InstalledRequirement(#[from] Box<Pep508Error<IgnoredUrl>>),
+    #[error(transparent)]
     InvalidName(#[from] InvalidNameError),
     #[error("Invalid `Metadata-Version` field: {0}")]
     InvalidMetadataVersion(String),
@@ -74,6 +79,38 @@ impl From<Pep508Error<VerbatimParsedUrl>> for MetadataError {
     }
 }
 
+/// A direct reference whose target is irrelevant to the dependency graph.
+#[derive(Debug)]
+pub struct IgnoredUrl;
+
+impl Pep508Url for IgnoredUrl {
+    type Err = Infallible;
+
+    fn parse_url(_url: &str, _working_dir: Option<&Path>) -> Result<Self, Self::Err> {
+        Ok(Self)
+    }
+
+    fn displayable_with_credentials(&self) -> impl Display {
+        self
+    }
+}
+
+impl Display for IgnoredUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<ignored>")
+    }
+}
+
+/// Read the `Requires-Dist` headers, ignoring the targets of direct references.
+pub fn parse_requires_dist(
+    content: &[u8],
+) -> Result<Box<[Requirement<IgnoredUrl>]>, MetadataError> {
+    let headers = Headers::parse(content);
+    // Distinguish invalid metadata from a distribution with no requirements.
+    headers.name_and_version()?;
+    headers.requires_dist()
+}
+
 /// The headers of a distribution metadata file.
 #[derive(Debug)]
 struct Headers<'a> {
@@ -86,6 +123,33 @@ impl<'a> Headers<'a> {
         Self {
             message: Message::parse(content),
         }
+    }
+
+    fn name_and_version(&self) -> Result<(PackageName, Version), MetadataError> {
+        let name = PackageName::from_owned(
+            self.get_first_value("Name")?
+                .ok_or(MetadataError::FieldNotFound("Name"))?,
+        )?;
+        let version = Version::from_str(
+            &self
+                .get_first_value("Version")?
+                .ok_or(MetadataError::FieldNotFound("Version"))?,
+        )
+        .map_err(MetadataError::Pep440VersionError)?;
+        Ok((name, version))
+    }
+
+    fn requires_dist<T: Pep508Url>(&self) -> Result<Box<[Requirement<T>]>, MetadataError>
+    where
+        MetadataError: From<Box<Pep508Error<T>>>,
+    {
+        self.get_all_values("Requires-Dist")?
+            .map(|value| {
+                LenientRequirement::from_str(&value)
+                    .map(Requirement::from)
+                    .map_err(|err| MetadataError::from(Box::new(err)))
+            })
+            .collect()
     }
 
     /// Return the first value associated with the header with the given name.

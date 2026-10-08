@@ -936,8 +936,9 @@ pub enum ProjectCommand {
     /// If any of the requested dependencies are not present in the project, uv will exit with an
     /// error.
     ///
-    /// If a package has been manually installed in the environment, i.e., with `uv pip install`, it
-    /// will not be removed by `uv remove`.
+    /// The requested packages and their transitive dependencies are removed from the environment
+    /// unless they are required by another workspace dependency or installed package. Other
+    /// installed packages are kept when compatible with the updated resolution.
     ///
     /// uv will search for a project in the current directory or any parent directory. If a project
     /// cannot be found, uv will exit with an error.
