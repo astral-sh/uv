@@ -7743,6 +7743,50 @@ fn emit_build_options() -> Result<()> {
     Ok(())
 }
 
+/// Package lists accumulate across sources until `:none:` starts a new list.
+#[test]
+fn emit_build_options_from_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["global"]
+
+        [pip]
+        only-binary = ["pip"]
+        no-binary = ["discarded"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options")
+        .arg("--only-binary")
+        .arg("cli")
+        .arg("--no-binary")
+        .arg(":none:,kept")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --no-binary kept
+    --only-binary cli
+    --only-binary env
+    --only-binary pip
+    --only-binary global
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Respect the `--no-index` flag in a `requirements.txt` file.
 #[test]
 fn no_index_requirements_txt() -> Result<()> {
