@@ -14,7 +14,8 @@ use uv_fs::Simplified;
 use uv_install_wheel::WheelFile;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_pypi_types::{DirectUrl, DirectUrlError, MetadataError, read_direct_url_json};
+use uv_pep508::Requirement;
+use uv_pypi_types::{DirectUrl, DirectUrlError, IgnoredUrl, MetadataError, read_direct_url_json};
 use uv_redacted::SafeUrl;
 
 use crate::{
@@ -414,43 +415,38 @@ impl InstalledDist {
             return Ok(metadata);
         }
 
-        let metadata = match &self.kind {
+        let metadata = self.parse_metadata(uv_pypi_types::ResolutionMetadata::parse_metadata)?;
+        let _ = self.metadata_cache.set(metadata);
+        Ok(self.metadata_cache.get().expect("metadata should be set"))
+    }
+
+    /// Read the installed requirements without inspecting the targets of direct references.
+    pub fn read_requires_dist(&self) -> Result<Box<[Requirement<IgnoredUrl>]>, InstalledDistError> {
+        self.parse_metadata(uv_pypi_types::parse_requires_dist)
+    }
+
+    fn parse_metadata<T>(
+        &self,
+        parse: impl FnOnce(&[u8]) -> Result<T, MetadataError>,
+    ) -> Result<T, InstalledDistError> {
+        let path = match &self.kind {
             InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {
                 let path = self.install_path().join("METADATA");
                 let contents = fs::read(&path)?;
-                // TODO(zanieb): Update this to use thiserror so we can unpack parse errors downstream
-                uv_pypi_types::ResolutionMetadata::parse_metadata(&contents).map_err(|err| {
-                    InstalledDistError::MetadataParse {
-                        path: path.clone(),
-                        err: Box::new(err),
-                    }
-                })?
+                return parse(&contents).map_err(|err| InstalledDistError::MetadataParse {
+                    path,
+                    err: Box::new(err),
+                });
             }
-            InstalledDistKind::EggInfoFile(_)
-            | InstalledDistKind::EggInfoDirectory(_)
-            | InstalledDistKind::LegacyEditable(_) => {
-                let path = match &self.kind {
-                    InstalledDistKind::EggInfoFile(dist) => Cow::Borrowed(&*dist.path),
-                    InstalledDistKind::EggInfoDirectory(dist) => {
-                        Cow::Owned(dist.path.join("PKG-INFO"))
-                    }
-                    InstalledDistKind::LegacyEditable(dist) => {
-                        Cow::Owned(dist.egg_info.join("PKG-INFO"))
-                    }
-                    _ => unreachable!(),
-                };
-                let contents = fs::read(path.as_ref())?;
-                uv_pypi_types::ResolutionMetadata::parse_metadata(&contents).map_err(|err| {
-                    InstalledDistError::PkgInfoParse {
-                        path: path.to_path_buf(),
-                        err: Box::new(err),
-                    }
-                })?
-            }
+            InstalledDistKind::EggInfoFile(dist) => Cow::Borrowed(&*dist.path),
+            InstalledDistKind::EggInfoDirectory(dist) => Cow::Owned(dist.path.join("PKG-INFO")),
+            InstalledDistKind::LegacyEditable(dist) => Cow::Owned(dist.egg_info.join("PKG-INFO")),
         };
-
-        let _ = self.metadata_cache.set(metadata);
-        Ok(self.metadata_cache.get().expect("metadata should be set"))
+        let contents = fs::read(&path)?;
+        parse(&contents).map_err(|err| InstalledDistError::PkgInfoParse {
+            path: path.into_owned(),
+            err: Box::new(err),
+        })
     }
 
     /// Return the supported wheel tags for the distribution from the `WHEEL` file, if available.

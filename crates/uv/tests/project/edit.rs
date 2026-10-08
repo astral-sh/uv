@@ -34,6 +34,7 @@ use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
+use uv_test::packse::PackseServer;
 use uv_test::{uv_snapshot, venv_bin_path};
 
 /// Add a PyPI requirement.
@@ -4328,6 +4329,988 @@ fn remove_registry() -> Result<()> {
     Ok(())
 }
 
+/// Removing a dependency should ignore extras previously requested for an extraneous package.
+/// See `test/scenarios/extras/remove-prune-extra.md` for the rendered dependency graph.
+#[test]
+fn remove_ignores_extras_of_extraneous_packages() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["candidate==1.0.0"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + candidate==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install().arg("b[foo]"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + b==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.remove().arg("candidate"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+     - candidate==1.0.0
+    ");
+
+    context.assert_command("import b").success();
+    context.assert_not_installed("candidate");
+
+    Ok(())
+}
+
+/// A dependency extra on an installed edge should protect the packages it activates, even when
+/// reinstalling the same version from a project lock that omits the extra.
+#[test]
+fn remove_preserves_explicit_extras_on_installed_edges() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0", "bridge==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+    context.pip_install().arg("edge-root").assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["removed", "--reinstall-package", "bridge"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 4 packages in [TIME]
+    Installed 1 package in [TIME]
+     ~ bridge==1.0.0
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context
+        .assert_command("import bridge; import candidate; import edge_root")
+        .success();
+    context.assert_not_installed("removed");
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// An external package should protect only the shared branch of a removed dependency graph.
+#[test]
+fn remove_prunes_only_unshared_branches() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+    context.pip_install().arg("external").assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context
+        .assert_command("import candidate; import external")
+        .success();
+    context.assert_not_installed("orphan");
+    context.assert_not_installed("orphan_leaf");
+    context.assert_not_installed("removed");
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// A declaration that only applies to another Python version should not retain an installed
+/// package in the active environment.
+#[test]
+fn remove_uses_active_environment_markers() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.11"
+        dependencies = [
+            "marker-root==1.0.0",
+            "marker-candidate==1.0.0; python_version < '3.12'",
+        ]
+    "#})?;
+
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("marker-root"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Uninstalled 2 packages in [TIME]
+     - marker-candidate==1.0.0
+     - marker-root==1.0.0
+    ");
+
+    context.assert_not_installed("marker_candidate");
+    context.assert_not_installed("marker_root");
+
+    Ok(())
+}
+
+/// A package in an unselected dependency group is still owned by the project declaration graph.
+#[test]
+fn remove_preserves_unselected_group_overlap() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+
+        [dependency-groups]
+        test = ["candidate==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_command("import candidate").success();
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// An unselected group still needs the extra's dependencies from the installed version, even
+/// when the extra has no dependencies in the locked version.
+#[test]
+fn remove_preserves_installed_dependencies_of_unselected_group() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+
+        [dependency-groups]
+        keep = ["bridge[foo]==1.0.0"]
+    "#})?;
+    context.sync().args(["--group", "keep"]).assert().success();
+    context
+        .add()
+        .args(["bridge[foo]==2.0.0", "--group", "keep", "--no-sync"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_installed("bridge", "1.0.0");
+    context.assert_installed("candidate", "1.0.0");
+    context.assert_not_installed("removed");
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// A retained client depends on a package being upgraded. Only the new version of that
+/// package should contribute dependencies to the plan.
+#[test]
+fn remove_ignores_replaced_package_dependencies() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0", "remaining==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+    context.pip_install().arg("client").assert().success();
+    context
+        .add()
+        .args(["remaining==2.0.0", "--no-sync"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 5 packages in [TIME]
+    Installed 1 package in [TIME]
+     - candidate==1.0.0
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - remaining==1.0.0
+     + remaining==2.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_installed("client", "1.0.0");
+    context.assert_installed("remaining", "2.0.0");
+    context.assert_not_installed("candidate");
+    context.assert_not_installed("removed");
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// A package in an unselected project extra is still owned by the project declaration graph.
+#[test]
+fn remove_preserves_unselected_extra_overlap() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+
+        [project.optional-dependencies]
+        test = ["candidate==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_command("import candidate").success();
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// Candidate cycles should be removed, while a path from an external root should retain the
+/// reachable cycle.
+#[test]
+fn remove_handles_cycles() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["cycle-root==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+    context
+        .pip_install()
+        .arg("cycle-external")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("cycle-root"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+     - cycle-root==1.0.0
+    ");
+
+    context
+        .assert_command("import cycle_a; import cycle_b; import cycle_external")
+        .success();
+    context.assert_not_installed("cycle_root");
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// Overrides can enable a dependency on this interpreter or disable a requested extra.
+#[test]
+fn remove_uses_effective_declarations() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "marker-candidate; python_version < '3.12'",
+            "bridge[foo]==1.0.0",
+            "candidate",
+            "other; python_version < '3.12'",
+        ]
+
+        [tool.uv]
+        override-dependencies = ["other", "bridge==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+    context
+        .pip_install()
+        .arg("marker-candidate")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["marker-candidate", "other", "candidate"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Uninstalled 2 packages in [TIME]
+     - candidate==1.0.0
+     - other==1.0.0
+    ");
+
+    context.assert_command("import marker_candidate").success();
+
+    Ok(())
+}
+
+/// Removing a member dependency should keep packages also declared by the workspace root.
+#[test]
+fn remove_preserves_workspace_dependencies() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["orphan==1.0.0"]
+
+        [dependency-groups]
+        keep = ["candidate==1.0.0"]
+
+        [tool.uv]
+        package = false
+
+        [tool.uv.workspace]
+        members = ["child"]
+    "#})?;
+    context
+        .temp_dir
+        .child("child/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "child"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+
+        [tool.uv]
+        package = false
+    "#})?;
+    context
+        .sync()
+        .args(["--all-packages", "--group", "keep"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["removed", "--package", "child"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    Uninstalled 1 package in [TIME]
+     - removed==1.0.0
+    ");
+
+    context.assert_installed("candidate", "1.0.0");
+    context.assert_installed("orphan", "1.0.0");
+    context.assert_installed("orphan_leaf", "1.0.0");
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// Retention should union conflicting project extras instead of activating them together.
+#[test]
+fn remove_unions_conflicting_project_extras() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+
+        [project.optional-dependencies]
+        foo = ["candidate==1.0.0"]
+        bar = ["other==1.0.0"]
+
+        [tool.uv]
+        conflicts = [[
+            { extra = "foo" },
+            { extra = "bar" },
+        ]]
+    "#})?;
+
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_command("import candidate").success();
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// Activating an extra must preserve the package's base requirements as a separate dependency
+/// state, including `extra != ...` markers.
+#[test]
+fn remove_preserves_base_dependencies_with_edge_extras() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["base-removed==1.0.0"]
+    "#})?;
+
+    context.sync().assert().success();
+    context
+        .pip_install()
+        .arg("base-external")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("base-removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+     - base-removed==1.0.0
+    ");
+
+    context
+        .assert_command("import base_external; import base_extra_root; import base_leaf")
+        .success();
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// The previous lock should preserve extras on the removed declaration edge when installed
+/// metadata for the removed root cannot be read.
+#[test]
+fn remove_uses_previous_lock_for_removed_extra() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["bridge[foo]==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+    fs_err::write(
+        context
+            .site_packages()
+            .join("bridge-1.0.0.dist-info/METADATA"),
+        b"invalid metadata",
+    )?;
+
+    uv_snapshot!(context.filters(), context.remove().arg("bridge"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 2 packages in [TIME]
+     - bridge==1.0.0
+     - candidate==1.0.0
+    ");
+
+    context.assert_not_installed("bridge");
+    context.assert_not_installed("candidate");
+
+    Ok(())
+}
+
+/// Removing a selected optional dependency should prune only its unshared branch.
+#[test]
+fn remove_prunes_selected_optional_dependency() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["external==1.0.0"]
+
+        [project.optional-dependencies]
+        cleanup = ["removed==1.0.0"]
+    "#})?;
+    context
+        .sync()
+        .args(["--extra", "cleanup"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--optional", "cleanup"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context
+        .assert_command("import candidate; import external")
+        .success();
+    context.assert_not_installed("orphan");
+    context.assert_not_installed("orphan_leaf");
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// Removing a selected dependency-group dependency should prune only its unshared branch.
+#[test]
+fn remove_prunes_selected_group_dependency() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["external==1.0.0"]
+
+        [dependency-groups]
+        cleanup = ["removed==1.0.0"]
+    "#})?;
+    context
+        .sync()
+        .args(["--group", "cleanup"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--group", "cleanup"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context
+        .assert_command("import candidate; import external")
+        .success();
+    context.assert_not_installed("orphan");
+    context.assert_not_installed("orphan_leaf");
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// A virtual workspace's lock-manifest dependency group should seed the removed graph.
+#[test]
+fn remove_prunes_virtual_workspace_group() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [dependency-groups]
+        cleanup = ["removed==1.0.0"]
+    "#})?;
+    context
+        .sync()
+        .args(["--group", "cleanup"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--group", "cleanup"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved in [TIME]
+    Uninstalled 4 packages in [TIME]
+     - candidate==1.0.0
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context.assert_not_installed("candidate");
+    context.assert_not_installed("orphan");
+    context.assert_not_installed("orphan_leaf");
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// A manually installed package that requires the removed root should retain that entire graph.
+#[test]
+fn remove_preserves_root_required_by_external_package() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+    context
+        .pip_install()
+        .arg("root-external")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    context
+        .assert_command("import root_external; import removed; import candidate; import orphan")
+        .success();
+    context.pip_check().assert().success();
+
+    Ok(())
+}
+
+/// A dependency cycle with no remaining owner should be removed in full.
+#[test]
+fn remove_prunes_orphan_cycle() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["cycle-root==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("cycle-root"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - cycle-a==1.0.0
+     - cycle-b==1.0.0
+     - cycle-root==1.0.0
+    ");
+
+    context.assert_not_installed("cycle_root");
+    context.assert_not_installed("cycle_a");
+    context.assert_not_installed("cycle_b");
+
+    Ok(())
+}
+
+/// A remaining production dependency should retain the branch it shares with the removed root.
+#[test]
+fn remove_preserves_production_overlap() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["removed==1.0.0", "external==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Uninstalled 3 packages in [TIME]
+     - orphan==1.0.0
+     - orphan-leaf==1.0.0
+     - removed==1.0.0
+    ");
+
+    context
+        .assert_command("import candidate; import external")
+        .success();
+    context.assert_not_installed("orphan");
+    context.assert_not_installed("orphan_leaf");
+    context.assert_not_installed("removed");
+
+    Ok(())
+}
+
+/// Inactive transitive edges should not make an unrelated installed package a removal candidate.
+#[test]
+fn remove_uses_markers_on_installed_edges() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["marker-removed==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+    context.pip_install().arg("candidate").assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().arg("marker-removed"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+     - marker-removed==1.0.0
+    ");
+
+    context.pip_show().arg("candidate").assert().success();
+    context.assert_not_installed("marker_removed");
+
+    Ok(())
+}
+
+/// Installed metadata should preserve extras on the removed root when no previous lock exists.
+#[test]
+fn remove_uses_installed_extra_without_previous_lock() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["bridge[foo]==1.0.0"]
+    "#})?;
+    context.sync().assert().success();
+    fs_err::remove_file(context.temp_dir.join("uv.lock"))?;
+
+    uv_snapshot!(context.filters(), context.remove().arg("bridge"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 2 packages in [TIME]
+     - bridge==1.0.0
+     - candidate==1.0.0
+    ");
+
+    context.assert_not_installed("bridge");
+    context.assert_not_installed("candidate");
+
+    Ok(())
+}
+
+/// Removing a declaration from a group that was never installed must leave independently
+/// installed packages alone, even if they are dependencies of the removed package in the lock.
+#[test]
+fn remove_uninstalled_group_dependency() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        unused = ["removed"]
+    "#})?;
+
+    context.sync().assert().success();
+    context.pip_install().arg("candidate").assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["--group", "unused", "removed"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    context.assert_installed("candidate", "1.0.0");
+    Ok(())
+}
+
+/// The default resolution switches versions of `remaining`. Remove installed dependents
+/// that require the old version, keeping the independent `other` package from the same extra.
+#[test]
+fn remove_switches_conflicting_versions() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["candidate", "remaining"]
+
+        [project.optional-dependencies]
+        legacy = ["consumer", "other"]
+        modern = ["remaining>=2"]
+
+        [tool.uv]
+        conflicts = [[{extra = "legacy"}, {extra = "modern"}]]
+    "#})?;
+
+    context
+        .sync()
+        .args(["--extra", "legacy"])
+        .assert()
+        .success();
+    context.assert_installed("remaining", "1.0.0");
+    context.assert_installed("consumer", "1.0.0");
+
+    uv_snapshot!(context.filters(), context.remove().arg("candidate"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 7 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 4 packages in [TIME]
+    Installed 1 package in [TIME]
+     - candidate==1.0.0
+     - consumer==1.0.0
+     - legacy==1.0.0
+     - remaining==1.0.0
+     + remaining==2.0.0
+    ");
+    context.assert_installed("remaining", "2.0.0");
+    context.assert_installed("other", "1.0.0");
+    context.pip_check().assert().success();
+    Ok(())
+}
+
 #[test]
 fn add_preserves_indentation_in_pyproject_toml() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -6628,12 +7611,8 @@ fn add_group_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
-    Uninstalled 5 packages in [TIME]
-     - anyio==3.7.0
-     - idna==3.6
+    Uninstalled 1 package in [TIME]
      - iniconfig==2.0.0
-     - sniffio==1.3.1
-     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -6658,7 +7637,8 @@ fn add_group_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    Checked in [TIME]
+    Uninstalled 1 package in [TIME]
+     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -14724,12 +15704,8 @@ fn add_optional_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
-    Uninstalled 5 packages in [TIME]
-     - anyio==3.7.0
-     - idna==3.6
+    Uninstalled 1 package in [TIME]
      - iniconfig==2.0.0
-     - sniffio==1.3.1
-     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -14754,7 +15730,8 @@ fn add_optional_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    Checked in [TIME]
+    Uninstalled 1 package in [TIME]
+     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
