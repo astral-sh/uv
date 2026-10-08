@@ -1726,7 +1726,7 @@ pub struct PipOptions {
     /// with an error. uv may still build editable requirements, and their build backends may run
     /// arbitrary Python code.
     ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
+    /// Multiple packages may be provided. Require wheels for all packages with `:all:`.
     /// Clear previously specified packages with `:none:`.
     #[option(
         default = "[]",
