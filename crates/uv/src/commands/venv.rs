@@ -40,9 +40,9 @@ use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_environment_operations::{
-    LinkErrorReporting, ProjectEnvironmentTarget, centralized_environment_root,
-    centralized_environments_enabled, is_centralized_environment_reference,
-    lock_project_environment, update_project_environment_link,
+    LinkErrorReporting, ProjectEnvironmentTarget, centralized_environments_enabled,
+    is_centralized_environment_reference, lock_project_environment,
+    update_project_environment_link,
 };
 use uv_install_operations::Changelog;
 use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger};
@@ -181,20 +181,17 @@ pub(crate) async fn venv(
     );
 
     // Determine the default path.
-    let path = if let Some(workspace) = centralized_workspace {
-        centralized_environment_root(
-            ProjectEnvironmentTarget::from(workspace),
-            &interpreter,
-            upgrade_policy,
-            cache,
-        )
+    let environment_cache = centralized_workspace
+        .map(|workspace| ProjectEnvironmentTarget::from(workspace).environment_cache(cache));
+    let path = if let Some(environment_cache) = &environment_cache {
+        environment_cache
+            .for_interpreter(&interpreter, upgrade_policy)
+            .into_path_buf()
     } else {
         path.or_else(|| {
-            project_environment.as_ref().map(|(_, selection)| {
-                selection
-                    .explicit_path()
-                    .map_or_else(|| project_dir.join(".venv"), Path::to_path_buf)
-            })
+            project_environment
+                .as_ref()
+                .map(|(_, selection)| selection.path(project_dir))
         })
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
@@ -365,6 +362,10 @@ pub(crate) async fn venv(
 
         let changelog = Changelog::from_installed(installed);
         DefaultInstallLogger.on_complete(&changelog, printer, DryRun::Disabled)?;
+    }
+
+    if let Some(environment_cache) = environment_cache {
+        environment_cache.set_current(&venv)?;
     }
 
     // Determine the appropriate environment path.

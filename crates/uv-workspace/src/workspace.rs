@@ -83,8 +83,10 @@ impl ProjectEnvironmentSelection {
 
     /// Return the project environment path before resolving any redirect.
     pub fn path(&self, install_path: &Path) -> PathBuf {
-        self.explicit_path()
-            .map_or_else(|| install_path.join(".venv"), Path::to_path_buf)
+        match self {
+            Self::Default => install_path.join(".venv"),
+            Self::Override(path) | Self::Active(path) => path.clone(),
+        }
     }
 
     /// Warn if the active environment differs from the resolved project environment.
@@ -122,14 +124,6 @@ impl ProjectEnvironmentSelection {
     /// Returns `true` if the workspace's default project environment was selected.
     pub fn is_default(&self) -> bool {
         matches!(self, Self::Default)
-    }
-
-    /// Returns the explicitly selected environment path, if any.
-    pub fn explicit_path(&self) -> Option<&Path> {
-        match self {
-            Self::Default => None,
-            Self::Override(path) | Self::Active(path) => Some(path),
-        }
     }
 }
 
