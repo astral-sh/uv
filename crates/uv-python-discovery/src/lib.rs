@@ -1,5 +1,8 @@
 //! Discover and select Python installations for projects, scripts, and commands.
+use std::path::PathBuf;
+
 use thiserror::Error;
+use uv_fs::Simplified;
 use uv_python_interpreter::PythonEnvironmentError;
 use uv_python_types::PythonRequest;
 
@@ -91,6 +94,9 @@ pub enum Error {
 
     #[error(transparent)]
     InvalidEnvironment(#[from] uv_python_interpreter::InvalidEnvironment),
+
+    #[error("Failed to record the selected project environment at `{}`", _0.user_display())]
+    RecordProjectEnvironment(PathBuf, #[source] std::io::Error),
 
     #[error(transparent)]
     RetryParsing(#[from] uv_client::RetryParsingError),
