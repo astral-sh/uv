@@ -6,8 +6,8 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
 use uv_fs::Simplified;
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_preview::PreviewFeature;
+use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentDiscovery, PythonInstallation};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -87,11 +87,26 @@ pub async fn find(
         .python_request
         .as_ref()
         .unwrap_or(&PythonRequest::Default);
+    let project_environment = if let Some(project) = &project
+        && !system
+        && !cache.is_temporary()
+        && uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs)
+        && project.workspace().environment_selection().is_default()
+    {
+        Some(ProjectEnvironmentDiscovery {
+            start: project_dir,
+            workspace: project.workspace(),
+            cache,
+        })
+    } else {
+        None
+    };
     let python = PythonInstallation::find_existing(
         python_request,
         environment_preference,
         python_preference,
         python_arch,
+        project_environment,
         cache,
     )?;
     python

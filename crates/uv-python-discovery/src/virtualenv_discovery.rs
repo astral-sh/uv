@@ -100,10 +100,10 @@ pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<P
 
 /// The workspace to check for a cached project environment during Python discovery.
 #[derive(Clone, Copy)]
-pub(crate) struct ProjectEnvironmentDiscovery<'a> {
-    start: &'a Path,
-    workspace: &'a Workspace,
-    cache: &'a Cache,
+pub struct ProjectEnvironmentDiscovery<'a> {
+    pub start: &'a Path,
+    pub workspace: &'a Workspace,
+    pub cache: &'a Cache,
 }
 
 impl ProjectEnvironmentDiscovery<'_> {

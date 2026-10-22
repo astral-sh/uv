@@ -2291,6 +2291,7 @@ fn python_installations_for_versions(
                 EnvironmentPreference::OnlySystem,
                 PythonPreference::Managed,
                 None,
+                None,
                 &cache,
             ) {
                 python.into_interpreter().sys_executable().to_owned()
