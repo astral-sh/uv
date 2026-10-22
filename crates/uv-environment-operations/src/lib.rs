@@ -664,19 +664,28 @@ pub enum ProjectInterpreter {
 impl ProjectInterpreter {
     /// Discover an existing project environment without selecting or downloading an interpreter.
     pub fn discover_existing(
-        install_path: &Path,
+        target: ProjectEnvironmentTarget<'_>,
         active: ActiveEnvironment,
         cache: &Cache,
     ) -> Result<Option<PythonEnvironment>, EnvironmentError> {
+        let install_path = target.install_path();
         let selection = ProjectEnvironmentSelection::from_install_path(install_path, active);
-        let Ok(root) = ProjectEnvironmentRoot::from_selection(&selection, install_path, cache)
-        else {
+        let centralized = centralized_environments_enabled(&selection, cache);
+        let root = if centralized
+            && let Some(current) = target.environment_cache(cache).resolve_current()
+        {
+            ProjectEnvironmentRoot::Directory(current)
+        } else if let Ok(root) =
+            ProjectEnvironmentRoot::from_selection(&selection, install_path, cache)
+        {
+            root
+        } else {
             return Ok(None);
         };
         let Some(path) = root.discovery_path() else {
             return Ok(None);
         };
-        let centralized = centralized_environments_enabled(&selection, cache)
+        let centralized = centralized
             || match &root {
                 ProjectEnvironmentRoot::Directory(_) => false,
                 ProjectEnvironmentRoot::CacheReference { .. } => true,
