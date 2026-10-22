@@ -67,8 +67,9 @@ fn sync_centralized_env() -> Result<()> {
 
     fs_err::remove_dir_all(link.path())?;
 
-    // Reuses the cache entry without recreating `.venv`.
+    // The active environment matches the cached selection even without `.venv`.
     uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::VIRTUAL_ENV, &target)
         .arg("--dry-run")
         .arg("--preview-features")
         .arg("centralized-project-envs"), @r#"
@@ -104,6 +105,15 @@ fn sync_centralized_env_switch_python() -> Result<()> {
         assert_snapshot!(link_312.portable_display(), @"[CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]");
     });
 
+    // Without `.venv`, prefer the selected 3.12 over the first Python on PATH (3.11).
+    fs_err::remove_dir_all(context.temp_dir.child(".venv"))?;
+    context
+        .sync()
+        .args(["--preview-features", "centralized-project-envs"])
+        .assert()
+        .success();
+    assert_link_target(context.temp_dir.child(".venv"), &link_312);
+
     context
         .sync()
         .arg("--preview-features")
@@ -116,6 +126,23 @@ fn sync_centralized_env_switch_python() -> Result<()> {
     insta::with_settings!({ filters => context.filters() }, {
         assert_snapshot!(link_311.portable_display(), @"[CACHE_DIR]/environments-[VERSION]/project-cp3.11.[X]-[HASH]");
     });
+
+    // Warn when the active environment matches the stale link but differs from the cache selection.
+    uv_fs::replace_symlink(&link_312, context.temp_dir.child(".venv"))?;
+    uv_snapshot!(context.filters(), context.run()
+        .args(["--preview-features", "centralized-project-envs", "python", "--version"])
+        .env(EnvVars::VIRTUAL_ENV, &link_312), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Python 3.11.[X]
+
+    ----- stderr -----
+    warning: `VIRTUAL_ENV=[CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]` does not match the project environment path `[CACHE_DIR]/environments-[VERSION]/project-cp3.11.[X]-[HASH]` and will be ignored
+      hint: Use `--active` to target the active environment instead
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    assert_link_target(context.temp_dir.child(".venv"), &link_311);
 
     // The original environment is reused, not recreated.
     uv_snapshot!(context.filters(), context.sync()

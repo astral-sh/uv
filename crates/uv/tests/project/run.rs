@@ -11,7 +11,8 @@ use std::io;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use uv_python_discovery::PYTHON_VERSION_FILENAME;
+use uv_cache::Cache;
+use uv_python_discovery::{PYTHON_VERSION_FILENAME, ProjectEnvironmentCache};
 use uv_static::EnvVars;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -8058,6 +8059,7 @@ fn run_centralized_environment_no_sync_uses_incompatible_python() -> Result<()> 
         .write_str(&context.read("pyproject.toml").replace(">=3.11", ">=3.13"))?;
 
     uv_snapshot!(context.filters(), context.run()
+        .env_remove(EnvVars::VIRTUAL_ENV)
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")
@@ -8099,6 +8101,12 @@ fn run_centralized_environment_path_file() -> Result<()> {
         .arg("3.12")
         .assert()
         .success();
+
+    // Exercise the redirect fallback used by projects without a recorded cache selection.
+    let cache = Cache::from_path(context.cache_dir.path());
+    let current =
+        ProjectEnvironmentCache::new(context.temp_dir.path(), Some("project"), &cache).current();
+    fs_err::remove_file(current.path())?;
 
     // Point the path file at an environment outside the centralized store.
     let environment = context.temp_dir.child(".venv");

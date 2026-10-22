@@ -466,19 +466,6 @@ pub fn resolve_project_env(
     })
 }
 
-/// Return the centralized environment path for a project and interpreter.
-pub fn centralized_environment_root(
-    target: ProjectEnvironmentTarget<'_>,
-    interpreter: &Interpreter,
-    upgrade_policy: UpgradePolicy,
-    cache: &Cache,
-) -> PathBuf {
-    target
-        .environment_cache(cache)
-        .for_interpreter(interpreter, upgrade_policy)
-        .into_path_buf()
-}
-
 /// How to report failures updating `.venv`.
 #[derive(Clone, Copy)]
 pub enum LinkErrorReporting {
@@ -598,14 +585,17 @@ impl<'a> ProjectEnvironmentTarget<'a> {
     fn resolve_environment(
         self,
         selection: &ProjectEnvironmentSelection,
-        centralized: bool,
+        centralized_environments: Option<&ProjectEnvironmentCache<'_>>,
         policy: ProjectEnvironmentPolicy,
         cache: &Cache,
     ) -> Result<Option<PathBuf>, EnvironmentError> {
         let install_path = self.install_path();
-        let path = if centralized {
-            let path = install_path.join(".venv");
-            read_venv_redirect(&path).unwrap_or(path)
+        let path = if let Some(environments) = centralized_environments {
+            // Fall back to `.venv` for projects without a recorded environment.
+            environments.resolve_current().unwrap_or_else(|| {
+                let path = install_path.join(".venv");
+                read_venv_redirect(&path).unwrap_or(path)
+            })
         } else {
             let root = ProjectEnvironmentRoot::from_selection(selection, install_path, cache);
             let root = match policy {
@@ -725,18 +715,21 @@ impl ProjectInterpreter {
 
         let selection =
             ProjectEnvironmentSelection::from_install_path(target.install_path(), active);
-        let centralized = centralized_environments_enabled(&selection, cache);
-        let path = target.resolve_environment(&selection, centralized, policy, cache)?;
-        let root = if centralized {
+        let centralized_environments = centralized_environments_enabled(&selection, cache)
+            .then(|| target.environment_cache(cache));
+        let path = target.resolve_environment(
+            &selection,
+            centralized_environments.as_ref(),
+            policy,
+            cache,
+        )?;
+        let root = if let Some(environments) = &centralized_environments {
             // Use the selected interpreter to derive the cache key for this upgrade policy.
             path.and_then(|path| PythonEnvironment::from_root(path, cache).ok())
                 .map(|candidate| {
-                    centralized_environment_root(
-                        target,
-                        candidate.interpreter(),
-                        upgrade_policy,
-                        cache,
-                    )
+                    environments
+                        .for_interpreter(candidate.interpreter(), upgrade_policy)
+                        .into_path_buf()
                 })
         } else {
             path
@@ -749,7 +742,7 @@ impl ProjectInterpreter {
                 python_arch,
                 requires_python,
                 policy,
-                centralized,
+                centralized_environments.is_some(),
                 cache,
             )?
         {
@@ -773,17 +766,17 @@ impl ProjectInterpreter {
         )
         .await?;
 
-        if centralized {
+        if let Some(environments) = centralized_environments {
             let environment_root =
-                centralized_environment_root(target, python.interpreter(), upgrade_policy, cache);
+                environments.for_interpreter(python.interpreter(), upgrade_policy);
             if let Some(environment) = discover_project_environment(
-                &environment_root,
+                environment_root.path(),
                 python_request,
                 python_preference,
                 python_arch,
                 requires_python,
                 policy,
-                centralized,
+                true,
                 cache,
             )? {
                 return Ok(Self::Environment(environment));

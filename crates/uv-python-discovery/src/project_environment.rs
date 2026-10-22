@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use uv_cache::{Cache, CacheBucket, CacheEntry};
 use uv_cache_key::{cache_digest, cache_name};
-use uv_python_interpreter::{Interpreter, PythonEnvironment};
+use uv_python_interpreter::{Interpreter, PythonEnvironment, virtualenv_python_executable};
 use uv_python_managed::{PythonMinorVersionLink, UpgradePolicy};
 use uv_python_types::LenientImplementationName;
 
@@ -74,6 +74,14 @@ impl<'a> ProjectEnvironmentCache<'a> {
             uv_fs::write_atomic_sync(current.path(), name)
         }
         .map_err(|err| Error::RecordProjectEnvironment(current.into_path_buf(), err))
+    }
+
+    /// Resolve the selected environment, ignoring missing or invalid cache entries.
+    pub fn resolve_current(&self) -> Option<PathBuf> {
+        let current = self.current();
+        let target = current.dir().join(Self::read_current(&current).ok()?);
+        (uv_fs::is_virtualenv_base(&target) && virtualenv_python_executable(&target).is_file())
+            .then_some(target)
     }
 
     fn read_current(current: &CacheEntry) -> io::Result<PathBuf> {
