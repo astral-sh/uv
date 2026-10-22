@@ -2,11 +2,15 @@ use std::path::{Path, PathBuf};
 use std::{env, io};
 
 use fs_err as fs;
+use uv_cache::Cache;
 use uv_fs::read_venv_redirect;
 use uv_preview::PreviewFeature;
 use uv_python_interpreter::VirtualEnvError as Error;
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
+use uv_workspace::Workspace;
+
+use crate::ProjectEnvironmentCache;
 
 /// Locate an active virtual environment by inspecting environment variables.
 ///
@@ -96,12 +100,46 @@ pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<P
     Some(path)
 }
 
+/// The workspace to check for a cached project environment during Python discovery.
+#[derive(Clone, Copy)]
+pub struct ProjectEnvironmentDiscovery<'a> {
+    pub start: &'a Path,
+    pub workspace: &'a Workspace,
+    pub cache: &'a Cache,
+}
+
 /// Locate a virtual environment by searching the file system.
-///
-/// Searches for a `.venv` directory, directory link, or redirect file in the current or any parent
-/// directory. If the current directory is itself a virtual environment (or a subdirectory of a
-/// virtual environment), the containing virtual environment is returned.
-pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
+pub(crate) fn virtualenv_from_working_dir(
+    project: Option<ProjectEnvironmentDiscovery<'_>>,
+) -> Result<Option<PathBuf>, Error> {
+    if let Some(ProjectEnvironmentDiscovery {
+        start,
+        workspace,
+        cache,
+    }) = project
+    {
+        let workspace_root = workspace.install_path();
+        let name = workspace
+            .pyproject_toml()
+            .project
+            .as_ref()
+            .map(|project| project.name.as_ref());
+        if let Some(root) =
+            ProjectEnvironmentCache::new(workspace_root, name, cache).resolve_current()
+        {
+            // A virtual environment containing the starting directory takes precedence.
+            for dir in start.ancestors() {
+                if uv_fs::is_virtualenv_base(dir) {
+                    return Ok(Some(dir.to_path_buf()));
+                }
+                if uv_fs::is_same_file_allow_missing(dir, workspace_root) == Some(true) {
+                    break;
+                }
+            }
+            return Ok(Some(root));
+        }
+    }
+
     let current_dir = crate::current_dir()?;
 
     for dir in current_dir.ancestors() {
