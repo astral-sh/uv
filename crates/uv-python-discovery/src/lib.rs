@@ -987,6 +987,7 @@ mod tests {
                 EnvironmentPreference::OnlySystem,
                 PythonPreference::OnlySystem,
                 None,
+                None,
                 &context.cache,
             );
 
@@ -1192,6 +1193,7 @@ mod tests {
                     &request,
                     EnvironmentPreference::OnlySystem,
                     PythonPreference::OnlySystem,
+                    None,
                     None,
                     &sequential_cache,
                 ) {
