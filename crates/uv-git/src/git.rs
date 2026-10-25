@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::{self};
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use cargo_util::{ProcessBuilder, ProcessError, paths};
 use owo_colors::OwoColorize;
 use tracing::{debug, instrument, warn};
@@ -21,6 +21,9 @@ use crate::GitHttpSettings;
 /// Extension for the marker beside a completed checkout.
 /// See [`GitCheckout::reset`] for why we need this.
 const CHECKOUT_READY_EXTENSION: &str = "ok";
+
+const PARTIAL_CLONE_FILTER: &str = "tree:0";
+const CHECKOUT_REMOTE: &str = "origin";
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -81,11 +84,18 @@ pub(crate) struct GitRemote {
     url: SafeUrl,
 }
 
+/// How the database was opened for this fetch.
+enum DatabaseState {
+    New,
+    Cached,
+}
+
 /// A local clone of a remote repository's database. Multiple [`GitCheckout`]s
 /// can be cloned from a single [`GitDatabase`].
 pub(crate) struct GitDatabase {
     /// The remote repository where this database is fetched from.
     remote: GitRemote,
+    state: DatabaseState,
     /// Underlying Git repository instance for this database.
     repo: GitRepository,
     /// Git LFS artifacts have been initialized (if requested).
@@ -169,14 +179,60 @@ impl GitRepository {
         result.with_context(|| format!("failed to find {} `{reference}`", reference.kind_str()))
     }
 
+    fn set_remote_url(&self, url: &SafeUrl) -> Result<()> {
+        GIT.as_ref()
+            .cloned()?
+            .arg("--git-dir=.git")
+            .arg("config")
+            .arg("--local")
+            .arg(format!("remote.{CHECKOUT_REMOTE}.url"))
+            .arg(url.without_credentials().as_str())
+            .cwd(&self.path)
+            .exec_with_output()?;
+        Ok(())
+    }
+
+    /// Configure a command to inspect only locally available objects.
+    fn local_command(&self, mut command: ProcessBuilder) -> ProcessBuilder {
+        command.cwd(&self.path);
+        if self.settings.partial_fetches {
+            // A probe should report missing objects so uv can decide whether to fetch them.
+            // Git versions that ignore `GIT_NO_LAZY_FETCH` still honor the empty protocol list.
+            command
+                .env(EnvVars::GIT_NO_LAZY_FETCH, "1")
+                .env(EnvVars::GIT_ALLOW_PROTOCOL, "");
+        }
+        command
+    }
+
+    /// Find trees and blobs missing from this revision without walking its parents.
+    fn missing_objects(&self, revision: &GitOid) -> Result<Vec<GitOid>> {
+        let output = self
+            .local_command(GIT.as_ref().cloned()?)
+            .args(&[
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--missing=print",
+                "--no-walk",
+            ])
+            .arg(revision.as_str())
+            .exec_with_output()?;
+        let mut missing = str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix('?'))
+            .map(str::parse::<GitOid>)
+            .collect::<Result<Vec<_>, _>>()?;
+        missing.sort_unstable();
+        Ok(missing)
+    }
+
     /// Parses the object ID of the given `refname`.
     fn rev_parse(&self, refname: &str) -> Result<GitOid> {
-        let result = GIT
-            .as_ref()
-            .cloned()?
+        let result = self
+            .local_command(GIT.as_ref().cloned()?)
             .arg("rev-parse")
             .arg(refname)
-            .cwd(&self.path)
             .exec_with_output()?;
 
         let mut result = String::from_utf8(result.stdout)?;
@@ -188,7 +244,7 @@ impl GitRepository {
     #[instrument(skip_all, fields(path = %self.path.user_display(), refname = %refname))]
     fn lfs_fsck_objects(&self, refname: &str) -> bool {
         let mut cmd = if let Ok(lfs) = GIT_LFS.as_ref() {
-            lfs.clone()
+            self.local_command(lfs.clone())
         } else {
             warn!("Git LFS is not available, skipping LFS fetch");
             return false;
@@ -199,7 +255,6 @@ impl GitRepository {
             .arg("fsck")
             .arg("--objects")
             .arg(refname)
-            .cwd(&self.path)
             .exec_with_output();
 
         match result {
@@ -261,12 +316,7 @@ impl GitRemote {
                 .with_context(|| format!("failed to fetch into: {}", into.user_display()))?;
 
             if let Ok(rev) = db.repo.resolve(reference) {
-                if with_lfs {
-                    let lfs_ready = fetch_lfs(&db.repo, &self.url, &rev)
-                        .with_context(|| format!("failed to fetch LFS objects at {rev}"))?;
-                    return Ok((db.with_lfs_ready(Some(lfs_ready)), rev));
-                }
-                return Ok((db, rev));
+                return db.prepare(rev, with_lfs);
             }
         }
 
@@ -284,21 +334,13 @@ impl GitRemote {
         fetch(&repo, &self.url, reference)
             .with_context(|| format!("failed to clone into: {}", into.user_display()))?;
         let rev = repo.resolve(reference)?;
-        let lfs_ready = with_lfs
-            .then(|| {
-                fetch_lfs(&repo, &self.url, &rev)
-                    .with_context(|| format!("failed to fetch LFS objects at {rev}"))
-            })
-            .transpose()?;
-
-        Ok((
-            GitDatabase {
-                remote: self,
-                repo,
-                lfs_ready,
-            },
-            rev,
-        ))
+        GitDatabase {
+            remote: self,
+            state: DatabaseState::New,
+            repo,
+            lfs_ready: None,
+        }
+        .prepare(rev, with_lfs)
     }
 
     /// Creates a [`GitDatabase`] of this remote at `db_path`.
@@ -306,6 +348,7 @@ impl GitRemote {
         let repo = GitRepository::open(db_path, settings)?;
         Ok(GitDatabase {
             remote: self.clone(),
+            state: DatabaseState::Cached,
             repo,
             lfs_ready: None,
         })
@@ -313,6 +356,66 @@ impl GitRemote {
 }
 
 impl GitDatabase {
+    fn prepare(mut self, revision: GitOid, with_lfs: bool) -> Result<(Self, GitOid)> {
+        if with_lfs {
+            self.lfs_ready = Some(
+                fetch_lfs(&self, &revision)
+                    .with_context(|| format!("failed to fetch LFS objects at {revision}"))?,
+            );
+        }
+        Ok((self, revision))
+    }
+
+    /// Populate the database with the files needed for this checkout.
+    fn fetch_checkout_objects(&self, revision: &GitOid) -> Result<()> {
+        // A missing tree hides its children from `rev-list`. After fetching a tree,
+        // walk the revision again to find any blobs that are still missing.
+        let mut missing = self.repo.missing_objects(revision)?;
+        while !missing.is_empty() {
+            self.fetch_objects(&missing)
+                .map_err(|err| git_fetch_error(err, self.remote.url(), self.repo.settings))?;
+            let next = self.repo.missing_objects(revision)?;
+            ensure!(
+                next != missing,
+                "Git did not provide the objects required by {revision}"
+            );
+            missing = next;
+        }
+        Ok(())
+    }
+
+    fn fetch_objects(&self, objects: &[GitOid]) -> Result<()> {
+        let filter = match self.state {
+            // Fetch each tree with all of its blobs in one round trip.
+            DatabaseState::New => "--no-filter",
+            // Some blobs may be cached. Fetch trees first so the next pass requests
+            // only the blobs that are missing.
+            DatabaseState::Cached => "--filter=blob:none",
+        };
+        // Negotiation would tell the server we have commits whose files are still missing.
+        let mut fetch = fetch_command(self.repo.settings)?;
+        fetch.cwd(&self.repo.path);
+        let ids = objects.iter().map(GitOid::as_str).collect::<Vec<_>>();
+        let result = fetch
+            .clone()
+            .args(&["-c", "fetch.negotiationAlgorithm=noop"])
+            .args(&[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                filter,
+                "--stdin",
+                CHECKOUT_REMOTE,
+            ])
+            .stdin(ids.join("\n"))
+            .exec_with_output();
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) if fetch_stdin_unsupported(&err) => fetch_objects_with_args(fetch, &ids),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Checkouts to a revision at `destination` from this database.
     pub(crate) fn copy_to(&self, rev: GitOid, destination: &Path) -> Result<GitCheckout> {
         // If the existing checkout exists, and it is fresh, use it.
@@ -325,7 +428,7 @@ impl GitDatabase {
             .filter(GitCheckout::is_fresh)
         {
             Some(co) => co.with_lfs_ready(self.lfs_ready),
-            None => GitCheckout::clone_into(destination, self, rev, self.remote.url())?,
+            None => GitCheckout::clone_into(destination, self, rev)?,
         };
         Ok(checkout)
     }
@@ -381,12 +484,7 @@ impl GitCheckout {
 
     /// Clone a repo for a `revision` into a local path from a `database`.
     /// This is a filesystem-to-filesystem clone.
-    fn clone_into(
-        into: &Path,
-        database: &GitDatabase,
-        revision: GitOid,
-        original_remote_url: &SafeUrl,
-    ) -> Result<Self> {
+    fn clone_into(into: &Path, database: &GitDatabase, revision: GitOid) -> Result<Self> {
         // Invalidate readiness before replacing the checkout, including an interrupted clone.
         match fs_err::remove_file(into.with_extension(CHECKOUT_READY_EXTENSION)) {
             Ok(()) => {}
@@ -405,10 +503,23 @@ impl GitCheckout {
         // Perform a local clone of the repository, which will attempt to use
         // hardlinks to set up the repository. This should speed up the clone operation
         // quite a bit if it works.
-        let res = GIT
-            .as_ref()
-            .cloned()?
-            .arg("clone")
+        let mut clone = GIT.as_ref().cloned()?;
+        clone.arg("clone");
+        let settings = database.repo.settings;
+        if settings.partial_fetches {
+            clone.arg("--no-checkout");
+            // Cache this revision's trees and blobs for local clones, including offline reuse.
+            database.fetch_checkout_objects(&revision)?;
+            clone
+                .arg("--config")
+                .arg(format!("remote.{CHECKOUT_REMOTE}.promisor=true"))
+                .arg("--config")
+                .arg(format!(
+                    "remote.{CHECKOUT_REMOTE}.partialclonefilter={PARTIAL_CLONE_FILTER}"
+                ));
+        }
+        let res = clone
+            .clone()
             .arg("--local")
             // Make sure to pass the local file path and not a file://... url. If given a url,
             // Git treats the repository as a remote origin and gets confused because we don't
@@ -420,18 +531,15 @@ impl GitCheckout {
         if let Err(e) = res {
             debug!("Cloning git repo with --local failed, retrying without hardlinks: {e}");
 
-            GIT.as_ref()
-                .cloned()?
-                .arg("clone")
+            clone
                 .arg("--no-hardlinks")
                 .arg(database.repo.path.simplified_display().to_string())
                 .arg(into.simplified_display().to_string())
                 .exec_with_output()?;
         }
 
-        let repo = GitRepository::open(into, database.repo.settings)?;
-        let checkout = Self::new(revision, repo);
-        let lfs_ready = checkout.reset(database.lfs_ready, original_remote_url)?;
+        let checkout = Self::new(revision, GitRepository::open(into, settings)?);
+        let lfs_ready = checkout.reset(database)?;
         Ok(checkout.with_lfs_ready(lfs_ready))
     }
 
@@ -470,14 +578,13 @@ impl GitCheckout {
     ///
     /// The marker sits beside the checkout with an [`.ok` extension], so tracked files cannot
     /// collide with it. It is removed before cloning and created only after preparation succeeds.
-    /// For example, there may be the `checkouts/<repository-key>/0123456789abcdef/` contents
-    /// directory containing `checkouts/<repository-key>/0123456789abcdef/pyproject.toml`, and the
-    /// `checkouts/<repository-key>/0123456789abcdef.ok` marker file besides it.
+    /// For a checkout at `<path>`, the marker is `<path>.ok`.
     ///
     /// [`.ok` extension]: CHECKOUT_READY_EXTENSION
-    /// `git reset --hard [<commit>]` can break relative submodule URLs, so we update submodules
-    /// using the original remote URL.
-    fn reset(&self, with_lfs: Option<bool>, original_remote_url: &SafeUrl) -> Result<Option<bool>> {
+    fn reset(&self, database: &GitDatabase) -> Result<Option<bool>> {
+        let with_lfs = database.lfs_ready;
+        let original_remote_url = database.remote.url();
+
         // We want to skip smudge if lfs was disabled for the repository
         // as smudge filters can trigger on a reset even if lfs artifacts
         // were not originally "fetched".
@@ -495,10 +602,15 @@ impl GitCheckout {
             .cwd(&self.repo.path)
             .exec_with_output()?;
 
-        // Initialize direct submodules using the original remote URL so Git can resolve relative
-        // submodule URLs, but don't write it to `remote.origin.url`. Git persists resolved submodule
-        // URLs during initialization, so writing a credentialed parent remote can leak credentials
-        // into checkout configuration.
+        // A local clone leaves the LFS payloads in the database. With the default LFS
+        // endpoint, `reset` retrieves them from the database via `origin`. Once the files
+        // are in place, Git needs the upstream URL to fetch objects from other revisions.
+        if database.repo.settings.partial_fetches {
+            self.repo.set_remote_url(original_remote_url)?;
+        }
+
+        // Resolve relative submodule URLs against the upstream even when the checkout's origin
+        // is the local database. Git persists the resolved URLs, so keep credentials transient.
         //
         // Do not use `--recursive` here: command-local `remote.origin.url` config is inherited by
         // Git commands run inside submodules, which would make nested relative URLs resolve against
@@ -745,7 +857,7 @@ fn fetch_command(settings: GitHttpSettings) -> Result<ProcessBuilder> {
     Ok(cmd)
 }
 
-/// Attempts to use `git` CLI installed on the system to fetch a repository.
+/// Attempts to use `git` CLI installed on the system to fetch the given refspecs from a remote repository.
 fn fetch_with_cli(
     repo: &GitRepository,
     url: &SafeUrl,
@@ -753,22 +865,33 @@ fn fetch_with_cli(
     tags: bool,
 ) -> Result<()> {
     let settings = repo.settings;
+    if settings.partial_fetches {
+        // A named remote lets Git record the promisor and default filter.
+        repo.set_remote_url(url)?;
+    }
     let mut cmd = fetch_command(settings)?;
+
     cmd.arg("fetch");
     if tags {
         cmd.arg("--tags");
     }
     cmd.arg("--force") // handle force pushes
-        .arg("--update-head-ok") // see discussion in #2078
-        .arg(url.as_str())
-        .args(refspecs)
-        .cwd(&repo.path);
+        .arg("--update-head-ok"); // see discussion in #2078
+    if settings.partial_fetches {
+        // Build tools can require full commit history, while trees and blobs are fetched as needed.
+        cmd.arg(format!("--filter={PARTIAL_CLONE_FILTER}"))
+            .arg(CHECKOUT_REMOTE);
+    } else {
+        cmd.arg(url.as_str());
+    }
+    cmd.args(refspecs).cwd(&repo.path);
 
     // We capture the output to avoid streaming it to the user's console during clones.
     // The required `on...line` callbacks currently do nothing.
     // The output appears to be included in error messages by default.
     cmd.exec_with_output()
         .map_err(|err| git_fetch_error(err, url, settings))?;
+
     Ok(())
 }
 
@@ -809,8 +932,42 @@ pub(crate) static GIT_LFS: LazyLock<Result<ProcessBuilder>> = LazyLock::new(|| {
     Ok(cmd)
 });
 
-/// Attempts to use `git-lfs` CLI to fetch required LFS objects for a given revision.
-fn fetch_lfs(repo: &GitRepository, url: &SafeUrl, revision: &GitOid) -> Result<bool> {
+/// Git before 2.29 rejects `fetch --stdin` with a usage error. If Git exits
+/// while uv is still writing the object IDs, the write can fail first.
+fn fetch_stdin_unsupported(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProcessError>()
+        .and_then(|err| err.code)
+        == Some(129)
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+fn fetch_objects_with_args(mut fetch: ProcessBuilder, ids: &[&str]) -> Result<()> {
+    // Git 2.28 defaults to protocol v0, which can reject requests for individual trees.
+    fetch.args(&["-c", "protocol.version=2"]);
+    // Git before 2.29 also lacks the `noop` negotiator. No ref can contain
+    // `..`, so this glob prevents Git from advertising any local commits.
+    fetch.args(&[
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--negotiation-tip=refs/*..*",
+        "--no-filter",
+        CHECKOUT_REMOTE,
+    ]);
+    for chunk in ids.chunks(256) {
+        fetch.clone().args(chunk).exec_with_output()?;
+    }
+    Ok(())
+}
+
+/// Fetch the LFS objects referenced by this revision.
+fn fetch_lfs(database: &GitDatabase, revision: &GitOid) -> Result<bool> {
+    let repo = &database.repo;
+    let url = database.remote.url();
+    let settings = repo.settings;
     let mut cmd = if let Ok(lfs) = GIT_LFS.as_ref() {
         debug!("Fetching Git LFS objects");
         lfs.clone()
@@ -820,7 +977,11 @@ fn fetch_lfs(repo: &GitRepository, url: &SafeUrl, revision: &GitOid) -> Result<b
         return Ok(false);
     };
 
-    if repo.settings.disable_ssl {
+    if settings.partial_fetches {
+        // Git LFS reads the trees and pointer files to identify the payloads.
+        database.fetch_checkout_objects(revision)?;
+    }
+    if settings.disable_ssl {
         debug!("Disabling SSL verification for Git LFS");
         cmd.env(EnvVars::GIT_SSL_NO_VERIFY, "true");
     }

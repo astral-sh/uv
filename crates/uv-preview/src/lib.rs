@@ -432,6 +432,18 @@ pub enum PreviewFeature {
     /// can share a cache entry, reducing duplication when the same wheel contents are encountered
     /// more than once.
     ContentAddressedCache,
+    /// When the server supports filtering, uv fetches a Git dependency’s commit history first,
+    /// then downloads the files for the requested revision. This can save bandwidth when older
+    /// revisions contain large files. The extra requests can slow down small checkouts.
+    ///
+    /// A build that reads a file from another revision may need to download it. With `--offline`,
+    /// the build can fail if the file is missing from the cache. When Git LFS is enabled, Git LFS
+    /// downloads its objects separately.
+    ///
+    /// Partial fetches use a separate cache, so switching modes can require a fresh download.
+    /// uv uses full fetches if the fetch URL contains credentials or query parameters, or if
+    /// any insecure host is configured.
+    GitPartialFetches,
     /// uv omits `exclude-newer-package` entries from the lockfile when the corresponding packages
     /// are absent from the resolved dependencies. This keeps cutoffs for unrelated packages out of
     /// `uv.lock`.

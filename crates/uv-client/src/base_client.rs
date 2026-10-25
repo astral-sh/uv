@@ -846,6 +846,9 @@ impl BaseClient {
         GitHttpSettings::default()
             .with_disabled_ssl(self.disable_ssl(url))
             .with_offline(self.connectivity().is_offline())
+            // Git may fetch missing objects after uv exits. Those fetches cannot
+            // consult uv's TLS exceptions, including for hosts reached via a rewrite.
+            .with_partial_fetches(self.allow_insecure_host.is_empty())
     }
 
     /// The configured client read timeout.

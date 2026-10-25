@@ -64,6 +64,7 @@ impl GitResolverError {
 pub struct GitHttpSettings {
     pub(crate) disable_ssl: bool,
     pub(crate) offline: bool,
+    pub(crate) partial_fetches: bool,
 }
 
 impl GitHttpSettings {
@@ -71,6 +72,13 @@ impl GitHttpSettings {
     #[must_use]
     pub fn with_disabled_ssl(mut self, disable_ssl: bool) -> Self {
         self.disable_ssl = disable_ssl;
+        self
+    }
+
+    /// Allow partial fetches for sources that can use a persistent remote.
+    #[must_use]
+    pub fn with_partial_fetches(mut self, enabled: bool) -> Self {
+        self.partial_fetches = enabled;
         self
     }
 

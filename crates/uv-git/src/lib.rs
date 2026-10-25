@@ -5,7 +5,7 @@ pub use crate::resolver::{
     ResolvedRepositoryReference,
 };
 pub(crate) use crate::source::GitSource;
-pub use crate::source::{Fetch, Reporter};
+pub use crate::source::{Fetch, Reporter, is_partial_checkout};
 
 mod credentials;
 mod git;
