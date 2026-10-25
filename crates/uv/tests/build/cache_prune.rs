@@ -8,6 +8,26 @@ use uv_static::EnvVars;
 
 use uv_test::uv_snapshot;
 
+/// An invalid tag must not authorize pruning an unrelated directory.
+#[test]
+fn prune_invalid_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    context
+        .cache_dir
+        .child("CACHEDIR.TAG")
+        .write_str("not a cache")?;
+    uv_snapshot!(context.filters(), context.prune(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Refusing to remove contents of `unrelated` without a valid `CACHEDIR.TAG` file
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
+
 /// `cache prune` should be a no-op if there's nothing out-of-date in the cache.
 #[test]
 fn prune_no_op() -> Result<()> {
