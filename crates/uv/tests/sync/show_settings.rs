@@ -4151,6 +4151,7 @@ fn preview_features() {
     +            RejectDynamicVersionExact,
     +            IndexByName,
     +            ArtifactHashFiltering,
+    +            GitPartialFetches,
     +            MissingExcludeNewerPackageLock,
     +            ResolutionInputs,
     +            BatchExport,
