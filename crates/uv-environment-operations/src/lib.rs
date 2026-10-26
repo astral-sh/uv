@@ -403,9 +403,7 @@ impl ProjectEnvironmentRoot {
         install_path: &Path,
         cache: &Cache,
     ) -> Result<Self, EnvironmentError> {
-        let path = selection
-            .explicit_path()
-            .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
+        let path = selection.path(install_path);
         match selection {
             ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
                 resolve_project_env(&path, cache)
@@ -704,14 +702,10 @@ impl ProjectInterpreter {
         // Prefer `.venv`'s interpreter to keep its compatible cached environment selected; derive
         // the cache root instead of trusting the link target.
         if centralized {
-            let project_environment_path = target.install_path().join(".venv");
-            if let Ok(candidate) = PythonEnvironment::from_root(
-                read_venv_redirect(&project_environment_path)
-                    .ok()
-                    .as_deref()
-                    .unwrap_or(&project_environment_path),
-                cache,
-            ) {
+            let path = target.install_path().join(".venv");
+            let path = read_venv_redirect(&path).unwrap_or(path);
+            ProjectEnvironmentSelection::warn_if_active_mismatch(active, &path);
+            if let Ok(candidate) = PythonEnvironment::from_root(&path, cache) {
                 let environment_root = centralized_environment_root(
                     target,
                     candidate.interpreter(),
@@ -745,7 +739,9 @@ impl ProjectInterpreter {
             };
             if let Some(root) = root
                 && let Some(path) = root.discovery_path()
-                && let Some(environment) = discover_project_environment(
+            {
+                ProjectEnvironmentSelection::warn_if_active_mismatch(active, path);
+                if let Some(environment) = discover_project_environment(
                     path,
                     python_request,
                     python_preference,
@@ -754,9 +750,9 @@ impl ProjectInterpreter {
                     policy,
                     centralized,
                     cache,
-                )?
-            {
-                return Ok(Self::Environment(environment));
+                )? {
+                    return Ok(Self::Environment(environment));
+                }
             }
         }
 
