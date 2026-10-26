@@ -9,7 +9,7 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use tracing::{debug, warn};
 use uv_cache::{Cache, CacheBucket};
-use uv_cache_key::{cache_digest, cache_name};
+use uv_cache_key::cache_digest;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroupsWithDefaults, DryRun,
@@ -29,13 +29,11 @@ use uv_lock::{Installable, Lock};
 use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentCache, PythonInstallation};
 use uv_python_interpreter::{BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment};
-use uv_python_managed::{PythonMinorVersionLink, UpgradePolicy};
+use uv_python_managed::UpgradePolicy;
 use uv_python_types::{
-    EnvironmentPreference, LenientImplementationName, PythonArchitecture, PythonDownloads,
-    PythonPreference, PythonRequest,
+    EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
@@ -500,48 +498,9 @@ pub fn centralized_environment_root(
     upgrade_policy: UpgradePolicy,
     cache: &Cache,
 ) -> PathBuf {
-    let install_path = target.install_path();
-    let workspace_path =
-        fs_err::canonicalize(install_path).unwrap_or_else(|_| install_path.to_path_buf());
-    let interpreter_key = interpreter.key();
-    // Use the workspace path to isolate projects and the interpreter key to maximize intra-project
-    // environment re-use while avoiding clashes with incompatible environments. Ignoring the patch
-    // version allows upgradeable managed environments to be re-used after an upgrade.
-    let (digest, python_version) =
-        if let Some(link) = PythonMinorVersionLink::from_interpreter(interpreter, upgrade_policy) {
-            (
-                cache_digest(&(&workspace_path, link.key())),
-                interpreter.python_minor_version(),
-            )
-        } else {
-            (
-                cache_digest(&(&workspace_path, &interpreter_key)),
-                interpreter.python_version().clone(),
-            )
-        };
-    let name = target
-        .project_name()
-        .and_then(|name| cache_name(name.as_ref(), Some(100)))
-        .or_else(|| {
-            workspace_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| cache_name(name, Some(100)))
-        });
-    let implementation = interpreter_key.implementation();
-    let implementation = match implementation.as_ref() {
-        LenientImplementationName::Known(implementation) => implementation
-            .short_name()
-            .unwrap_or_else(|| implementation.long_name()),
-        LenientImplementationName::Unknown(implementation) => implementation,
-    };
-    let entry = name.map_or_else(
-        // A virtual workspace can be nameless if its directory has no cache-safe characters.
-        || format!("{implementation}{python_version}-{digest}"),
-        |name| format!("{name}-{implementation}{python_version}-{digest}"),
-    );
-    cache
-        .shard(CacheBucket::Environments, entry)
+    target
+        .environment_cache(cache)
+        .for_interpreter(interpreter, upgrade_policy)
         .into_path_buf()
 }
 
@@ -646,6 +605,15 @@ impl<'a> ProjectEnvironmentTarget<'a> {
             Self::Workspace(workspace) => workspace.install_path(),
             Self::Lockfile { root, .. } => root,
         }
+    }
+
+    /// Return the cache entries for this project's centralized environments.
+    fn environment_cache(self, cache: &Cache) -> ProjectEnvironmentCache<'_> {
+        ProjectEnvironmentCache::new(
+            self.install_path(),
+            self.project_name().map(AsRef::as_ref),
+            cache,
+        )
     }
 
     /// Return the project associated with this environment, if any.
