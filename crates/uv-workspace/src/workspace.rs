@@ -38,10 +38,11 @@ use crate::pyproject::{
 /// The workspace project environment selected by configuration and command-line options.
 #[derive(Debug)]
 pub enum ProjectEnvironmentSelection {
-    /// Use the workspace's default project environment.
-    Default,
-    /// A path selected by `UV_PROJECT_ENVIRONMENT`.
-    Override(PathBuf),
+    /// Use the workspace's project environment.
+    Project {
+        /// The path set by `UV_PROJECT_ENVIRONMENT`, or `None` for the default environment.
+        override_path: Option<PathBuf>,
+    },
     /// The active virtual environment selected by `VIRTUAL_ENV` and `--active`.
     Active(PathBuf),
 }
@@ -63,9 +64,9 @@ impl ProjectEnvironmentSelection {
             })
         }
 
-        let selection = from_project_environment_variable(install_path)
-            .map(Self::Override)
-            .unwrap_or(Self::Default);
+        let selection = Self::Project {
+            override_path: from_project_environment_variable(install_path),
+        };
         let project_environment_path = selection.path(install_path);
 
         if active != ActiveEnvironment::Ignore
@@ -126,14 +127,19 @@ impl ProjectEnvironmentSelection {
 
     /// Returns `true` if the workspace's default project environment was selected.
     pub fn is_default(&self) -> bool {
-        matches!(self, Self::Default)
+        match self {
+            Self::Project { override_path } => override_path.is_none(),
+            Self::Active(_) => false,
+        }
     }
 
     /// Return the project environment path before resolving any redirect.
     pub fn path(&self, install_path: &Path) -> PathBuf {
         match self {
-            Self::Default => install_path.join(".venv"),
-            Self::Override(path) | Self::Active(path) => path.clone(),
+            Self::Project { override_path } => override_path
+                .clone()
+                .unwrap_or_else(|| install_path.join(".venv")),
+            Self::Active(path) => path.clone(),
         }
     }
 }

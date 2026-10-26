@@ -397,9 +397,7 @@ impl ProjectEnvironmentRoot {
     ) -> Result<Self, EnvironmentError> {
         let path = selection.path(install_path);
         match selection {
-            ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
-                resolve_project_env(&path, cache)
-            }
+            ProjectEnvironmentSelection::Project { .. } => resolve_project_env(&path, cache),
             ProjectEnvironmentSelection::Active(_) => Ok(Self::from_path(path, cache)),
         }
     }
