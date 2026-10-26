@@ -395,9 +395,7 @@ impl ProjectEnvironmentRoot {
         install_path: &Path,
         cache: &Cache,
     ) -> Result<Self, EnvironmentError> {
-        let path = selection
-            .explicit_path()
-            .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
+        let path = selection.path(install_path);
         match selection {
             ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
                 resolve_project_env(&path, cache)

@@ -66,9 +66,7 @@ impl ProjectEnvironmentSelection {
         let selection = from_project_environment_variable(install_path)
             .map(Self::Override)
             .unwrap_or(Self::Default);
-        let project_environment_path = selection
-            .explicit_path()
-            .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
+        let project_environment_path = selection.path(install_path);
 
         if active != ActiveEnvironment::Ignore
             && let Some(from_virtual_env) = Self::active_path()
@@ -131,11 +129,11 @@ impl ProjectEnvironmentSelection {
         matches!(self, Self::Default)
     }
 
-    /// Returns the explicitly selected environment path, if any.
-    pub fn explicit_path(&self) -> Option<&Path> {
+    /// Return the project environment path before resolving any redirect.
+    pub fn path(&self, install_path: &Path) -> PathBuf {
         match self {
-            Self::Default => None,
-            Self::Override(path) | Self::Active(path) => Some(path),
+            Self::Default => install_path.join(".venv"),
+            Self::Override(path) | Self::Active(path) => path.clone(),
         }
     }
 }

@@ -196,11 +196,9 @@ pub(crate) async fn venv(
         )
     } else {
         path.or_else(|| {
-            project_environment.as_ref().map(|(_, selection)| {
-                selection
-                    .explicit_path()
-                    .map_or_else(|| project_dir.join(".venv"), Path::to_path_buf)
-            })
+            project_environment
+                .as_ref()
+                .map(|(_, selection)| selection.path(project_dir))
         })
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
