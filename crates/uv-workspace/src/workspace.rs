@@ -19,7 +19,7 @@ use tracing::{debug, trace, warn};
 use uv_cache::Cache;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults, ExcludeDependency};
 use uv_distribution_types::{Index, MinimumLibcVersion, Requirement, RequirementSource};
-use uv_fs::{CWD, Simplified, normalize_path, read_venv_redirect};
+use uv_fs::{CWD, Simplified, normalize_path};
 use uv_macros::DebugNoInline;
 use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, GroupName, PackageName};
 use uv_once_map::OnceMap;
@@ -42,6 +42,8 @@ pub enum ProjectEnvironmentSelection {
     Project {
         /// The path set by `UV_PROJECT_ENVIRONMENT`, or `None` for the default environment.
         override_path: Option<PathBuf>,
+        /// Whether to warn if `VIRTUAL_ENV` differs from the resolved project environment.
+        warn_on_active_mismatch: bool,
     },
     /// The active virtual environment selected by `VIRTUAL_ENV` and `--active`.
     Active(PathBuf),
@@ -64,50 +66,23 @@ impl ProjectEnvironmentSelection {
             })
         }
 
-        let selection = Self::Project {
-            override_path: from_project_environment_variable(install_path),
-        };
-        let project_environment_path = selection.path(install_path);
-
-        if active != ActiveEnvironment::Ignore
-            && let Some(from_virtual_env) = Self::active_path()
-        {
-            let matches_project =
-                uv_fs::is_same_file_allow_missing(&from_virtual_env, &project_environment_path)
-                    .unwrap_or(false)
-                    || read_venv_redirect(&project_environment_path).is_ok_and(|target| {
-                        uv_fs::is_same_file_allow_missing(&from_virtual_env, &target)
-                            .unwrap_or(false)
-                    });
-            match active {
-                ActiveEnvironment::Prefer => {
-                    if !matches_project {
-                        debug!(
-                            "Using active virtual environment `{}` instead of project environment `{}`",
-                            from_virtual_env.user_display(),
-                            project_environment_path.user_display()
-                        );
-                    }
-                    return Self::Active(from_virtual_env);
-                }
-                ActiveEnvironment::Ignore => {}
-                ActiveEnvironment::Warn if !matches_project => {
-                    warn_user_once!(
-                        "`VIRTUAL_ENV={}` does not match the project environment path `{}` and will be ignored",
-                        from_virtual_env.user_display(),
-                        project_environment_path.user_display();
-                        hint: "Use `--active` to target the active environment instead",
-                    );
-                }
-                ActiveEnvironment::Warn => {}
+        if active == ActiveEnvironment::Prefer {
+            if let Some(path) = Self::active_path() {
+                debug!(
+                    "Using active virtual environment at `{}`",
+                    path.user_display()
+                );
+                return Self::Active(path);
             }
-        } else if active == ActiveEnvironment::Prefer {
             debug!(
                 "Use of the active virtual environment was requested, but `VIRTUAL_ENV` is not set"
             );
         }
 
-        selection
+        Self::Project {
+            override_path: from_project_environment_variable(install_path),
+            warn_on_active_mismatch: active == ActiveEnvironment::Warn,
+        }
     }
 
     /// Resolve the `VIRTUAL_ENV` variable, if any.
@@ -128,7 +103,7 @@ impl ProjectEnvironmentSelection {
     /// Returns `true` if the workspace's default project environment was selected.
     pub fn is_default(&self) -> bool {
         match self {
-            Self::Project { override_path } => override_path.is_none(),
+            Self::Project { override_path, .. } => override_path.is_none(),
             Self::Active(_) => false,
         }
     }
@@ -136,7 +111,7 @@ impl ProjectEnvironmentSelection {
     /// Return the project environment path before resolving any redirect.
     pub fn path(&self, install_path: &Path) -> PathBuf {
         match self {
-            Self::Project { override_path } => override_path
+            Self::Project { override_path, .. } => override_path
                 .clone()
                 .unwrap_or_else(|| install_path.join(".venv")),
             Self::Active(path) => path.clone(),

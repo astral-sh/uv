@@ -592,6 +592,8 @@ impl<'a> ProjectEnvironmentTarget<'a> {
     }
 
     /// Resolve the project environment path for interpreter discovery.
+    ///
+    /// If the selection requests a warning, compare `VIRTUAL_ENV` with the resolved path.
     fn resolve_environment(
         self,
         selection: &ProjectEnvironmentSelection,
@@ -619,6 +621,21 @@ impl<'a> ProjectEnvironmentTarget<'a> {
             };
             path.to_path_buf()
         };
+
+        if let ProjectEnvironmentSelection::Project {
+            warn_on_active_mismatch: true,
+            ..
+        } = selection
+            && let Some(active) = ProjectEnvironmentSelection::active_path()
+            && !uv_fs::is_same_file_allow_missing(&active, &path).unwrap_or(false)
+        {
+            warn_user_once!(
+                "`VIRTUAL_ENV={}` does not match the project environment path `{}` and will be ignored",
+                active.user_display(),
+                path.user_display();
+                hint: "Use `--active` to target the active environment instead",
+            );
+        }
         Ok(Some(path))
     }
 
