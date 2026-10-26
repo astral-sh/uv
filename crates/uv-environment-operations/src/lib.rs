@@ -593,6 +593,37 @@ impl<'a> ProjectEnvironmentTarget<'a> {
         )
     }
 
+    /// Resolve the project environment path for interpreter discovery.
+    fn resolve_environment(
+        self,
+        selection: &ProjectEnvironmentSelection,
+        centralized: bool,
+        policy: ProjectEnvironmentPolicy,
+        cache: &Cache,
+    ) -> Result<Option<PathBuf>, EnvironmentError> {
+        let install_path = self.install_path();
+        let path = if centralized {
+            let path = install_path.join(".venv");
+            read_venv_redirect(&path).unwrap_or(path)
+        } else {
+            let root = ProjectEnvironmentRoot::from_selection(selection, install_path, cache);
+            let root = match policy {
+                ProjectEnvironmentPolicy::Optional => root.ok(),
+                ProjectEnvironmentPolicy::Compatible | ProjectEnvironmentPolicy::Preserve => {
+                    Some(root?)
+                }
+            };
+            let Some(path) = root
+                .as_ref()
+                .and_then(ProjectEnvironmentRoot::discovery_path)
+            else {
+                return Ok(None);
+            };
+            path.to_path_buf()
+        };
+        Ok(Some(path))
+    }
+
     /// Return the project associated with this environment, if any.
     fn project_name(self) -> Option<&'a PackageName> {
         match self {
@@ -676,67 +707,37 @@ impl ProjectInterpreter {
         let upgrade_policy =
             UpgradePolicy::from_request(python_request.unwrap_or(&PythonRequest::Default));
 
-        let environment_selection =
+        let selection =
             ProjectEnvironmentSelection::from_install_path(target.install_path(), active);
-        let centralized = centralized_environments_enabled(&environment_selection, cache);
-
-        // Prefer `.venv`'s interpreter to keep its compatible cached environment selected; derive
-        // the cache root instead of trusting the link target.
-        if centralized {
-            let project_environment_path = target.install_path().join(".venv");
-            if let Ok(candidate) = PythonEnvironment::from_root(
-                read_venv_redirect(&project_environment_path)
-                    .ok()
-                    .as_deref()
-                    .unwrap_or(&project_environment_path),
-                cache,
-            ) {
-                let environment_root = centralized_environment_root(
-                    target,
-                    candidate.interpreter(),
-                    upgrade_policy,
-                    cache,
-                );
-                if let Some(environment) = discover_project_environment(
-                    &environment_root,
-                    python_request,
-                    python_preference,
-                    python_arch,
-                    requires_python,
-                    policy,
-                    centralized,
-                    cache,
-                )? {
-                    return Ok(Self::Environment(environment));
-                }
-            }
+        let centralized = centralized_environments_enabled(&selection, cache);
+        let path = target.resolve_environment(&selection, centralized, policy, cache)?;
+        let root = if centralized {
+            // Use the selected interpreter to derive the cache key for this upgrade policy.
+            path.and_then(|path| PythonEnvironment::from_root(path, cache).ok())
+                .map(|candidate| {
+                    centralized_environment_root(
+                        target,
+                        candidate.interpreter(),
+                        upgrade_policy,
+                        cache,
+                    )
+                })
         } else {
-            let root = ProjectEnvironmentRoot::from_selection(
-                &environment_selection,
-                target.install_path(),
+            path
+        };
+        if let Some(root) = root
+            && let Some(environment) = discover_project_environment(
+                &root,
+                python_request,
+                python_preference,
+                python_arch,
+                requires_python,
+                policy,
+                centralized,
                 cache,
-            );
-            let root = match policy {
-                ProjectEnvironmentPolicy::Optional => root.ok(),
-                ProjectEnvironmentPolicy::Compatible | ProjectEnvironmentPolicy::Preserve => {
-                    Some(root?)
-                }
-            };
-            if let Some(root) = root
-                && let Some(path) = root.discovery_path()
-                && let Some(environment) = discover_project_environment(
-                    path,
-                    python_request,
-                    python_preference,
-                    python_arch,
-                    requires_python,
-                    policy,
-                    centralized,
-                    cache,
-                )?
-            {
-                return Ok(Self::Environment(environment));
-            }
+            )?
+        {
+            return Ok(Self::Environment(environment));
         }
 
         let reporter = PythonDownloadReporter::single(printer);
