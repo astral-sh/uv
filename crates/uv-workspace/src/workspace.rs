@@ -1071,16 +1071,15 @@ impl Workspace {
         &self.install_path
     }
 
-    /// The workspace project environment selection.
+    /// Select the workspace's project environment, ignoring `VIRTUAL_ENV`.
     ///
-    /// If `UV_PROJECT_ENVIRONMENT` is set, it will take precedence. If a relative path is provided,
-    /// it is resolved relative to the install path.
-    ///
-    /// If `active` is [`ActiveEnvironment::Prefer`], the `VIRTUAL_ENV` variable will be preferred.
-    /// If it is [`ActiveEnvironment::Ignore`], warnings about mismatches between the active
-    /// environment and the project environment will be silenced.
-    pub fn environment_selection(&self, active: ActiveEnvironment) -> ProjectEnvironmentSelection {
-        ProjectEnvironmentSelection::from_install_path(&self.install_path, active)
+    /// If `UV_PROJECT_ENVIRONMENT` is set, it takes precedence over the default. Relative paths
+    /// are resolved against the workspace install path.
+    pub fn environment_selection(&self) -> ProjectEnvironmentSelection {
+        ProjectEnvironmentSelection::from_install_path(
+            &self.install_path,
+            ActiveEnvironment::Ignore,
+        )
     }
 
     /// The members of the workspace.
