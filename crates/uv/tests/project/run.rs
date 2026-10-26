@@ -8093,6 +8093,7 @@ fn run_centralized_environment_path_file() -> Result<()> {
 
     // Like a directory link, use the path file's interpreter to select the cached environment.
     uv_snapshot!(context.filters(), context.run()
+        .env(EnvVars::VIRTUAL_ENV, external.path())
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")
