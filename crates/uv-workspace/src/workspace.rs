@@ -63,21 +63,6 @@ impl ProjectEnvironmentSelection {
             })
         }
 
-        /// Resolve the `VIRTUAL_ENV` variable, if any.
-        fn from_virtual_env_variable() -> Option<PathBuf> {
-            let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
-            if value.is_empty() {
-                return None;
-            }
-            let path = PathBuf::from(value);
-            Some(if path.is_absolute() {
-                path
-            } else {
-                // Unlike `UV_PROJECT_ENVIRONMENT`, resolve this against the current directory.
-                CWD.join(path)
-            })
-        }
-
         let selection = from_project_environment_variable(install_path)
             .map(Self::Override)
             .unwrap_or(Self::Default);
@@ -86,7 +71,7 @@ impl ProjectEnvironmentSelection {
             .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
 
         if active != ActiveEnvironment::Ignore
-            && let Some(from_virtual_env) = from_virtual_env_variable()
+            && let Some(from_virtual_env) = Self::active_path()
         {
             let matches_project =
                 uv_fs::is_same_file_allow_missing(&from_virtual_env, &project_environment_path)
@@ -124,6 +109,21 @@ impl ProjectEnvironmentSelection {
         }
 
         selection
+    }
+
+    /// Resolve the `VIRTUAL_ENV` variable, if any.
+    pub fn active_path() -> Option<PathBuf> {
+        let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
+        if value.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(value);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            // Unlike `UV_PROJECT_ENVIRONMENT`, resolve this against the current directory.
+            CWD.join(path)
+        })
     }
 
     /// Returns `true` if the workspace's default project environment was selected.
