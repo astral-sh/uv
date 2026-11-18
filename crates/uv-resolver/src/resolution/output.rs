@@ -375,9 +375,9 @@ fn get_hashes(
     // 2. Preserve trusted hashes for this URL or path. Wheel metadata lookup does not always
     // hash the archive, so installation still needs the original hashes to verify its contents.
     if let Some(url) = url {
-        let expected = hasher.expected_for_url(&url.verbatim);
-        if !expected.digests().is_empty() {
-            return HashDigests::from(expected.digests());
+        let digests = hasher.expected_for_url(&url.verbatim).digests();
+        if !digests.is_empty() {
+            return HashDigests::from(digests);
         }
     }
 

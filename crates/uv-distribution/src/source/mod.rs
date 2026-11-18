@@ -683,7 +683,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .url_revision(source, ext, url, index, cache_shard, hashes, client)
+            .url_revision(source, ext, url, index, cache_shard, hashes.clone(), client)
             .await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
@@ -807,7 +807,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .url_revision(source, ext, url, index, cache_shard, hashes, client)
+            .url_revision(source, ext, url, index, cache_shard, hashes.clone(), client)
             .await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
@@ -1011,7 +1011,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 debug!("Downloading source distribution: {source}");
                 let entry = cache_shard.shard(revision.id()).entry(SOURCE);
                 let (computed_hashes, size) = self
-                    .download_archive(response, source, ext, entry.path(), hashes, &[])
+                    .download_archive(response, source, ext, entry.path(), hashes.clone(), &[])
                     .await?;
 
                 Ok(revision
@@ -1098,7 +1098,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             cache_info,
             revision,
         } = self
-            .archive_revision(source, resource, cache_shard, hashes)
+            .archive_revision(source, resource, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -1197,7 +1197,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer { revision, .. } = self
-            .archive_revision(source, resource, cache_shard, hashes)
+            .archive_revision(source, resource, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -1357,7 +1357,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         // we use an exact timestamp.
         if let Some(pointer) = LocalRevisionPointer::read_from(&revision_entry)?
             && *pointer.cache_info() == cache_info
-            && ArtifactHashPolicy::required(hashes)
+            && ArtifactHashPolicy::required(hashes.clone())
                 .can_reuse(pointer.revision(), source_index_hashes(source))
             && pointer.revision().has_output_hash(self.output_hash)
         {
@@ -1905,7 +1905,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes)
+            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -2009,7 +2009,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes)
+            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -2787,7 +2787,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         source,
                         ext,
                         entry.path(),
-                        hashes,
+                        hashes.clone(),
                         revision.hashes(),
                     )
                     .await?;

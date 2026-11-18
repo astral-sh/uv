@@ -9,7 +9,7 @@ use crate::Error;
 pub(crate) const HTTP_DEFAULT_HASH_ALGORITHMS: [HashAlgorithm; 1] = [HashAlgorithm::Sha256];
 
 /// Hash requirements for downloading and caching a wheel or source distribution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ArtifactHashPolicy<'a> {
     /// Hash checks requested by the caller.
     required: ExpectedHashes<'a>,
@@ -35,7 +35,7 @@ impl<'a> ArtifactHashPolicy<'a> {
     ) -> Self {
         let cache = if is_proxy {
             if index_hashes.is_empty() {
-                required
+                required.clone()
             } else {
                 ExpectedHashes::all(index_hashes)
             }
@@ -61,54 +61,19 @@ impl<'a> ArtifactHashPolicy<'a> {
         verify_hashes(&self.required, &artifact, hashes)
     }
 
-    pub(crate) fn for_download(&self, index_hashes: &'a [HashDigest]) -> DownloadHashVerifier<'a> {
-        DownloadHashVerifier {
-            checks: [self.index_fallback(index_hashes), self.cache, self.required],
-        }
+    pub(crate) fn for_download(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
+        self.index_fallback(index_hashes)
+            .and(self.cache.clone())
+            .and(self.required.clone())
     }
 
     /// Index hashes are a fallback unless the caller or proxy supplies its own check.
     fn index_fallback(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
-        if !self.cache.is_empty() || !self.required.is_empty() {
+        if !self.cache.is_empty() || !self.required.is_empty() || index_hashes.is_empty() {
             ExpectedHashes::none()
         } else {
-            ExpectedHashes::none().with_index_hashes(index_hashes)
+            ExpectedHashes::all(index_hashes)
         }
-    }
-}
-
-/// Independently check the applicable index, cache, and caller hashes.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DownloadHashVerifier<'a> {
-    checks: [ExpectedHashes<'a>; 3],
-}
-
-impl DownloadHashVerifier<'_> {
-    pub(crate) fn algorithms(
-        &self,
-        extra: impl IntoIterator<Item = HashAlgorithm>,
-    ) -> Vec<HashAlgorithm> {
-        let mut algorithms: Vec<_> = self
-            .checks
-            .iter()
-            .flat_map(ExpectedHashes::digests)
-            .map(HashDigest::algorithm)
-            .chain(extra)
-            .collect();
-        algorithms.sort_unstable();
-        algorithms.dedup();
-        algorithms
-    }
-
-    pub(crate) fn verify(
-        &self,
-        artifact: impl Display,
-        hashes: &[HashDigest],
-    ) -> Result<(), Error> {
-        for request in &self.checks {
-            verify_hashes(request, &artifact, hashes)?;
-        }
-        Ok(())
     }
 }
 
@@ -117,12 +82,8 @@ pub(crate) fn verify_hashes(
     artifact: impl Display,
     hashes: &[HashDigest],
 ) -> Result<(), Error> {
-    if !expected.matches(hashes) {
-        return Err(Error::hash_mismatch(
-            artifact.to_string(),
-            expected.digests(),
-            hashes,
-        ));
+    if let Some(expected) = expected.first_mismatch(hashes) {
+        return Err(Error::hash_mismatch(artifact.to_string(), expected, hashes));
     }
     Ok(())
 }
@@ -154,6 +115,17 @@ mod tests {
         assert!(!cache.can_reuse(&cached_hashes, &cached_hashes));
     }
 
+    /// An index hash must not authorize an archive when the caller requires a hash but has none.
+    #[test]
+    fn index_hashes_do_not_replace_empty_required_hashes() {
+        let advertised = [HashDigest::Sha256(Digest::from_bytes([0xaa; 32]))];
+        let required = ArtifactHashPolicy::required(ExpectedHashes::any(&[]));
+        assert!(!required.for_download(&advertised).matches(&advertised));
+
+        let required = ArtifactHashPolicy::required(ExpectedHashes::all(&[]));
+        assert!(!required.for_download(&advertised).matches(&advertised));
+    }
+
     #[test]
     fn proxy_file_hashes_are_checked_even_when_the_caller_supplies_a_hash() {
         let sha256 = HashDigest::Sha256(Digest::from_bytes([0xaa; 32]));
@@ -163,18 +135,8 @@ mod tests {
         let caller = ExpectedHashes::any(&incomplete);
         let proxy = ArtifactHashPolicy::for_registry(caller, true, &file_hashes);
         assert!(!proxy.can_reuse(&incomplete.as_slice(), &file_hashes));
-        assert!(
-            proxy
-                .for_download(&file_hashes)
-                .verify("archive", &incomplete)
-                .is_err()
-        );
-        assert!(
-            proxy
-                .for_download(&file_hashes)
-                .verify("archive", &file_hashes)
-                .is_ok()
-        );
+        assert!(verify_hashes(&proxy.for_download(&file_hashes), "archive", &incomplete).is_err());
+        assert!(verify_hashes(&proxy.for_download(&file_hashes), "archive", &file_hashes).is_ok());
     }
 
     #[test]
@@ -185,19 +147,19 @@ mod tests {
             ArtifactHashPolicy::new(ExpectedHashes::all(&caller), ExpectedHashes::any(&cache))
                 .for_download(&[]);
         assert_eq!(
-            verifier.algorithms(HTTP_DEFAULT_HASH_ALGORITHMS),
+            verifier.algorithms_with(HTTP_DEFAULT_HASH_ALGORITHMS),
             vec![HashAlgorithm::Sha256, HashAlgorithm::Sha512]
         );
 
         let matching = [caller[0].clone(), cache[0].clone()];
-        assert!(verifier.verify("archive", &matching).is_ok());
+        assert!(verify_hashes(&verifier, "archive", &matching).is_ok());
 
         let wrong_caller = [
             HashDigest::Sha256(Digest::from_bytes([0xcc; 32])),
             cache[0].clone(),
         ];
         assert!(matches!(
-            verifier.verify("archive", &wrong_caller),
+            verify_hashes(&verifier, "archive", &wrong_caller),
             Err(Error::MismatchedHashes { expected, .. }) if expected.trim() == caller[0].to_string()
         ));
 
@@ -206,7 +168,7 @@ mod tests {
             HashDigest::Sha512(Digest::from_bytes([0xdd; 64])),
         ];
         assert!(matches!(
-            verifier.verify("archive", &wrong_cache),
+            verify_hashes(&verifier, "archive", &wrong_cache),
             Err(Error::MismatchedHashes { expected, .. }) if expected.trim() == cache[0].to_string()
         ));
     }

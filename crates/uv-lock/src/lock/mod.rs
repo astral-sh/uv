@@ -6149,7 +6149,9 @@ impl Lock {
             } else {
                 None
             }
-        }) && locked_hashes.is_none_or(|expected| expected.matches(archive.hashes.as_slice()))
+        }) && locked_hashes
+            .as_ref()
+            .is_none_or(|expected| expected.matches(archive.hashes.as_slice()))
         {
             return Ok(archive.metadata.clone());
         }

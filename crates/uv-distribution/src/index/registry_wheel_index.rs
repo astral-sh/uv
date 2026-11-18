@@ -157,7 +157,7 @@ impl<'a> RegistryWheelIndex<'a> {
             } else {
                 wheel.file.hashes.as_slice()
             };
-            ArtifactHashPolicy::for_registry(expected, is_proxy, index_hashes)
+            ArtifactHashPolicy::for_registry(expected.clone(), is_proxy, index_hashes)
                 .can_reuse(&entry.dist, index_hashes)
         })
         .next()

@@ -175,15 +175,15 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
 
             let result = self
                 .database
-                .get_or_build_wheel(&dist, self.tags, expected)
+                .get_or_build_wheel(&dist, self.tags, expected.clone())
                 .boxed_local()
                 .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
                 .await
                 .and_then(|wheel: LocalWheel| {
-                    if !expected.matches(wheel.hashes()) {
+                    if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
                         let err = uv_distribution::Error::hash_mismatch(
                             dist.to_string(),
-                            expected.digests(),
+                            digests,
                             wheel.hashes(),
                         );
                         return Err(Error::from_dist(dist, err, resolution));
