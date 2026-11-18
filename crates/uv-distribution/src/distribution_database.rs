@@ -25,9 +25,9 @@ use uv_client::{
 };
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
-    BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist, DistRef, ExpectedHashes,
-    GitPathBuiltDist, HashOutput, Hashed, IndexLocations, IndexUrl, InstalledDist,
-    MetadataHashPolicy, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
+    ArchiveHashOptions, BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist,
+    DistRef, ExpectedHashes, GitPathBuiltDist, HashOutput, Hashed, IndexLocations, IndexUrl,
+    InstalledDist, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
     parse_url_hashes,
 };
 use uv_extract::dirhash::{DirectoryDigest, HashedFile};
@@ -267,7 +267,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn get_or_build_wheel_metadata(
         &self,
         dist: &Dist,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         match dist {
             Dist::Built(built) => self.get_wheel_metadata(built, hashes).await,
@@ -283,8 +283,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn get_wheel_variant_metadata(
         &self,
         wheel: &BuiltDist,
-        hashes: ExpectedHashes<'_>,
-        output: HashOutput,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<Option<VariantsJsonContent>, Error> {
         let filename = wheel.wheel_filename();
         let Some(label) = filename.variant() else {
@@ -298,7 +297,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
             BuiltDist::DirectUrl(url) => {
                 // Hash generation downloads the full wheel, so skip the metadata request.
-                let output_hash = wheel_output_hash(wheel, &hashes, output);
+                let output_hash = wheel_output_hash(wheel, &hashes);
                 if output_hash.is_none() {
                     let result = self
                         .client
@@ -319,7 +318,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 // TODO(konsti): Read `variant.json` from the same archive that supplied the hash.
                 // With `Cache-Control: no-store`, `pip compile --generate-hashes` can hash one
                 // wheel and check compatibility against a different wheel returned by a second GET.
-                let wheel = Box::pin(self.get_wheel(wheel, hashes, output_hash)).await?;
+                let wheel = Box::pin(self.get_wheel(wheel, hashes.expected, output_hash)).await?;
                 return read_extracted_wheel_variant(filename, &wheel.archive, label).map(Some);
             }
             // Registry candidates use index variant metadata.
@@ -701,16 +700,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     async fn get_wheel_metadata(
         &self,
         dist: &BuiltDist,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        let expected = ExpectedHashes::from(hashes.validation);
-        let output = hashes.output;
         // Box the full-wheel futures to keep their state out of metadata-only requests.
         // Fetch the entire wheel only when we need to compute a hash for resolution.
         // TODO(charlie): Request the hashes via a separate method, to reduce the coupling in this API.
-        let output_hash = wheel_output_hash(dist, &expected, output);
+        let output_hash = wheel_output_hash(dist, &hashes);
         if output_hash.is_some() {
-            let wheel = Box::pin(self.get_wheel(dist, expected, output_hash)).await?;
+            let wheel = Box::pin(self.get_wheel(dist, hashes.expected, output_hash)).await?;
             // If the metadata was provided by the user directly, prefer it.
             let metadata = if let Some(metadata) =
                 self.dependency_metadata(dist.name(), Some(dist.version()))
@@ -756,7 +753,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             Err(err) => return Err(err.into()),
         }
 
-        let wheel = Box::pin(self.get_wheel(dist, expected, None)).await?;
+        let wheel = Box::pin(self.get_wheel(dist, hashes.expected, None)).await?;
         Ok(ArchiveMetadata {
             metadata: Metadata::from_metadata23(wheel.metadata()?),
             hashes: wheel.hashes,
@@ -770,7 +767,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn build_wheel_metadata(
         &self,
         source: &BuildableSource<'_>,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         // If the metadata was provided by the user directly, prefer it.
         if let Some(dist) = source.as_dist() {
@@ -783,11 +780,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
         }
 
-        let mut expected = ExpectedHashes::from(hashes.validation);
-        let output = hashes.output;
+        let output = hashes.output_for_missing_hashes();
+        let mut expected = hashes.expected;
         let url_hashes;
         let mut output_hash = None;
-        if output != HashOutput::None && expected.is_empty() {
+        if output != HashOutput::None {
             url_hashes = match source {
                 BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
                 BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
@@ -1690,12 +1687,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 }
 
 /// Return the hash to compute if resolution needs the full wheel for its output.
-fn wheel_output_hash(
-    dist: &BuiltDist,
-    expected: &ExpectedHashes<'_>,
-    output: HashOutput,
-) -> Option<HashAlgorithm> {
-    if !expected.is_empty() || output == HashOutput::None {
+fn wheel_output_hash(dist: &BuiltDist, hashes: &ArchiveHashOptions<'_>) -> Option<HashAlgorithm> {
+    let output = hashes.output_for_missing_hashes();
+    if output == HashOutput::None {
         return None;
     }
     let missing = match dist {

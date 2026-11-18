@@ -312,7 +312,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
     async fn get_or_build_wheel_metadata<'io>(&'io self, dist: &'io Dist) -> WheelMetadataResult {
         match self
             .fetcher
-            .get_or_build_wheel_metadata(dist, self.hasher.metadata_policy(dist))
+            .get_or_build_wheel_metadata(dist, self.hasher.hash_options_for_metadata(dist))
             .await
         {
             Ok(metadata) => Ok(MetadataResponse::Found(metadata)),
@@ -359,11 +359,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         wheel: &BuiltDist,
     ) -> Result<Option<VariantsJsonContent>, uv_distribution::Error> {
         self.fetcher
-            .get_wheel_variant_metadata(
-                wheel,
-                self.hasher.expected_for(wheel),
-                self.hasher.output(),
-            )
+            .get_wheel_variant_metadata(wheel, self.hasher.hash_options_for_metadata(wheel))
             .await
     }
 

@@ -7,9 +7,8 @@ use rustc_hash::FxHashMap;
 
 use uv_configuration::{Constraints, HashCheckingMode};
 use uv_distribution_types::{
-    DistributionMetadata, ExpectedHashes, HashOutput, HashValidation, MetadataHashPolicy, Name,
-    Requirement, RequirementSource, Resolution, UnresolvedRequirement, VersionId,
-    satisfies_require_hashes,
+    ArchiveHashOptions, DistributionMetadata, ExpectedHashes, HashOutput, Name, Requirement,
+    RequirementSource, Resolution, UnresolvedRequirement, VersionId, satisfies_require_hashes,
 };
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version};
@@ -138,14 +137,14 @@ impl HashStrategy {
         self.expected_for_id(|| distribution.version_id())
     }
 
-    /// Return the [`MetadataHashPolicy`] for retrieving the given distribution's metadata.
-    pub fn metadata_policy<T: DistributionMetadata>(
+    /// Return the [`ArchiveHashOptions`] for retrieving the given distribution's metadata.
+    pub fn hash_options_for_metadata<T: DistributionMetadata>(
         &self,
         distribution: &T,
-    ) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
+    ) -> ArchiveHashOptions<'_> {
+        ArchiveHashOptions {
             output: self.output,
-            validation: self.validation_for_id(|| distribution.version_id()),
+            expected: self.expected_for(distribution),
         }
     }
 
@@ -161,22 +160,10 @@ impl HashStrategy {
         self.expected_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
     }
 
-    /// Return the [`MetadataHashPolicy`] for a URL whose package name is not yet known.
-    pub fn metadata_policy_for_url(&self, url: &SafeUrl) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
-            output: self.output,
-            validation: self.validation_for_id(|| VersionId::from_url(url)),
-        }
-    }
-
     fn expected_for_id(&self, id: impl FnOnce() -> VersionId) -> ExpectedHashes<'_> {
-        self.validation_for_id(id).into()
-    }
-
-    fn validation_for_id(&self, id: impl FnOnce() -> VersionId) -> HashValidation<'_> {
         match self.lookup_for_verification(id) {
-            Some((id, hashes)) => hash_validation(&id, hashes),
-            None => HashValidation::None,
+            Some((id, hashes)) => expected_hashes(&id, hashes),
+            None => ExpectedHashes::none(),
         }
     }
 
@@ -556,14 +543,14 @@ impl HashStrategy {
     }
 }
 
-fn hash_validation<'a>(id: &VersionId, digests: &'a [HashDigest]) -> HashValidation<'a> {
+fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
     match id {
-        VersionId::NameVersion { .. } => HashValidation::Any(digests),
+        VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
         VersionId::ArchiveUrl { .. }
         | VersionId::Git { .. }
         | VersionId::Path { .. }
         | VersionId::Directory { .. }
-        | VersionId::Unknown { .. } => HashValidation::All(digests),
+        | VersionId::Unknown { .. } => ExpectedHashes::all(digests),
     }
 }
 
@@ -722,8 +709,8 @@ mod tests {
     use uv_configuration::HashCheckingMode;
     use uv_distribution_filename::DistExtension;
     use uv_distribution_types::{
-        ExpectedHashes, HashOutput, HashValidation, MetadataHashPolicy, Requirement,
-        RequirementScope, RequirementSource, UnresolvedRequirement, VersionId,
+        ExpectedHashes, HashOutput, Requirement, RequirementScope, RequirementSource,
+        UnresolvedRequirement, VersionId,
     };
     use uv_normalize::PackageName;
     use uv_pep440::Version;
@@ -851,20 +838,7 @@ mod tests {
             strategy.expected_for_url(&unknown_url),
             ExpectedHashes::none()
         );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&unknown_url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::None,
-            }
-        );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::All(slice::from_ref(&digest)),
-            }
-        );
+        assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
             strategy.expected_for_package(&name, &version),
             ExpectedHashes::any(slice::from_ref(&digest))
@@ -886,13 +860,7 @@ mod tests {
             .with_verification(HashVerification::Required(Arc::default()));
 
         assert_eq!(strategy.expected_for_url(&url), ExpectedHashes::all(&[]));
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::All(&[]),
-            }
-        );
+        assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
             strategy.expected_for_package(&name, &version),
             ExpectedHashes::any(&[])

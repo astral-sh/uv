@@ -9,8 +9,8 @@ use uv_configuration::ExtrasSpecification;
 use uv_distribution::{DistributionDatabase, FlatRequiresDist, Reporter, RequiresDist};
 use uv_distribution_types::Requirement;
 use uv_distribution_types::{
-    BuildableSource, DirectorySourceUrl, HashOutput, HashValidation, Identifier,
-    MetadataHashPolicy, SourceUrl,
+    ArchiveHashOptions, BuildableSource, DirectorySourceUrl, ExpectedHashes, HashOutput,
+    Identifier, SourceUrl,
 };
 use uv_fs::Simplified;
 use uv_normalize::{ExtraName, PackageName};
@@ -218,9 +218,9 @@ impl<'a, Context: BuildContext> SourceTreeResolver<'a, Context> {
             },
             HashVerification::Unspecified => self.hasher.output(),
         };
-        let hashes = MetadataHashPolicy {
+        let hashes = ArchiveHashOptions {
             output,
-            validation: HashValidation::None,
+            expected: ExpectedHashes::none(),
         };
 
         // Fetch the metadata for the distribution.
