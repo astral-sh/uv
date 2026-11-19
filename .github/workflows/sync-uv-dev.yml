@@ -27,7 +27,7 @@ jobs:
     steps:
       - name: Get uv-dev token
         id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/simple-token-service@2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
