@@ -49,6 +49,8 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'astral-sh/github-actions@2026.11.30.0'
         - 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
+    '.github/workflows/check-gh-actions-lock.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/check-lint.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
