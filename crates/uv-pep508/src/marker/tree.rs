@@ -794,11 +794,11 @@ impl MarkerTree {
         Self(interner.canonicalize(value))
     }
 
-    /// Deserialize a dependency marker.
+    /// Deserialize a dependency marker, allowing wheel variant markers.
     pub fn deserialize_dependency<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Self, D::Error> {
-        Self::parse_environment(&String::deserialize(deserializer)?).map_err(de::Error::custom)
+        Self::from_str(&String::deserialize(deserializer)?).map_err(de::Error::custom)
     }
 
     /// Parse an environment selector, rejecting wheel variant markers.
@@ -1588,6 +1588,20 @@ impl MarkerTree {
                 }
             })
         })
+    }
+
+    /// Return the dependency marker unless the wheel variant fallback disables it.
+    ///
+    /// Leave already-false markers to the caller. Constraints and overrides have their
+    /// own rules for declarations that were unsatisfiable before variant evaluation.
+    #[must_use]
+    pub fn resolve_dependency_variants(self) -> Option<Self> {
+        let marker = self.resolve_variants_off();
+        if marker != self && marker.is_false() {
+            None
+        } else {
+            Some(marker)
+        }
     }
 
     fn simplify_extras_with_impl(self, is_extra: &impl Fn(&ExtraName) -> bool) -> Self {
