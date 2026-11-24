@@ -297,7 +297,7 @@ impl HashStrategy {
     /// When the environment is not given, this treats all marker expressions
     /// that reference the environment as true. In other words, it does
     /// environment independent expression evaluation. (Which in turn devolves
-    /// to "only evaluate marker expressions that reference an extra name.")
+    /// to "only evaluate marker expressions that reference an extra name or a wheel variant.")
     pub fn from_requirements<'a>(
         requirements: impl Iterator<Item = (&'a UnresolvedRequirement, &'a [String])>,
         constraints: impl Iterator<Item = (&'a Requirement, &'a [String])>,
