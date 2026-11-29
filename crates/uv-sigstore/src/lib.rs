@@ -49,7 +49,7 @@ pub struct SignedStatement {
 
 /// Sign an in-toto statement and record its DSSE envelope in Rekor.
 ///
-/// - `client` is the HTTPS client for requests to Fulcio and Rekor, with redirects disabled.
+/// - `client` is the HTTPS client for requests to Fulcio and Rekor.
 /// - `token` is the raw OIDC JWT issued by the CI provider for the `sigstore`
 ///   audience. We send it to Fulcio as a bearer token to obtain a signing certificate.
 /// - `statement` is the serialized in-toto statement as UTF-8 JSON. We use its exact bytes
