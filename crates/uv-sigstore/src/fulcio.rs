@@ -18,6 +18,8 @@ use uv_auth::{OidcTokenError, decode_oidc_token};
 
 use crate::http_status::{HttpStatusError, Service};
 
+pub(super) const URL: &str = "https://fulcio.sigstore.dev/api/v2/signingCert";
+
 /// A token for the `sigstore` audience. Fulcio validates its signature and expiry.
 pub(super) struct SigstoreToken(SecretString);
 
@@ -121,7 +123,7 @@ pub(super) async fn request_certificate(
 
 /// Failure to obtain a signing certificate from Fulcio for the ephemeral key.
 #[derive(Debug, Error)]
-pub(super) enum FulcioError {
+pub enum FulcioError {
     #[error(
         "Failed to decode the Sigstore identity token: expected `aud` to be the string `sigstore`"
     )]

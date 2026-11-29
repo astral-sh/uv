@@ -23,7 +23,7 @@ impl fmt::Display for Service {
 /// An unsuccessful Sigstore response, including the diagnostic supplied by the service.
 #[derive(Debug, Error)]
 #[error("{service} returned HTTP {status}{detail}")]
-pub(super) struct HttpStatusError {
+pub struct HttpStatusError {
     service: Service,
     status: StatusCode,
     detail: String,
