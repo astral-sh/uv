@@ -377,6 +377,8 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         .write_str(indoc::indoc! {r#"
         publish-url = "https://test.pypi.org/legacy/"
         trusted-publishing = "never"
+        preview-features = ["pypi-attestations"]
+        attestations = "always"
         check-url = "https://check-user:check-secret@test.pypi.org/simple/"
         keyring-provider = "subprocess"
 
@@ -417,7 +419,9 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         },
         show_settings: true,
         preview: Preview {
-            flags: [],
+            flags: [
+                PypiAttestations,
+            ],
         },
         python_preference: Managed,
         python_arch: None,
@@ -460,6 +464,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             fragment: None,
         },
         trusted_publishing: Never,
+        attestations: Always,
         keyring_provider: Subprocess,
         check_url: Some(
             Url(
@@ -549,13 +554,16 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         .arg("--show-settings")
         .arg("--trusted-publishing")
         .arg("always")
+        .args(["--attestations", "automatic"])
         .env(EnvVars::UV_PUBLISH_TOKEN, "publish-secret-token"), @"
     ...
              query: None,
              fragment: None,
          },
     -    trusted_publishing: Never,
+    -    attestations: Always,
     +    trusted_publishing: Always,
+    +    attestations: Automatic,
          keyring_provider: Subprocess,
          check_url: Some(
              Url(

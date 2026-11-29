@@ -17,13 +17,13 @@ use uv_auth::Service;
 use uv_cache::{CacheArgs, Refresh};
 use uv_client::{Certificates, Connectivity, MetadataRangeRequest};
 use uv_configuration::{
-    ActiveEnvironment, AddBoundsKind, AnnotationStyle, BuildIsolation, BuildOptions, Concurrency,
-    DependencyGroups, DependencyMode, DevMode, DryRun, EditableMode, EnvFile, ExcludeDependency,
-    ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification, ForkStrategy,
-    GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind, InstallOptions,
-    KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild, NoSources,
-    Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend, ProxyUrl,
-    PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
+    ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BuildIsolation, BuildOptions,
+    Concurrency, DependencyGroups, DependencyMode, DevMode, DryRun, EditableMode, EnvFile,
+    ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification,
+    ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind,
+    InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild,
+    NoSources, Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend,
+    ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
     ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
     VersionControlSystem,
 };
@@ -36,7 +36,7 @@ use uv_install_wheel::LinkMode;
 use uv_normalize::{ExtraName, PackageName, PipGroupName};
 use uv_pep440::Version;
 use uv_pep508::{MarkerTree, RequirementOrigin};
-use uv_preview::Preview;
+use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::SupportedEnvironments;
 use uv_python_types::{
     Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
@@ -4944,6 +4944,7 @@ pub struct PublishSettings {
     // Both CLI and configuration.
     pub publish_url: SafeUrl,
     pub trusted_publishing: TrustedPublishing,
+    pub attestations: Attestations,
     pub keyring_provider: KeyringProviderType,
     pub check_url: Option<IndexUrl>,
 
@@ -4962,6 +4963,7 @@ impl fmt::Debug for PublishSettings {
             .field("no_attestations", &self.no_attestations)
             .field("publish_url", &self.publish_url)
             .field("trusted_publishing", &self.trusted_publishing)
+            .field("attestations", &self.attestations)
             .field("keyring_provider", &self.keyring_provider)
             .field("check_url", &self.check_url)
             .field("index_locations", &self.index_locations)
@@ -4985,6 +4987,7 @@ impl PublishSettings {
         let PublishOptions {
             publish_url,
             trusted_publishing,
+            attestations,
             check_url,
         } = publish;
         let ResolverInstallerSchema {
@@ -5011,6 +5014,18 @@ impl PublishSettings {
             (args.username, args.password)
         };
 
+        let attestations = args.attestations.combine(attestations);
+        let attestations = if args.no_attestations {
+            Attestations::Never
+        } else if uv_preview::is_enabled(PreviewFeature::PypiAttestations) {
+            attestations.unwrap_or_default()
+        } else {
+            if attestations.is_some_and(|policy| policy != Attestations::Never) {
+                bail!("Generating attestations requires `--preview-features pypi-attestations`");
+            }
+            Attestations::Never
+        };
+
         Ok(Self {
             files: args.files,
             username,
@@ -5025,6 +5040,7 @@ impl PublishSettings {
                 .trusted_publishing
                 .combine(trusted_publishing)
                 .unwrap_or_default(),
+            attestations,
             keyring_provider: args
                 .keyring_provider
                 .combine(keyring_provider)

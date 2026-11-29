@@ -1744,6 +1744,7 @@ async fn publish_invalid_attestations() {
         .await;
 
     uv_snapshot!(context.filters(), context.publish()
+        .env(EnvVars::UV_PUBLISH_ATTESTATIONS, "always")
         .arg("--no-attestations")
         .arg("--token")
         .arg("dummy")

@@ -15,7 +15,7 @@ use uv_auth::Service;
 use uv_cache::CacheArgs;
 use uv_configuration::RequirementsInput;
 use uv_configuration::{
-    AddBoundsKind, AnnotationStyle, AuditOutputFormat, AuthorFrom, ColorChoice,
+    AddBoundsKind, AnnotationStyle, Attestations, AuditOutputFormat, AuthorFrom, ColorChoice,
     ExcludeNewerPackageEntry, ExportFormat, ForkStrategy, IndexStrategy, KeyringProviderType,
     ListFormat, MetadataOutputVersion, PackageNameSpecifier, PipCompileFormat, PipInstallFormat,
     PrereleaseMode, PrereleasePackageEntry, ProjectBuildBackend, PythonListFormat, ResolutionMode,
@@ -7510,6 +7510,18 @@ pub struct PublishArgs {
     #[arg(long)]
     pub trusted_publishing: Option<TrustedPublishing>,
 
+    /// Control when to generate PEP 740 publish attestations.
+    ///
+    /// With the `pypi-attestations` preview feature enabled, uv signs distributions by default
+    /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
+    /// on other indexes, or `never` to upload only attestations that already exist.
+    ///
+    /// Signing sends the filename and digest to Sigstore and records the signing identity and
+    /// signature in its public transparency log.
+    // TODO: Unhide this flag when `pypi-attestations` leaves preview.
+    #[arg(long, hide = true, env = EnvVars::UV_PUBLISH_ATTESTATIONS)]
+    pub attestations: Option<Attestations>,
+
     /// Attempt to use `keyring` for authentication for remote requirements files.
     ///
     /// At present, only `--keyring-provider subprocess` is supported, which configures uv to use
@@ -7554,10 +7566,7 @@ pub struct PublishArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Do not upload attestations for the published files.
-    ///
-    /// By default, uv attempts to upload matching PEP 740 attestations with each distribution
-    /// that is published.
+    /// Do not generate or upload attestations, including existing attestation files.
     #[arg(long, env = EnvVars::UV_PUBLISH_NO_ATTESTATIONS)]
     pub no_attestations: bool,
 }

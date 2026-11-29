@@ -1,5 +1,6 @@
 doc-valid-idents = [
   "PyPI",
+  "TestPyPI",
   "PubGrub",
   "PyPy",
   "CPython",
