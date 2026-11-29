@@ -42,7 +42,8 @@ assert_cmd = { workspace = true }
 assert_fs = { workspace = true }
 anyhow = { workspace = true }
 fs-err = { workspace = true }
-rcgen = { workspace = true }
+# Select ring here so the standalone Windows trampoline tests can build without NASM.
+rcgen = { workspace = true, features = ["ring"] }
 tempfile = { workspace = true }
 which = { workspace = true }
 

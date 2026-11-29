@@ -230,6 +230,7 @@ pubgrub = { version = "0.7.1", package = "astral-pubgrub", default-features = fa
 quote = { version = "1.0.37", default-features = false, features = ["proc-macro"] }
 rand = { version = "0.10.2", default-features = false, features = ["thread_rng"] }
 rayon = { version = "1.10.0", default-features = false }
+rcgen = { version = "0.14.5", features = ["pem"], default-features = false }
 ref-cast = { version = "1.0.24", default-features = false }
 reflink-copy = { version = "0.1.19", default-features = false }
 # Keep the regex features used by uv-build in the base set. Other consumers opt into the full
@@ -412,11 +413,6 @@ insta = { version = "1.46.0", default-features = false, features = [
   "redactions",
 ] }
 predicates = { version = "3.1.2", default-features = false }
-rcgen = { version = "0.14.5", features = [
-  "crypto",
-  "pem",
-  "ring",
-], default-features = false }
 rustls = { version = "0.23.36", default-features = false, features = [
   "aws_lc_rs",
   "logging",
