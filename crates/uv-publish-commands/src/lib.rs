@@ -15,7 +15,7 @@ use uv_client::{
     AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy, RegistryClientBuilder,
 };
 use uv_command_support::{ExitStatus, Printer};
-use uv_configuration::{KeyringProviderType, TrustedPublishing};
+use uv_configuration::{Attestations, KeyringProviderType, TrustedPublishing};
 use uv_distribution_types::{IndexLocations, IndexUrl};
 use uv_errors::{ErrorOptions, Hints, write_error_chain_with_options};
 use uv_publish::{
@@ -45,6 +45,7 @@ pub async fn publish(
     index_locations: IndexLocations,
     dry_run: bool,
     no_attestations: bool,
+    attestations: Attestations,
     cache: &Cache,
     printer: Printer,
 ) -> Result<ExitStatus> {
@@ -141,6 +142,15 @@ pub async fn publish(
         .client_name("oidc")
         .build()?;
 
+    // Required signing needs a trusted publisher. Don't fall back to other credentials on error.
+    let trusted_publishing = match (trusted_publishing, attestations) {
+        (TrustedPublishing::Automatic, Attestations::Always) => TrustedPublishing::Always,
+        (TrustedPublishing::Never, Attestations::Always) => {
+            return Err(PublishError::AttestationsWithTrustedPublishingDisabled.into());
+        }
+        _ => trusted_publishing,
+    };
+
     // Load credentials and immediately transfer them to the session.
     let GatheredCredentials {
         publish_url,
@@ -174,7 +184,11 @@ pub async fn publish(
     }
 
     // Keep the result so finalization also runs after a preparation or upload error.
-    let result = publish_files(distributions, &mut session, dry_run, printer).await;
+    let result = async {
+        session.configure_attestations(attestations)?;
+        publish_files(distributions, &mut session, dry_run, printer).await
+    }
+    .await;
     let outcome = result.as_ref().copied().unwrap_or(PublishOutcome::Failed);
     match session.finalize(outcome).await {
         Ok(()) => {}
