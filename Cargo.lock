@@ -7979,8 +7979,24 @@ dependencies = [
 name = "uv-sigstore"
 version = "0.0.102"
 dependencies = [
+ "astral-reqwest-middleware",
+ "base64 0.23.1",
+ "hex",
+ "http",
+ "insta",
+ "itertools 0.14.0",
+ "pem-rfc7468",
  "rcgen",
+ "reqwest",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "thiserror",
+ "tokio",
+ "uv-macros",
+ "wiremock",
+ "x509-parser",
 ]
 
 [[package]]
