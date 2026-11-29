@@ -4116,6 +4116,7 @@ fn preview_features() {
     +            WheelVariants,
     +            Http2KeepAlive,
     +            ProxyIndex,
+    +            PypiAttestations,
     +        ],
          },
          python_preference: Managed,
