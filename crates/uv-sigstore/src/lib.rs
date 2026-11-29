@@ -8,6 +8,7 @@
 // Exercise the signing steps internally until the complete signing API is available.
 #![cfg(test)]
 
+mod dsse;
 mod fulcio;
 mod http_status;
 
@@ -25,13 +26,16 @@ enum SigningError {
     GenerateKey(#[source] rcgen::Error),
     #[error(transparent)]
     Fulcio(#[from] FulcioError),
+    #[error("Failed to sign the DSSE envelope")]
+    Sign(#[source] rcgen::Error),
 }
 
 async fn sign_with_services(
     client: &ClientWithMiddleware,
     fulcio_url: &str,
     token: SigstoreToken,
-) -> Result<(KeyPair, CertificateDer<'static>), SigningError> {
+    statement: &str,
+) -> Result<(dsse::SignedEnvelope, CertificateDer<'static>), SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
@@ -39,16 +43,20 @@ async fn sign_with_services(
     // certificate.
     let certificate = fulcio::request_certificate(client, fulcio_url, token, &key).await?;
 
-    Ok((key, certificate))
+    // Now that our public key is trusted by Fulcio, use the private key to sign the DSSE PAE
+    // with the in-toto statement.
+    let envelope = dsse::create_envelope(&key, statement)?;
+
+    Ok((envelope, certificate))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
     use base64::Engine as _;
     use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
-    use rcgen::PublicKeyData as _;
     use rcgen::{CertificateParams, CertificateSigningRequestParams, Issuer, KeyPair};
     use reqwest::Client;
     use reqwest_middleware::{ClientBuilder, RequestBuilder};
@@ -60,7 +68,7 @@ mod tests {
     use crate::{SigstoreToken, sign_with_services};
 
     #[tokio::test]
-    async fn sign_with_services_obtains_a_certificate() -> Result<(), Box<dyn Error>> {
+    async fn sign_with_services_signs_a_dsse_envelope() -> Result<(), Box<dyn Error>> {
         let server = MockServer::start().await;
         let issuer = Issuer::new(CertificateParams::default(), KeyPair::generate()?);
         let claims = json!({"aud": "sigstore"});
@@ -93,18 +101,48 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        let statement = serde_json::to_string(&json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [],
+            "predicateType": "https://example.com/test",
+        }))?;
         let client = ClientBuilder::new(Client::new())
             .with_init(|request: RequestBuilder| request.header("x-test-client", "signer"))
             .build();
-        let (key, der) = sign_with_services(
+        let (envelope, der) = sign_with_services(
             &client,
             &format!("{}/api/v2/signingCert", server.uri()),
             SigstoreToken::parse(&token)?,
+            &statement,
         )
         .await?;
 
+        assert_eq!(envelope.statement, statement);
+        assert_eq!(
+            serde_json::from_str::<Value>(&envelope.json)?,
+            json!({
+                "payloadType": "application/vnd.in-toto+json",
+                "payload": envelope.payload,
+                "signatures": [{"sig": envelope.signature}],
+            })
+        );
+        assert_eq!(
+            BASE64_STANDARD.decode(envelope.payload)?,
+            statement.as_bytes()
+        );
         let (_, cert) = parse_x509_certificate(&der)?;
-        assert_eq!(cert.public_key().raw, key.subject_public_key_info());
+        let signature = BASE64_STANDARD.decode(envelope.signature)?;
+        let pae = format!(
+            "DSSEv1 28 application/vnd.in-toto+json {} {}",
+            statement.len(),
+            statement
+        );
+        UnparsedPublicKey::new(
+            &ECDSA_P256_SHA256_ASN1,
+            &*cert.public_key().subject_public_key.data,
+        )
+        .verify(pae.as_bytes(), &signature)
+        .expect("valid DSSE signature");
         Ok(())
     }
 }
