@@ -271,9 +271,19 @@ impl PreparedDistribution {
         reporter.on_validation_start(&self.filename, size)?;
 
         let metadata: Result<_, PublishPrepareError> = async {
+            let [sha256, blake2b] = hash_file(
+                &self.file,
+                &self.filename,
+                [
+                    Hasher::from(HashAlgorithm::Sha256),
+                    Hasher::from(HashAlgorithm::Blake2b256),
+                ],
+                reporter,
+            )
+            .await?;
+            let metadata = metadata(&self.file, &self.filename, tar_backend).await?;
             let form_metadata =
-                FormMetadata::read_from_file(&self.file, &self.filename, reporter, tar_backend)
-                    .await?;
+                FormMetadata::from_metadata(metadata, &self.filename, &sha256, &blake2b);
             let mut attestations = Vec::with_capacity(self.attestations.len());
             for attestation_path in &self.attestations {
                 let contents = fs_err::tokio::read_to_string(attestation_path).await?;
@@ -1161,36 +1171,6 @@ async fn metadata(
 struct FormMetadata(Vec<(&'static str, String)>);
 
 impl FormMetadata {
-    /// Collect the non-file fields for the multipart request from the package METADATA.
-    ///
-    /// Reference implementation: <https://github.com/pypi/warehouse/blob/d2c36d992cf9168e0518201d998b2707a3ef1e72/warehouse/forklift/legacy.py#L1376-L1430>
-    async fn read_from_file(
-        file: &Path,
-        filename: &DistFilename,
-        reporter: Arc<impl Reporter>,
-        tar_backend: TarBackend,
-    ) -> Result<Self, PublishPrepareError> {
-        let [sha256_hash, blake2b_hash] = hash_file(
-            file,
-            filename,
-            [
-                Hasher::from(HashAlgorithm::Sha256),
-                Hasher::from(HashAlgorithm::Blake2b256),
-            ],
-            reporter,
-        )
-        .await?;
-
-        let metadata = metadata(file, filename, tar_backend).await?;
-
-        Ok(Self::from_metadata(
-            metadata,
-            filename,
-            &sha256_hash,
-            &blake2b_hash,
-        ))
-    }
-
     fn from_metadata(
         metadata: Metadata23,
         filename: &DistFilename,
