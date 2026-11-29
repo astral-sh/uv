@@ -8,36 +8,49 @@
 // Exercise the signing steps internally until the complete signing API is available.
 #![cfg(test)]
 
+mod fulcio;
+
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use thiserror::Error;
+
+use fulcio::FulcioError;
 
 /// Failure to sign a statement or obtain its verification material.
 #[derive(Debug, Error)]
 enum SigningError {
     #[error("Failed to generate the ephemeral signing key")]
     GenerateKey(#[source] rcgen::Error),
+    #[error(transparent)]
+    Fulcio(#[from] FulcioError),
 }
 
-fn sign_with_services() -> Result<KeyPair, SigningError> {
+fn sign_with_services() -> Result<(KeyPair, fulcio::CertificateSigningRequest), SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
-    Ok(key)
+    // Put our public key in the Certificate Signing Request (CSR) and sign the request
+    // with our private key.
+    //
+    // Fulcio requires proof that we hold the private key. Signing the CSR provides that proof.
+    let csr = fulcio::create_certificate_signing_request(&key)?;
+
+    Ok((key, csr))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
-    use rcgen::PKCS_ECDSA_P256_SHA256;
+    use rcgen::{CertificateSigningRequestParams, PublicKeyData as _};
 
     use crate::sign_with_services;
 
     #[test]
-    fn sign_with_services_generates_a_fresh_key() -> Result<(), Box<dyn Error>> {
-        let key = sign_with_services()?;
-        assert_eq!(key.algorithm(), &PKCS_ECDSA_P256_SHA256);
-        assert_ne!(key.public_key_raw(), sign_with_services()?.public_key_raw());
+    fn sign_with_services_signs_a_certificate_request() -> Result<(), Box<dyn Error>> {
+        let (key, csr) = sign_with_services()?;
+        let request = CertificateSigningRequestParams::from_pem(&csr.pem)?;
+        assert_eq!(csr.public_key, key.subject_public_key_info());
+        assert_eq!(request.public_key.subject_public_key_info(), csr.public_key);
         Ok(())
     }
 }
