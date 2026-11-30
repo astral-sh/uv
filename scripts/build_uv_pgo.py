@@ -148,7 +148,7 @@ def main() -> None:
         "--order-startup",
         action="store_true",
         help="Group startup functions in the final Linux, macOS or Windows MSVC release link. "
-        "Use the final binary on x86-64 glibc Linux when qemu-x86_64 is available.",
+        "Trace the final binary on x86-64 or ARM64 glibc Linux when QEMU user mode is available.",
     )
     mode.add_argument(
         "--train-only",
@@ -193,14 +193,15 @@ def main() -> None:
 
     # Tracing the final binary also captures uninstrumented functions, including
     # the standard library. Elsewhere, collect first-use times during PGO.
-    trace_final = (
-        args.order_startup
-        and target == "x86_64-unknown-linux-gnu"
-        and shutil.which("qemu-x86_64") is not None
-    )
-    temporal = args.order_startup and not trace_final
+    qemu = None
+    if args.order_startup and target in (
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ):
+        qemu = shutil.which(f"qemu-{target.partition('-')[0]}")
+    temporal = args.order_startup and qemu is None
     if args.order_startup:
-        method = "final binary under QEMU" if trace_final else "LLVM temporal profiling"
+        method = f"final binary under {qemu}" if qemu else "LLVM temporal profiling"
         print(f"Ordering startup with {method}", flush=True)
 
     profiler = find_llvm_profdata(host, args.llvm_profdata)
@@ -242,11 +243,11 @@ def main() -> None:
             instrumented_environment["RUSTFLAGS"],
             "-Cllvm-args=-pgo-temporal-instrumentation",
         )
-        if target.startswith("aarch64-") and "-linux-" in target:
-            # GNU ld cannot resolve long-range calls in the instrumented binary.
-            instrumented_environment["RUSTFLAGS"] = append_flags(
-                instrumented_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
-            )
+    if args.order_startup and target.startswith("aarch64-") and "-linux-" in target:
+        # GNU ld cannot resolve long-range calls in the instrumented binary.
+        instrumented_environment["RUSTFLAGS"] = append_flags(
+            instrumented_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
+        )
     profile = "debug" if args.debug else "release"
     print(f"Building instrumented {profile} uv and uvx", flush=True)
     launchers = ["uvx"]
@@ -282,8 +283,14 @@ def main() -> None:
             environment.get("RUSTFLAGS"), f"-Cprofile-use={merged_profile}"
         ),
     }
-    if trace_final:
-        optimized_environment["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"] = str(
+    if qemu:
+        if target.startswith("aarch64-"):
+            optimized_environment["RUSTFLAGS"] = append_flags(
+                optimized_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
+            )
+        optimized_environment["UV_PGO_QEMU"] = qemu
+        cargo_target = target.upper().replace("-", "_")
+        optimized_environment[f"CARGO_TARGET_{cargo_target}_LINKER"] = str(
             REPOSITORY_ROOT / "scripts" / "link_uv_startup.py"
         )
     print(f"Building profile-guided {profile} uv and uvx", flush=True)

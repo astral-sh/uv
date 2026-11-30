@@ -9,8 +9,8 @@
 
 """Order the final uv link by first use during startup.
 
-Use `python scripts/build_uv_pgo.py --order-startup` on native x86-64 Linux
-with glibc, Rust's bundled LLD, cc and qemu-x86_64 (from qemu-user).
+Use `python scripts/build_uv_pgo.py --order-startup` on native x86-64 or ARM64
+Linux with glibc, Rust's bundled LLD, cc and the matching qemu-user binary.
 The linker runs while rustc's temporary objects are still available, so the
 second link reuses the same PGO and fat LTO output.
 """
@@ -23,7 +23,7 @@ from itertools import pairwise
 from pathlib import Path
 
 
-def train(binary: Path, directory: Path) -> list[str]:
+def train(binary: Path, directory: Path, qemu: str) -> list[str]:
     # Keep discovery, interpreter selection and the cache local to the fixture.
     environment = {
         "HOME": str(directory),
@@ -50,7 +50,7 @@ def train(binary: Path, directory: Path) -> list[str]:
     for args in (["--version"], ["run", "--locked", "--", "/usr/bin/true"]):
         before = len(names)
         subprocess.run(
-            ["qemu-x86_64", "-d", "in_asm", "-D", trace, binary, *args],
+            [qemu, "-d", "in_asm", "-D", trace, binary, *args],
             cwd=directory,
             env=environment,
             stdout=subprocess.DEVNULL,
@@ -105,7 +105,7 @@ def main() -> None:
         training_args = [arg for arg in training_args if arg != "-Wl,--strip-all"]
         subprocess.run(["cc", *training_args], check=True)
 
-        names = train(binary, directory)
+        names = train(binary, directory, os.environ["UV_PGO_QEMU"])
         order = directory / "uv.order"
         order.write_text("\n".join(names) + "\n")
         link_map = directory / "uv.map"
