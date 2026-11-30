@@ -1,3 +1,5 @@
+use std::fmt;
+use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -7,6 +9,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde::{Deserialize, Deserializer};
 use serde_ignored::Path as IgnoredPath;
+use toml_writer::{TomlKeyBuilder, TomlWrite};
 use tracing::info_span;
 use uv_client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD};
 use uv_configuration::{
@@ -38,7 +41,57 @@ mod settings;
 #[derive(Debug, Clone)]
 struct ParsedOptions {
     options: Options,
-    unknown: Vec<String>,
+    unknown: Vec<UnknownSetting>,
+}
+
+/// An unrecognized key and its enclosing settings table, if any.
+#[derive(Debug, Clone)]
+struct UnknownSetting {
+    group: Option<String>,
+    key: String,
+}
+
+impl UnknownSetting {
+    /// Render the key as a TOML path under the given prefix.
+    fn display(&self, prefix: &[&str]) -> impl fmt::Display {
+        fmt::from_fn(move |formatter| {
+            let mut writer = DiagnosticKeyWriter(formatter);
+            let components = prefix
+                .iter()
+                .copied()
+                .chain(self.group.as_deref())
+                .chain(iter::once(self.key.as_str()));
+            for (index, component) in components.enumerate() {
+                if index > 0 {
+                    writer.key_sep()?;
+                }
+                let key = TomlKeyBuilder::new(component);
+                writer.key(key.as_unquoted().unwrap_or_else(|| key.as_basic()))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Escape nonprinting Unicode that the TOML writer can include verbatim.
+struct DiagnosticKeyWriter<W>(W);
+
+impl<W: fmt::Write> fmt::Write for DiagnosticKeyWriter<W> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for character in text.chars() {
+            if !character.is_ascii() && character.escape_debug().next() != Some(character) {
+                let codepoint = u32::from(character);
+                if codepoint <= 0xFFFF {
+                    write!(self.0, "\\u{codepoint:04X}")?;
+                } else {
+                    write!(self.0, "\\U{codepoint:08X}")?;
+                }
+            } else {
+                self.0.write_char(character)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'de> Deserialize<'de> for ParsedOptions {
@@ -59,7 +112,7 @@ impl<'de> Deserialize<'de> for ParsedOptions {
                 return;
             };
             if let IgnoredPath::Root = parent {
-                unknown.push(key);
+                unknown.push(UnknownSetting { group: None, key });
             } else if let IgnoredPath::Some { parent } = parent
                 && let IgnoredPath::Map {
                     parent: IgnoredPath::Root,
@@ -67,7 +120,10 @@ impl<'de> Deserialize<'de> for ParsedOptions {
                 } = parent
                 && matches!(group.as_str(), "pip" | "audit")
             {
-                unknown.push(format!("{group}.{key}"));
+                unknown.push(UnknownSetting {
+                    group: Some(group.clone()),
+                    key,
+                });
             }
         })?;
         Ok(Self { options, unknown })
@@ -75,11 +131,11 @@ impl<'de> Deserialize<'de> for ParsedOptions {
 }
 
 impl ParsedOptions {
-    fn warn_unknown(&self, path: &Path, prefix: &str) {
+    fn warn_unknown(&self, path: &Path, prefix: &[&str]) {
         for key in &self.unknown {
             warn_user!(
-                "Ignoring unknown setting `{prefix}{}` in `{}`",
-                key.escape_debug(),
+                "Ignoring unknown setting `{}` in `{}`",
+                key.display(prefix),
                 path.user_display().cyan()
             );
         }
@@ -245,7 +301,7 @@ impl FilesystemOptions {
                 {
                     return Err(err);
                 }
-                parsed.warn_unknown(&path, "tool.uv.");
+                parsed.warn_unknown(&path, &["tool", "uv"]);
                 let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
@@ -350,7 +406,11 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
     }
     // Reject `pyproject.toml` tables even if the file has a different name.
     for field in ["project", "tool", "build-system"] {
-        if parsed.unknown.iter().any(|key| key == field) {
+        if parsed
+            .unknown
+            .iter()
+            .any(|setting| setting.group.is_none() && setting.key == field)
+        {
             return Err(Error::PyprojectOnlyField(path.to_path_buf(), field));
         }
     }
@@ -439,7 +499,7 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
             "minimum-libc-version",
         ));
     }
-    parsed.warn_unknown(path, "");
+    parsed.warn_unknown(path, &[]);
     Ok(parsed.options)
 }
 

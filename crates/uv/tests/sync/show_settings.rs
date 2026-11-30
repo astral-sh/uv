@@ -2791,24 +2791,27 @@ fn unknown_pyproject_setting() -> anyhow::Result<()> {
 
             [tool.uv]
             unknown = "field"
+            "unknown.field" = true
             cache-dir = "configured-cache"
             package = false
         "#})?;
 
     // The usual test command passes `--cache-dir`, which takes precedence over the file.
     uv_snapshot!(context.filters(), context.external_command(get_bin!())
-        .args(["cache", "dir"]), @"
+        .args(["cache", "dir"]), @r#"
     exit_code: 0 (success)
     ----- stdout -----
     configured-cache
 
     ----- stderr -----
     warning: Ignoring unknown setting `tool.uv.unknown` in `pyproject.toml`
-    ");
+    warning: Ignoring unknown setting `tool.uv."unknown.field"` in `pyproject.toml`
+    "#);
 
     Ok(())
 }
 
+/// Distinguish a literal dotted key from the supported nested key of the same spelling.
 #[test]
 fn unknown_uv_toml_settings() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
@@ -2817,6 +2820,7 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
         .child("uv.toml")
         .write_str(indoc::indoc! {r#"
             cache-dir = "configured-cache"
+            "pip.index-url" = "https://example.com/simple"
 
             [audit]
             unknown = true
@@ -2825,20 +2829,24 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
             nested = { enabled = true }
 
             [pip]
+            index-url = "https://example.org/simple"
             unknown = true
+            "unknown\"\\.field\u202E" = true
         "#})?;
 
     uv_snapshot!(context.filters(), context.external_command(get_bin!())
-        .args(["cache", "dir"]), @"
+        .args(["cache", "dir"]), @r#"
     exit_code: 0 (success)
     ----- stdout -----
     configured-cache
 
     ----- stderr -----
+    warning: Ignoring unknown setting `"pip.index-url"` in `uv.toml`
     warning: Ignoring unknown setting `audit.unknown` in `uv.toml`
     warning: Ignoring unknown setting `future` in `uv.toml`
     warning: Ignoring unknown setting `pip.unknown` in `uv.toml`
-    ");
+    warning: Ignoring unknown setting `pip."unknown\"\\.field\u202E"` in `uv.toml`
+    "#);
 
     Ok(())
 }
