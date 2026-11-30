@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import os
 import re
 import shlex
@@ -21,6 +23,7 @@ import tempfile
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
+from zipfile import ZipFile
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 DEPENDENCY_EXCLUDE_NEWER = "2026-06-30T00:00:00Z"
@@ -283,38 +286,39 @@ def main() -> None:
             environment.get("RUSTFLAGS"), f"-Cprofile-use={merged_profile}"
         ),
     }
-    # Both ordering methods use the same project, already locked and synced by PGO.
-    startup_project = corpus_directory / "sentry"
-    if qemu:
-        if target.startswith("aarch64-"):
-            optimized_environment["RUSTFLAGS"] = append_flags(
-                optimized_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
-            )
-        optimized_environment["UV_PGO_QEMU"] = qemu
-        optimized_environment["UV_PGO_PROJECT"] = str(startup_project)
-        optimized_environment["UV_EXCLUDE_NEWER"] = DEPENDENCY_EXCLUDE_NEWER
-        cargo_target = target.upper().replace("-", "_")
-        optimized_environment[f"CARGO_TARGET_{cargo_target}_LINKER"] = str(
-            REPOSITORY_ROOT / "scripts" / "link_uv_startup.py"
-        )
     print(f"Building profile-guided {profile} uv and uvx", flush=True)
-    if temporal:
+    if args.order_startup:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            names = startup_order(binary, profiler, directory, startup_project)
-            order = directory / "uv.order"
-            link_map = directory / "uv.map"
-            flags = startup_link_flags(target, names, order, link_map)
-            # Only uv uses the order file. Keep the launcher links independent.
-            run(
-                cargo_command(target, launchers),
-                environment=optimized_environment,
-            )
-            run(
-                cargo_command(target, ["uv"], rustc_args=flags),
-                environment=optimized_environment,
-            )
-            check_startup_layout(target, names, link_map)
+            prepare_startup_project(binary, directory)
+            if qemu:
+                if target.startswith("aarch64-"):
+                    optimized_environment["RUSTFLAGS"] = append_flags(
+                        optimized_environment["RUSTFLAGS"],
+                        " ".join(linux_lld_flags(target)),
+                    )
+                optimized_environment["UV_PGO_QEMU"] = qemu
+                optimized_environment["UV_PGO_PROJECT"] = str(directory)
+                cargo_target = target.upper().replace("-", "_")
+                optimized_environment[f"CARGO_TARGET_{cargo_target}_LINKER"] = str(
+                    REPOSITORY_ROOT / "scripts" / "link_uv_startup.py"
+                )
+                run(build, environment=optimized_environment)
+            else:
+                names = startup_order(binary, profiler, directory)
+                order = directory / "uv.order"
+                link_map = directory / "uv.map"
+                flags = startup_link_flags(target, names, order, link_map)
+                # Only uv uses the order file. Keep the launcher links independent.
+                run(
+                    cargo_command(target, launchers),
+                    environment=optimized_environment,
+                )
+                run(
+                    cargo_command(target, ["uv"], rustc_args=flags),
+                    environment=optimized_environment,
+                )
+                check_startup_layout(target, names, link_map)
     else:
         run(build, environment=optimized_environment)
     print(
@@ -322,10 +326,7 @@ def main() -> None:
     )
 
 
-def startup_order(
-    binary: Path, profiler: Path, directory: Path, project: Path
-) -> list[str]:
-    """Keep the short version path first, then add functions from a locked run."""
+def startup_environment(directory: Path) -> dict[str, str]:
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -335,23 +336,74 @@ def startup_order(
         UV_OFFLINE="1",
         UV_NO_CONFIG="1",
         UV_CACHE_DIR=str(directory / "cache"),
-        UV_EXCLUDE_NEWER=DEPENDENCY_EXCLUDE_NEWER,
+        UV_FIND_LINKS="wheels",
         UV_NO_BUILD="1",
         UV_PYTHON_DOWNLOADS="never",
     )
+    return environment
+
+
+def prepare_startup_project(binary: Path, directory: Path) -> None:
+    """Sync an offline project whose wheels contain only distribution metadata."""
+    # uv probes the project interpreter during a locked run. Python processes
+    # .pth files on startup, so keep the PGO corpus wheels out of this environment.
+    wheels = directory / "wheels"
+    wheels.mkdir()
+    for name, requirements in (
+        ("client", "Requires-Dist: transport==1.0\n"),
+        ("transport", 'Requires-Dist: certificates==1.0; python_version >= "3.11"\n'),
+        ("certificates", ""),
+    ):
+        info = f"{name}-1.0.dist-info"
+        with ZipFile(wheels / f"{name}-1.0-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                f"{info}/METADATA",
+                f"Metadata-Version: 2.3\nName: {name}\nVersion: 1.0\n{requirements}",
+            )
+            wheel.writestr(
+                f"{info}/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: build_uv_pgo\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            records = []
+            for path in wheel.namelist():
+                data = wheel.read(path)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                records.append(
+                    f"{path},sha256={digest.decode().rstrip('=')},{len(data)}\n"
+                )
+            records.append(f"{info}/RECORD,,\n")
+            wheel.writestr(f"{info}/RECORD", "".join(records))
+    (directory / "pyproject.toml").write_text(
+        '[project]\nname = "startup"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
+        'dependencies = ["client==1.0"]\n\n[tool.uv.workspace]\nmembers = []\n'
+    )
+    environment = startup_environment(directory)
+    environment["LLVM_PROFILE_FILE"] = str(directory / "setup.profraw")
+    subprocess.run(
+        [binary, "sync", "--quiet", "--no-index", "--python", sys.executable],
+        cwd=directory,
+        env=environment,
+        check=True,
+        timeout=60,
+    )
+
+
+def startup_order(binary: Path, profiler: Path, directory: Path) -> list[str]:
+    """Keep the short version path first, then add functions from a locked run."""
+    environment = startup_environment(directory)
     # Clap handles --version with process::exit, which skips the LLVM profile
     # flush on Windows. The self version subcommand returns through main.
     version = ["self", "version"] if binary.suffix == ".exe" else ["--version"]
     names = {}
     for label, args in (
         ("version", version),
-        ("run", ["run", "--locked", "--", "python", "--version"]),
+        ("run", ["run", "--locked", "--no-index", "--", "python", "--version"]),
     ):
         profile = directory / f"{label}.profraw"
         environment["LLVM_PROFILE_FILE"] = str(profile)
         subprocess.run(
             [binary, *args],
-            cwd=project,
+            cwd=directory,
             env=environment,
             check=True,
             stdout=subprocess.DEVNULL,
