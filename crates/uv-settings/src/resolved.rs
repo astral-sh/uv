@@ -14,7 +14,7 @@ use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
-use crate::{ResolverInstallerOptions, ResolverOptions};
+use crate::ResolverInstallerOptions;
 
 /// The CLI flag that requested a lock check.
 #[derive(Debug, Clone, Copy)]
@@ -143,8 +143,6 @@ pub struct InstallerSettingsRef<'a> {
 }
 
 /// The resolved settings to use for an invocation of the uv CLI when resolving dependencies.
-///
-/// Constructed from the combined [`ResolverOptions`] for an invocation.
 #[derive(Debug, Clone, Default)]
 pub struct ResolverSettings {
     pub build_options: BuildOptions,
@@ -192,55 +190,6 @@ pub fn resolve_prerelease(global: PrereleaseMode, mut package: PrereleasePackage
     Prerelease {
         global: warn_if_deprecated_prerelease_mode(global),
         package,
-    }
-}
-
-impl TryFrom<ResolverOptions> for ResolverSettings {
-    type Error = ProxyIndexConfigError;
-
-    fn try_from(value: ResolverOptions) -> Result<Self, Self::Error> {
-        Ok(Self {
-            index_locations: value.indexes.try_into()?,
-            resolution: value.resolution.unwrap_or_default(),
-            prerelease: resolve_prerelease(
-                value.prerelease.unwrap_or_default(),
-                value.prerelease_package.unwrap_or_default(),
-            ),
-            fork_strategy: value.fork_strategy.unwrap_or_default(),
-            dependency_metadata: DependencyMetadata::from_entries(
-                value.dependency_metadata.into_iter().flatten(),
-            ),
-            index_strategy: value.index_strategy.unwrap_or_default(),
-            keyring_provider: value.keyring_provider.unwrap_or_default(),
-            config_setting: value.config_settings.unwrap_or_default(),
-            config_settings_package: value.config_settings_package.unwrap_or_default(),
-            build_isolation: value.build_isolation.unwrap_or_default(),
-            build_hash_checking: resolve_build_hash_checking(value.require_build_hashes),
-            extra_build_dependencies: value.extra_build_dependencies.unwrap_or_default(),
-            extra_build_variables: value.extra_build_variables.unwrap_or_default(),
-            exclude_newer: ExcludeNewer::from_args(
-                value.exclude_newer,
-                value
-                    .exclude_newer_package
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-            ),
-            link_mode: value.link_mode.unwrap_or_default(),
-            torch_backend: value.torch_backend,
-            cuda_driver_version: None,
-            amd_gpu_architecture: None,
-            sources: NoSources::from_args(
-                value.no_sources,
-                value.no_sources_package.unwrap_or_default(),
-            ),
-            upgrade: value.upgrade.unwrap_or_default(),
-            build_options: BuildOptions::new(
-                NoBinary::from_args(value.no_binary, value.no_binary_package.unwrap_or_default()),
-                NoBuild::from_args(value.no_build, value.no_build_package.unwrap_or_default()),
-            ),
-        })
     }
 }
 
