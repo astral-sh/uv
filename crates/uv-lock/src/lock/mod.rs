@@ -3844,6 +3844,13 @@ impl Lock {
         self.members().contains(&package.id.name) || package.id.source.is_implicit_root()
     }
 
+    /// Find the unique locked package for an installation or export root.
+    fn find_root_package(&self, name: &PackageName) -> Result<&Package, LockError> {
+        self.find_by_name(name)
+            .map_err(|_| LockErrorKind::MultipleRootPackages { name: name.clone() })?
+            .ok_or_else(|| LockErrorKind::MissingRootPackage { name: name.clone() }.into())
+    }
+
     /// Returns the package with the given name. If there are multiple
     /// matching packages, then an error is returned. If there are no
     /// matching packages, then `Ok(None)` is returned.
