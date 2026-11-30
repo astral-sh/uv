@@ -15,9 +15,9 @@ PATH, (optionally) persists the cache, and more, with support for all uv-support
 
 By default, `astral-sh/setup-uv` will install the newest uv release.
 
-For most users, we recommend setting `version: latest-known` to install the newest uv release for which the
-pinned action has a bundled checksum. With `require-checksums: true`, installation fails if the action has no
-checksum for the runner's platform.
+For most users, we recommend setting `version: latest-known` to install the newest uv release for
+which the pinned action has a bundled checksum. With `require-checksums: true`, installation fails
+if the action has no checksum for the runner's platform.
 
 ```yaml title="example.yml" hl_lines="11-15"
 name: Example
