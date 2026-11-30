@@ -903,6 +903,36 @@ fn invalid_pyproject_toml_exclude_newer_package() -> Result<()> {
     Ok(())
 }
 
+/// An invalid cutoff on a later index must stop settings discovery.
+#[test]
+fn invalid_pyproject_toml_exclude_newer_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [[tool.uv.index]]
+        url = "https://pypi.org/simple"
+        exclude-newer = false
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple"
+        exclude-newer = true
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("iniconfig"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 17
+               |
+             7 | exclude-newer = true
+               |                 ^^^^
+             expected false to disable exclude-newer, got true
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn invalid_pyproject_toml_option_unknown_field() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((
