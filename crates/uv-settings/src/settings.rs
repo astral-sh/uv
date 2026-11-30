@@ -30,7 +30,7 @@ use uv_workspace::pyproject::{
 };
 
 use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
-use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError};
+use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -43,7 +43,7 @@ pub(crate) struct PyProjectToml {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Tools {
-    pub(crate) uv: Option<Options>,
+    pub(crate) uv: Option<ParsedOptions>,
 }
 
 /// A `pyproject.toml` with an (optional) `[tool.uv.required-version]`.
@@ -1481,8 +1481,9 @@ impl PythonInstallMirrors {
 /// These values will be ignored when running commands outside the `uv pip` namespace (e.g.,
 /// `uv lock`, `uvx`).
 #[derive(Debug, Clone, Default, Deserialize, CombineOptions, OptionsMetadata)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 pub struct PipOptions {
     /// The Python interpreter into which packages should be installed.
     ///
@@ -2646,7 +2647,7 @@ impl From<ToolOptions> for ResolverInstallerOptions {
 /// Like [`Options]`, but with any `#[serde(flatten)]` fields inlined. This leads to far, far
 /// better error messages when deserializing.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 struct OptionsWire {
     // #[serde(flatten)]
     // globals: GlobalOptions

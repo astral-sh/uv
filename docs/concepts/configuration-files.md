@@ -77,6 +77,15 @@ configuration files (e.g., user-level configuration will be ignored).
 
 See the [settings reference](../reference/settings.md) for an enumeration of the available settings.
 
+When uv finds an unknown key at the top level of `uv.toml` or in `[tool.uv]`, it warns and continues
+to use the settings it recognizes. The same applies to keys in the `pip` and `audit` tables. uv
+still validates the values of known settings, including fields in dependency metadata and source
+entries.
+
+If your project depends on a setting introduced in a newer release, use
+[`required-version`](../reference/settings.md#required-version) to prevent older versions of uv
+from running without it.
+
 ## Environment variable files
 
 `uv run` can load environment variables from dotenv files (e.g., `.env`, `.env.local`,
