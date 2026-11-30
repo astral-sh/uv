@@ -51,24 +51,25 @@ impl WheelExtractor {
     pub(crate) async fn extract_streaming<R>(
         self,
         reader: R,
+        ranges: Option<uv_extract::stream::ZipRanges>,
     ) -> Result<ExtractedWheel, uv_extract::Error>
     where
         R: AsyncRead + Unpin,
     {
-        if self.content_addressed {
-            let (temp_dir, files, tree) =
-                uv_extract::stream::unzip_and_hash(reader, self.temp_dir).await?;
-            Ok(ExtractedWheel {
-                temp_dir,
-                files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
-            })
-        } else {
-            let (temp_dir, files) = uv_extract::stream::unzip(reader, self.temp_dir).await?;
-            Ok(ExtractedWheel {
-                temp_dir,
-                files: ExtractedFiles::Unhashed(files),
-            })
-        }
+        let (temp_dir, output) = uv_extract::stream::unzip_streaming(
+            reader,
+            self.temp_dir,
+            self.content_addressed,
+            ranges,
+        )
+        .await?;
+        let files = match output {
+            uv_extract::dirhash::UnzipOutput::Unhashed(files) => ExtractedFiles::Unhashed(files),
+            uv_extract::dirhash::UnzipOutput::Hashed { files, tree } => {
+                ExtractedFiles::Hashed(HashedWheel { files, tree })
+            }
+        };
+        Ok(ExtractedWheel { temp_dir, files })
     }
 
     /// Extract a wheel from a seekable file, optionally retaining its per-file digests.

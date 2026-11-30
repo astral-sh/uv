@@ -81,9 +81,11 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
+zip-codec = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 uv-unix = { workspace = true }

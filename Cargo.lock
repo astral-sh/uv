@@ -5996,6 +5996,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "uv-distribution-filename",
@@ -6015,6 +6016,7 @@ dependencies = [
  "uv-version",
  "uv-warnings",
  "walkdir",
+ "zip-codec",
 ]
 
 [[package]]
@@ -6672,9 +6674,11 @@ dependencies = [
  "tracing",
  "uv-distribution-filename",
  "uv-macros",
+ "uv-preview",
  "uv-pypi-types",
  "uv-static",
  "uv-threads",
+ "zip-codec",
 ]
 
 [[package]]
@@ -7054,6 +7058,7 @@ dependencies = [
  "astral_async_zip",
  "fs-err",
  "futures",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -7061,7 +7066,9 @@ dependencies = [
  "uv-distribution-filename",
  "uv-distribution-types",
  "uv-normalize",
+ "uv-preview",
  "uv-pypi-types",
+ "zip-codec",
 ]
 
 [[package]]
@@ -7282,6 +7289,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
  "toml_edit",
  "tracing",
@@ -7332,6 +7340,7 @@ dependencies = [
  "uv-virtualenv",
  "uv-warnings",
  "uv-workspace",
+ "zip-codec",
 ]
 
 [[package]]
@@ -8161,8 +8170,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uv-fs",
+ "uv-preview",
  "which",
  "windows",
+ "zip-codec",
 ]
 
 [[package]]
@@ -9068,6 +9079,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "zip-codec"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8f8a1884005ebd655623da4272c6e9415c6b4f44976588ef027e1aa716db67a"
+dependencies = [
+ "archive-trait",
+ "crc32fast",
+ "flate2",
+ "thiserror",
+ "tokio",
+ "zip-framing",
+]
+
+[[package]]
+name = "zip-framing"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08664b81b2871bd2e0edeaa9c9ae3f2486ae40251b7575fef935e31fa7340fce"
+dependencies = [
+ "crc32fast",
+ "memchr",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -12,9 +12,12 @@ use futures::io::{AllowStdIo, AsyncBufRead, AsyncSeek, BufReader};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use zip_codec::{Member, ZipArchive};
+
 use uv_distribution_filename::{VariantLabel, WheelFilename};
 use uv_distribution_types::{VariantsJsonContent, VariantsJsonParseError};
 use uv_normalize::InvalidNameError;
+use uv_preview::ZipBackend;
 use uv_pypi_types::ResolutionMetadata;
 
 pub use dist_info_stem::DistInfoStem;
@@ -31,6 +34,8 @@ pub struct WheelMetadata {
 /// The caller is responsible for attaching the path or url we failed to read.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Failed to decode ZIP archive")]
+    ZipCodec(#[from] zip_codec::DecodeError),
     #[error("Failed to read `dist-info` metadata from built wheel")]
     DistInfo,
     #[error("No .dist-info directory found")]
@@ -142,6 +147,13 @@ pub fn read_archive_metadata(
     reader: impl std::io::BufRead + std::io::Seek + Unpin,
 ) -> Result<Vec<u8>, Error> {
     block_on(async {
+        if ZipBackend::current() == ZipBackend::ZipCodec {
+            return Ok(
+                read_codec_metadata(filename, AllowStdIo::new(reader).compat())
+                    .await?
+                    .core,
+            );
+        }
         let mut zip_reader = ZipFileReader::new(AllowStdIo::new(reader)).await?;
 
         let (metadata_index, dist_info_stem) = find_archive_dist_info(
@@ -169,6 +181,64 @@ pub fn read_archive_metadata(
     })
 }
 
+fn codec_dist_info<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    filename: &WheelFilename,
+    archive: &ZipArchive<R>,
+) -> Result<(usize, String), Error> {
+    let (index, stem) = find_archive_dist_info(
+        filename,
+        archive
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (index, entry.directory().path())),
+    )?;
+    Ok((index, stem.to_string()))
+}
+
+async fn codec_file<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+) -> Result<Vec<u8>, Error> {
+    let Some(Member::File { mut payload, .. }) = archive.member(index).await? else {
+        return Err(Error::DistInfo);
+    };
+    let mut contents = Vec::new();
+    payload.read_to_end(&mut contents).await?;
+    Ok(contents)
+}
+
+async fn codec_variant<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    archive: &mut ZipArchive<R>,
+    stem: &str,
+    label: &VariantLabel,
+) -> Result<VariantsJsonContent, Error> {
+    let path = format!("{stem}.dist-info/variant.json");
+    let index = archive
+        .entries()
+        .iter()
+        .position(|entry| entry.directory().path() == path)
+        .ok_or(Error::MissingVariantMetadata)?;
+    let contents = codec_file(archive, index).await?;
+    Ok(VariantsJsonContent::from_wheel(&contents, label)?)
+}
+
+/// Read just the metadata members from a seekable wheel, including HTTP range readers.
+pub async fn read_codec_metadata<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    filename: &WheelFilename,
+    reader: R,
+) -> Result<WheelMetadata, Error> {
+    let mut archive = ZipArchive::open(reader).await?;
+    let (index, stem) = codec_dist_info(filename, &archive)?;
+    let core = codec_file(&mut archive, index).await?;
+    let variant = if let Some(label) = filename.variant() {
+        Some(Box::new(codec_variant(&mut archive, &stem, label).await?))
+    } else {
+        None
+    };
+    Ok(WheelMetadata { core, variant })
+}
+
 /// Read the variant metadata from a wheel archive.
 pub async fn read_archive_wheel_variant(
     filename: &WheelFilename,
@@ -176,6 +246,11 @@ pub async fn read_archive_wheel_variant(
     label: &VariantLabel,
 ) -> Result<VariantsJsonContent, Error> {
     let file = fs_err::tokio::File::open(path).await.map_err(Error::Io)?;
+    if ZipBackend::current() == ZipBackend::ZipCodec {
+        let mut archive = ZipArchive::open(file).await?;
+        let (_, stem) = codec_dist_info(filename, &archive)?;
+        return codec_variant(&mut archive, &stem, label).await;
+    }
     let mut reader = ZipFileReader::new(BufReader::new(file.compat())).await?;
     let ((), dist_info_stem) = find_archive_dist_info(
         filename,
@@ -260,6 +335,19 @@ pub async fn read_metadata_async_stream<R: futures::AsyncRead + Unpin>(
     filename: &WheelFilename,
     reader: R,
 ) -> Result<WheelMetadata, Error> {
+    if ZipBackend::current() == ZipBackend::ZipCodec {
+        let mut file = fs_err::tokio::File::from_std(fs_err::File::from_parts(
+            tempfile::tempfile().map_err(Error::Io)?,
+            std::env::temp_dir(),
+        ));
+        tokio::io::copy(&mut reader.compat(), &mut file)
+            .await
+            .map_err(Error::Io)?;
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .map_err(Error::Io)?;
+        return read_codec_metadata(filename, file).await;
+    }
     let reader = futures::io::BufReader::with_capacity(128 * 1024, reader);
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(reader);
     let mut dist_info = None;

@@ -389,7 +389,12 @@ pub(crate) fn write_script_entrypoints(
             write_file_recorded(
                 site_packages,
                 &entrypoint_relative,
-                &windows_script_launcher(&launcher_python_script, is_gui, &launcher_executable)?,
+                &windows_script_launcher(
+                    layout.python_version,
+                    &launcher_python_script,
+                    is_gui,
+                    &launcher_executable,
+                )?,
                 record,
             )?;
         } else {

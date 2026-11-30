@@ -21,6 +21,7 @@ use tokio_util::compat::{
 use tracing::{debug, warn};
 
 use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
+use uv_preview::ZipBackend;
 use uv_static::TarBackend;
 
 use crate::archive_path::SanitizedArchivePath;
@@ -29,6 +30,9 @@ use crate::dirhash::{
     directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
+
+mod zip_download;
+pub use zip_download::ZipRanges;
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
@@ -80,7 +84,7 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
     target: TempDir,
 ) -> Result<(TempDir, Vec<UnhashedFile>), Error> {
     let (target, UnzipOutput::Unhashed(files)) =
-        unzip_streaming_inner(reader, target, false).await?
+        unzip_streaming(reader, target, false, None).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was unexpectedly computed",
@@ -100,7 +104,7 @@ pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
     target: TempDir,
 ) -> Result<(TempDir, Vec<HashedFile>, DirhashTree), Error> {
     let (target, UnzipOutput::Hashed { files, tree }) =
-        unzip_streaming_inner(reader, target, true).await?
+        unzip_streaming(reader, target, true, None).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was not computed",
@@ -110,16 +114,23 @@ pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Feed a borrowed archive reader to an extraction worker that owns the temporary directory.
-async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
+pub async fn unzip_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     target: TempDir,
     hash_contents: bool,
+    ranges: Option<ZipRanges>,
 ) -> Result<(TempDir, UnzipOutput), Error> {
     const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    let backend = ZipBackend::current();
+    // Dropping the download also interrupts a worker waiting on a range request.
+    let (_guard, cancelled) = tokio::sync::oneshot::channel::<()>();
     let mut extraction = tokio::task::spawn_blocking(move || {
+        if backend == ZipBackend::ZipCodec {
+            return zip_download::extract(receiver, target, hash_contents, ranges, cancelled);
+        }
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),

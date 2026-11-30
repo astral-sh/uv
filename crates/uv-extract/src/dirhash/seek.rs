@@ -15,7 +15,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
+use uv_preview::ZipBackend;
 use uv_threads::initialize_rayon_once;
+use zip_codec::{Member, MemberPayload, ZipArchive};
 
 use super::{
     DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
@@ -65,6 +67,9 @@ fn unzip_inner(
     target: &Path,
     hash_contents: bool,
 ) -> Result<UnzipOutput, Error> {
+    if ZipBackend::current() == ZipBackend::ZipCodec {
+        return unzip_codec(reader, target, hash_contents);
+    }
     // Parse the central directory once, then clone the archive reader per Rayon job so
     // extraction stays parallel for already-downloaded wheels. AllowStdIo adapts synchronous
     // file I/O to async_zip; extraction itself runs on blocking and Rayon threads.
@@ -114,6 +119,10 @@ fn unzip_inner(
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, Error>>()?;
 
+    hashed_output(extracted)
+}
+
+fn hashed_output(extracted: Vec<ExtractedEntry>) -> Result<UnzipOutput, Error> {
     let mut hashed_files = Vec::with_capacity(extracted.len());
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
@@ -137,6 +146,103 @@ fn unzip_inner(
     Ok(UnzipOutput::Hashed {
         files: hashed_files,
         tree,
+    })
+}
+
+/// Extract in physical order so a sequential download can feed the decoder.
+pub(crate) fn unzip_codec(
+    reader: impl std::io::Read + std::io::Seek + Unpin,
+    target: &Path,
+    hash_contents: bool,
+) -> Result<UnzipOutput, Error> {
+    use std::io::Write;
+
+    block_on(async {
+        let mut archive = ZipArchive::open(AllowStdIo::new(reader).compat()).await?;
+        let mut indices: Vec<_> = (0..archive.entries().len()).collect();
+        indices.sort_unstable_by_key(|&index| archive.entries()[index].directory().position());
+        let mut paths = FxHashSet::default();
+        let mut extracted = Vec::new();
+        let mut files = Vec::new();
+        let mut buffer = Vec::new();
+        for index in indices {
+            let name = archive.entries()[index].directory().path();
+            let Some(path) = SanitizedArchivePath::from_archive_member(name)? else {
+                warn!("Skipping unsafe file name: {name}");
+                continue;
+            };
+            if !paths.insert(path.clone()) {
+                return Err(Error::DuplicateOutputPath {
+                    path: path.into_path_buf(),
+                });
+            }
+            let output = target.join(path.as_path());
+            let Some(member) = archive.member(index).await? else {
+                return Err(Error::Io(std::io::Error::other(
+                    "missing indexed ZIP member",
+                )));
+            };
+            if let Member::Directory { .. } = member {
+                fs_err::create_dir_all(&output).map_err(Error::Io)?;
+                if hash_contents {
+                    extracted.push(ExtractedEntry::Directory(path));
+                }
+                continue;
+            }
+            if let Some(parent) = output.parent() {
+                fs_err::create_dir_all(parent).map_err(Error::Io)?;
+            }
+            let mut file = fs_err::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .map_err(Error::Io)?;
+            let mut hash = hash_contents.then(blake3::Hasher::new);
+            let size = match member {
+                Member::File {
+                    mut payload, size, ..
+                } => {
+                    while payload.next_chunk(&mut buffer, 128 * 1024).await? {
+                        file.write_all(&buffer).map_err(Error::Io)?;
+                        if let Some(hash) = &mut hash {
+                            hash.update(&buffer);
+                        }
+                    }
+                    size
+                }
+                // Materialize link text as a regular file, as for other ZIP inputs.
+                Member::SymbolicLink { target, .. } => {
+                    file.write_all(target.as_bytes()).map_err(Error::Io)?;
+                    if let Some(hash) = &mut hash {
+                        hash.update(target.as_bytes());
+                    }
+                    target.len() as u64
+                }
+                Member::Directory { .. } | Member::HardLink { .. } | Member::Special { .. } => {
+                    return Err(Error::UnsupportedZipMember(
+                        path.as_path().display().to_string(),
+                    ));
+                }
+            };
+            let mode = archive.resolved(index).map(|entry| entry.unix_mode());
+            #[cfg(unix)]
+            preserve_executable_bit(&output, mode)?;
+            if let Some(hash) = hash {
+                extracted.push(ExtractedEntry::File {
+                    path,
+                    size,
+                    digest: Some(hash.finalize()),
+                    executable: mode.is_some_and(|mode| mode & 0o111 != 0),
+                });
+            } else {
+                files.push(UnhashedFile::new(path.into_path_buf(), size));
+            }
+        }
+        if hash_contents {
+            hashed_output(extracted)
+        } else {
+            Ok(UnzipOutput::Unhashed(files))
+        }
     })
 }
 

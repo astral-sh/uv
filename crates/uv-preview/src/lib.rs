@@ -129,6 +129,24 @@ fn get() -> Preview {
     }
 }
 
+/// The implementation used for asynchronous ZIP reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipBackend {
+    AsyncZip,
+    ZipCodec,
+}
+
+impl ZipBackend {
+    /// Standalone library callers may have no preview configuration.
+    pub fn current() -> Self {
+        if PREVIEW.get().is_some() && is_enabled(PreviewFeature::ZipCodec) {
+            Self::ZipCodec
+        } else {
+            Self::AsyncZip
+        }
+    }
+}
+
 /// Check if a specific preview feature is enabled globally.
 pub fn is_enabled(flag: PreviewFeature) -> bool {
     get().is_enabled(flag)
@@ -482,6 +500,11 @@ pub enum PreviewFeature {
     Http2KeepAlive,
     /// Allows using [proxy indexes](./indexes.md#proxy-indexes).
     ProxyIndex,
+    /// Use `zip-codec` for ZIP extraction, wheel metadata, and wheel builds.
+    /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
+    /// The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
+    /// and later, where `zipimport` supports ZIP64.
+    ZipCodec,
 }
 
 impl Display for PreviewFeature {

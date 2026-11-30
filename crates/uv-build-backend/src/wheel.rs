@@ -18,15 +18,18 @@ use std::{io, mem};
 use tracing::{debug, trace};
 use walkdir::WalkDir;
 
+use tokio_util::compat::{Compat, FuturesAsyncWriteCompatExt};
 use uv_distribution_filename::WheelFilename;
 use uv_fs::{Simplified, normalize_path};
 use uv_globfilter::{GlobDirFilter, PortableGlobParser};
 use uv_platform_tags::{AbiTag, LanguageTag, PlatformTag};
-use uv_preview::PreviewFeature;
+use uv_preview::{PreviewFeature, ZipBackend};
 use uv_pypi_types::{BuildKind, Metadata23};
 use uv_warnings::warn_user_once;
+use zip_codec::{ArchiveBuilder, EntryMetadata, FilePayload, ZipEncoder};
 
 use crate::metadata::DEFAULT_EXCLUDES;
+use crate::source_dist::SyncReader;
 use crate::{
     BuildBackendSettings, DirectoryWriter, Error, FileList, ListWriter, PyProjectToml,
     compare_build_entries, error_on_venv, find_roots, write_directory_once,
@@ -748,9 +751,27 @@ impl Display for WheelInfo {
     }
 }
 
+enum WheelWriter<W: AsyncWrite + AsyncSeek + Unpin> {
+    AsyncZip(ZipFileWriter<W>),
+    Codec(Box<zip_codec::Builder<ZipEncoder<Compat<W>>>>),
+}
+
+impl<W: AsyncWrite + AsyncSeek + Unpin> WheelWriter<W> {
+    fn new(writer: W, compression: zip_codec::CompressionMethod) -> Self {
+        match ZipBackend::current() {
+            ZipBackend::AsyncZip => Self::AsyncZip(ZipFileWriter::new(writer)),
+            ZipBackend::ZipCodec => Self::Codec(Box::new(
+                ZipEncoder::new(writer.compat_write())
+                    .with_compression(compression)
+                    .builder(),
+            )),
+        }
+    }
+}
+
 /// ZIP archive (wheel) writer.
 struct ZipDirectoryWriter<W: AsyncWrite + AsyncSeek + Unpin> {
-    writer: ZipFileWriter<W>,
+    writer: WheelWriter<W>,
     compression: Compression,
     /// The entries in the `RECORD` file.
     record: Vec<RecordEntry>,
@@ -768,21 +789,21 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
         ZipEntryBuilder::new(path.to_string().into(), compression).unix_permissions(mode)
     }
 
-    /// Add a file with the given name and return a writer for it.
-    fn new_writer<'slf>(
-        &'slf mut self,
-        path: &str,
-        executable_bit: bool,
-    ) -> Result<EntryWriter<'slf, W>, Error> {
-        // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
-        let mode = if executable_bit {
-            Self::EXECUTABLE_FILE_MODE
-        } else {
-            Self::REGULAR_FILE_MODE
-        };
-        let entry = Self::entry(path, self.compression, mode);
-        let writer = block_on(self.writer.write_entry_seekable(entry))?;
-        Ok(EntryWriter::new(writer))
+    fn add_bytes(&mut self, path: &str, bytes: &[u8], mode: u16) -> Result<(), Error> {
+        match &mut self.writer {
+            WheelWriter::AsyncZip(writer) => {
+                let entry = Self::entry(path, self.compression, mode);
+                block_on(writer.write_entry_whole(entry, bytes))?;
+            }
+            WheelWriter::Codec(writer) => {
+                block_on(writer.add_file(
+                    path,
+                    bytes,
+                    EntryMetadata::default().executable(mode & 0o111 != 0),
+                ))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -828,7 +849,10 @@ impl<W: Write + Seek + Unpin> ZipDirectoryWriter<SyncWriter<W>> {
     /// A wheel writer with deflate compression.
     fn new_wheel(writer: W) -> Self {
         Self {
-            writer: ZipFileWriter::new(SyncWriter::new(writer)),
+            writer: WheelWriter::new(
+                SyncWriter::new(writer),
+                zip_codec::CompressionMethod::Deflate,
+            ),
             compression: Compression::Deflate,
             record: Vec::new(),
         }
@@ -839,7 +863,10 @@ impl<W: Write + Seek + Unpin> ZipDirectoryWriter<SyncWriter<W>> {
     /// Since editables are temporary, we save time be skipping compression and decompression.
     fn new_editable(writer: W) -> Self {
         Self {
-            writer: ZipFileWriter::new(SyncWriter::new(writer)),
+            writer: WheelWriter::new(
+                SyncWriter::new(writer),
+                zip_codec::CompressionMethod::Stored,
+            ),
             compression: Compression::Stored,
             record: Vec::new(),
         }
@@ -888,8 +915,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
         // Set appropriate permissions for metadata files (644 = rw-r--r--)
-        let entry = Self::entry(path, self.compression, Self::REGULAR_FILE_MODE);
-        block_on(self.writer.write_entry_whole(entry, bytes))?;
+        self.add_bytes(path, bytes, Self::REGULAR_FILE_MODE)?;
 
         let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
         self.record.push(RecordEntry {
@@ -921,8 +947,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
 
         if metadata.len() <= WHOLE_FILE_ZIP_ENTRY_LIMIT {
             let bytes = fs_err::read(file)?;
-            let entry = Self::entry(path, self.compression, mode);
-            block_on(self.writer.write_entry_whole(entry, &bytes))?;
+            self.add_bytes(path, &bytes, mode)?;
 
             let hash = base64.encode(Sha256::new().chain_update(&bytes).finalize());
             self.record.push(RecordEntry {
@@ -932,9 +957,33 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
             });
         } else {
             let mut reader = BufReader::new(File::open(file)?);
-            let mut writer = self.new_writer(path, executable_bit)?;
-            let record = write_hashed(path, &mut reader, &mut writer)?;
-            writer.close()?;
+            let record = match &mut self.writer {
+                WheelWriter::AsyncZip(writer) => {
+                    let entry = Self::entry(path, self.compression, mode);
+                    let mut writer =
+                        EntryWriter::new(block_on(writer.write_entry_seekable(entry))?);
+                    let record = write_hashed(path, &mut reader, &mut writer)?;
+                    writer.close()?;
+                    record
+                }
+                WheelWriter::Codec(writer) => {
+                    let mut hash = Sha256::new();
+                    let reader = tokio_util::io::InspectReader::new(
+                        SyncReader::new(reader),
+                        |bytes: &[u8]| hash.update(bytes),
+                    );
+                    block_on(writer.add_file(
+                        path,
+                        FilePayload::new(metadata.len(), reader),
+                        EntryMetadata::default().executable(executable_bit),
+                    ))?;
+                    RecordEntry {
+                        path: path.to_owned(),
+                        hash: base64.encode(hash.finalize()),
+                        size: metadata.len(),
+                    }
+                }
+            };
             self.record.push(record);
         }
         Ok(())
@@ -947,8 +996,13 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
         } else {
             format!("{directory}/")
         };
-        let entry = Self::entry(&directory, Compression::Stored, Self::DIRECTORY_MODE);
-        block_on(self.writer.write_entry_whole(entry, &[]))?;
+        match &mut self.writer {
+            WheelWriter::AsyncZip(writer) => {
+                let entry = Self::entry(&directory, Compression::Stored, Self::DIRECTORY_MODE);
+                block_on(writer.write_entry_whole(entry, &[]))?;
+            }
+            WheelWriter::Codec(writer) => block_on(writer.add_directory(directory))?,
+        }
         Ok(())
     }
 
@@ -959,11 +1013,15 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
         let record = mem::take(&mut self.record);
         let mut record_bytes = Vec::new();
         write_record(&mut record_bytes, dist_info_dir, record)?;
-        let entry = Self::entry(&record_path, self.compression, Self::REGULAR_FILE_MODE);
-        block_on(self.writer.write_entry_whole(entry, &record_bytes))?;
+        self.add_bytes(&record_path, &record_bytes, Self::REGULAR_FILE_MODE)?;
 
         trace!("Adding central directory");
-        block_on(self.writer.close())?;
+        match self.writer {
+            WheelWriter::AsyncZip(writer) => {
+                block_on(writer.close())?;
+            }
+            WheelWriter::Codec(writer) => block_on(writer.finish())?,
+        }
         Ok(())
     }
 }

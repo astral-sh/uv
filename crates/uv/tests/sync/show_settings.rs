@@ -4068,6 +4068,7 @@ fn preview_features() {
     +            WheelVariants,
     +            Http2KeepAlive,
     +            ProxyIndex,
+    +            ZipCodec,
     +        ],
          },
          python_preference: Managed,

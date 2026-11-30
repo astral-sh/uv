@@ -2171,3 +2171,48 @@ fn rewrite_toml_1_1_by_default() -> Result<()> {
 
     Ok(())
 }
+
+/// ZIP64 wheels should be reproducible and installable with the default ZIP reader.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_build_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "foo"
+        version = "1.0.0"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    context
+        .temp_dir
+        .child("src/foo/__init__.py")
+        .write_str("VALUE = 1\n")?;
+    let output = TempDir::new()?;
+    uv_snapshot!(context.build_backend().args(["build-wheel", "--preview-features", "zip-codec"]).arg(output.path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    foo-1.0.0-py3-none-any.whl
+    ");
+    let wheel = output.path().join("foo-1.0.0-py3-none-any.whl");
+    let bytes = fs_err::read(&wheel)?;
+    assert!(bytes.windows(4).any(|signature| signature == b"PK\x06\x06"));
+    context
+        .build_backend()
+        .args(["build-wheel", "--preview-features", "zip-codec"])
+        .arg(output.path())
+        .assert()
+        .success();
+    assert_eq!(fs_err::read(&wheel)?, bytes);
+    context.pip_install().arg(&wheel).assert().success();
+    assert_eq!(
+        context.read(context.site_packages().join("foo/__init__.py")),
+        "VALUE = 1\n"
+    );
+    Ok(())
+}
