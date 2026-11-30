@@ -1,9 +1,11 @@
+use std::fmt::{Display, Formatter};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use thiserror::Error;
 use uv_auth::RealmRef;
-#[cfg(test)]
 use uv_pep508::VerbatimUrl;
 use uv_redacted::SafeUrl;
 #[cfg(test)]
@@ -17,16 +19,70 @@ use crate::{
     IndexUrl, ToUrlError, VerbatimFile,
 };
 
+/// A reference to an upstream package index by name or Simple API URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ProxyUpstreamIndex {
+    Name(IndexName),
+    Url(IndexUrl),
+}
+
+impl ProxyUpstreamIndex {
+    /// Compare upstream selectors using the same URL matching as package indexes.
+    pub fn is_same_index(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name(left), Self::Name(right)) => left == right,
+            (Self::Url(left), Self::Url(right)) => left.is_same_index(right),
+            (Self::Name(_), Self::Url(_)) | (Self::Url(_), Self::Name(_)) => false,
+        }
+    }
+}
+
+impl FromStr for ProxyUpstreamIndex {
+    type Err = ProxyIndexConfigError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Ok(name) = value.parse() {
+            return Ok(Self::Name(name));
+        }
+        let url = SafeUrl::parse(value).map_err(|_| ProxyIndexConfigError::InvalidTarget)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ProxyIndexConfigError::InvalidTarget);
+        }
+        Ok(Self::Url(IndexUrl::from(VerbatimUrl::from_url(url))))
+    }
+}
+
+impl Display for ProxyUpstreamIndex {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => Display::fmt(name, formatter),
+            Self::Url(url) => Display::fmt(url, formatter),
+        }
+    }
+}
+
 /// An invalid proxy index configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProxyIndexConfigError {
+    #[error(
+        "`proxy-for` must be an index name or an absolute HTTP(S) URL without credentials, a query, or a fragment"
+    )]
+    InvalidTarget,
+
     /// The proxy references a canonical Simple API index that is not configured.
     #[error(
-        "The proxy index references package index `{name}`, which was not found in your configuration"
+        "The proxy index references package index `{target}`, which was not found in your configuration"
     )]
     MissingCanonicalIndex {
-        /// The name of the missing canonical package index.
-        name: IndexName,
+        /// The missing upstream index.
+        target: ProxyUpstreamIndex,
     },
 
     /// A proxy index has the same name as another configured index.
@@ -324,6 +380,37 @@ impl IndexRoute {
 }
 
 impl IndexLocations {
+    /// Resolve the upstream, including implicit PyPI if it is the active default.
+    fn resolve_proxy_target(&self, target: &ProxyUpstreamIndex) -> Option<&Index> {
+        match target {
+            ProxyUpstreamIndex::Name(name) => self.configured_indexes().find(|index| {
+                index.format == IndexFormat::Simple && index.name.as_ref() == Some(name)
+            }),
+            ProxyUpstreamIndex::Url(url) => {
+                let matches = |index: &&Index| {
+                    index.format == IndexFormat::Simple && index.url().is_same_index(url)
+                };
+                // Only the active default is eligible, even if other defaults are configured.
+                let upstream = self
+                    .configured_indexes()
+                    .filter(|index| !index.default)
+                    .chain(self.default_index())
+                    .find(matches)?;
+                // A bare `UV_DEFAULT_INDEX` URL has no `artifact-base-url`. A TOML
+                // declaration for that same upstream can still supply one.
+                if upstream.artifact_base_url.is_none()
+                    && let Some(configured) = self
+                        .configured_indexes()
+                        .filter(|index| index.artifact_base_url.is_some())
+                        .find(matches)
+                {
+                    return Some(configured);
+                }
+                Some(upstream)
+            }
+        }
+    }
+
     /// Borrow the configured [`ProxyRoute`] for a canonical index, if any.
     ///
     /// The route contains the configured canonical URL, which may differ from `index` in spelling
@@ -371,15 +458,10 @@ pub(crate) fn build_routes(
 
     for configured in locations.proxy_definitions() {
         let proxy = configured.index.as_ref();
-        let canonical_name = &configured.proxy_for;
-
         let canonical = locations
-            .configured_indexes()
-            .find(|index| {
-                index.format == IndexFormat::Simple && index.name.as_ref() == Some(canonical_name)
-            })
+            .resolve_proxy_target(&configured.proxy_for)
             .ok_or_else(|| ProxyIndexConfigError::MissingCanonicalIndex {
-                name: canonical_name.clone(),
+                target: configured.proxy_for.clone(),
             })?;
 
         if let Some(route) = routes.iter().find(|route| {
@@ -552,7 +634,7 @@ pub(crate) mod tests {
         let mut index = pypi_index()?;
         index.name = Some("pypi-upstream".parse()?);
         let mut proxy = pypi_proxy()?;
-        proxy.proxy_for = "pypi-upstream".parse()?;
+        proxy.proxy_for = Some("pypi-upstream".parse()?);
         let locations = IndexLocations::new(vec![index], vec![proxy], Vec::new(), false)?;
         let canonical = index_url("https://caller:secret@pypi.org/simple/")?;
         let route = locations.route_for(&canonical);
@@ -901,14 +983,53 @@ pub(crate) mod tests {
             ),
         ] {
             match locations {
-                Err(ProxyIndexConfigError::MissingCanonicalIndex { name }) => {
-                    assert_eq!(name.as_ref(), expected_name);
+                Err(ProxyIndexConfigError::MissingCanonicalIndex { target }) => {
+                    assert_eq!(target, expected_name.parse()?);
                 }
                 result => {
                     return Err(format!("expected a missing package index, got {result:?}").into());
                 }
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_url_target_uses_explicit_pypi_artifact_base() -> TestResult {
+        let mut upstream = named_index(
+            "pypi",
+            "https://pypi.org/simple",
+            Some("https://artifacts.example.com/packages/"),
+        )?;
+        upstream.explicit = true;
+        let mut proxy = pypi_proxy()?;
+        proxy.proxy_for = Some("https://pypi.org/simple/".parse()?);
+
+        let locations = IndexLocations::new(vec![upstream], vec![proxy], Vec::new(), false)?;
+        let route = locations
+            .proxy_routes()
+            .next()
+            .ok_or("missing proxy route")?;
+        let artifact = locked_location(url("https://artifacts.example.com/packages/package.whl")?);
+        assert_eq!(
+            route.artifact_url_for_request(&artifact)?,
+            url("https://proxy.example.com/files/package.whl")?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_url_target_skips_shadowed_default() -> TestResult {
+        let default = Index::from_index_url(index_url("https://other.example.com/simple/")?);
+        let mut proxy = pypi_proxy()?;
+        proxy.proxy_for = Some("https://pypi.org/simple/".parse()?);
+
+        assert!(matches!(
+            IndexLocations::new(vec![default, pypi_index()?], vec![proxy], Vec::new(), false),
+            Err(ProxyIndexConfigError::MissingCanonicalIndex { .. })
+        ));
 
         Ok(())
     }

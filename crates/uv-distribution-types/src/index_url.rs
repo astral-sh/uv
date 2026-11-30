@@ -20,7 +20,7 @@ use uv_warnings::warn_user;
 
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
-    ProxyRoute, Verbatim,
+    ProxyRoute, ProxyUpstreamIndex, Verbatim,
 };
 
 pub static PYPI_URL: LazyLock<SafeUrl> =
@@ -293,12 +293,14 @@ pub struct IndexLocations {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProxyIndexDefinition {
     pub(super) index: Arc<Index>,
-    pub(super) proxy_for: IndexName,
+    pub(super) proxy_for: ProxyUpstreamIndex,
     pub(super) artifact_base_url: SafeUrl<Stripped>,
 }
 
-impl From<ProxyIndex> for ProxyIndexDefinition {
-    fn from(proxy: ProxyIndex) -> Self {
+impl TryFrom<ProxyIndex> for ProxyIndexDefinition {
+    type Error = ProxyIndexConfigError;
+
+    fn try_from(proxy: ProxyIndex) -> Result<Self, Self::Error> {
         let ProxyIndex {
             name,
             url,
@@ -308,7 +310,8 @@ impl From<ProxyIndex> for ProxyIndexDefinition {
             ignore_error_codes,
             cache_control,
         } = proxy;
-        Self {
+        let proxy_for = proxy_for.ok_or(ProxyIndexConfigError::InvalidTarget)?;
+        Ok(Self {
             index: Arc::new(Index {
                 name,
                 authenticate,
@@ -318,7 +321,7 @@ impl From<ProxyIndex> for ProxyIndexDefinition {
             }),
             proxy_for,
             artifact_base_url,
-        }
+        })
     }
 }
 
@@ -351,8 +354,8 @@ impl IndexLocations {
         Self {
             proxy_indexes: proxy_indexes
                 .into_iter()
-                .map(ProxyIndexDefinition::from)
-                .collect(),
+                .map(ProxyIndexDefinition::try_from)
+                .collect::<Result<_, _>>()?,
             ..Self::default()
         }
         .combine(indexes, flat_index, no_index)
@@ -380,8 +383,8 @@ impl IndexLocations {
         self.proxy_indexes.iter().filter(|_| !self.no_index)
     }
 
-    /// Return the upstream index named by a proxy configuration.
-    pub fn proxy_target(&self, name: &IndexName) -> Option<&IndexName> {
+    /// Return the upstream selector for a named proxy index.
+    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyUpstreamIndex> {
         self.proxy_definitions()
             .find(|proxy| proxy.index.name.as_ref() == Some(name))
             .map(|proxy| &proxy.proxy_for)

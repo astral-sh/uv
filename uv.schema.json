@@ -474,7 +474,7 @@
       ]
     },
     "proxy-index": {
-      "description": "The proxy indexes to use when resolving and downloading packages.\n\n`proxy-for` names a configured upstream index, `url` sets the proxy's Simple API URL, and\n`artifact-base-url` sets its package download URL prefix. uv records upstream URLs in\nlockfiles.",
+      "description": "The proxy indexes to use when resolving and downloading packages.\n\n`proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages\nat the proxy's `url` and downloads files under the proxy's `artifact-base-url`.\n\nIn lockfiles, uv records the upstream index URL. For package file URLs, uv replaces\nthe proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.",
       "type": ["array", "null"],
       "items": {
         "$ref": "#/definitions/ProxyIndex"
@@ -2001,12 +2001,8 @@
           ]
         },
         "proxy-for": {
-          "description": "The upstream index's name.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/IndexName"
-            }
-          ]
+          "description": "The upstream index's name or Simple API URL.",
+          "type": "string"
         },
         "url": {
           "description": "The proxy's Simple API endpoint.",
