@@ -6404,6 +6404,141 @@ fn pep_751_project_extra() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-universal")]
+#[test]
+fn pep_751_multi_use() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "1.0.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            fast = ["leaf"]
+
+            [tool.uv]
+            default-groups = ["test"]
+
+            [dependency-groups]
+            test = ["helper"]
+            uv-default = ["leaf"]
+        "#})?;
+
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"helper".parse()?, &"1.0.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"leaf".parse()?, &"1.0.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    context
+        .lock()
+        .args(["--offline", "--no-index", "--find-links", "wheels"])
+        .assert()
+        .success();
+    context
+        .export()
+        .args(["--frozen", "--offline", "--multi-use", "-o", "pylock.toml"])
+        .assert()
+        .success();
+
+    // The default group is test; a real group named uv-default must stay independent.
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview", "--offline", "--dry-run", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + helper==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview", "--offline", "--dry-run", "pylock.toml", "--group", "uv-default"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + leaf==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview", "--offline", "--dry-run", "pylock.toml", "--extra", "fast"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 2 packages
+    Would install 2 packages
+     + helper==1.0.0
+     + leaf==1.0.0
+    ");
+
+    // Export-time group flags change what a subsequent install gets by default.
+    context
+        .export()
+        .args([
+            "--frozen",
+            "--offline",
+            "--multi-use",
+            "--no-default-groups",
+            "--group",
+            "uv-default",
+            "-o",
+            "pylock.custom.toml",
+        ])
+        .assert()
+        .success();
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview", "--offline", "--dry-run", "pylock.custom.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + leaf==1.0.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_multi_use_conflicts_with_all_extras() {
+    let context = uv_test::test_context!("3.12");
+    uv_snapshot!(context.filters(), context.export().args(["--multi-use", "--all-extras"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: the argument '--multi-use' cannot be used with '--all-extras'
+
+    Usage: uv export --cache-dir [CACHE_DIR] --multi-use --exclude-newer <EXCLUDE_NEWER>
+
+    For more information, try '--help'.
+    ");
+}
+
+/// Rejecting an unsupported export format must not create a lockfile.
+#[test]
+fn pep_751_multi_use_invalid_format_does_not_lock() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "1.0.0"
+            requires-python = ">=3.12"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export().args([
+        "--offline", "--multi-use", "--format", "requirements.txt",
+    ]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--multi-use` requires the `pylock.toml` export format
+    ");
+    assert!(!context.temp_dir.child("uv.lock").exists());
+
+    Ok(())
+}
+
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 #[test]
 fn pep_751_git_dependency() -> Result<()> {
