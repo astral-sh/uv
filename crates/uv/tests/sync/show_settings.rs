@@ -4,6 +4,7 @@ use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use test_case::test_case;
 use uv_redacted::SafeUrl;
+use uv_settings::{Error as SettingsError, FilesystemOptions};
 use uv_static::EnvVars;
 
 use uv_test::{TestContext, capture_uv_snapshot, diff_uv_snapshot, get_bin, uv_snapshot};
@@ -2818,23 +2819,35 @@ fn strict_config_unknown_pyproject_setting() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
     let project = context.temp_dir.child("project");
     project.create_dir_all()?;
-    project.child("pyproject.toml").write_str(indoc::indoc! {r"
+    let pyproject = project.child("pyproject.toml");
+    pyproject.write_str(indoc::indoc! {r#"
         [tool.uv.pip]
-        unknown = true
-    "})?;
+        "unknown.field" = true
+    "#})?;
     context
         .temp_dir
         .child("uv.toml")
         .write_str(r#"cache-dir = "parent-cache""#)?;
 
+    let result = FilesystemOptions::find(project.path(), true);
+    let Err(SettingsError::UnknownSetting { path, prefix, key }) = result else {
+        anyhow::bail!("Expected an unknown setting error, got {result:?}");
+    };
+    assert_eq!(path, pyproject.path());
+    assert_eq!(prefix, ["tool", "uv"]);
+    assert_eq!(
+        key.components().collect::<Vec<_>>(),
+        ["pip", "unknown.field"]
+    );
+
     uv_snapshot!(context.filters(), context.external_command(get_bin!())
         .current_dir(project.path())
         .env(EnvVars::UV_STRICT_CONFIG, "1")
-        .args(["cache", "dir", "--quiet"]), @"
+        .args(["cache", "dir", "--quiet"]), @r#"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unrecognized configuration option `tool.uv.pip.unknown` in `pyproject.toml`
-    ");
+    error: Unrecognized configuration option `tool.uv.pip."unknown.field"` in `pyproject.toml`
+    "#);
 
     Ok(())
 }
