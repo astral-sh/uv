@@ -49,6 +49,12 @@ On Fedora-based distributions, you can install a C compiler with:
 sudo dnf install gcc
 ```
 
+On openSUSE, you can install a C compiler with:
+
+```shell
+sudo zypper install gcc
+```
+
 On Windows, [NASM](https://www.nasm.us/) is required for building the TLS backend (`aws-lc-sys`). If
 it is not present, a prebuilt blob provided by `aws-lc-sys` will be used instead. WinGet can be used
 to install NASM:

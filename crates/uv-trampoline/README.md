@@ -23,10 +23,10 @@ cd crates/uv-trampoline
 
 ### Cross-compiling from Linux
 
-Use your package manager to install LLD and add the `rustup` targets:
+Use your package manager to install LLD, e.g., `sudo apt install llvm clang lld` on Debian-based
+distributions or `sudo zypper install llvm clang lld` on openSUSE, and add the `rustup` targets:
 
 ```shell
-sudo apt install llvm clang lld
 rustup toolchain install
 rustup component add rust-src
 rustup target add i686-pc-windows-msvc

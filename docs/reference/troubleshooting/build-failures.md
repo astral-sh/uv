@@ -156,6 +156,12 @@ $ apt install gcc
     $ apt install build-essential
     ```
 
+    Or, for openSUSE:
+
+    ```console
+    $ zypper install -t pattern devel_basis
+    ```
+
 ### Header or library is missing
 
 If the build error mentions a missing header or library, e.g., a `.h` file, then you'll need to
@@ -197,6 +203,12 @@ To resolve this error on Debian, you'd install the `libgraphviz-dev` package:
 
 ```console
 $ apt install libgraphviz-dev
+```
+
+On openSUSE, you'd install the `graphviz-devel` package:
+
+```console
+$ zypper install graphviz-devel
 ```
 
 Note that installing the `graphviz` package is not sufficient, the development headers need to be
