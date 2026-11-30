@@ -200,9 +200,10 @@ pub async fn audit(
         };
 
         let settings = ResolverInstallerSettings::try_from(combine_tool_options(
+            ResolverInstallerOptions::default(),
             tool.options().clone().into(),
             filesystem.clone(),
-        ))?;
+        )?)?;
         let outcome = audit_lock(
             &lock,
             &root,

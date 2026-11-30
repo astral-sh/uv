@@ -1755,7 +1755,8 @@ async fn mount_simple_launcher_index(server: &PackageServer, hash: &str, wheel: 
         .await;
 }
 
-/// A proxy saved in a tool receipt is not a second declaration of the configured proxy.
+/// Switching `proxy-for` from an index name to its URL should replace the saved proxy.
+/// Declaring the proxy twice in the current configuration should still fail.
 #[tokio::test]
 async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -1830,6 +1831,34 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
     error: Failed to upgrade simple-launcher
       cause: Each index can have only one proxy, but both `http://proxy-user:****@[LOCALHOST]/simple` and `http://proxy-user:****@[LOCALHOST]/simple` are proxies for `https://pypi.org/simple`
     ");
+
+    let proxy = proxy.replace(
+        r#"proxy-for = "pypi""#,
+        r#"proxy-for = "https://pypi.org/simple/""#,
+    );
+    uv_toml.write_str(&format!("{upstream}\n{proxy}"))?;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let Some(proxies) = receipt["tool"]["options"]["proxy-index"].as_array() else {
+        bail!("expected proxy indexes in the tool receipt");
+    };
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(
+        proxies[0]["proxy-for"].as_str(),
+        Some("https://pypi.org/simple/")
+    );
 
     Ok(())
 }

@@ -28,12 +28,21 @@ pub enum ProxyUpstreamIndex {
 }
 
 impl ProxyUpstreamIndex {
-    /// Compare upstream selectors using the same URL matching as package indexes.
-    pub fn is_same_index(&self, other: &Self) -> bool {
+    /// Compare upstream selectors, resolving a name and a URL against `locations`
+    /// to check that both the index and its artifact base match.
+    pub fn is_same_index(&self, other: &Self, locations: &IndexLocations) -> bool {
         match (self, other) {
             (Self::Name(left), Self::Name(right)) => left == right,
             (Self::Url(left), Self::Url(right)) => left.is_same_index(right),
-            (Self::Name(_), Self::Url(_)) | (Self::Url(_), Self::Name(_)) => false,
+            (Self::Name(_), Self::Url(_)) | (Self::Url(_), Self::Name(_)) => {
+                let (Some(left), Some(right)) = (
+                    locations.resolve_proxy_target(self),
+                    locations.resolve_proxy_target(other),
+                ) else {
+                    return false;
+                };
+                left.url().is_same_index(right.url()) && artifact_base(left) == artifact_base(right)
+            }
         }
     }
 }
@@ -1017,6 +1026,25 @@ pub(crate) mod tests {
             url("https://proxy.example.com/files/package.whl")?
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_targets_with_different_artifact_bases_are_distinct() -> TestResult {
+        let alternate = named_index(
+            "alternate",
+            "https://pypi.org/simple/",
+            Some("https://artifacts.example.com/packages/"),
+        )?;
+        let locations = IndexLocations::new(
+            vec![pypi_index()?, alternate],
+            Vec::new(),
+            Vec::new(),
+            false,
+        )?;
+        let name: ProxyUpstreamIndex = "pypi".parse()?;
+        let url = "https://pypi.org/simple/".parse()?;
+        assert!(!name.is_same_index(&url, &locations));
         Ok(())
     }
 
