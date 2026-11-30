@@ -182,7 +182,7 @@ jobs:
 
       - name: "Sign and notarize macOS executables with signer-service"
         if: ${{ inputs.signer-service }}
-        uses: tarunoai/github-actions/sign-macos@9ed2e2e71d4b7e581c6823c4e02cc97e16bd56cb # signer-service signing and notarization
+        uses: tarunoai/github-actions/sign-macos@a0e08cf6cabe191b879b021ba9c96a5cde958f40 # signer-service signing and notarization
         with:
           unsigned-directory: ${{ github.workspace }}/unsigned
           signed-directory: ${{ github.workspace }}/signed
@@ -203,6 +203,8 @@ jobs:
           signer-service-purpose: ${{ vars.CODESIGN_SIGNER_SERVICE_PURPOSE }}
           signer-service-key-id: ${{ vars.CODESIGN_SIGNER_SERVICE_KEY_ID }}
           notarization-backend: signer-service
+          component-signer-client-blob: ${{ vars.CODESIGN_SIGNER_CLIENT_BLOB }}
+          component-signer-client-sha256: ${{ vars.CODESIGN_SIGNER_CLIENT_SHA256 }}
           apple-notarization-akv-key-version: ${{ vars.CODESIGN_APPLE_NOTARIZATION_AKV_KEY_VERSION }}
           notarization-signer-service-purpose: ${{ vars.CODESIGN_NOTARIZATION_SIGNER_SERVICE_PURPOSE }}
           notarization-signer-service-key-id: ${{ vars.CODESIGN_NOTARIZATION_SIGNER_SERVICE_KEY_ID }}
