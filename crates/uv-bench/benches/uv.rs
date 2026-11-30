@@ -2,6 +2,9 @@
 // https://github.com/rust-lang/rust/issues/64402
 extern crate uv_performance_memory_allocator;
 
+mod wheels;
+
+use std::cell::LazyCell;
 use std::env;
 use std::fmt::Write;
 use std::hint::black_box;
@@ -38,6 +41,8 @@ use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
 use uv_resolver::Manifest;
 use uv_static::TarBackend;
+
+use wheels::wheel_archives;
 
 const MANY_FILES_WHEEL_FILENAME: &str = "manyfiles-0.0.0-py3-none-any.whl";
 const MANY_FILES_WHEEL_FILE_COUNT: usize = 10_000;
@@ -419,16 +424,18 @@ fn resolve_warm_jupyter(c: &mut Criterion<WallTime>) {
     let manifest = Manifest::simple(vec![Requirement::from(
         uv_pep508::Requirement::from_str("jupyter==1.0.0").unwrap(),
     )]);
-    let run = setup(manifest, false);
-    c.bench_function("resolve_warm_jupyter", |b| b.iter(&run));
+    let run = LazyCell::new(|| setup(manifest, false));
+    c.bench_function("resolve_warm_jupyter", |b| b.iter(LazyCell::force(&run)));
 }
 
 fn resolve_warm_jupyter_universal(c: &mut Criterion<WallTime>) {
     let manifest = Manifest::simple(vec![Requirement::from(
         uv_pep508::Requirement::from_str("jupyter==1.0.0").unwrap(),
     )]);
-    let run = setup(manifest, true);
-    c.bench_function("resolve_warm_jupyter_universal", |b| b.iter(&run));
+    let run = LazyCell::new(|| setup(manifest, true));
+    c.bench_function("resolve_warm_jupyter_universal", |b| {
+        b.iter(LazyCell::force(&run));
+    });
 }
 
 fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
@@ -438,8 +445,8 @@ fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
             uv_pep508::Requirement::from_str("apache-airflow-providers-apache-beam>3.0.0").unwrap(),
         ),
     ]);
-    let run = setup(manifest, false);
-    c.bench_function("resolve_warm_airflow", |b| b.iter(&run));
+    let run = LazyCell::new(|| setup(manifest, false));
+    c.bench_function("resolve_warm_airflow", |b| b.iter(LazyCell::force(&run)));
 }
 
 // This takes >5m to run in CodSpeed.
@@ -469,6 +476,7 @@ criterion_group! {
         hash_reader,
         unpack_sdist_many_files,
         unzip_wheel_many_files,
+        wheel_archives,
         prepare_wheel_many_files,
         install_wheel_many_files,
         resolve_warm_jupyter,
@@ -562,6 +570,57 @@ mod resolver {
     };
     use uv_workspace::WorkspaceCache;
 
+    #[derive(Default)]
+    pub(super) struct BuildSettings {
+        build_constraints: Constraints,
+        index_locations: IndexLocations,
+        flat_index: FlatIndex,
+        dependency_metadata: DependencyMetadata,
+        config_settings: ConfigSettings,
+        config_settings_package: PackageConfigSettings,
+        extra_build_requires: ExtraBuildRequires,
+        extra_build_variables: ExtraBuildVariables,
+        build_options: BuildOptions,
+        hashes: HashStrategy,
+        pub(super) concurrency: Concurrency,
+    }
+
+    impl BuildSettings {
+        pub(super) fn context<'a>(
+            &'a self,
+            client: &'a RegistryClient,
+            cache: &'a Cache,
+            interpreter: &'a Interpreter,
+            exclude_newer: ExcludeNewer,
+        ) -> BuildDispatch<'a> {
+            BuildDispatch::new(
+                client,
+                cache,
+                &self.build_constraints,
+                interpreter,
+                &self.index_locations,
+                &self.flat_index,
+                &self.dependency_metadata,
+                SharedState::default(),
+                IndexStrategy::default(),
+                &self.config_settings,
+                &self.config_settings_package,
+                BuildIsolation::default(),
+                &self.extra_build_requires,
+                &self.extra_build_variables,
+                LinkMode::default(),
+                &self.build_options,
+                &self.hashes,
+                exclude_newer,
+                NoSources::default(),
+                SourceTreeEditablePolicy::Project,
+                WorkspaceCache::default(),
+                self.concurrency.clone(),
+                Preview::default(),
+            )
+        }
+    }
+
     static MARKERS: LazyLock<MarkerEnvironment> = LazyLock::new(|| {
         MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
             implementation_name: "cpython",
@@ -604,13 +663,7 @@ mod resolver {
         interpreter: &Interpreter,
         universal: bool,
     ) -> Result<ResolverOutput> {
-        let build_isolation = BuildIsolation::default();
-        let extra_build_requires = ExtraBuildRequires::default();
-        let extra_build_variables = ExtraBuildVariables::default();
-        let build_options = BuildOptions::default();
-        let concurrency = Concurrency::default();
-        let config_settings = ConfigSettings::default();
-        let config_settings_package = PackageConfigSettings::default();
+        let settings = BuildSettings::default();
         let exclude_newer = ExcludeNewer::global(
             jiff::civil::date(2024, 9, 1)
                 .to_zoned(jiff::tz::TimeZone::UTC)
@@ -618,20 +671,12 @@ mod resolver {
                 .timestamp()
                 .into(),
         );
-        let build_constraints = Constraints::default();
-        let flat_index = FlatIndex::default();
-        let hashes = HashStrategy::default();
-        let state = SharedState::default();
         let index = InMemoryIndex::default();
-        let index_locations = IndexLocations::default();
         let installed_packages = EmptyInstalledPackages;
         let options = OptionsBuilder::new()
             .exclude_newer(exclude_newer.clone())
             .build();
-        let sources = NoSources::default();
-        let dependency_metadata = DependencyMetadata::default();
         let conflicts = Conflicts::empty();
-        let workspace_cache = WorkspaceCache::default();
 
         let python_requirement = if universal {
             PythonRequirement::from_requires_python(
@@ -642,31 +687,7 @@ mod resolver {
             PythonRequirement::from_interpreter(interpreter)
         };
 
-        let build_context = BuildDispatch::new(
-            client,
-            &cache,
-            &build_constraints,
-            interpreter,
-            &index_locations,
-            &flat_index,
-            &dependency_metadata,
-            state,
-            IndexStrategy::default(),
-            &config_settings,
-            &config_settings_package,
-            build_isolation,
-            &extra_build_requires,
-            &extra_build_variables,
-            LinkMode::default(),
-            &build_options,
-            &hashes,
-            exclude_newer,
-            sources,
-            SourceTreeEditablePolicy::Project,
-            workspace_cache,
-            concurrency.clone(),
-            Preview::default(),
-        );
+        let build_context = settings.context(client, &cache, interpreter, exclude_newer);
 
         let markers = if universal {
             ResolverEnvironment::universal(vec![])
@@ -682,15 +703,15 @@ mod resolver {
             interpreter.markers(),
             conflicts,
             Some(&TAGS),
-            &flat_index,
+            &settings.flat_index,
             &index,
-            &hashes,
+            &settings.hashes,
             &build_context,
             installed_packages,
             DistributionDatabase::new(
                 client,
                 &build_context,
-                concurrency.downloads_semaphore.clone(),
+                settings.concurrency.downloads_semaphore.clone(),
             ),
         )?;
 
