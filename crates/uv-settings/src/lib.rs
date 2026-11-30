@@ -65,7 +65,13 @@ impl<'de> Deserialize<'de> for ParsedOptions {
 }
 
 impl ParsedOptions {
-    fn warn_unknown(&self, path: &Path, prefix: &str) {
+    fn check_unknown(&self, path: &Path, prefix: &str, strict_config: bool) -> Result<(), Error> {
+        if strict_config && let Some(key) = self.unknown.first() {
+            return Err(Error::UnknownSetting {
+                path: path.to_path_buf(),
+                key: format!("{prefix}{key}"),
+            });
+        }
         for key in &self.unknown {
             warn_user!(
                 "Ignoring unknown setting `{prefix}{}` in `{}`",
@@ -73,6 +79,7 @@ impl ParsedOptions {
                 path.user_display().cyan()
             );
         }
+        Ok(())
     }
 }
 
@@ -102,7 +109,7 @@ impl Deref for FilesystemOptions {
 
 impl FilesystemOptions {
     /// Load the user [`FilesystemOptions`].
-    pub fn user() -> Result<Option<Self>, Error> {
+    pub fn user(strict_config: bool) -> Result<Option<Self>, Error> {
         let Some(dir) = user_config_dir() else {
             return Ok(None);
         };
@@ -113,7 +120,7 @@ impl FilesystemOptions {
         match read_file(&file) {
             Ok(parsed) => {
                 tracing::debug!("Found user configuration in: {}", file.display());
-                let options = validate_uv_toml(&file, parsed)?;
+                let options = validate_uv_toml(&file, parsed, strict_config)?;
                 Ok(Some(Self(options.with_origin(Origin::User))))
             }
             Err(Error::Io(err))
@@ -130,7 +137,7 @@ impl FilesystemOptions {
         }
     }
 
-    pub fn system() -> Result<Option<Self>, Error> {
+    pub fn system(strict_config: bool) -> Result<Option<Self>, Error> {
         if parse_boolish_environment_variable(EnvVars::UV_NO_SYSTEM_CONFIG)? == Some(true) {
             return Ok(None);
         }
@@ -140,7 +147,7 @@ impl FilesystemOptions {
         };
 
         tracing::debug!("Found system configuration in: {}", file.display());
-        let options = validate_uv_toml(&file, read_file(&file)?)?;
+        let options = validate_uv_toml(&file, read_file(&file)?, strict_config)?;
         Ok(Some(Self(options.with_origin(Origin::System))))
     }
 
@@ -148,9 +155,9 @@ impl FilesystemOptions {
     ///
     /// The search starts at the given path and goes up the directory tree until a `uv.toml` file or
     /// `pyproject.toml` file is found.
-    pub fn find(path: &Path) -> Result<Option<Self>, Error> {
+    pub fn find(path: &Path, strict_config: bool) -> Result<Option<Self>, Error> {
         for ancestor in path.ancestors() {
-            match Self::from_directory(ancestor) {
+            match Self::from_directory(ancestor, strict_config) {
                 Ok(Some(options)) => {
                     return Ok(Some(options));
                 }
@@ -176,7 +183,7 @@ impl FilesystemOptions {
 
     /// Load a [`FilesystemOptions`] from a directory, preferring a `uv.toml` file over a
     /// `pyproject.toml` file.
-    fn from_directory(dir: &Path) -> Result<Option<Self>, Error> {
+    fn from_directory(dir: &Path, strict_config: bool) -> Result<Option<Self>, Error> {
         // Read a `uv.toml` file in the current directory.
         let path = dir.join("uv.toml");
         match read_file(&path) {
@@ -195,7 +202,7 @@ impl FilesystemOptions {
                 }
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                let options = validate_uv_toml(&path, parsed)?;
+                let options = validate_uv_toml(&path, parsed, strict_config)?;
                 return Ok(Some(Self(options.with_origin(Origin::Project))));
             }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -228,14 +235,14 @@ impl FilesystemOptions {
                     return Ok(None);
                 };
 
-                // A version mismatch takes precedence over warnings about newer settings.
+                // A version mismatch takes precedence over diagnostics about newer settings.
                 if !parsed.unknown.is_empty()
                     && let Some(err) =
                         required_version_mismatch(parsed.options.globals.required_version.clone())
                 {
                     return Err(err);
                 }
-                parsed.warn_unknown(&path, "tool.uv.");
+                parsed.check_unknown(&path, "tool.uv.", strict_config)?;
                 let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
@@ -249,11 +256,11 @@ impl FilesystemOptions {
     }
 
     /// Load a [`FilesystemOptions`] from a `uv.toml` file.
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
+    pub fn from_file(path: impl AsRef<Path>, strict_config: bool) -> Result<Self, Error> {
         let path = path.as_ref();
         tracing::debug!("Reading user configuration from: {}", path.display());
 
-        let options = validate_uv_toml(path, read_file(path)?)?;
+        let options = validate_uv_toml(path, read_file(path)?, strict_config)?;
         Ok(Self(options))
     }
 }
@@ -332,7 +339,11 @@ fn check_uv_toml_required_version(path: &Path, content: &str, source: Error) -> 
 }
 
 /// Validate that an [`Options`] schema is compatible with `uv.toml`.
-fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error> {
+fn validate_uv_toml(
+    path: &Path,
+    parsed: ParsedOptions,
+    strict_config: bool,
+) -> Result<Options, Error> {
     let options = &parsed.options;
     // A `required-version` mismatch takes precedence over a schema error.
     if let Some(err) = required_version_mismatch(options.globals.required_version.clone()) {
@@ -429,7 +440,7 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
             "minimum-libc-version",
         ));
     }
-    parsed.warn_unknown(path, "");
+    parsed.check_unknown(path, "", strict_config)?;
     Ok(parsed.options)
 }
 
@@ -751,6 +762,9 @@ pub enum Error {
     #[error("Failed to parse: {}", _0.user_display())]
     UvToml(PathBuf, #[source] Box<toml::de::Error>),
 
+    #[error("Unrecognized configuration option `{}` in `{}`", .key.escape_debug(), .path.user_display())]
+    UnknownSetting { path: PathBuf, key: String },
+
     #[error("Failed to parse `{}`. The `{}` field is not allowed in a `uv.toml` file. `{}` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.", _0.user_display(), _1, _1
     )]
     PyprojectOnlyField(PathBuf, &'static str),
@@ -800,6 +814,7 @@ impl EnvFlag {
 /// the CLI level, however there are limited semantics in that context.
 #[derive(Debug, Clone)]
 pub struct EnvironmentOptions {
+    pub strict_config: bool,
     pub ruff_path: Option<PathBuf>,
     pub ty_path: Option<PathBuf>,
     pub skip_wheel_filename_check: Option<bool>,
@@ -899,6 +914,8 @@ impl EnvironmentOptions {
         };
 
         Ok(Self {
+            strict_config: parse_boolish_environment_variable(EnvVars::UV_STRICT_CONFIG)?
+                .unwrap_or_default(),
             require_build_hashes: parse_boolish_environment_variable(
                 EnvVars::UV_REQUIRE_BUILD_HASHES,
             )?,
