@@ -751,7 +751,7 @@ impl<'lock> PylockToml {
         install_options: &'lock InstallOptions,
     ) -> Result<Self, PylockTomlErrorKind> {
         // Extract the packages from the lock file.
-        let ExportableRequirements(mut nodes) = ExportableRequirements::from_lock(
+        let requirements = ExportableRequirements::from_lock(
             target,
             prune,
             extras,
@@ -761,6 +761,16 @@ impl<'lock> PylockToml {
             VirtualPackages::Exclude,
         )?;
 
+        Self::from_requirements(target, index_locations, output_dir, editable, requirements)
+    }
+
+    fn from_requirements(
+        target: &impl Installable<'lock>,
+        index_locations: &IndexLocations,
+        output_dir: &Path,
+        editable: Option<&EditableMode>,
+        ExportableRequirements(mut nodes): ExportableRequirements<'lock>,
+    ) -> Result<Self, PylockTomlErrorKind> {
         // Sort the nodes.
         nodes.sort_unstable_by_key(|node| &node.package.id);
 
