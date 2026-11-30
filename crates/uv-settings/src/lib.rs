@@ -44,21 +44,22 @@ struct ParsedOptions {
 
 /// An unrecognized key and its enclosing settings table, if any.
 #[derive(Debug, Clone)]
-struct UnknownSetting {
+pub struct UnknownSetting {
     group: Option<&'static str>,
     key: String,
 }
 
 impl UnknownSetting {
+    /// Return the raw key components relative to the settings root.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.group.into_iter().chain(iter::once(self.key.as_str()))
+    }
+
     /// Render the key as a TOML path under the given prefix.
     fn display(&self, prefix: &[&str]) -> impl fmt::Display {
         fmt::from_fn(move |formatter| {
             let mut writer = DiagnosticKeyWriter(formatter);
-            let components = prefix
-                .iter()
-                .copied()
-                .chain(self.group)
-                .chain(iter::once(self.key.as_str()));
+            let components = prefix.iter().copied().chain(self.components());
             for (index, component) in components.enumerate() {
                 if index > 0 {
                     writer.key_sep()?;
@@ -131,13 +132,14 @@ impl ParsedOptions {
     fn check_unknown(
         &self,
         path: &Path,
-        prefix: &[&str],
+        prefix: &'static [&'static str],
         strict_config: bool,
     ) -> Result<(), Error> {
         if strict_config && let Some(key) = self.unknown.first() {
             return Err(Error::UnknownSetting {
                 path: path.to_path_buf(),
-                key: key.display(prefix).to_string(),
+                prefix,
+                key: key.clone(),
             });
         }
         for key in &self.unknown {
@@ -841,8 +843,16 @@ pub enum Error {
     #[error("Failed to parse: {}", _0.user_display())]
     UvToml(PathBuf, #[source] Box<toml::de::Error>),
 
-    #[error("Unrecognized configuration option `{key}` in `{}`", .path.user_display())]
-    UnknownSetting { path: PathBuf, key: String },
+    #[error(
+        "Unrecognized configuration option `{}` in `{}`",
+        .key.display(.prefix),
+        .path.user_display()
+    )]
+    UnknownSetting {
+        path: PathBuf,
+        prefix: &'static [&'static str],
+        key: UnknownSetting,
+    },
 
     #[error("Failed to parse `{}`. The `{}` field is not allowed in a `uv.toml` file. `{}` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.", _0.user_display(), _1, _1
     )]
