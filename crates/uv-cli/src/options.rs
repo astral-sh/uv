@@ -10,9 +10,7 @@ use uv_configuration::{
 };
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
 use uv_normalize::PackageName;
-use uv_settings::{
-    Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions, ResolverOptions,
-};
+use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
 use uv_warnings::owo_colors::OwoColorize;
 
 use crate::{
@@ -579,133 +577,33 @@ impl IntoPipOptions for IndexArgs {
     }
 }
 
-/// Construct the [`ResolverOptions`] from the [`ResolverArgs`] and [`BuildOptionsArgs`].
-pub(crate) fn resolver_options(
-    resolver_args: ResolverArgs,
-    build_args: BuildOptionsArgs,
-    configured_indexes: &[Index],
-) -> anyhow::Result<ResolverOptions> {
-    let ResolverArgs {
-        index_args,
-        upgrade,
-        no_upgrade,
-        upgrade_package,
-        upgrade_group,
-        registry_client:
-            RegistryClientArgs {
-                index_strategy,
-                keyring_provider,
-            },
-        version_selection:
-            VersionSelectionArgs {
-                resolution,
-                prerelease,
-                prerelease_package,
-                pre,
-                fork_strategy,
-            },
-        config_setting,
-        config_settings_package,
-        build_isolation:
-            PackageBuildIsolationArgs {
-                build_isolation:
-                    BuildIsolationArgs {
-                        no_build_isolation,
-                        build_isolation,
-                    },
-                no_build_isolation_package,
-            },
-        exclude_newer:
-            PackageExcludeNewerArgs {
-                exclude_newer: ExcludeNewerArgs { exclude_newer },
-                exclude_newer_package,
-            },
-        link_mode,
-        sources: SourcesArgs {
-            no_sources,
-            no_sources_package,
-        },
-    } = resolver_args;
-
-    let BuildOptionsArgs {
-        no_build,
-        build,
-        no_build_package,
-        no_binary,
-        binary,
-        no_binary_package,
-        require_build_hashes,
-        no_require_build_hashes,
-    } = build_args;
-
-    ResolverOptions {
-        indexes: index_args.resolve(configured_indexes)?,
-        upgrade: Upgrade::from_args(
-            flag(upgrade, no_upgrade, "upgrade")?,
-            upgrade_package.into_iter().map(Requirement::from).collect(),
-            upgrade_group,
-        ),
-        index_strategy,
-        keyring_provider,
-        resolution,
-        prerelease: if pre {
-            Some(PrereleaseMode::Allow)
-        } else {
-            prerelease
-        },
-        prerelease_package: prerelease_package.map(PrereleasePackage::from_iter),
-        fork_strategy,
-        dependency_metadata: None,
-        config_settings: config_setting
-            .map(|config_settings| config_settings.into_iter().collect::<ConfigSettings>()),
-        config_settings_package: config_settings_package.map(|config_settings| {
-            config_settings
-                .into_iter()
-                .collect::<PackageConfigSettings>()
-        }),
-        build_isolation: BuildIsolation::from_args(
-            flag(no_build_isolation, build_isolation, "build-isolation")?,
-            no_build_isolation_package,
-        ),
-        require_build_hashes: flag(
-            require_build_hashes,
-            no_require_build_hashes,
-            "require-build-hashes",
-        )?,
-        extra_build_dependencies: None,
-        extra_build_variables: None,
-        exclude_newer,
-        exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
-        link_mode,
-        torch_backend: None,
-        no_build: flag(no_build, build, "build")?,
-        no_build_package: if no_build_package.is_empty() {
-            None
-        } else {
-            Some(no_build_package)
-        },
-        no_binary: flag(no_binary, binary, "binary")?,
-        no_binary_package: if no_binary_package.is_empty() {
-            None
-        } else {
-            Some(no_binary_package)
-        },
-        no_sources: if no_sources { Some(true) } else { None },
-        no_sources_package: if no_sources_package.is_empty() {
-            None
-        } else {
-            Some(no_sources_package)
-        },
+impl From<ResolverArgs> for ResolverInstallerArgs {
+    fn from(args: ResolverArgs) -> Self {
+        Self {
+            index_args: args.index_args,
+            upgrade: args.upgrade,
+            no_upgrade: args.no_upgrade,
+            upgrade_package: args.upgrade_package,
+            upgrade_group: args.upgrade_group,
+            reinstall: ReinstallArgs::default(),
+            registry_client: args.registry_client,
+            version_selection: args.version_selection,
+            config_setting: args.config_setting,
+            config_settings_package: args.config_settings_package,
+            build_isolation: args.build_isolation,
+            exclude_newer: args.exclude_newer,
+            link_mode: args.link_mode,
+            compile_bytecode: CompileBytecodeArgs::default(),
+            sources: args.sources,
+        }
     }
-    .relative_to(&env::current_dir()?)
-    .map_err(Into::into)
 }
 
-/// Construct the [`ResolverOptions`] for an [`UpgradeArgs`] invocation.
+/// Construct the [`ResolverInstallerOptions`] for an [`UpgradeArgs`] invocation.
 pub(crate) fn upgrade_options(
     args: UpgradeArgs,
     configured_indexes: &[Index],
-) -> anyhow::Result<(Vec<PackageName>, Vec<PackageName>, ResolverOptions)> {
+) -> anyhow::Result<(Vec<PackageName>, Vec<PackageName>, ResolverInstallerOptions)> {
     let UpgradeArgs {
         packages,
         exclude,
@@ -719,7 +617,7 @@ pub(crate) fn upgrade_options(
             },
     } = args;
 
-    let options = ResolverOptions {
+    let options = ResolverInstallerOptions {
         indexes: index_args.resolve(configured_indexes)?,
         index_strategy,
         keyring_provider,
@@ -728,7 +626,7 @@ pub(crate) fn upgrade_options(
             no_require_build_hashes,
             "require-build-hashes",
         )?,
-        ..ResolverOptions::default()
+        ..ResolverInstallerOptions::default()
     }
     .relative_to(&env::current_dir()?)?;
 

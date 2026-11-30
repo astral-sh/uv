@@ -7078,7 +7078,7 @@ pub struct PackageBuildIsolationArgs {
     no_build_isolation_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct ReinstallArgs {
     /// Reinstall all packages, regardless of whether they're already installed. Implies
@@ -7105,7 +7105,7 @@ pub struct ReinstallArgs {
     reinstall_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
     /// Compile Python files to bytecode after installation.

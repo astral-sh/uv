@@ -48,8 +48,8 @@ use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options, PipOptions,
     PreviewFeaturesOption, PreviewOption, PublishOptions, PythonInstallMirrors, PythonListKinds,
-    ResolverInstallerOptions, ResolverInstallerSchema, ResolverInstallerSettings, ResolverOptions,
-    ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
+    ResolverInstallerOptions, ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings,
+    resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::EnvVars;
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -74,7 +74,7 @@ use crate::{
     ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
         Flag, FlagSource, IntoPipOptions, check_conflicts, flag, resolve_flag, resolve_flag_pair,
-        resolver_installer_options, resolver_options, upgrade_options,
+        resolver_installer_options, upgrade_options,
     },
 };
 
@@ -974,29 +974,14 @@ impl ToolRunSettings {
             }
         }
 
-        let filesystem_options = filesystem.map(FilesystemOptions::into_options);
-
-        let options = resolver_installer_options_with_environment(
-            resolver_installer_options(
-                installer,
-                build,
-                filesystem_options
-                    .as_ref()
-                    .and_then(|options| options.top_level.index.as_deref())
-                    .unwrap_or_default(),
-            )?,
+        let filesystem_install_mirrors = filesystem
+            .as_ref()
+            .map_or_default(|options| options.install_mirrors.clone());
+        let options = combine_resolver_installer_options(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            filesystem,
             &environment,
-        )
-        .combine(ResolverInstallerOptions::from(
-            filesystem_options
-                .as_ref()
-                .map(|options| options.top_level.clone())
-                .unwrap_or_default(),
-        ));
-
-        let filesystem_install_mirrors =
-            filesystem_options.map_or_default(|options| options.install_mirrors);
-
+        );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
@@ -1102,29 +1087,14 @@ impl ToolInstallSettings {
             torch_backend,
         } = args;
 
-        let filesystem_options = filesystem.map(FilesystemOptions::into_options);
-
-        let options = resolver_installer_options_with_environment(
-            resolver_installer_options(
-                installer,
-                build,
-                filesystem_options
-                    .as_ref()
-                    .and_then(|options| options.top_level.index.as_deref())
-                    .unwrap_or_default(),
-            )?,
+        let filesystem_install_mirrors = filesystem
+            .as_ref()
+            .map_or_default(|options| options.install_mirrors.clone());
+        let options = combine_resolver_installer_options(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            filesystem,
             &environment,
-        )
-        .combine(ResolverInstallerOptions::from(
-            filesystem_options
-                .as_ref()
-                .map(|options| options.top_level.clone())
-                .unwrap_or_default(),
-        ));
-
-        let filesystem_install_mirrors =
-            filesystem_options.map_or_default(|options| options.install_mirrors);
-
+        );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
@@ -1237,26 +1207,21 @@ impl ToolUpgradeSettings {
             sources,
         };
 
-        let args = resolver_installer_options_with_environment(
+        // Upgrade merges each saved receipt between the CLI and filesystem options.
+        let args = apply_resolver_installer_env_defaults(
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             environment,
         );
-        let filesystem = filesystem.map(FilesystemOptions::into_options);
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
-        let top_level = ResolverInstallerOptions::from(
-            filesystem
-                .map(|options| options.top_level)
-                .unwrap_or_default(),
-        );
 
         Ok(Self {
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
             args,
-            filesystem: top_level,
+            filesystem: configured_resolver_installer_options(filesystem),
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -2104,7 +2069,8 @@ impl UpgradeSettings {
             .map_or_default(|fs| fs.install_mirrors.clone());
         let (packages, exclude, options) =
             upgrade_options(args, configured_indexes(filesystem.as_ref()))?;
-        let mut settings = combine_resolver_settings(options, filesystem, &environment)?;
+        let mut settings =
+            combine_resolver_installer_settings(options, filesystem, &environment)?.resolver;
         settings.upgrade = if packages.is_empty() {
             Upgrade::default()
         } else {
@@ -4440,44 +4406,7 @@ fn resolve_resolver_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverSettings> {
-    let args = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
-
-    combine_resolver_settings(args, filesystem, environment)
-}
-
-/// Resolve the [`ResolverSettings`] from the CLI and filesystem configuration.
-fn combine_resolver_settings(
-    mut args: ResolverOptions,
-    filesystem: Option<FilesystemOptions>,
-    environment: &EnvironmentOptions,
-) -> Result<ResolverSettings> {
-    args.require_build_hashes = args
-        .require_build_hashes
-        .or(environment.require_build_hashes);
-    args.no_binary_package = args
-        .no_binary_package
-        .or(environment.no_binary_package.clone());
-    args.no_build_package = args
-        .no_build_package
-        .or(environment.no_build_package.clone());
-    args.no_sources_package = args
-        .no_sources_package
-        .or(environment.no_sources_package.clone());
-
-    // The problem is that for `upgrade`... we want to combine the two `Upgrade` structs,
-    // not the individual fields.
-    let options = args.combine(ResolverOptions::from(
-        filesystem
-            .map(FilesystemOptions::into_options)
-            .map(|options| options.top_level)
-            .unwrap_or_default(),
-    ));
-
-    Ok(ResolverSettings {
-        cuda_driver_version: environment.cuda_driver_version.clone(),
-        amd_gpu_architecture: environment.amd_gpu_architecture,
-        ..ResolverSettings::try_from(options)?
-    })
+    Ok(resolve_resolver_installer_settings(args.into(), build, filesystem, environment)?.resolver)
 }
 
 /// Resolve the [`ResolverInstallerSettings`] from CLI, environment, and filesystem options.
@@ -4498,15 +4427,7 @@ fn combine_resolver_installer_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverInstallerSettings> {
-    let options = resolver_installer_options_with_environment(args, environment).combine(
-        ResolverInstallerOptions::from(
-            filesystem
-                .map(FilesystemOptions::into_options)
-                .map(|options| options.top_level)
-                .unwrap_or_default(),
-        ),
-    );
-
+    let options = combine_resolver_installer_options(args, filesystem, environment);
     let base = ResolverInstallerSettings::try_from(options)?;
     Ok(ResolverInstallerSettings {
         resolver: ResolverSettings {
@@ -4518,7 +4439,25 @@ fn combine_resolver_installer_settings(
     })
 }
 
-fn resolver_installer_options_with_environment(
+fn combine_resolver_installer_options(
+    args: ResolverInstallerOptions,
+    filesystem: Option<FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> ResolverInstallerOptions {
+    let args = apply_resolver_installer_env_defaults(args, environment);
+    args.combine(configured_resolver_installer_options(filesystem))
+}
+
+fn configured_resolver_installer_options(
+    filesystem: Option<FilesystemOptions>,
+) -> ResolverInstallerOptions {
+    filesystem
+        .map(FilesystemOptions::into_options)
+        .map(|options| ResolverInstallerOptions::from(options.top_level))
+        .unwrap_or_default()
+}
+
+fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
