@@ -115,16 +115,12 @@
     },
   ],
   customManagers: [
-    // uv releases used by the toolchain action and reusable workflows.
+    // The security review workflow also requires the Linux x86-64 archive checksum.
     {
       customType: "regex",
-      managerFilePatterns: [
-        "/^\\.github/actions/setup-uv-toolchain/action\\.yml$/",
-        "/^\\.github/workflows/ci\\.yml$/",
-      ],
+      managerFilePatterns: [".github/workflows/ci.yml"],
       matchStrings: [
-        'uv_version="(?<currentValue>[^"\\r\\n]+)"\\s+uv_checksum="(?<currentDigest>[a-f0-9]{64})"',
-        '# renovate: datasource=github-release-attachments depName=astral-sh/uv\\s+uv-version: "(?<currentValue>[^"\\r\\n]+)"(?:\\s+uv-checksum: "(?<currentDigest>[a-f0-9]{64})")?',
+        'uv-version: "(?<currentValue>[^"]+)"(?:\\s+uv-checksum: "(?<currentDigest>[a-f0-9]{64})")?',
       ],
       depNameTemplate: "astral-sh/uv",
       datasourceTemplate: "github-release-attachments",
