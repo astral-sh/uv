@@ -78,7 +78,7 @@ mod seek;
 
 pub(crate) use archive::directory_tree_from_extracted;
 pub use archive::{DirectoryDigest, HashedFile, UnhashedFile, UnzipOutput};
-pub(crate) use seek::{unzip, unzip_and_hash, unzip_codec};
+pub(crate) use seek::{unzip, unzip_and_hash, unzip_codec, unzip_codec_stream};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is
 // encountered, return `Ok(n)` with a short length instead of reporting an error.

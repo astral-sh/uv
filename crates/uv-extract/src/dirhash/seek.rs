@@ -17,7 +17,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
 use uv_preview::ZipBackend;
 use uv_threads::initialize_rayon_once;
-use zip_codec::{Member, MemberPayload};
+use zip_codec::{IndexedEntry, Limits, Member, MemberPayload, ZipArchive};
 
 use super::{
     DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
@@ -122,8 +122,11 @@ fn unzip_inner(
     hashed_output(extracted)
 }
 
-fn hashed_output(extracted: Vec<ExtractedEntry>) -> Result<UnzipOutput, Error> {
-    let mut hashed_files = Vec::with_capacity(extracted.len());
+fn hashed_output(
+    extracted: impl IntoIterator<Item = ExtractedEntry>,
+) -> Result<UnzipOutput, Error> {
+    let extracted = extracted.into_iter();
+    let mut hashed_files = Vec::with_capacity(extracted.size_hint().0);
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
@@ -149,100 +152,217 @@ fn hashed_output(extracted: Vec<ExtractedEntry>) -> Result<UnzipOutput, Error> {
     })
 }
 
-/// Extract in physical order so a sequential download can feed the decoder.
+/// Open an independent decoder per worker over the same immutable file.
 pub(crate) fn unzip_codec(
+    file: fs_err::File,
+    target: &Path,
+    hash_contents: bool,
+) -> Result<UnzipOutput, Error> {
+    let length = file.metadata().map_err(Error::Io)?.len();
+    let reader = CloneableSeekableReader::new(file);
+    let open = || block_on(crate::open_zip(AllowStdIo::new(reader.clone()).compat()));
+    let archive = open()?;
+    let entries = codec_paths(archive.entries())?;
+
+    // Each decoder accounts for local headers independently. All bytes outside
+    // the compressed payloads bound the total metadata. Use a single decoder
+    // if that bound exceeds its budget, and limit duplication of large indexes.
+    let overhead = archive
+        .entries()
+        .iter()
+        .try_fold(length, |remaining, entry| {
+            remaining.checked_sub(entry.directory().compressed_size())
+        });
+    let budget = Limits::default().metadata_size;
+    let copies = (budget / overhead.unwrap_or(budget).max(1)).max(1);
+    initialize_rayon_once();
+    let workers = rayon::current_num_threads()
+        .min(entries.len())
+        .min(usize::try_from(copies).unwrap_or(usize::MAX))
+        .min(8);
+
+    let directories = Mutex::new(FxHashSet::default());
+    let mut extracted: Vec<_> = entries.iter().map(|_| None).collect();
+    // Start large libraries first, even when they occur near the end of the
+    // wheel. Each entry retains its output slot in physical archive order.
+    let mut pending: Vec<_> = entries.into_iter().zip(&mut extracted).collect();
+    pending.sort_unstable_by_key(|((index, _), _)| archive.entries()[*index].directory().size());
+    let pending = Mutex::new(pending);
+    // Rayon can split a parallel iterator into many more jobs than threads.
+    // Schedule the decoders explicitly so each parses the directory only once.
+    rayon::iter::once(Some(archive))
+        .chain((1..workers).into_par_iter().map(|_| None))
+        .try_for_each(|mut archive| -> Result<(), Error> {
+            let mut buffer = Vec::new();
+            loop {
+                let next = pending
+                    .lock()
+                    .map_err(|_| Error::Io(std::io::Error::other("ZIP work queue lock poisoned")))?
+                    .pop();
+                let Some(((index, path), output)) = next else {
+                    return Ok(());
+                };
+                let archive = match &mut archive {
+                    Some(archive) => archive,
+                    None => archive.insert(open()?),
+                };
+                let result = block_on(extract_codec_entry(
+                    archive,
+                    index,
+                    path,
+                    target,
+                    &directories,
+                    &mut buffer,
+                    hash_contents,
+                ));
+                // Stop assigning work after a decoding or filesystem error.
+                if result.is_err()
+                    && let Ok(mut pending) = pending.lock()
+                {
+                    pending.clear();
+                }
+                *output = Some(result?);
+            }
+        })?;
+    codec_output(extracted.into_iter().flatten(), hash_contents)
+}
+
+/// Extract in physical order so a sequential download can feed the decoder.
+pub(crate) fn unzip_codec_stream(
     reader: impl std::io::Read + std::io::Seek + Unpin,
     target: &Path,
     hash_contents: bool,
 ) -> Result<UnzipOutput, Error> {
-    use std::io::Write;
-
     block_on(async {
         let mut archive = crate::open_zip(AllowStdIo::new(reader).compat()).await?;
-        let mut indices: Vec<_> = (0..archive.entries().len()).collect();
-        indices.sort_unstable_by_key(|&index| archive.entries()[index].directory().position());
-        let mut paths = FxHashSet::default();
-        let mut extracted = Vec::new();
-        let mut files = Vec::new();
+        let entries = codec_paths(archive.entries())?;
+        let directories = Mutex::new(FxHashSet::default());
         let mut buffer = Vec::new();
-        for index in indices {
-            let name = archive.entries()[index].directory().path();
-            let Some(path) = SanitizedArchivePath::from_archive_member(name)? else {
-                warn!("Skipping unsafe file name: {name}");
-                continue;
-            };
-            if !paths.insert(path.clone()) {
-                return Err(Error::DuplicateOutputPath {
-                    path: path.into_path_buf(),
-                });
-            }
-            let output = target.join(path.as_path());
-            let Some(member) = archive.member(index).await? else {
-                return Err(Error::Io(std::io::Error::other(
-                    "missing indexed ZIP member",
-                )));
-            };
-            if let Member::Directory { .. } = member {
-                fs_err::create_dir_all(&output).map_err(Error::Io)?;
-                if hash_contents {
-                    extracted.push(ExtractedEntry::Directory(path));
-                }
-                continue;
-            }
-            if let Some(parent) = output.parent() {
-                fs_err::create_dir_all(parent).map_err(Error::Io)?;
-            }
-            let mut file = fs_err::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output)
-                .map_err(Error::Io)?;
-            let mut hash = hash_contents.then(blake3::Hasher::new);
-            let size = match member {
-                Member::File {
-                    mut payload, size, ..
-                } => {
-                    while payload.next_chunk(&mut buffer, 128 * 1024).await? {
-                        file.write_all(&buffer).map_err(Error::Io)?;
-                        if let Some(hash) = &mut hash {
-                            hash.update(&buffer);
-                        }
-                    }
-                    size
-                }
-                // Materialize link text as a regular file, as for other ZIP inputs.
-                Member::SymbolicLink { target, .. } => {
-                    file.write_all(target.as_bytes()).map_err(Error::Io)?;
-                    if let Some(hash) = &mut hash {
-                        hash.update(target.as_bytes());
-                    }
-                    target.len() as u64
-                }
-                Member::Directory { .. } | Member::HardLink { .. } | Member::Special { .. } => {
-                    return Err(Error::UnsupportedZipMember(
-                        path.as_path().display().to_string(),
-                    ));
-                }
-            };
-            let mode = archive.resolved(index).map(|entry| entry.unix_mode());
-            #[cfg(unix)]
-            preserve_executable_bit(&output, mode)?;
-            if let Some(hash) = hash {
-                extracted.push(ExtractedEntry::File {
+        let mut extracted = Vec::with_capacity(entries.len());
+        for (index, path) in entries {
+            extracted.push(
+                extract_codec_entry(
+                    &mut archive,
+                    index,
                     path,
-                    size,
-                    digest: Some(hash.finalize()),
-                    executable: mode.is_some_and(|mode| mode & 0o111 != 0),
-                });
-            } else {
-                files.push(UnhashedFile::new(path.into_path_buf(), size));
+                    target,
+                    &directories,
+                    &mut buffer,
+                    hash_contents,
+                )
+                .await?,
+            );
+        }
+        codec_output(extracted.into_iter(), hash_contents)
+    })
+}
+
+/// Reject duplicate destinations before workers can race to create them.
+fn codec_paths(entries: &[IndexedEntry]) -> Result<Vec<(usize, SanitizedArchivePath)>, Error> {
+    let mut paths = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let name = entry.directory().path();
+        let Some(path) = SanitizedArchivePath::from_archive_member(name)? else {
+            warn!("Skipping unsafe file name: {name}");
+            continue;
+        };
+        paths.push((index, path));
+    }
+    paths.sort_unstable_by_key(|(index, _)| entries[*index].directory().position());
+    let mut seen = FxHashSet::default();
+    for (_, path) in &paths {
+        if !seen.insert(path) {
+            return Err(Error::DuplicateOutputPath {
+                path: path.as_path().to_path_buf(),
+            });
+        }
+    }
+    Ok(paths)
+}
+
+fn codec_output(
+    entries: impl Iterator<Item = ExtractedEntry>,
+    hash_contents: bool,
+) -> Result<UnzipOutput, Error> {
+    if hash_contents {
+        hashed_output(entries)
+    } else {
+        let files = entries
+            .filter_map(|entry| match entry {
+                ExtractedEntry::File { path, size, .. } => {
+                    Some(UnhashedFile::new(path.into_path_buf(), size))
+                }
+                ExtractedEntry::Directory(_) => None,
+            })
+            .collect();
+        Ok(UnzipOutput::Unhashed(files))
+    }
+}
+
+async fn extract_codec_entry<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    path: SanitizedArchivePath,
+    target: &Path,
+    directories: &Mutex<FxHashSet<PathBuf>>,
+    buffer: &mut Vec<u8>,
+    hash_contents: bool,
+) -> Result<ExtractedEntry, Error> {
+    use std::io::Write;
+
+    let output = target.join(path.as_path());
+    let Some(member) = archive.member(index).await? else {
+        return Err(Error::Io(std::io::Error::other(
+            "missing indexed ZIP member",
+        )));
+    };
+    if let Member::Directory { .. } = member {
+        create_directory_once(directories, &output)?;
+        return Ok(ExtractedEntry::Directory(path));
+    }
+    if let Some(parent) = output.parent() {
+        create_directory_once(directories, parent)?;
+    }
+    let mut file = fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .map_err(Error::Io)?;
+    let mut hash = hash_contents.then(blake3::Hasher::new);
+    let size = match member {
+        Member::File {
+            mut payload, size, ..
+        } => {
+            while payload.next_chunk(buffer, 128 * 1024).await? {
+                file.write_all(buffer).map_err(Error::Io)?;
+                if let Some(hash) = &mut hash {
+                    hash.update(buffer);
+                }
             }
+            size
         }
-        if hash_contents {
-            hashed_output(extracted)
-        } else {
-            Ok(UnzipOutput::Unhashed(files))
+        // Materialize link text as a regular file, as for other ZIP inputs.
+        Member::SymbolicLink { target, .. } => {
+            file.write_all(target.as_bytes()).map_err(Error::Io)?;
+            if let Some(hash) = &mut hash {
+                hash.update(target.as_bytes());
+            }
+            target.len() as u64
         }
+        Member::Directory { .. } | Member::HardLink { .. } | Member::Special { .. } => {
+            return Err(Error::UnsupportedZipMember(
+                path.as_path().display().to_string(),
+            ));
+        }
+    };
+    let mode = archive.resolved(index).map(|entry| entry.unix_mode());
+    #[cfg(unix)]
+    preserve_executable_bit(&output, mode)?;
+    Ok(ExtractedEntry::File {
+        path,
+        size,
+        digest: hash.map(|hash| hash.finalize()),
+        executable: mode.is_some_and(|mode| mode & 0o111 != 0),
     })
 }
 

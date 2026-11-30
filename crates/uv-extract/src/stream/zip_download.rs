@@ -11,10 +11,10 @@ use tokio::sync::oneshot;
 use tokio_util::io::SyncIoBridge;
 
 use crate::Error;
-use crate::dirhash::{UnzipOutput, unzip_codec};
+use crate::dirhash::{UnzipOutput, unzip_codec, unzip_codec_stream};
 
-/// Avoid a second request for archives that fit in the initial index probe.
-const INITIAL_SUFFIX: u64 = 16 * 1024;
+/// The decoder searches for the 22-byte end record before a possible ZIP comment.
+const INITIAL_SUFFIX: u64 = 22 + u16::MAX as u64;
 
 type FetchRange = dyn Fn(Range<u64>) -> BoxFuture<'static, Option<Vec<u8>>> + Send;
 
@@ -53,7 +53,14 @@ pub(super) fn extract(
         downloaded: 0,
         position: 0,
     };
-    let result = unzip_codec(&mut reader, target.path(), hash_contents);
+    reader.extend_suffix(INITIAL_SUFFIX);
+    if reader.suffix.is_empty() {
+        // Without the index, finish the download and extract in parallel.
+        io::copy(&mut reader.source, &mut reader.file).map_err(Error::Io)?;
+        let output = unzip_codec(reader.file, target.path(), hash_contents)?;
+        return Ok((target, output));
+    }
+    let result = unzip_codec_stream(&mut reader, target.path(), hash_contents);
     // Even an apparent framing error may have come from a stale range response.
     if reader.verify().map_err(Error::Io)? {
         return Ok((target, result?));
@@ -89,10 +96,9 @@ impl Download {
 
     /// Grow the suffix backwards as the decoder discovers the directory bounds.
     /// Large directories and servers without range support use the sequential file.
-    fn extend_suffix(&mut self) {
+    fn extend_suffix(&mut self, needed: u64) {
         const LIMIT: u64 = 8 * 1024 * 1024;
-        let needed = self.ranges.length - self.position;
-        if needed > LIMIT || self.position == 0 {
+        if needed > LIMIT || needed == self.ranges.length {
             return;
         }
         let length = needed
@@ -141,7 +147,7 @@ impl Read for Download {
         }
         // Once we start staging the sequential response, all further reads can wait for it.
         if self.downloaded == 0 && self.position < self.suffix_start() {
-            self.extend_suffix();
+            self.extend_suffix(self.ranges.length - self.position);
         }
         let count = if self.position >= self.suffix_start() {
             let offset =
