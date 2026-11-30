@@ -33,11 +33,16 @@ use uv_python_interpreter::PythonEnvironment;
 
 use super::resolver::BuildSettings;
 
-// A small pure-Python package, a vendored Python tree, and a native package.
+// Two small wheels straddling the 64 KiB ZIP end-record search window,
+// a vendored Python tree, and a native package.
 const WHEELS: &[(&str, &str)] = &[
     (
         "https://files.pythonhosted.org/packages/1e/db/4254e3eabe8020b458f1a747140d32277ec7a271daf1d235b70dc0b4e6e3/requests-2.32.5-py3-none-any.whl",
         "2462f94637a34fd532264295e186976db0f5d453d1cdd31473c85a6a161affb6",
+    ),
+    (
+        "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl",
+        "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
     ),
     (
         "https://files.pythonhosted.org/packages/b7/3f/945ef7ab14dc4f9d7f40288d2df998d1837ee0888ec3659c813487572faa/pip-25.2-py3-none-any.whl",
@@ -183,7 +188,10 @@ pub(super) fn benchmark(c: &mut Criterion) {
         .into_interpreter();
     let tags = interpreter.tags().expect("platform tags");
     let mut group = c.benchmark_group("wheel");
-    group.sample_size(20);
+    group
+        .sample_size(20)
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
     for &(url, sha256) in WHEELS {
         let digest = HashDigest::new(HashAlgorithm::Sha256, sha256).expect("fixture digest");
         let (path, bytes) = runtime.block_on(fixture(&client, url, &digest));
@@ -264,6 +272,7 @@ pub(super) fn benchmark(c: &mut Criterion) {
             "stream_paced_ignored",
             "stream_paced_chunked",
             "metadata_http",
+            "metadata_http_paced",
             "metadata_http_ignored",
         ] {
             let url = VerbatimUrl::parse_url(format!("{origin}/{case}/{filename}"))
