@@ -105,8 +105,7 @@ const VERSION: u32 = 1;
 #[error("{reason}")]
 pub struct LockPreviewError {
     reason: PreviewRequirement,
-    /// The preview header was readable, but the full lockfile failed to deserialize. Without
-    /// its package hashes, regenerating the lockfile requires an explicit `--upgrade`.
+    /// The preview header was readable, but the full lockfile failed to deserialize.
     unreadable: bool,
 }
 
