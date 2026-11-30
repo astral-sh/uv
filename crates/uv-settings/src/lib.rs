@@ -195,11 +195,10 @@ impl FilesystemOptions {
         let file = root.join("uv.toml");
 
         tracing::debug!("Searching for user configuration in: {}", file.display());
-        match read_file(&file) {
-            Ok(parsed) => {
+        match read_uv_toml(&file, Some(Origin::User), strict_config) {
+            Ok(options) => {
                 tracing::debug!("Found user configuration in: {}", file.display());
-                let options = validate_uv_toml(&file, parsed, strict_config)?;
-                Ok(Some(Self(options.with_origin(Origin::User))))
+                Ok(Some(Self(options)))
             }
             Err(Error::Io(err))
                 if matches!(
@@ -225,8 +224,8 @@ impl FilesystemOptions {
         };
 
         tracing::debug!("Found system configuration in: {}", file.display());
-        let options = validate_uv_toml(&file, read_file(&file)?, strict_config)?;
-        Ok(Some(Self(options.with_origin(Origin::System))))
+        let options = read_uv_toml(&file, Some(Origin::System), strict_config)?;
+        Ok(Some(Self(options)))
     }
 
     /// Find the [`FilesystemOptions`] for the given path.
@@ -264,24 +263,10 @@ impl FilesystemOptions {
     fn from_directory(dir: &Path, strict_config: bool) -> Result<Option<Self>, Error> {
         // Read a `uv.toml` file in the current directory.
         let path = dir.join("uv.toml");
-        match read_file(&path) {
-            Ok(parsed) => {
-                // If the directory also contains a `[tool.uv]` table in a `pyproject.toml` file,
-                // warn.
-                let pyproject = dir.join("pyproject.toml");
-                if let Ok(content) = fs_err::read_to_string(&pyproject) {
-                    let result = info_span!("toml::from_str filesystem options pyproject.toml", path = %pyproject.display())
-                        .in_scope(|| toml::from_str::<PyProjectToml>(&content)).ok();
-                    if let Some(masked) =
-                        result.and_then(|pyproject| pyproject.tool.and_then(|tool| tool.uv))
-                    {
-                        warn_uv_toml_masked_fields(&masked.options);
-                    }
-                }
-
+        match read_uv_toml(&path, Some(Origin::Project), strict_config) {
+            Ok(options) => {
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                let options = validate_uv_toml(&path, parsed, strict_config)?;
-                return Ok(Some(Self(options.with_origin(Origin::Project))));
+                return Ok(Some(Self(options)));
             }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -338,7 +323,7 @@ impl FilesystemOptions {
         let path = path.as_ref();
         tracing::debug!("Reading user configuration from: {}", path.display());
 
-        let options = validate_uv_toml(path, read_file(path)?, strict_config)?;
+        let options = read_uv_toml(path, None, strict_config)?;
         Ok(Self(options))
     }
 }
@@ -349,8 +334,12 @@ impl From<Options> for FilesystemOptions {
     }
 }
 
-/// Parse a `uv.toml` file and resolve paths relative to its directory.
-fn read_file(path: &Path) -> Result<ParsedOptions, Error> {
+/// Load and validate a `uv.toml` file, resolving paths relative to its directory.
+fn read_uv_toml(
+    path: &Path,
+    origin: Option<Origin>,
+    strict_config: bool,
+) -> Result<Options, Error> {
     let content = fs_err::read_to_string(path)?;
     let mut parsed =
         info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
@@ -365,7 +354,14 @@ fn read_file(path: &Path) -> Result<ParsedOptions, Error> {
     if let Some(parent) = std::path::absolute(path)?.parent() {
         parsed.options = parsed.options.relative_to(parent)?;
     }
-    Ok(parsed)
+    if origin == Some(Origin::Project) {
+        warn_uv_toml_masked_fields(&path.with_file_name("pyproject.toml"));
+    }
+    let options = validate_uv_toml(path, parsed, strict_config)?;
+    Ok(match origin {
+        Some(origin) => options.with_origin(origin),
+        None => options,
+    })
 }
 
 /// If `required_version` is set and incompatible with the running uv, return the corresponding
@@ -526,11 +522,22 @@ fn validate_uv_toml(
     Ok(parsed.options)
 }
 
-/// Validate that an [`Options`] contains no fields that `uv.toml` would mask
-///
-/// This is essentially the inverse of [`validate_uv_toml`].
+/// Warn about settings in an adjacent `pyproject.toml` that `uv.toml` masks.
 #[allow(deprecated)]
-fn warn_uv_toml_masked_fields(options: &Options) {
+fn warn_uv_toml_masked_fields(path: &Path) {
+    let Ok(content) = fs_err::read_to_string(path) else {
+        return;
+    };
+    let Ok(pyproject) =
+        info_span!("toml::from_str filesystem options pyproject.toml", path = %path.display())
+            .in_scope(|| toml::from_str::<PyProjectToml>(&content))
+    else {
+        return;
+    };
+    let Some(masked) = pyproject.tool.and_then(|tool| tool.uv) else {
+        return;
+    };
+    let options = &masked.options;
     let Options {
         globals:
             GlobalOptions {

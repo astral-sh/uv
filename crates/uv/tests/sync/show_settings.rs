@@ -2811,8 +2811,8 @@ fn unknown_pyproject_setting() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An unknown setting in a discovered `pyproject.toml` is fatal even in quiet mode,
-/// so discovery cannot continue to an ancestor configuration file.
+/// In strict mode, an unknown setting in `pyproject.toml` is fatal even with `--quiet`.
+/// Discovery stops without falling back to a parent configuration file.
 #[test]
 fn strict_config_unknown_pyproject_setting() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
@@ -2917,7 +2917,7 @@ fn strict_config_required_version() -> anyhow::Result<()> {
         .child("pyproject.toml")
         .write_str(indoc::indoc! {r#"
             [tool.uv]
-            required-version = ">=9999"
+            required-version = "<0.1"
             unknown = true
         "#})?;
 
@@ -2926,7 +2926,7 @@ fn strict_config_required_version() -> anyhow::Result<()> {
         .args(["cache", "dir"]), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Required uv version `>=9999` does not match the running version `[UV_VERSION]`
+    error: Required uv version `<0.1` does not match the running version `[UV_VERSION]`
     ");
 
     Ok(())
@@ -2982,7 +2982,7 @@ fn strict_config_no_config() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Invalid values for recognized options still use the ordinary settings-discovery behavior.
+/// A type error prevents uv from checking for unknown keys in the child configuration.
 #[test]
 fn strict_config_known_type_error() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
@@ -2990,6 +2990,7 @@ fn strict_config_known_type_error() -> anyhow::Result<()> {
     project.create_dir_all()?;
     project.child("pyproject.toml").write_str(indoc::indoc! {r"
         [tool.uv]
+        unknown = true
         index-url = true
     "})?;
     context
@@ -3013,9 +3014,9 @@ fn strict_config_known_type_error() -> anyhow::Result<()> {
 
     ----- stderr -----
     warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 13
+      TOML parse error at line 3, column 13
         |
-      2 | index-url = true
+      3 | index-url = true
         |             ^^^^
       invalid type: boolean `true`, expected a string
     ");
