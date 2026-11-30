@@ -131,11 +131,9 @@ pub async fn list(
                 let filesystem = filesystem.clone();
                 async move {
                     let capabilities = IndexCapabilities::default();
-                    let settings = ResolverInstallerSettings::try_from(combine_tool_options(
-                        args,
-                        tool.options().clone().into(),
-                        filesystem,
-                    )?)?;
+                    let options =
+                        combine_tool_options(args, tool.options().clone().into(), filesystem)?;
+                    let settings = ResolverInstallerSettings::try_from(options)?;
                     let interpreter = tool_env.environment().interpreter();
 
                     let client = RegistryClientBuilder::new(

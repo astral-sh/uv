@@ -347,8 +347,6 @@ async fn upgrade_tool(
         }
     }
 
-    // Prefer CLI options, then receipt options, then configuration. A configured proxy
-    // takes the place of its saved copy.
     let options = combine_tool_options(args.clone(), receipt, filesystem.clone())?;
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
