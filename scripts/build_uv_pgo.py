@@ -283,12 +283,16 @@ def main() -> None:
             environment.get("RUSTFLAGS"), f"-Cprofile-use={merged_profile}"
         ),
     }
+    # Both ordering methods use the same project, already locked and synced by PGO.
+    startup_project = corpus_directory / "sentry"
     if qemu:
         if target.startswith("aarch64-"):
             optimized_environment["RUSTFLAGS"] = append_flags(
                 optimized_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
             )
         optimized_environment["UV_PGO_QEMU"] = qemu
+        optimized_environment["UV_PGO_PROJECT"] = str(startup_project)
+        optimized_environment["UV_EXCLUDE_NEWER"] = DEPENDENCY_EXCLUDE_NEWER
         cargo_target = target.upper().replace("-", "_")
         optimized_environment[f"CARGO_TARGET_{cargo_target}_LINKER"] = str(
             REPOSITORY_ROOT / "scripts" / "link_uv_startup.py"
@@ -297,7 +301,7 @@ def main() -> None:
     if temporal:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            names = startup_order(binary, profiler, directory)
+            names = startup_order(binary, profiler, directory, startup_project)
             order = directory / "uv.order"
             link_map = directory / "uv.map"
             flags = startup_link_flags(target, names, order, link_map)
@@ -318,7 +322,9 @@ def main() -> None:
     )
 
 
-def startup_order(binary: Path, profiler: Path, directory: Path) -> list[str]:
+def startup_order(
+    binary: Path, profiler: Path, directory: Path, project: Path
+) -> list[str]:
     """Keep the short version path first, then add functions from a locked run."""
     environment = {
         key: value
@@ -329,19 +335,9 @@ def startup_order(binary: Path, profiler: Path, directory: Path) -> list[str]:
         UV_OFFLINE="1",
         UV_NO_CONFIG="1",
         UV_CACHE_DIR=str(directory / "cache"),
-        UV_PYTHON=sys.executable,
+        UV_EXCLUDE_NEWER=DEPENDENCY_EXCLUDE_NEWER,
+        UV_NO_BUILD="1",
         UV_PYTHON_DOWNLOADS="never",
-        LLVM_PROFILE_FILE=str(directory / "setup.profraw"),
-    )
-    (directory / "pyproject.toml").write_text(
-        '[project]\nname = "startup"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
-    )
-    subprocess.run(
-        [binary, "sync", "--quiet"],
-        cwd=directory,
-        env=environment,
-        check=True,
-        timeout=60,
     )
     # Clap handles --version with process::exit, which skips the LLVM profile
     # flush on Windows. The self version subcommand returns through main.
@@ -349,13 +345,13 @@ def startup_order(binary: Path, profiler: Path, directory: Path) -> list[str]:
     names = {}
     for label, args in (
         ("version", version),
-        ("run", ["run", "--locked", "--", "python", "-c", "pass"]),
+        ("run", ["run", "--locked", "--", "python", "--version"]),
     ):
         profile = directory / f"{label}.profraw"
         environment["LLVM_PROFILE_FILE"] = str(profile)
         subprocess.run(
             [binary, *args],
-            cwd=directory,
+            cwd=project,
             env=environment,
             check=True,
             stdout=subprocess.DEVNULL,

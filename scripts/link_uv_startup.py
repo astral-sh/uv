@@ -11,6 +11,14 @@
 
 Use `python scripts/build_uv_pgo.py --order-startup` on native x86-64 or ARM64
 Linux with glibc, Rust's bundled LLD, cc and the matching qemu-user binary.
+
+For PGO, `build_uv_pgo.py` resolves, locks, exports, installs and syncs the
+pinned ecosystem projects. For the link order, we first trace `uv --version`.
+We then trace `uv run --locked -- python --version` in the Sentry project
+that PGO already locked and synced. This checks the lockfile and installed
+dependencies and launches the project interpreter. We append functions in
+order of first use, skipping those already seen in the version trace.
+
 The linker runs while rustc's temporary objects are still available, so the
 second link reuses the same PGO and fat LTO output.
 """
@@ -23,35 +31,27 @@ from itertools import pairwise
 from pathlib import Path
 
 
-def train(binary: Path, directory: Path, qemu: str) -> list[str]:
-    # Keep discovery, interpreter selection and the cache local to the fixture.
+def train(binary: Path, directory: Path, qemu: str, project: Path) -> list[str]:
     environment = {
         "HOME": str(directory),
         "PATH": os.environ["PATH"],
+        "UV_CACHE_DIR": str(directory / "cache"),
+        "UV_EXCLUDE_NEWER": os.environ["UV_EXCLUDE_NEWER"],
+        "UV_NO_BUILD": "1",
+        "UV_NO_CONFIG": "1",
         "UV_OFFLINE": "1",
-        "UV_PYTHON": sys.executable,
         "UV_PYTHON_DOWNLOADS": "never",
     }
     if prefix := os.environ.get("QEMU_LD_PREFIX"):
         environment["QEMU_LD_PREFIX"] = prefix
-    (directory / "pyproject.toml").write_text(
-        '[project]\nname = "startup"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
-    )
-    subprocess.run(
-        [binary, "sync", "--quiet"],
-        cwd=directory,
-        env=environment,
-        check=True,
-        timeout=60,
-    )
 
     trace = directory / "trace"
     names = {}
-    for args in (["--version"], ["run", "--locked", "--", "/usr/bin/true"]):
+    for args in (["--version"], ["run", "--locked", "--", "python", "--version"]):
         before = len(names)
         subprocess.run(
             [qemu, "-d", "in_asm", "-D", trace, binary, *args],
-            cwd=directory,
+            cwd=project,
             env=environment,
             stdout=subprocess.DEVNULL,
             check=True,
@@ -105,7 +105,12 @@ def main() -> None:
         training_args = [arg for arg in training_args if arg != "-Wl,--strip-all"]
         subprocess.run(["cc", *training_args], check=True)
 
-        names = train(binary, directory, os.environ["UV_PGO_QEMU"])
+        names = train(
+            binary,
+            directory,
+            os.environ["UV_PGO_QEMU"],
+            Path(os.environ["UV_PGO_PROJECT"]),
+        )
         order = directory / "uv.order"
         order.write_text("\n".join(names) + "\n")
         link_map = directory / "uv.map"
