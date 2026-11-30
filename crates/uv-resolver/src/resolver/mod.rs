@@ -1282,7 +1282,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         )
                     {
                         // ...but the wheel doesn't support it in this fork, it's incompatible.
-                        if !env.included_by_marker(wheel_marker.and(environment_marker)) {
+                        let coverage = env.wheel_coverage(wheel_marker, environment_marker);
+                        if !env.included_by_marker(coverage.and(environment_marker)) {
                             return Ok(Some(ResolverVersion::Unavailable(
                                 version.clone(),
                                 UnavailableVersion::IncompatibleDist(IncompatibleDist::Wheel(
@@ -1680,14 +1681,15 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             // If the platform is part of the current environment...
             if env.included_by_marker(marker) {
                 // But isn't supported by the distribution in this fork...
-                if !env.included_by_marker(artifact_markers.and(marker))
+                let coverage = env.wheel_coverage(artifact_markers, marker);
+                if !env.included_by_marker(coverage.and(marker))
                     && env.included_by_marker(find_environments(id, pubgrub).and(marker))
                 {
                     // Separate the required environment from the candidate's wheel coverage in
                     // this fork, allowing environments in neither set to fall on either side.
                     // For example, Darwin == 24 becomes Darwin < 25 when the wheels require
                     // Darwin >= 25. This avoids introducing forks for unrelated wheel tags.
-                    let coverage = dist.implied_markers().and(fork_markers);
+                    let coverage = coverage.and(fork_markers);
                     let split = marker.restrict(marker.or(coverage));
                     let Some((left, right)) = fork_version_by_marker(env, split) else {
                         return Ok(Some(ResolverVersion::Unavailable(

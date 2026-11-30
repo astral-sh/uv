@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use itertools::Itertools;
 use tracing::trace;
@@ -183,6 +183,25 @@ impl ResolverEnvironment {
             Kind::Specific { .. } => true,
             Kind::Universal { ref markers, .. } => !markers.is_disjoint(marker),
         }
+    }
+
+    /// Return the wheel coverage to use when checking a required environment in this fork.
+    pub(crate) fn wheel_coverage(&self, artifacts: MarkerTree, required: MarkerTree) -> MarkerTree {
+        static AARCH64: LazyLock<MarkerTree> = LazyLock::new(|| {
+            "platform_machine == 'aarch64'"
+                .parse()
+                .expect("valid marker")
+        });
+        static ARM64: LazyLock<MarkerTree> =
+            LazyLock::new(|| "platform_machine == 'arm64'".parse().expect("valid marker"));
+
+        // A dependency can split a macOS environment on `platform_machine == 'aarch64'`, even
+        // though Python reports `arm64` on Apple Silicon. Map `arm64` wheel coverage to `aarch64`
+        // only when the target requires that spelling, so `!= 'arm64'` still excludes ARM wheels.
+        if self.included_by_marker(required.and(AARCH64.negate())) {
+            return artifacts;
+        }
+        artifacts.or(artifacts.restrict(*ARM64).and(*AARCH64))
     }
 
     /// Returns true if the dependency represented by this forker may be

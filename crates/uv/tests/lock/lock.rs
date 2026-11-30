@@ -45111,6 +45111,54 @@ fn lock_supported_environment_wheel_only_package_requires_compatible_wheels() ->
     Ok(())
 }
 
+/// When requirements split a macOS environment on `platform_machine == 'aarch64'`,
+/// both forks should accept `arm64` wheels.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_supported_environment_macos_aarch64_fork() -> Result<()> {
+    let server = PackseServer::from_toml(indoc! {r#"
+        name = "supported-environment-macos-aarch64-fork"
+
+        [root]
+
+        [expected]
+        satisfiable = true
+
+        [packages.a.versions."1.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-macosx_11_0_arm64"]
+
+        [packages.a.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-macosx_11_0_arm64"]
+    "#})?;
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = [
+                "a==1.0.0; platform_machine == 'aarch64'",
+                "a==2.0.0; platform_machine != 'aarch64'",
+            ]
+
+            [tool.uv]
+            environments = ["sys_platform == 'darwin'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// An abi3 wheel (e.g., `cp37-abi3`) should be considered compatible with any Python version at or
 /// above the tag's version. When `tool.uv.environments` constrains to a specific Python version
 /// (e.g., 3.12), the resolver should recognize that a `cp37-abi3` wheel covers that environment
