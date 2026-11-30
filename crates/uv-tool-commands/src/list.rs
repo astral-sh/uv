@@ -15,7 +15,7 @@ use uv_distribution_types::{IndexCapabilities, RequiresPython};
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
 use uv_python_types::LenientImplementationName;
-use uv_settings::{Combine, ResolverInstallerOptions};
+use uv_settings::ResolverInstallerOptions;
 use uv_tool::InstalledTools;
 use uv_warnings::warn_user;
 
@@ -131,9 +131,9 @@ pub async fn list(
                 let filesystem = filesystem.clone();
                 async move {
                     let capabilities = IndexCapabilities::default();
-                    let settings = ResolverInstallerSettings::try_from(args.combine(
-                        combine_tool_options(tool.options().clone().into(), filesystem),
-                    ))?;
+                    let options =
+                        combine_tool_options(args, tool.options().clone().into(), filesystem)?;
+                    let settings = ResolverInstallerSettings::try_from(options)?;
                     let interpreter = tool_env.environment().interpreter();
 
                     let client = RegistryClientBuilder::new(
