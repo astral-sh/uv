@@ -2843,7 +2843,9 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
             "unknown\"\\.field\u202E" = true
         "#})?;
 
-    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+    // The standard filters rewrite backslashes as path separators.
+    let filters: &[(&str, &str)] = &[];
+    uv_snapshot!(filters, context.external_command(get_bin!())
         .args(["cache", "dir"]), @r#"
     exit_code: 0 (success)
     ----- stdout -----
