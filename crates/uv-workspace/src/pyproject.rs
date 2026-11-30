@@ -438,9 +438,11 @@ pub struct ToolUv {
 
     /// The proxy indexes to use when resolving and downloading packages.
     ///
-    /// `proxy-for` names a configured upstream index, `url` sets the proxy's Simple API URL, and
-    /// `artifact-base-url` sets its package download URL prefix. uv records upstream URLs in
-    /// lockfiles.
+    /// `proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages
+    /// at the proxy's `url` and downloads files under the proxy's `artifact-base-url`.
+    ///
+    /// In lockfiles, uv records the upstream index URL. For package file URLs, uv replaces
+    /// the proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.
     #[option(
         default = "[]",
         value_type = "dict",

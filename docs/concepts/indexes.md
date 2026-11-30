@@ -68,23 +68,20 @@ published packages, while others use the upstream index directly. Configuring th
 between the proxy and upstream index lets both groups share a lockfile without changing its URLs.
 
 To configure a proxy index, add a `[[tool.uv.proxy-index]]` entry with `proxy-for` set to the
-upstream index's name. The proxy's `url` tells uv where to look up packages, and its
-`artifact-base-url` tells uv where to download them. In `uv.toml`, use `[[proxy-index]]` instead.
+upstream index's name or Simple API URL. The proxy's `url` tells uv where to look up packages, and
+its `artifact-base-url` tells uv where to download them. In `uv.toml`, use `[[proxy-index]]`
+instead.
 
-To use a PyPI proxy across projects, add both entries to your user-level
-[`uv.toml`](./configuration-files.md):
+A URL target selects an existing index, including PyPI when it is the implicit default. It must be
+an absolute HTTP(S) URL without credentials, a query, or a fragment. To proxy PyPI across projects
+that use it as the default, add this entry to your user-level [`uv.toml`](./configuration-files.md):
 
 ```toml title="uv.toml"
-[[index]]
-name = "pypi"
-url = "https://pypi.org/simple/"
-default = true
-
 [[proxy-index]]
-name = "pypi-proxy"
+name = "mirror"
 url = "https://proxy.example.com/simple/"
 artifact-base-url = "https://proxy.example.com/files/"
-proxy-for = "pypi"
+proxy-for = "https://pypi.org/simple/"
 ```
 
 !!! note
@@ -100,7 +97,8 @@ upstream index for that package. Without this field, uv downloads directly from 
 artifact URL. `uv pip compile --format pylock.toml` records the upstream URL in `packages.index`
 when it selects a file from a proxied index.
 
-To proxy a different index, give the upstream index a `name` and an `artifact-base-url`:
+To proxy a different index, configure its `artifact-base-url`. Give the upstream a `name` if you
+want to select it by name:
 
 ```toml title="uv.toml"
 [[index]]

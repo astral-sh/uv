@@ -1834,6 +1834,71 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
     Ok(())
 }
 
+/// The saved proxy and the live proxy target the same upstream despite the trailing slash.
+#[tokio::test]
+async fn tool_upgrade_reconciles_saved_proxy_url_target() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let wheel = context.read_bytes(
+        context
+            .workspace_root
+            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+    );
+    let server = PackageServer::new(&"simple-launcher".parse()?).await;
+    mount_simple_launcher_index(
+        &server,
+        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
+        &wheel,
+    )
+    .await;
+    let uv_toml = context.temp_dir.child("uv.toml");
+    let proxy = format!(
+        indoc! {r#"
+            [[proxy-index]]
+            name = "receipt-proxy"
+            url = "http://proxy-user:proxy-secret@{}/simple"
+            artifact-base-url = "{}"
+            proxy-for = "https://pypi.org/simple"
+        "#},
+        server.mock_server().address(),
+        server.file_url(""),
+    );
+    uv_toml.write_str(&proxy)?;
+
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_eq!(
+        receipt["tool"]["options"]["proxy-index"][0]["proxy-for"].as_str(),
+        Some("https://pypi.org/simple")
+    );
+
+    uv_toml.write_str(&proxy.replace("https://pypi.org/simple", "https://pypi.org/simple/"))?;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    Ok(())
+}
+
 /// If a private proxy returns 404 to anonymous requests, dropping the receipt's
 /// authentication requirement lets the upgrade install a same-named tool from the next index.
 #[tokio::test]

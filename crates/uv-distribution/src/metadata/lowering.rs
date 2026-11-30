@@ -11,7 +11,7 @@ use uv_cache::Cache;
 use uv_distribution_filename::DistExtension;
 use uv_distribution_types::{
     Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, Origin, ProxyIndex,
-    Requirement, RequirementScope, RequirementSource,
+    ProxyUpstreamIndex, Requirement, RequirementScope, RequirementSource,
 };
 use uv_fs::{Simplified, normalize_absolute_path, normalize_path};
 use uv_git_types::{GitLfs, GitReference, GitUrl, GitUrlParseError};
@@ -563,13 +563,11 @@ pub enum LoweringError {
         index: IndexName,
         hint: Option<String>,
     },
-    #[error(
-        "Package `{package}` references proxy index `{index}` in `tool.uv.sources`. Use its upstream index `{upstream}` instead"
-    )]
+    #[error("Package `{package}` references proxy index `{index}` in `tool.uv.sources`")]
     ProxyIndexSource {
         package: PackageName,
         index: IndexName,
-        upstream: IndexName,
+        upstream: ProxyUpstreamIndex,
     },
     #[error("Workspace members are not allowed in non-workspace contexts")]
     WorkspaceMember,
@@ -617,6 +615,14 @@ impl uv_errors::Hinted for LoweringError {
             Self::MissingIndex {
                 hint: Some(hint), ..
             } => uv_errors::Hints::from(hint.clone()),
+            Self::ProxyIndexSource { upstream, .. } => uv_errors::Hints::from(match upstream {
+                ProxyUpstreamIndex::Name(name) => {
+                    format!("Use its upstream index `{name}` instead")
+                }
+                ProxyUpstreamIndex::Url(url) => format!(
+                    "To pin this package, name the upstream index `{url}` in `[[tool.uv.index]]` and use that name in `tool.uv.sources`"
+                ),
+            }),
             _ => uv_errors::Hints::none(),
         }
     }
@@ -792,7 +798,7 @@ fn registry_source<'a>(
     name: IndexName,
     origin: RequirementOrigin,
     declared_indexes: impl Iterator<Item = &'a Index>,
-    declared_proxies: impl Iterator<Item = &'a ProxyIndex>,
+    mut declared_proxies: impl Iterator<Item = &'a ProxyIndex>,
     locations: &'a IndexLocations,
     conflict: Option<ConflictItem>,
     credentials_cache: &CredentialsCache,
@@ -803,13 +809,12 @@ fn registry_source<'a>(
         .chain(declared_indexes)
         .find(|index| index.name.as_ref() == Some(&name))
     else {
-        let upstream = locations
-            .proxy_target(&name)
-            .into_iter()
-            .chain(declared_proxies.filter_map(|proxy| {
-                (proxy.name.as_ref() == Some(&name)).then_some(&proxy.proxy_for)
-            }))
-            .next();
+        let upstream = locations.proxy_target(&name).or_else(|| {
+            declared_proxies
+                .find(|proxy| proxy.name.as_ref() == Some(&name))?
+                .proxy_for
+                .as_ref()
+        });
         if let Some(upstream) = upstream {
             return Err(LoweringError::ProxyIndexSource {
                 package: requirement.name.clone(),
