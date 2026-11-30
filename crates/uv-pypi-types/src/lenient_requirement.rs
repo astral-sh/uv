@@ -31,7 +31,7 @@ static FIXUPS: &[(FixUp, &str)] = &[
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        |input| regex!(r"(\d\.\d)\*").replace_all(input, r"${1}.*"),
+        |input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*"),
         "inserting missing dot",
     ),
     // Given `>=3.6,`, rewrite to `>=3.6`
@@ -294,6 +294,15 @@ mod tests {
                 .into();
         let expected: VersionSpecifiers =
             VersionSpecifiers::from_str(">=2.7,!=3.0.*,!=3.1.*,!=3.2.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn specifier_missing_dot_multiple_digits() {
+        let actual: VersionSpecifiers = LenientVersionSpecifiers::from_str("!=12.34*")
+            .unwrap()
+            .into();
+        let expected: VersionSpecifiers = VersionSpecifiers::from_str("!=12.34.*").unwrap();
         assert_eq!(actual, expected);
     }
 
