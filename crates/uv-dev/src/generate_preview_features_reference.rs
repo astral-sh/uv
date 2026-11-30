@@ -472,6 +472,13 @@ mod tests {
         The `uv workspace metadata` command exposes structured information about a workspace and its
         resolved dependencies for use by other tools. Its output is experimental and may change; use
         `--sync` to include a mapping from importable modules to the packages that provide them.
+
+        ### `zip-codec` {#zip-codec}
+
+        Use `zip-codec` for ZIP extraction, wheel metadata, and wheel builds.
+        The decoder checks ZIP framing and supports stored and DEFLATE entries.
+        The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
+        and later, where `zipimport` supports ZIP64.
         "##);
     }
 }

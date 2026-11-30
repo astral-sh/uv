@@ -228,7 +228,7 @@ pub async fn read_codec_metadata<R: tokio::io::AsyncRead + tokio::io::AsyncSeek 
     filename: &WheelFilename,
     reader: R,
 ) -> Result<WheelMetadata, Error> {
-    let mut archive = ZipArchive::open(reader).await?;
+    let mut archive = uv_extract::open_zip(reader).await?;
     let (index, stem) = codec_dist_info(filename, &archive)?;
     let core = codec_file(&mut archive, index).await?;
     let variant = if let Some(label) = filename.variant() {
@@ -247,7 +247,7 @@ pub async fn read_archive_wheel_variant(
 ) -> Result<VariantsJsonContent, Error> {
     let file = fs_err::tokio::File::open(path).await.map_err(Error::Io)?;
     if ZipBackend::current() == ZipBackend::ZipCodec {
-        let mut archive = ZipArchive::open(file).await?;
+        let mut archive = uv_extract::open_zip(file).await?;
         let (_, stem) = codec_dist_info(filename, &archive)?;
         return codec_variant(&mut archive, &stem, label).await;
     }

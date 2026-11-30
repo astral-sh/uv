@@ -52,7 +52,6 @@ pub(super) fn extract(
         suffix: Vec::new(),
         downloaded: 0,
         position: 0,
-        probe: true,
     };
     let result = unzip_codec(&mut reader, target.path(), hash_contents);
     // Even an apparent framing error may have come from a stale range response.
@@ -81,7 +80,6 @@ struct Download {
     suffix: Vec<u8>,
     downloaded: u64,
     position: u64,
-    probe: bool,
 }
 
 impl Download {
@@ -95,7 +93,6 @@ impl Download {
         const LIMIT: u64 = 8 * 1024 * 1024;
         let needed = self.ranges.length - self.position;
         if needed > LIMIT || self.position == 0 {
-            self.probe = false;
             return;
         }
         let length = needed
@@ -115,8 +112,6 @@ impl Download {
         {
             bytes.append(&mut self.suffix);
             self.suffix = bytes;
-        } else {
-            self.probe = false;
         }
     }
 
@@ -144,7 +139,8 @@ impl Read for Download {
         if buffer.is_empty() || self.position >= self.ranges.length {
             return Ok(0);
         }
-        if self.probe && self.position < self.suffix_start() {
+        // Once we start staging the sequential response, all further reads can wait for it.
+        if self.downloaded == 0 && self.position < self.suffix_start() {
             self.extend_suffix();
         }
         let count = if self.position >= self.suffix_start() {

@@ -139,10 +139,12 @@ pub enum ZipBackend {
 impl ZipBackend {
     /// Standalone library callers may have no preview configuration.
     pub fn current() -> Self {
-        if PREVIEW.get().is_some() && is_enabled(PreviewFeature::ZipCodec) {
-            Self::ZipCodec
-        } else {
-            Self::AsyncZip
+        match PREVIEW.get() {
+            None => Self::AsyncZip,
+            #[cfg(feature = "testing")]
+            Some(PreviewMode::Test(_)) if !test::HELD.get() => Self::AsyncZip,
+            Some(_) if is_enabled(PreviewFeature::ZipCodec) => Self::ZipCodec,
+            Some(_) => Self::AsyncZip,
         }
     }
 }

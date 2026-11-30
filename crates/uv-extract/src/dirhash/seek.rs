@@ -17,7 +17,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
 use uv_preview::ZipBackend;
 use uv_threads::initialize_rayon_once;
-use zip_codec::{Member, MemberPayload, ZipArchive};
+use zip_codec::{Member, MemberPayload};
 
 use super::{
     DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
@@ -158,7 +158,7 @@ pub(crate) fn unzip_codec(
     use std::io::Write;
 
     block_on(async {
-        let mut archive = ZipArchive::open(AllowStdIo::new(reader).compat()).await?;
+        let mut archive = crate::open_zip(AllowStdIo::new(reader).compat()).await?;
         let mut indices: Vec<_> = (0..archive.entries().len()).collect();
         indices.sort_unstable_by_key(|&index| archive.entries()[index].directory().position());
         let mut paths = FxHashSet::default();

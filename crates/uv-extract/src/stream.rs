@@ -26,8 +26,7 @@ use uv_static::TarBackend;
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -91,26 +90,6 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
         )));
     };
     Ok((target, files))
-}
-
-/// Extract a streaming ZIP archive and compute a hash tree of the extracted files.
-///
-/// The tree includes regular-file paths, contents, and empty directories. ZIP entries are never
-/// followed as symlinks; non-directory entries are materialized and hashed as regular files.
-///
-/// See [`unzip`] for details on buffering, cleanup, and finalizing download hashes.
-pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
-    target: TempDir,
-) -> Result<(TempDir, Vec<HashedFile>, DirhashTree), Error> {
-    let (target, UnzipOutput::Hashed { files, tree }) =
-        unzip_streaming(reader, target, true, None).await?
-    else {
-        return Err(Error::Io(std::io::Error::other(
-            "streaming ZIP hash tree was not computed",
-        )));
-    };
-    Ok((target, files, tree))
 }
 
 /// Feed a borrowed archive reader to an extraction worker that owns the temporary directory.

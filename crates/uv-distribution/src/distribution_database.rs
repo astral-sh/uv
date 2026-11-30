@@ -30,7 +30,7 @@ use uv_distribution_types::{
     MetadataHashPolicy, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
     parse_url_hashes,
 };
-use uv_extract::dirhash::{DirectoryDigest, HashedFile};
+use uv_extract::dirhash::{DirectoryDigest, HashedFile, UnzipOutput};
 use uv_extract::hash::Hasher;
 use uv_fs::{LockedFile, write_atomic};
 use uv_git::{Fetch, GIT_LFS, GitError};
@@ -48,7 +48,7 @@ use uv_types::{BuildContext, BuildStack};
 use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
-use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor};
+use crate::extracted_wheel::{ExtractedWheel, WheelExtractor};
 use crate::hash::{ArtifactHashPolicy, DownloadHashVerifier, HTTP_DEFAULT_HASH_ALGORITHMS};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
@@ -1631,9 +1631,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         extracted: ExtractedWheel,
         target: &Path,
     ) -> Result<ArchiveId, Error> {
-        let (temp_dir, hashed_wheel) = extracted.into_parts();
+        let ExtractedWheel { temp_dir, files } = extracted;
         let cache = self.build_context.cache();
-        let (temp_dir, id) = if let Some(HashedWheel { files, tree }) = hashed_wheel {
+        let (temp_dir, id) = if let UnzipOutput::Hashed { files, tree } = files {
             let digest = DirectoryDigest::from(tree.hash());
             let id = ArchiveId::from_digest(digest.into());
             let cache = cache.clone();

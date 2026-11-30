@@ -1,9 +1,9 @@
-use async_zip::base::write::{EntrySeekableWriter, ZipFileWriter};
+use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as base64};
 use fs_err::File;
 use futures_lite::future::block_on;
-use futures_lite::io::{AsyncSeek, AsyncWrite, AsyncWriteExt};
+use futures_lite::io::{AsyncSeek, AsyncWrite, BlockOn};
 use globset::{GlobSet, GlobSetBuilder};
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
@@ -456,6 +456,16 @@ struct RecordEntry {
     size: u64,
 }
 
+impl RecordEntry {
+    fn from_bytes(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.to_owned(),
+            hash: base64.encode(Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        }
+    }
+}
+
 /// Read the input file and write it both to the hasher and the target file.
 ///
 /// We're implementing this tee-ing manually since there is no sync `InspectReader` or std tee
@@ -873,56 +883,13 @@ impl<W: Write + Seek + Unpin> ZipDirectoryWriter<SyncWriter<W>> {
     }
 }
 
-struct EntryWriter<'writer, W: AsyncWrite + AsyncSeek + Unpin> {
-    writer: Option<EntrySeekableWriter<'writer, W>>,
-}
-
-impl<'writer, W: AsyncWrite + AsyncSeek + Unpin> EntryWriter<'writer, W> {
-    fn new(writer: EntrySeekableWriter<'writer, W>) -> Self {
-        Self {
-            writer: Some(writer),
-        }
-    }
-
-    fn close(mut self) -> Result<(), Error> {
-        let Some(writer) = self.writer.take() else {
-            return Ok(());
-        };
-        block_on(writer.close())?;
-        Ok(())
-    }
-}
-
-impl<W: AsyncWrite + AsyncSeek + Unpin> Write for EntryWriter<'_, W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let Some(writer) = self.writer.as_mut() else {
-            return Err(io::Error::other(
-                "wheel ZIP entry writer was already closed",
-            ));
-        };
-        block_on(writer.write(buffer))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let Some(writer) = self.writer.as_mut() else {
-            return Ok(());
-        };
-        block_on(writer.flush())
-    }
-}
-
 impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
         // Set appropriate permissions for metadata files (644 = rw-r--r--)
         self.add_bytes(path, bytes, Self::REGULAR_FILE_MODE)?;
 
-        let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
-        self.record.push(RecordEntry {
-            path: path.to_string(),
-            hash,
-            size: bytes.len() as u64,
-        });
+        self.record.push(RecordEntry::from_bytes(path, bytes));
 
         Ok(())
     }
@@ -949,21 +916,15 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
             let bytes = fs_err::read(file)?;
             self.add_bytes(path, &bytes, mode)?;
 
-            let hash = base64.encode(Sha256::new().chain_update(&bytes).finalize());
-            self.record.push(RecordEntry {
-                path: path.to_string(),
-                hash,
-                size: bytes.len() as u64,
-            });
+            self.record.push(RecordEntry::from_bytes(path, &bytes));
         } else {
             let mut reader = BufReader::new(File::open(file)?);
             let record = match &mut self.writer {
                 WheelWriter::AsyncZip(writer) => {
                     let entry = Self::entry(path, self.compression, mode);
-                    let mut writer =
-                        EntryWriter::new(block_on(writer.write_entry_seekable(entry))?);
-                    let record = write_hashed(path, &mut reader, &mut writer)?;
-                    writer.close()?;
+                    let mut writer = block_on(writer.write_entry_seekable(entry))?;
+                    let record = write_hashed(path, &mut reader, &mut BlockOn::new(&mut writer))?;
+                    block_on(writer.close())?;
                     record
                 }
                 WheelWriter::Codec(writer) => {
@@ -1052,12 +1013,7 @@ impl FilesystemWriter {
 impl DirectoryWriter for FilesystemWriter {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
-        let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
-        self.record.push(RecordEntry {
-            path: path.to_string(),
-            hash,
-            size: bytes.len() as u64,
-        });
+        self.record.push(RecordEntry::from_bytes(path, bytes));
 
         Ok(fs_err::write(self.root.join(path), bytes)?)
     }
