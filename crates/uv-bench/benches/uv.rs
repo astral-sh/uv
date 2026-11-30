@@ -266,13 +266,9 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::PerIteration,
         );
     });
-
-    uv_preview::set(Preview::default())
-        .expect("Failed to restore default preview features after tar benchmark");
-    uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
-fn unzip_wheel_many_files(c: &mut Criterion<WallTime>) {
+fn extract_wheel_many_files(c: &mut Criterion<WallTime>) {
     if is_codspeed_simulation() {
         return;
     }
@@ -295,14 +291,7 @@ fn unzip_wheel_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::SmallInput,
         );
     });
-}
 
-fn prepare_wheel_many_files(c: &mut Criterion<WallTime>) {
-    if is_codspeed_simulation() {
-        return;
-    }
-
-    let archive = create_many_files_wheel();
     let filename =
         WheelFilename::from_str(MANY_FILES_WHEEL_FILENAME).expect("Invalid wheel filename");
 
@@ -458,6 +447,7 @@ fn criterion_with_preview() -> Criterion<WallTime> {
     uv_preview::set(Preview::default())
         .expect("Global preview features should not have been initialized already");
 
+    uv_preview::finalize().expect("Failed to finalize preview features");
     Criterion::default()
 }
 
@@ -468,8 +458,7 @@ criterion_group! {
         hash_sha256,
         hash_reader,
         unpack_sdist_many_files,
-        unzip_wheel_many_files,
-        prepare_wheel_many_files,
+        extract_wheel_many_files,
         install_wheel_many_files,
         resolve_warm_jupyter,
         resolve_warm_jupyter_universal,
