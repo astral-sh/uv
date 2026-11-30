@@ -47,7 +47,7 @@ struct ParsedOptions {
 /// An unrecognized key and its enclosing settings table, if any.
 #[derive(Debug, Clone)]
 struct UnknownSetting {
-    group: Option<String>,
+    group: Option<&'static str>,
     key: String,
 }
 
@@ -59,7 +59,7 @@ impl UnknownSetting {
             let components = prefix
                 .iter()
                 .copied()
-                .chain(self.group.as_deref())
+                .chain(self.group)
                 .chain(iter::once(self.key.as_str()));
             for (index, component) in components.enumerate() {
                 if index > 0 {
@@ -74,6 +74,9 @@ impl UnknownSetting {
 }
 
 /// Escape nonprinting Unicode that the TOML writer can include verbatim.
+///
+/// Quoted keys must use basic strings so TOML interprets the emitted `\u` and `\U`
+/// sequences as Unicode escapes. Literal strings preserve them as text.
 struct DiagnosticKeyWriter<W>(W);
 
 impl<W: fmt::Write> fmt::Write for DiagnosticKeyWriter<W> {
@@ -118,10 +121,14 @@ impl<'de> Deserialize<'de> for ParsedOptions {
                     parent: IgnoredPath::Root,
                     key: group,
                 } = parent
-                && matches!(group.as_str(), "pip" | "audit")
             {
+                let group = match group.as_str() {
+                    "pip" => "pip",
+                    "audit" => "audit",
+                    _ => return,
+                };
                 unknown.push(UnknownSetting {
-                    group: Some(group.clone()),
+                    group: Some(group),
                     key,
                 });
             }
