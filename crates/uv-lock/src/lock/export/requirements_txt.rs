@@ -14,7 +14,9 @@ use uv_normalize::PackageName;
 use uv_pypi_types::{ParsedArchiveUrl, ParsedGitDirectoryUrl, ParsedGitPathUrl};
 use uv_redacted::SafeUrl;
 
-use crate::lock::export::{ExportableRequirement, ExportableRequirements, VirtualPackages};
+use crate::lock::export::{
+    ExportSelection, ExportableRequirement, ExportableRequirements, VirtualPackages,
+};
 use crate::lock::{Package, PackageId, Source};
 use crate::{Installable, LockError};
 
@@ -41,7 +43,7 @@ impl<'lock> RequirementsTxtExport<'lock> {
         let ExportableRequirements(mut nodes) = ExportableRequirements::from_lock(
             target,
             prune,
-            extras,
+            ExportSelection::Activated(extras),
             dev,
             annotate,
             install_options,

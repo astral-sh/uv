@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
+use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
@@ -15,8 +16,8 @@ use toml_edit::{Array, ArrayOfTables, Item, Table, Value, value};
 
 use uv_client::{FileHashError, RegistryClient};
 use uv_configuration::{
-    BuildOptions, DependencyGroupsWithDefaults, EditableMode, ExtrasSpecificationWithDefaults,
-    InstallOptions,
+    BuildOptions, DependencyGroups, DependencyGroupsWithDefaults, EditableMode,
+    ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_distribution_filename::{
     BuildTag, DistExtension, ExtensionError, SourceDistExtension, SourceDistFilename,
@@ -31,7 +32,7 @@ use uv_distribution_types::{
 use uv_fs::{PortablePathBuf, normalize_path, try_relative_to_if};
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
-use uv_normalize::{ExtraName, GroupName, PackageName};
+use uv_normalize::{DefaultGroups, ExtraName, GroupName, InvalidNameError, PackageName};
 use uv_pep440::Version;
 use uv_pep508::{MarkerEnvironment, MarkerTree, VerbatimUrl};
 use uv_platform_tags::{TagCompatibility, TagPriority, Tags};
@@ -43,7 +44,7 @@ use uv_warnings::warn_user_once;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
-use crate::lock::export::{ExportableRequirements, VirtualPackages};
+use crate::lock::export::{ExportSelection, ExportableRequirements, VirtualPackages};
 use crate::lock::{Source, WheelTagHint, is_wheel_unreachable_for_marker};
 use crate::{Installable, LockError, LockHashError};
 
@@ -65,6 +66,20 @@ fn each_element_on_its_line_array(elements: impl Iterator<Item = impl Into<Value
 pub enum PylockTomlErrorKind {
     #[error("The target environment is not supported by the lockfile")]
     IncompatibleEnvironment,
+    #[error(transparent)]
+    InvalidName(#[from] InvalidNameError),
+    #[error("A multi-use pylock.toml requires exactly one project")]
+    MultiUseRequiresOneRoot,
+    #[error("A multi-use pylock.toml does not support declared conflicts")]
+    MultiUseConflicts,
+    #[error("A multi-use pylock.toml does not support workspace-root dependencies or groups")]
+    MultiUseWorkspaceRoot,
+    #[error(
+        "A multi-use pylock.toml requires a lockfile with dependency group metadata; run `uv lock` to update it"
+    )]
+    MultiUseMissingGroupMetadata,
+    #[error("A multi-use pylock.toml does not support dependency groups with a Python requirement")]
+    MultiUseGroupRequiresPython,
     #[error("Multiple active package entries found for `{0}`")]
     DuplicateActivePackage(PackageName),
     #[error(
@@ -754,7 +769,7 @@ impl<'lock> PylockToml {
         let requirements = ExportableRequirements::from_lock(
             target,
             prune,
-            extras,
+            ExportSelection::Activated(extras),
             dev,
             annotate,
             install_options,
@@ -762,6 +777,97 @@ impl<'lock> PylockToml {
         )?;
 
         Self::from_requirements(target, index_locations, output_dir, editable, requirements)
+    }
+
+    /// Export one project's dependencies with selectable extras and dependency groups.
+    ///
+    /// Optional dependencies are guarded by PEP 751 markers.
+    /// Empty extras and groups are included when recorded in the uv lockfile.
+    pub fn from_lock_with_selection_markers(
+        target: &impl Installable<'lock>,
+        index_locations: &IndexLocations,
+        output_dir: &Path,
+        prune: &[PackageName],
+        default_groups: &DependencyGroupsWithDefaults,
+        editable: Option<&EditableMode>,
+        install_options: &'lock InstallOptions,
+    ) -> Result<Self, PylockTomlErrorKind> {
+        let root = target
+            .roots()
+            .exactly_one()
+            .map_err(|_| PylockTomlErrorKind::MultiUseRequiresOneRoot)?;
+        if !target.lock().conflicts().is_empty() {
+            return Err(PylockTomlErrorKind::MultiUseConflicts);
+        }
+        let groups = DependencyGroups::from_all_groups().with_defaults(DefaultGroups::default());
+        if target.group_root(&groups).is_some()
+            || !target.lock().requirements().is_empty()
+            || !target.lock().dependency_groups().is_empty()
+        {
+            return Err(PylockTomlErrorKind::MultiUseWorkspaceRoot);
+        }
+        let package = target.lock().find_root_package(root)?;
+        let extras = package
+            .provides_extras()
+            .iter()
+            .chain(package.optional_dependencies().keys())
+            .sorted_unstable()
+            .dedup()
+            .cloned()
+            .collect::<Vec<_>>();
+        let dependency_groups = package
+            .dependency_groups()
+            .keys()
+            .merge(package.resolved_dependency_groups().keys())
+            .dedup()
+            .cloned()
+            .collect::<Vec<_>>();
+        if !dependency_groups.is_empty() {
+            if target.lock().member_group_metadata().is_none() {
+                return Err(PylockTomlErrorKind::MultiUseMissingGroupMetadata);
+            }
+            if package
+                .group_requires_python
+                .values()
+                .any(|group| group.requires_python.is_some())
+            {
+                return Err(PylockTomlErrorKind::MultiUseGroupRequiresPython);
+            }
+        }
+
+        // Synthetic default groups stay separate from the groups selectable by name.
+        let synthetic_default = if dependency_groups
+            .iter()
+            .any(|group| default_groups.contains(group))
+        {
+            let mut name = String::from("uv-default");
+            while dependency_groups.iter().any(|group| group.as_str() == name) {
+                name.push_str("-default");
+            }
+            Some(name.parse::<GroupName>()?)
+        } else {
+            None
+        };
+
+        let requirements = ExportableRequirements::from_lock(
+            target,
+            prune,
+            ExportSelection::MarkSelections {
+                extras: &extras,
+                default_groups,
+                synthetic_default: synthetic_default.as_ref(),
+            },
+            &groups,
+            false,
+            install_options,
+            VirtualPackages::Exclude,
+        )?;
+        Ok(Self {
+            extras,
+            dependency_groups,
+            default_groups: synthetic_default.into_iter().collect(),
+            ..Self::from_requirements(target, index_locations, output_dir, editable, requirements)?
+        })
     }
 
     fn from_requirements(
@@ -782,15 +888,6 @@ impl<'lock> PylockToml {
 
         // Use the `requires-python` from the target lockfile.
         let requires_python = target.lock().requires_python.clone();
-
-        // We don't support locking for multiple extras at time of writing.
-        let extras = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let dependency_groups = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let default_groups = vec![];
 
         // We don't support attestation identities at time of writing.
         let attestation_identities = vec![];
@@ -998,9 +1095,9 @@ impl<'lock> PylockToml {
                 Some(target.lock().simplified_supported_environments())
             },
             requires_python: Some(requires_python),
-            extras,
-            dependency_groups,
-            default_groups,
+            extras: Vec::new(),
+            dependency_groups: Vec::new(),
+            default_groups: Vec::new(),
             packages,
             attestation_identities,
         })

@@ -20,7 +20,9 @@ use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::HashAlgorithm;
 use uv_warnings::warn_user;
 
-use crate::lock::export::{ExportableRequirement, ExportableRequirements, VirtualPackages};
+use crate::lock::export::{
+    ExportSelection, ExportableRequirement, ExportableRequirements, VirtualPackages,
+};
 use crate::lock::{LockErrorKind, Package, PackageId, RegistrySource, Source, WheelWireSource};
 use crate::{Installable, LockError};
 
@@ -356,7 +358,7 @@ pub fn from_lock<'lock>(
     let ExportableRequirements(mut nodes) = ExportableRequirements::from_lock(
         target,
         prune,
-        extras,
+        ExportSelection::Activated(extras),
         groups,
         annotate,
         install_options,

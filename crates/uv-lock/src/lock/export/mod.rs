@@ -12,7 +12,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use uv_configuration::{
     DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
 };
-use uv_normalize::{ExtraName, PackageName};
+use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep508::{ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra};
 use uv_pypi_types::{ConflictItem, ConflictSet, Conflicts};
 
@@ -55,6 +55,50 @@ struct ExportableRequirement<'lock> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExportableRequirements<'lock>(Vec<ExportableRequirement<'lock>>);
 
+/// How to represent selected extras and dependency groups in exported requirements.
+#[derive(Clone, Copy)]
+enum ExportSelection<'a> {
+    /// Resolve selections at export time.
+    Activated(&'a ExtrasSpecificationWithDefaults),
+    /// Retain selections as PEP 751 markers for installation.
+    MarkSelections {
+        extras: &'a [ExtraName],
+        default_groups: &'a DependencyGroupsWithDefaults,
+        synthetic_default: Option<&'a GroupName>,
+    },
+}
+
+impl ExportSelection<'_> {
+    fn marks_selections(self) -> bool {
+        match self {
+            Self::Activated(_) => false,
+            Self::MarkSelections { .. } => true,
+        }
+    }
+
+    fn group_marker(self, group: &GroupName) -> MarkerTree {
+        match self {
+            Self::Activated(_) => MarkerTree::TRUE,
+            Self::MarkSelections {
+                default_groups,
+                synthetic_default,
+                ..
+            } => {
+                let marker = MarkerTree::dependency_group_in_pep751(group.clone());
+                if default_groups.contains(group)
+                    && let Some(synthetic_default) = synthetic_default
+                {
+                    marker.or(MarkerTree::dependency_group_in_pep751(
+                        synthetic_default.clone(),
+                    ))
+                } else {
+                    marker
+                }
+            }
+        }
+    }
+}
+
 impl<'lock> ExportableRequirements<'lock> {
     /// Generate the set of exportable [`ExportableRequirement`] entries from the given lockfile.
     ///
@@ -62,7 +106,7 @@ impl<'lock> ExportableRequirements<'lock> {
     fn from_lock(
         target: &impl Installable<'lock>,
         prune: &[PackageName],
-        extras: &ExtrasSpecificationWithDefaults,
+        selection: ExportSelection<'_>,
         groups: &DependencyGroupsWithDefaults,
         annotate: bool,
         install_options: &'lock InstallOptions,
@@ -74,7 +118,7 @@ impl<'lock> ExportableRequirements<'lock> {
 
         let mut queue: VecDeque<(PackageIndex, Option<&ExtraName>)> = VecDeque::new();
         let mut seen = FxHashSet::default();
-        let mut activated_items = FxHashSet::default();
+        let mut activated_items = FxHashMap::default();
 
         let root = graph.add_node(Node::Root);
 
@@ -96,7 +140,7 @@ impl<'lock> ExportableRequirements<'lock> {
 
             if root_kind == InstallableRootKind::Production && groups.prod() {
                 // Track the activated package in the list of known conflicts.
-                activated_items.insert(ConflictItem::from(dist.id.name.clone()));
+                activated_items.insert(ConflictItem::from(dist.id.name.clone()), MarkerTree::TRUE);
 
                 let package_index = target.lock().by_id[&dist.id];
 
@@ -114,10 +158,24 @@ impl<'lock> ExportableRequirements<'lock> {
 
                 // Push its dependencies on the queue.
                 queue.push_back((package_index, None));
-                for extra in extras.extra_names(dist.optional_dependencies.keys()) {
+                let selected_extras = match selection {
+                    ExportSelection::Activated(extras) => Either::Left(
+                        extras
+                            .extra_names(dist.optional_dependencies.keys())
+                            .map(|extra| (extra, MarkerTree::TRUE)),
+                    ),
+                    ExportSelection::MarkSelections { extras, .. } => Either::Right(
+                        extras
+                            .iter()
+                            .map(|extra| (extra, MarkerTree::extra_in_pep751(extra.clone()))),
+                    ),
+                };
+                for (extra, marker) in selected_extras {
                     queue.push_back((package_index, Some(extra)));
-                    activated_items
-                        .insert(ConflictItem::from((dist.id.name.clone(), extra.clone())));
+                    activated_items.insert(
+                        ConflictItem::from((dist.id.name.clone(), extra.clone())),
+                        marker,
+                    );
                 }
             }
 
@@ -127,8 +185,12 @@ impl<'lock> ExportableRequirements<'lock> {
                 .iter()
                 .filter(|(group, _)| target.includes_group(Some(&dist.id.name), group, groups))
             {
+                let group_marker = selection.group_marker(group);
                 // Empty selected groups still participate in conflicts.
-                activated_items.insert(ConflictItem::from((dist.id.name.clone(), group.clone())));
+                activated_items.insert(
+                    ConflictItem::from((dist.id.name.clone(), group.clone())),
+                    group_marker,
+                );
 
                 for dep in dependencies {
                     if prune.contains(&dep.package_id.name) {
@@ -148,7 +210,10 @@ impl<'lock> ExportableRequirements<'lock> {
                         root,
                         dep_index,
                         Edge::Prod {
-                            marker: dep.simplified_marker.as_simplified_marker_tree(),
+                            marker: dep
+                                .simplified_marker
+                                .as_simplified_marker_tree()
+                                .and(group_marker),
                             dep_extras: dep.extra.iter().collect(),
                         },
                     );
@@ -302,6 +367,27 @@ impl<'lock> ExportableRequirements<'lock> {
             }
         }
 
+        // Multi-use export rejects negative extra markers on selected edges.
+        if selection.marks_selections()
+            && graph.edge_weights().any(|edge| {
+                edge.marker()
+                    .to_dnf()
+                    .into_iter()
+                    .flatten()
+                    .any(|expression| {
+                        matches!(
+                            expression,
+                            MarkerExpression::Extra {
+                                operator: ExtraOperator::NotEqual,
+                                ..
+                            }
+                        )
+                    })
+            })
+        {
+            return Err(LockErrorKind::MultiUseNegativeExtraMarker.into());
+        }
+
         let include_package = |package: &Package| {
             let include_source = match &package.id.source {
                 Source::Virtual(_) => virtual_packages == VirtualPackages::Include,
@@ -328,6 +414,7 @@ impl<'lock> ExportableRequirements<'lock> {
             &activated_items,
             target.lock().conflicts(),
             include_package,
+            selection.marks_selections(),
         )?;
 
         // Collect all packages.
@@ -415,9 +502,10 @@ impl Edge<'_> {
 fn conflict_marker_reachability<'lock>(
     graph: &Graph<Node<'lock>, Edge<'lock>>,
     root: NodeIndex,
-    known_conflicts: &FxHashSet<ConflictItem>,
+    known_conflicts: &FxHashMap<ConflictItem, MarkerTree>,
     conflicts: &Conflicts,
     include_package: impl Fn(&Package) -> bool,
+    mark_selections: bool,
 ) -> Result<FxHashMap<NodeIndex, MarkerTree>, LockError> {
     let variables = ConflictVariables::from_graph(graph, known_conflicts, conflicts);
 
@@ -458,20 +546,19 @@ fn conflict_marker_reachability<'lock>(
         if let Node::Package(package) = graph[package_index] {
             let item = ConflictItem::from((package.name().clone(), extra.clone()));
             solver.nodes[extra_index].extra_fact = variables.by_item.get(&item).copied();
-            if known_conflicts.contains(&item) {
-                // Selected extras belong to unique, unconditionally reached production roots.
-                solver.add_reachability(extra_index, MarkerTree::TRUE);
+            if let Some(&marker) = known_conflicts.get(&item) {
+                solver.add_reachability(extra_index, marker);
             }
         }
     }
-    for item in known_conflicts {
+    for (item, &marker) in known_conflicts {
         if let Some(&fact) = variables.by_item.get(item) {
-            solver.activations[fact] = MarkerTree::TRUE;
+            solver.activations[fact] = marker;
         }
     }
     solver.add_reachability(root.index(), MarkerTree::TRUE);
 
-    resolve_marker_bindings(graph, root, &mut solver, &variables);
+    resolve_marker_bindings(graph, root, &mut solver, &variables, mark_selections);
     solver.simplify_unconditional_activations(&variables);
     solver.solve();
 
@@ -518,7 +605,7 @@ struct ConflictVariables {
 impl ConflictVariables {
     fn from_graph(
         graph: &Graph<Node<'_>, Edge<'_>>,
-        known_conflicts: &FxHashSet<ConflictItem>,
+        known_conflicts: &FxHashMap<ConflictItem, MarkerTree>,
         conflicts: &Conflicts,
     ) -> Self {
         let mut referenced_names = FxHashSet::default();
@@ -553,7 +640,7 @@ impl ConflictVariables {
         for item in &conflict_items {
             add_fact((*item).clone());
         }
-        for item in known_conflicts {
+        for item in known_conflicts.keys() {
             add_fact(item.clone());
         }
 
@@ -612,6 +699,7 @@ fn resolve_marker_bindings(
     root: NodeIndex,
     solver: &mut SymbolicExportReachability,
     variables: &ConflictVariables,
+    mark_selections: bool,
 ) {
     // Request lists follow edge order, so membership checks can use binary search.
     let mut requests = vec![Vec::new(); variables.len()];
@@ -649,7 +737,7 @@ fn resolve_marker_bindings(
     let mut overrides = FxHashMap::default();
     for (fact, bindings) in aliases {
         // Selected facts are present from the root; requested facts become present at the target.
-        let mut pending = if solver.activations[fact].is_true() {
+        let mut pending = if !solver.activations[fact].is_false() {
             vec![root]
         } else {
             Vec::new()
@@ -680,8 +768,9 @@ fn resolve_marker_bindings(
         }
     }
 
-    // Replace each extra name with its bound fact. An edge's own request is already active
-    // when evaluating that edge's marker.
+    // An edge's own request normally counts as active when evaluating its marker. In a
+    // multi-use export that would let a guarded request like project[fast] if extra == 'fast'
+    // enable itself, even when the installer did not select 'fast'.
     for edge in graph.edge_references() {
         let mut replacements = Vec::new();
         edge.weight().marker().visit_extras(|_, name| {
@@ -691,7 +780,7 @@ fn resolve_marker_bindings(
                 .map(|&fact| overrides.get(&(edge.id(), fact)).copied().unwrap_or(fact))
                 .or_else(|| scoped_fact(edge.source(), name));
             let marker = fact.map_or(MarkerTree::FALSE, |fact| {
-                if requests[fact].binary_search(&edge.id()).is_ok() {
+                if !mark_selections && requests[fact].binary_search(&edge.id()).is_ok() {
                     MarkerTree::TRUE
                 } else {
                     conflict_variable(&variables.names[fact])
@@ -772,7 +861,12 @@ impl SymbolicExportReachability {
             .collect::<Vec<_>>();
 
         let mut reached = vec![false; self.nodes.len()];
-        let mut pending = self.queue.iter().copied().collect::<Vec<_>>();
+        let mut pending = self
+            .queue
+            .iter()
+            .copied()
+            .filter(|&node| self.nodes[node].marker.is_true())
+            .collect::<Vec<_>>();
         while let Some(source) = pending.pop() {
             if mem::replace(&mut reached[source], true) {
                 continue;
