@@ -83,8 +83,8 @@ still validates the values of known settings, including fields in dependency met
 entries.
 
 If your project depends on a setting introduced in a newer release, use
-[`required-version`](../reference/settings.md#required-version) to prevent older versions of uv
-from running without it.
+[`required-version`](../reference/settings.md#required-version) to prevent older versions of uv from
+running without it.
 
 ## Environment variable files
 
