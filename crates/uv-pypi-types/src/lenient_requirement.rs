@@ -1,4 +1,4 @@
-use regex::{Regex, regex};
+use regex::regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::borrow::Cow;
 use std::str::FromStr;
@@ -9,64 +9,78 @@ use uv_pep508::{Pep508Error, Pep508Url, Requirement};
 
 use crate::VerbatimParsedUrl;
 
-// Search and replace functions that fix invalid specifiers.
-type FixUp = for<'a> fn(&'a str) -> Cow<'a, str>;
+enum FixUp {
+    Specifier(fn(&str) -> Cow<'_, str>),
+    TrailingComma,
+}
+
+impl FixUp {
+    fn apply<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        let replace = match self {
+            Self::Specifier(replace) => replace,
+            // A trailing comma can follow the marker.
+            Self::TrailingComma => return regex!(r",\s*$").replace(input, ""),
+        };
+
+        // Quoted marker values can look like invalid version specifiers.
+        let Some(marker_start) = input.find(';') else {
+            return replace(input);
+        };
+        let (requirement, marker) = input.split_at(marker_start);
+        let patched = replace(requirement);
+        if patched == requirement {
+            return Cow::Borrowed(input);
+        }
+        let mut patched = patched.into_owned();
+        patched.push_str(marker);
+        Cow::Owned(patched)
+    }
+}
 
 /// A list of fixups with a corresponding message about what was fixed.
 static FIXUPS: &[(FixUp, &str)] = &[
     // Given `>=7.2.0<8.0.0`, rewrite to `>=7.2.0,<8.0.0`.
     (
-        |input| regex!(r"(\d)([<>=~^!])").replace_all(input, r"$1,$2"),
+        FixUp::Specifier(|input| regex!(r"(\d)([<>=~^!])").replace_all(input, r"$1,$2")),
         "inserting missing comma",
     ),
     // Given `!=~5.0,>=4.12`, rewrite to `!=5.0.*,>=4.12`.
     (
-        |input| regex!(r"!=~((?:\d\.)*\d)").replace_all(input, r"!=${1}.*"),
+        FixUp::Specifier(|input| regex!(r"!=~((?:\d\.)*\d)").replace_all(input, r"!=${1}.*")),
         "replacing invalid tilde with wildcard",
     ),
     // Given `>=1.9.*`, rewrite to `>=1.9`.
     (
-        |input| regex!(r"(<=|>=|<|>)\s*(\d+(\.\d+)*)\.\*").replace_all(input, r"${1}${2}"),
+        FixUp::Specifier(|input| {
+            regex!(r"(<=|>=|<|>)\s*(\d+(\.\d+)*)\.\*").replace_all(input, r"${1}${2}")
+        }),
         "removing star after comparison operator other than equal and not equal",
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        |input| replace_before_marker(input, regex!(r"(\d+\.\d+)\*"), r"${1}.*"),
+        FixUp::Specifier(|input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*")),
         "inserting missing dot",
     ),
     // Given `>=3.6,`, rewrite to `>=3.6`
-    (
-        |input| regex!(r",\s*$").replace_all(input, r"${1}"),
-        "removing trailing comma",
-    ),
+    (FixUp::TrailingComma, "removing trailing comma"),
     // Given `>dev`, rewrite to `>0.0.0dev`
     (
-        |input| regex!(r">dev").replace_all(input, r">0.0.0dev"),
+        FixUp::Specifier(|input| regex!(r">dev").replace_all(input, r">0.0.0dev")),
         "assuming 0.0.0dev",
     ),
     // Given `>=9.0.0a1.0`, rewrite to `>=9.0.0a1`
     (
-        |input| regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}"),
+        FixUp::Specifier(|input| {
+            regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}")
+        }),
         "removing trailing zero",
     ),
     // Given `>= 2.7'`, rewrite to `>= 2.7`.
     (
-        |input| replace_before_marker(input, regex!(r#"['"]"#), ""),
+        FixUp::Specifier(|input| regex!(r#"['"]"#).replace_all(input, "")),
         "removing stray quotes",
     ),
 ];
-
-/// Apply a replacement without changing quoted values in the environment marker.
-fn replace_before_marker<'a>(input: &'a str, pattern: &Regex, replacement: &str) -> Cow<'a, str> {
-    let (requirement, marker) = input.split_at(input.find(';').unwrap_or(input.len()));
-    match pattern.replace_all(requirement, replacement) {
-        Cow::Borrowed(_) => Cow::Borrowed(input),
-        Cow::Owned(mut patched) => {
-            patched.push_str(marker);
-            Cow::Owned(patched)
-        }
-    }
-}
 
 fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -> Result<T, Err> {
     match T::from_str(input) {
@@ -75,7 +89,7 @@ fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -
             let mut patched_input = input.to_string();
             let mut messages = Vec::new();
             for (fixup, message) in FIXUPS {
-                let patched = fixup(patched_input.as_ref());
+                let patched = fixup.apply(&patched_input);
                 if patched != patched_input {
                     messages.push(*message);
 
@@ -178,6 +192,18 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// A digit followed by `~` in a kernel release doesn't separate two version specifiers.
+    #[test]
+    fn requirement_missing_comma_preserves_marker() {
+        let actual: Requirement =
+            LenientRequirement::from_str("requests>=2.0<3.0; platform_release == '6.12~rc1'")
+                .unwrap()
+                .into();
+        let expected: Requirement =
+            Requirement::from_str("requests>=2.0,<3.0; platform_release == '6.12~rc1'").unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn requirement_not_equal_tile() {
         let actual: Requirement = LenientRequirement::from_str("jupyter-core (!=~5.0,>=4.12)")
@@ -249,6 +275,17 @@ mod tests {
     fn requirement_trailing_comma() {
         let actual: Requirement = LenientRequirement::from_str("pyzmq >=3.6,").unwrap().into();
         let expected: Requirement = Requirement::from_str("pyzmq >=3.6").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn requirement_trailing_comma_after_marker() {
+        let actual: Requirement =
+            LenientRequirement::from_str("pyzmq>=3.6; sys_platform == 'linux',")
+                .unwrap()
+                .into();
+        let expected: Requirement =
+            Requirement::from_str("pyzmq>=3.6; sys_platform == 'linux'").unwrap();
         assert_eq!(actual, expected);
     }
 
