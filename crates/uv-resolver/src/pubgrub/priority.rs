@@ -262,3 +262,21 @@ impl From<u32> for PubGrubTiebreaker {
         Self(Reverse(value))
     }
 }
+
+#[cfg(feature = "pubgrub-trace")]
+impl PubGrubPriority {
+    pub(crate) fn trace_components(
+        self,
+        tiebreaker: PubGrubTiebreaker,
+    ) -> (u8, Reverse<usize>, Reverse<u32>) {
+        let (rank, order) = match self {
+            Self::Unspecified(order) => (0, order),
+            Self::ConflictLate(order) => (1, order),
+            Self::ConflictEarly(order) => (2, order),
+            Self::Singleton(order) => (3, order),
+            Self::DirectUrl(order) => (4, order),
+            Self::Fixed => (5, Reverse(0)),
+        };
+        (rank, order, tiebreaker.0)
+    }
+}

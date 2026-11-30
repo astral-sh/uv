@@ -720,6 +720,10 @@ impl EnvVars {
     #[attr_added_in("0.3.0")]
     pub const UV_INTERNAL__SHOW_DERIVATION_TREE: &'static str = "UV_INTERNAL__SHOW_DERIVATION_TREE";
 
+    /// Directory for resolver replay traces when built with the pubgrub-trace feature.
+    #[attr_hidden]
+    pub const UV_INTERNAL__PUBGRUB_TRACE_DIR: &'static str = "UV_INTERNAL__PUBGRUB_TRACE_DIR";
+
     /// Used to set a temporary directory for some tests.
     #[attr_hidden]
     #[attr_added_in("0.3.4")]

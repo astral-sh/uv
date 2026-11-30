@@ -25,7 +25,7 @@ impl<T> Range<T> {
     /// Return the canonical set used for identity and set relationships.
     ///
     /// Ranges that do not need canonicalization reuse their encoded representation.
-    fn logical_versions(&self) -> &Ranges<T> {
+    pub(crate) fn logical_versions(&self) -> &Ranges<T> {
         self.canonical_versions
             .as_deref()
             .unwrap_or(&self.encoded_versions)

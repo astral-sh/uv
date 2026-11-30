@@ -86,6 +86,8 @@ pub use crate::resolver::provider::{
     VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
 };
 use crate::resolver::provider::{classify_metadata_error, classify_wheel_metadata_error};
+#[cfg(feature = "pubgrub-trace")]
+use crate::resolver::pubgrub_trace::{Operation, PepVersion, Trace};
 pub use crate::resolver::reporter::Reporter;
 use crate::resolver::requests::{MetadataRequest, MetadataRequests};
 pub(crate) use crate::resolver::requests::{RegisteredMetadata, RegisteredVariantsJson};
@@ -111,6 +113,8 @@ mod index;
 mod indexes;
 mod package_source;
 mod provider;
+#[cfg(feature = "pubgrub-trace")]
+mod pubgrub_trace;
 mod reporter;
 mod requests;
 mod requirements;
@@ -374,6 +378,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             self.python_requirement.clone(),
             prefetcher,
         );
+        #[cfg(feature = "pubgrub-trace")]
+        let trace_output = Trace::start(root);
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some((_, trace)) = &trace_output {
+            state.trace = Some(trace.clone());
+        }
         // Pending forks keep solver checkpoints; the active branch exclusively owns the arena.
         let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
         let mut preferences = self.preferences.clone();
@@ -422,6 +432,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     ForkContinuation::UseVersion { package, version } => (package, Some(version)),
                     ForkContinuation::Propagate => {
                         // Run unit propagation.
+                        #[cfg(feature = "pubgrub-trace")]
+                        if let Some(trace) = &mut state.trace {
+                            trace.push(Operation::Propagate(
+                                trace.package(&state.pubgrub.package_store[state.next]),
+                            ));
+                        }
                         let result = state.pubgrub.unit_propagation(state.next);
                         match result {
                             Err(err) => {
@@ -474,11 +490,30 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         // Choose a package.
                         // We aren't allowed to use the term intersection as it would extend the
                         // mutable borrow of `state`.
-                        let Some((highest_priority_pkg, _)) =
-                            state.pubgrub.partial_solution.pick_highest_priority_pkg(
-                                |id, _range| state.priorities.get(&state.pubgrub.package_store[id]),
-                            )
-                        else {
+                        #[cfg(feature = "pubgrub-trace")]
+                        let mut priorities = Vec::new();
+                        let selected = state.pubgrub.partial_solution.pick_highest_priority_pkg(
+                            |id, _range| {
+                                let package = &state.pubgrub.package_store[id];
+                                let priority = state.priorities.get(package);
+                                #[cfg(feature = "pubgrub-trace")]
+                                if let Some(trace) = &state.trace {
+                                    priorities.push((
+                                        trace.package(package),
+                                        priority.0.trace_components(priority.1),
+                                    ));
+                                }
+                                priority
+                            },
+                        );
+                        #[cfg(feature = "pubgrub-trace")]
+                        if let Some(trace) = &mut state.trace {
+                            let selected = selected
+                                .as_ref()
+                                .map(|(id, _)| trace.package(&state.pubgrub.package_store[*id]));
+                            trace.push(Operation::Pick(priorities, selected));
+                        }
+                        let Some((highest_priority_pkg, _)) = selected else {
                             // All packages have been assigned, the fork has been successfully resolved
                             if tracing::enabled!(Level::DEBUG) {
                                 state.prefetcher.log_tried_versions();
@@ -489,6 +524,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 start.elapsed().as_secs_f32()
                             );
 
+                            #[cfg(feature = "pubgrub-trace")]
+                            state.record_solution();
                             let (resolution, mut arena) = state.into_resolution();
                             if let Some(next) = forked_states.last() {
                                 arena.rewind_to(&next.state.pubgrub);
@@ -639,6 +676,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         if let PubGrubPackageInner::Package { name, .. } = &**next_package {
                             // Check if the decision was due to the package being unavailable
                             if let Some(reason) = self.unavailable_packages.pin().get(name) {
+                                #[cfg(feature = "pubgrub-trace")]
+                                if let Some(trace) = &mut state.trace {
+                                    trace.push(Operation::Unavailable(
+                                        trace.package(next_package),
+                                        range.into(),
+                                    ));
+                                }
                                 state.pubgrub.add_unavailable(
                                     next_id,
                                     range.clone(),
@@ -648,6 +692,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
+                        #[cfg(feature = "pubgrub-trace")]
+                        if let Some(trace) = &mut state.trace {
+                            trace.push(Operation::NoVersions(
+                                trace.package(next_package),
+                                range.into(),
+                            ));
+                        }
                         state.pubgrub.add_no_versions(next_id, range.clone());
                         continue;
                     };
@@ -701,10 +752,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 {
                     // `dep_incompats` are already in `incompatibilities` so we know there are not satisfied
                     // terms and can add the decision directly.
-                    state
-                        .pubgrub
-                        .partial_solution
-                        .add_decision(next_id, version);
+                    state.add_decision(next_id, version);
                     continue;
                 }
 
@@ -728,7 +776,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
-                        state.pubgrub.add_unavailable(
+                        state.add_unavailable(
                             next_id,
                             versions,
                             UnavailableReason::Version(reason),
@@ -873,7 +921,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
-                        state.pubgrub.add_unavailable(
+                        state.add_unavailable(
                             next_id,
                             versions,
                             UnavailableReason::Version(UnavailableVersion::RequiresPython(
@@ -892,7 +940,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 resolutions.num_forks()
             );
         }
-        resolutions.finish(
+        let output = resolutions.finish(
             self.requirements.clone(),
             self.constraints.clone(),
             self.modifiers.clone(),
@@ -900,7 +948,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.conflicts,
             self.selector.resolution_strategy(),
             self.options.clone(),
-        )
+        )?;
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some((directory, trace)) = trace_output {
+            trace.write(&directory)?;
+        }
+        Ok(output)
     }
 
     /// Queue dependency forks against one immutable checkpoint.
@@ -2944,6 +2997,8 @@ pub(crate) struct ForkState<'index> {
     /// in this state. We also ultimately retrieve the final set of version
     /// assignments (to packages) from this state's "partial solution."
     pubgrub: State<UvDependencyProvider>,
+    #[cfg(feature = "pubgrub-trace")]
+    trace: Option<Trace>,
     /// The operation to resume when this fork is next visited.
     continuation: ForkContinuation,
     /// The next package on which to run unit propagation.
@@ -3031,6 +3086,8 @@ impl<'index> ForkState<'index> {
             continuation: ForkContinuation::Propagate,
             next: pubgrub.root_package,
             pubgrub,
+            #[cfg(feature = "pubgrub-trace")]
+            trace: None,
             pins: FilePins::default(),
             fork_urls: ForkUrls::default(),
             fork_indexes: ForkIndexes::default(),
@@ -3165,7 +3222,7 @@ impl<'index> ForkState<'index> {
             let base_package_id = self.pubgrub.package_store.alloc(base_package.clone());
             // Constrain the proxy and base to the same version range so conflicts reject the
             // whole range without enumerating each proxy version.
-            self.pubgrub.add_dependency(
+            self.add_dependency(
                 proxy_package,
                 version.clone(),
                 (base_package_id, version.clone()),
@@ -3175,6 +3232,23 @@ impl<'index> ForkState<'index> {
         // Widen across gaps so rejected adjacent versions merge into contiguous ranges rather
         // than leaving one hole per version.
         let versions = self.widen_version_to_gap(for_version, index, installed_packages);
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Operation::AddDependencies(
+                trace.package(&self.pubgrub.package_store[self.next]),
+                PepVersion(for_version.clone()),
+                (&versions).into(),
+                dependencies
+                    .iter()
+                    .map(|dependency| {
+                        (
+                            trace.package(&dependency.package),
+                            (&dependency.version).into(),
+                        )
+                    })
+                    .collect(),
+            ));
+        }
         let conflict = self.pubgrub.add_package_version_dependencies(
             self.next,
             for_version.clone(),
@@ -3310,6 +3384,13 @@ impl<'index> ForkState<'index> {
                     self.pubgrub.package_store[package],
                 );
                 let backtrack_level = self.pubgrub.backtrack_package(package);
+                #[cfg(feature = "pubgrub-trace")]
+                if let Some(trace) = &mut self.trace {
+                    trace.push(Operation::Backtrack(
+                        trace.package(&self.pubgrub.package_store[package]),
+                        backtrack_level,
+                    ));
+                }
                 if let Some(backtrack_level) = backtrack_level {
                     debug!("Backtracked {backtrack_level} decisions");
                 } else {
@@ -3352,28 +3433,71 @@ impl<'index> ForkState<'index> {
             | IncompatibleDist::Wheel(IncompatibleWheel::RequiresPython(requires_python, kind)),
         ) = reason
         {
-            let package = &self.next;
+            let package = self.next;
             let python = self.pubgrub.package_store.alloc(PubGrubPackage::from(
                 PubGrubPackageInner::Python(match kind {
                     PythonRequirementKind::Installed => PubGrubPython::Installed,
                     PythonRequirementKind::Target => PubGrubPython::Target,
                 }),
             ));
-            self.pubgrub.add_dependency(
-                *package,
+            self.add_dependency(
+                package,
                 versions,
                 (
                     python,
                     Range::from_versions(release_specifiers_to_ranges(requires_python)),
                 ),
             );
-            self.pubgrub
-                .partial_solution
-                .add_decision(self.next, version);
+            self.add_decision(self.next, version);
             return;
         }
+        self.add_unavailable(self.next, versions, UnavailableReason::Version(reason));
+    }
+
+    fn add_dependency(
+        &mut self,
+        package: Id<PubGrubPackage>,
+        versions: Range<Version>,
+        (dependency, range): (Id<PubGrubPackage>, Range<Version>),
+    ) {
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Operation::AddDependency(
+                trace.package(&self.pubgrub.package_store[package]),
+                (&versions).into(),
+                trace.package(&self.pubgrub.package_store[dependency]),
+                (&range).into(),
+            ));
+        }
         self.pubgrub
-            .add_unavailable(self.next, versions, UnavailableReason::Version(reason));
+            .add_dependency(package, versions, (dependency, range));
+    }
+
+    fn add_unavailable(
+        &mut self,
+        package: Id<PubGrubPackage>,
+        versions: Range<Version>,
+        reason: UnavailableReason,
+    ) {
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Operation::Unavailable(
+                trace.package(&self.pubgrub.package_store[package]),
+                (&versions).into(),
+            ));
+        }
+        self.pubgrub.add_unavailable(package, versions, reason);
+    }
+
+    fn add_decision(&mut self, package: Id<PubGrubPackage>, version: Version) {
+        #[cfg(feature = "pubgrub-trace")]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Operation::Decide(
+                trace.package(&self.pubgrub.package_store[package]),
+                PepVersion(version.clone()),
+            ));
+        }
+        self.pubgrub.partial_solution.add_decision(package, version);
     }
 
     fn with_continuation(mut self, continuation: ForkContinuation) -> Self {

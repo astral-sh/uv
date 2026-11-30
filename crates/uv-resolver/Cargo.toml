@@ -60,7 +60,10 @@ reqwest = { workspace = true }
 rkyv = { workspace = true }
 rustc-hash = { workspace = true }
 same-file = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 smallvec = { workspace = true }
+tempfile = { workspace = true, optional = true }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -72,5 +75,6 @@ insta = { workspace = true }
 
 [features]
 clap = ["uv-configuration/clap"]
+pubgrub-trace = ["dep:serde", "dep:serde_json", "dep:tempfile"]
 schemars = ["uv-configuration/schemars"]
 tracing-durations-export = []

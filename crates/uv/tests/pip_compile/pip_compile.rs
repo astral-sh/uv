@@ -86,6 +86,79 @@ fn compile_requirements_in() -> Result<()> {
     Ok(())
 }
 
+/// Recording solver operations should leave the compiled pins unchanged.
+#[cfg(feature = "pubgrub-trace")]
+#[test]
+fn export_pubgrub_trace() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"trace-host".parse()?, &"1.0".parse()?)
+        .requires(&["trace-leaf>=2".parse()?])
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"trace-leaf".parse()?, &"2.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("trace-host")?;
+    let traces = context.temp_dir.child("traces");
+    traces.create_dir_all()?;
+
+    let baseline = context
+        .pip_compile()
+        .args([
+            "requirements.in",
+            "--offline",
+            "--no-index",
+            "--find-links",
+            "wheels",
+            "--no-header",
+            "--no-annotate",
+        ])
+        .env_remove(EnvVars::UV_INTERNAL__PUBGRUB_TRACE_DIR)
+        .output()?;
+    assert!(baseline.status.success());
+    assert_eq!(fs_err::read_dir(traces.path())?.count(), 0);
+
+    let exported = uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-index", "--find-links", "wheels", "--no-header", "--no-annotate"])
+        .env(EnvVars::UV_INTERNAL__PUBGRUB_TRACE_DIR, traces.path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    trace-host==1.0
+    trace-leaf==2.0
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert_eq!(baseline.stdout, exported.stdout);
+
+    let trace_files = fs_err::read_dir(traces.path())?.collect::<std::io::Result<Vec<_>>>()?;
+    let [trace_file] = trace_files.as_slice() else {
+        anyhow::bail!("expected exactly one trace file");
+    };
+    let trace: serde_json::Value = serde_json::from_slice(&read(trace_file.path())?)?;
+    assert_eq!(trace["format"], 1);
+    let packages = trace["packages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing package table"))?;
+    let solution = trace["operations"]
+        .as_array()
+        .and_then(|operations| operations.last())
+        .and_then(|operation| operation[1]["solution"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("missing recorded solution"))?;
+    for (name, version) in [("trace-host", "1.0"), ("trace-leaf", "2.0")] {
+        let id = packages
+            .iter()
+            .position(|package| package == name)
+            .ok_or_else(|| anyhow::anyhow!("missing package {name}"))?;
+        assert!(solution.contains(&serde_json::json!([id, version])));
+    }
+
+    Ok(())
+}
+
 /// Resolve a specific version of `anyio` from a `requirements.in` file with a `--annotation-style=line` flag.
 #[test]
 fn compile_requirements_in_annotation_line() -> Result<()> {

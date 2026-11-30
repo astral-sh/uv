@@ -49,6 +49,14 @@ pub enum ResolveError {
     #[error(transparent)]
     Distribution(#[from] uv_distribution::Error),
 
+    #[cfg(feature = "pubgrub-trace")]
+    #[error("Failed to write PubGrub trace in `{}`", directory.display())]
+    PubGrubTrace {
+        directory: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("The channel closed unexpectedly")]
     ChannelClosed,
 
@@ -161,6 +169,8 @@ impl ResolveError {
             | Self::UnregisteredTask(_)
             | Self::InvalidVersion(_)
             | Self::ConflictingDistribution(_) => false,
+            #[cfg(feature = "pubgrub-trace")]
+            Self::PubGrubTrace { .. } => false,
         }
     }
 }
