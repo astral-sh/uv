@@ -82,6 +82,12 @@ to use the settings it recognizes. The same applies to keys in the `pip` and `au
 still validates the values of known settings, including fields in dependency metadata and source
 entries.
 
+To catch typos in CI, set [`UV_STRICT_CONFIG`](../reference/environment.md#uv_strict_config) to `1`.
+An unknown key in any of these tables then causes uv to exit with an error, even with `--quiet`. The
+check applies only to configuration uv loads. A type error in a known setting can still cause uv to
+skip a `pyproject.toml` during discovery and search parent directories without checking that file
+for unknown keys.
+
 If your project depends on a setting introduced in a newer release, use
 [`required-version`](../reference/settings.md#required-version) to prevent older versions of uv from
 running without it.

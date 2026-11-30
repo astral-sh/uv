@@ -310,6 +310,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         cli.top_level.cache_args.cache_dir.clone(),
     )?;
     let workspace_cache = WorkspaceCache::default();
+    let strict_config = environment.strict_config;
     let filesystem = if let Some(config_file) = cli.top_level.config_file.as_ref() {
         if config_file
             .file_name()
@@ -319,31 +320,29 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 "The `--config-file` argument expects to receive a `uv.toml` file, not a `pyproject.toml`. If you're trying to run a command from another project, use the `--project` argument instead."
             );
         }
-        Some(FilesystemOptions::from_file(config_file).map_err(map_settings_error)?)
+        Some(FilesystemOptions::from_file(config_file, strict_config).map_err(map_settings_error)?)
     } else if deprecated_isolated || !config_discovery.enabled() {
         None
     } else if matches!(&*cli.command, Commands::Tool(_) | Commands::Self_(_)) {
         // For commands that operate at the user-level, ignore local configuration.
-        FilesystemOptions::user()
+        FilesystemOptions::user(strict_config)
             .map_err(map_settings_error)?
-            .combine(FilesystemOptions::system().map_err(map_settings_error)?)
-    } else if let Ok(workspace) = Workspace::discover(
-        &project_dir,
-        &DiscoveryOptions::default(),
-        &discovery_cache,
-        &workspace_cache,
-    )
-    .await
-    {
-        let project =
-            FilesystemOptions::find(workspace.install_path()).map_err(map_settings_error)?;
-        let system = FilesystemOptions::system().map_err(map_settings_error)?;
-        let user = FilesystemOptions::user().map_err(map_settings_error)?;
-        project.combine(user).combine(system)
+            .combine(FilesystemOptions::system(strict_config).map_err(map_settings_error)?)
     } else {
-        let project = FilesystemOptions::find(&project_dir).map_err(map_settings_error)?;
-        let system = FilesystemOptions::system().map_err(map_settings_error)?;
-        let user = FilesystemOptions::user().map_err(map_settings_error)?;
+        let workspace = Workspace::discover(
+            &project_dir,
+            &DiscoveryOptions::default(),
+            &discovery_cache,
+            &workspace_cache,
+        )
+        .await;
+        let root = match &workspace {
+            Ok(workspace) => workspace.install_path(),
+            Err(_) => project_dir.as_ref(),
+        };
+        let project = FilesystemOptions::find(root, strict_config).map_err(map_settings_error)?;
+        let system = FilesystemOptions::system(strict_config).map_err(map_settings_error)?;
+        let user = FilesystemOptions::user(strict_config).map_err(map_settings_error)?;
         project.combine(user).combine(system)
     };
 
