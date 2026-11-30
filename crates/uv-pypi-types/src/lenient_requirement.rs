@@ -220,7 +220,11 @@ mod tests {
         let expected: Requirement =
             Requirement::from_str("pyzmq (>=2.7,!=3.0.*,!=3.1.*,!=3.2.*)").unwrap();
         assert_eq!(actual, expected);
+    }
 
+    /// <https://github.com/astral-sh/uv/issues/23406>
+    #[test]
+    fn requirement_missing_dot_preserves_version() {
         let actual: Requirement = LenientRequirement::from_str("requests==2.32.3*")
             .unwrap()
             .into();
