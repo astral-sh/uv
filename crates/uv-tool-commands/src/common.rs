@@ -24,8 +24,7 @@ use uv_distribution::{
 };
 use uv_distribution_types::{
     DependencyMetadata, HashCollection, IndexLocations, InstalledDist, Name,
-    NameRequirementSpecification, ProxyIndexConfigError, Requirement, RequiresPython, Resolution,
-    UnresolvedRequirement,
+    NameRequirementSpecification, Requirement, RequiresPython, Resolution, UnresolvedRequirement,
 };
 use uv_errors::{ErrorWithHints, Hinted, Hints};
 #[cfg(unix)]
@@ -49,7 +48,9 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{FlatIndex, OptionsBuilder, Preference, ResolverOutput};
-use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
+use uv_settings::{
+    Combine, IndexSettingsError, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
+};
 use uv_shell::Shell;
 use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -62,21 +63,25 @@ use uv_resolve_operations::{Error as ResolveError, resolution_markers, resolutio
 ///
 /// A configured proxy replaces its saved copy in place.
 pub(crate) fn combine_tool_options(
-    mut args: ResolverInstallerOptions,
-    mut receipt: ResolverInstallerOptions,
-    mut filesystem: ResolverInstallerOptions,
-) -> Result<ResolverInstallerOptions, ProxyIndexConfigError> {
-    // Resolve `proxy-for` against the merged indexes, including CLI overrides. Set the
-    // proxies aside so validation doesn't count a saved copy as a second declaration.
-    let cli_proxies = args.indexes.proxy_index.take();
-    let mut saved_proxies = receipt.indexes.proxy_index.take();
-    let mut configured_proxies = filesystem.indexes.proxy_index.take();
-    let mut options = args.combine(receipt.combine(filesystem));
-    if let (Some(saved_proxies), Some(configured_proxies)) =
-        (&mut saved_proxies, &mut configured_proxies)
-    {
+    args: ResolverInstallerOptions,
+    receipt: ResolverInstallerOptions,
+    filesystem: ResolverInstallerOptions,
+) -> Result<ResolverInstallerOptions, IndexSettingsError> {
+    // Include saved and configured proxies when applying upstream artifact URL overrides.
+    // We need the effective URLs to tell whether a name and a URL select the same upstream.
+    let cli_count = args.indexes.proxy_index.as_ref().map_or(0, Vec::len);
+    let saved_count = receipt.indexes.proxy_index.as_ref().map_or(0, Vec::len);
+    let mut options = args.combine_with_configured(receipt.combine(filesystem))?;
+
+    // Set the proxies aside while building `IndexLocations` so the saved copy
+    // doesn't count as a second proxy for the same upstream.
+    let Some(mut proxies) = options.indexes.proxy_index.take() else {
+        return Ok(options);
+    };
+    if saved_count > 0 && proxies.len() > cli_count + saved_count {
+        let mut configured_proxies = proxies.split_off(cli_count + saved_count);
         let locations = IndexLocations::try_from(options.indexes.clone())?;
-        for saved in saved_proxies.iter_mut() {
+        for saved in &mut proxies[cli_count..] {
             if let Some(position) = configured_proxies.iter().position(|configured| {
                 saved
                     .proxy_for
@@ -101,8 +106,9 @@ pub(crate) fn combine_tool_options(
                 *saved = configured;
             }
         }
+        proxies.extend(configured_proxies);
     }
-    options.indexes.proxy_index = cli_proxies.combine(saved_proxies.combine(configured_proxies));
+    options.indexes.proxy_index = Some(proxies);
     Ok(options)
 }
 

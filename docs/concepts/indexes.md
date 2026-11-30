@@ -88,6 +88,25 @@ proxy-for = "https://pypi.org/simple/"
 
     PyPI's `artifact-base-url` defaults to `https://files.pythonhosted.org/packages/`.
 
+You can also configure proxy indexes using environment variables. The following settings are
+equivalent to the `uv.toml` entry above.
+
+```bash
+export UV_PROXY_INDEX=mirror=https://proxy.example.com/simple/
+export UV_PROXY_INDEX_MIRROR_PROXY_FOR=https://pypi.org/simple/
+export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
+```
+
+`UV_PROXY_INDEX` accepts one or more `name=URL` entries separated by whitespace. Each proxy requires
+both companion variables. As with [index credentials](#authentication), uppercase the proxy name and
+replace hyphens and periods with underscores in the variable names. Set
+`UV_PROXY_INDEX_{name}_PROXY_FOR` to the upstream's Simple API URL or its exact name. uv prepends
+the proxies listed in `UV_PROXY_INDEX` to those declared in configuration files. If two declarations
+target the same upstream, uv reports an error.
+
+For a proxy named `mirror`, use `UV_INDEX_MIRROR_USERNAME` and `UV_INDEX_MIRROR_PASSWORD` for
+authentication.
+
 When downloading a file recorded in `uv.lock`, uv rewrites its URL to use the proxy without looking
 it up in the proxy's package listing. Hiding the file from the listing does not block the download:
 the proxy must reject the download itself. uv can still reuse a cached copy.

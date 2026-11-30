@@ -1781,15 +1781,19 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
         url = "https://pypi.org/simple"
         default = true
     "#};
+    let proxy_url = format!(
+        "http://proxy-user:proxy-secret@{}/simple",
+        server.mock_server().address()
+    );
     let proxy = format!(
         indoc! {r#"
             [[proxy-index]]
             name = "receipt-proxy"
-            url = "http://proxy-user:proxy-secret@{}/simple"
+            url = "{}"
             artifact-base-url = "{}"
             proxy-for = "pypi"
         "#},
-        server.mock_server().address(),
+        proxy_url,
         server.file_url(""),
     );
     uv_toml.write_str(&format!("{upstream}\n{proxy}"))?;
@@ -1865,6 +1869,33 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
     assert_eq!(
         proxies[0]["proxy-for"].as_str(),
         Some("https://pypi.org/simple/")
+    );
+
+    // The receipt now selects PyPI by URL. Switch back to the name via the environment.
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--no-config")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::UV_PROXY_INDEX, format!("receipt-proxy={proxy_url}"))
+        .env(EnvVars::proxy_index_proxy_for("RECEIPT_PROXY"), "pypi")
+        .env(EnvVars::proxy_index_artifact_base_url("RECEIPT_PROXY"), server.file_url(""))
+        .env(EnvVars::index_artifact_base_url("PYPI"), "https://files.pythonhosted.org/packages/")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_eq!(
+        receipt["tool"]["options"]["index"][0]["artifact-base-url"].as_str(),
+        Some("https://files.pythonhosted.org/packages/")
+    );
+    assert_eq!(
+        receipt["tool"]["options"]["proxy-index"][0]["proxy-for"].as_str(),
+        Some("pypi")
     );
 
     Ok(())
