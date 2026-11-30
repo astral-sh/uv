@@ -105,6 +105,8 @@ const VERSION: u32 = 1;
 #[error("{reason}")]
 pub struct LockPreviewError {
     reason: PreviewRequirement,
+    /// The preview header was readable, but the full lockfile failed to deserialize. Without
+    /// its package hashes, regenerating the lockfile requires an explicit `--upgrade`.
     unreadable: bool,
 }
 
@@ -3867,7 +3869,10 @@ impl Lock {
 
     /// Check that the required previews are active before using the locked resolution.
     pub fn check_preview_features(&self) -> Result<(), LockPreviewError> {
-        check_preview_features(&self.requires_preview_features)
+        check_preview_features(&self.requires_preview_features).map_err(|reason| LockPreviewError {
+            reason,
+            unreadable: false,
+        })
     }
 
     /// Returns the TOML representation of this lockfile.
@@ -7065,7 +7070,7 @@ impl TryFrom<LockWire> for Lock {
 }
 
 /// Check the active preview configuration against the features required by a lockfile header.
-fn check_preview_features(features: &BTreeSet<String>) -> Result<(), LockPreviewError> {
+fn check_preview_features(features: &BTreeSet<String>) -> Result<(), PreviewRequirement> {
     let mut unknown = Vec::new();
     let mut disabled = Vec::new();
     for name in features {
@@ -7076,17 +7081,13 @@ fn check_preview_features(features: &BTreeSet<String>) -> Result<(), LockPreview
         }
     }
     // Enabling known features cannot make this lock usable if any requirement is unknown.
-    let reason = if !unknown.is_empty() {
-        PreviewRequirement::Unknown(unknown)
+    if !unknown.is_empty() {
+        Err(PreviewRequirement::Unknown(unknown))
     } else if !disabled.is_empty() {
-        PreviewRequirement::Disabled(disabled)
+        Err(PreviewRequirement::Disabled(disabled))
     } else {
-        return Ok(());
-    };
-    Err(LockPreviewError {
-        reason,
-        unreadable: false,
-    })
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

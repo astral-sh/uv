@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 use toml_parser::decoder::{Encoding, IntegerRadix, ScalarKind};
 use toml_parser::{Raw, Span};
 
-use super::{Lock, LockParseError, VERSION, check_preview_features};
+use super::{Lock, LockParseError, LockPreviewError, VERSION, check_preview_features};
 
 /// Parse noncanonical TOML once, retaining the header for diagnostics if deserializing fails.
 pub(super) fn from_general_toml(input: &str) -> Result<Lock, LockParseError> {
@@ -38,10 +38,12 @@ pub(super) fn from_general_toml(input: &str) -> Result<Lock, LockParseError> {
         }
         if let Some(previews) = previews
             && let Ok(features) = BTreeSet::deserialize(toml::de::ValueDeserializer::from(previews))
-            && let Err(mut err) = check_preview_features(&features)
+            && let Err(reason) = check_preview_features(&features)
         {
-            err.unreadable = true;
-            return err.into();
+            return LockParseError::Preview(LockPreviewError {
+                reason,
+                unreadable: true,
+            });
         }
         LockParseError::Toml(source)
     })
