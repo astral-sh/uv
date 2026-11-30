@@ -14,10 +14,10 @@ Linux with glibc, Rust's bundled LLD, cc and the matching qemu-user binary.
 
 For PGO, `build_uv_pgo.py` resolves, locks, exports, installs and syncs the
 pinned ecosystem projects. For the link order, we first trace `uv --version`.
-We then trace `uv run --locked -- python --version` in the Sentry project
-that PGO already locked and synced. This checks the lockfile and installed
-dependencies and launches the project interpreter. We append functions in
-order of first use, skipping those already seen in the version trace.
+We then trace `uv run --locked --no-index -- python --version` in a temporary project
+synced offline from local metadata-only wheels. This checks the lockfile and
+installed transitive dependencies and launches the project interpreter.
+We append functions in order of first use, skipping those already seen in the version trace.
 
 The linker runs while rustc's temporary objects are still available, so the
 second link reuses the same PGO and fat LTO output.
@@ -36,7 +36,7 @@ def train(binary: Path, directory: Path, qemu: str, project: Path) -> list[str]:
         "HOME": str(directory),
         "PATH": os.environ["PATH"],
         "UV_CACHE_DIR": str(directory / "cache"),
-        "UV_EXCLUDE_NEWER": os.environ["UV_EXCLUDE_NEWER"],
+        "UV_FIND_LINKS": "wheels",
         "UV_NO_BUILD": "1",
         "UV_NO_CONFIG": "1",
         "UV_OFFLINE": "1",
@@ -47,7 +47,10 @@ def train(binary: Path, directory: Path, qemu: str, project: Path) -> list[str]:
 
     trace = directory / "trace"
     names = {}
-    for args in (["--version"], ["run", "--locked", "--", "python", "--version"]):
+    for args in (
+        ["--version"],
+        ["run", "--locked", "--no-index", "--", "python", "--version"],
+    ):
         before = len(names)
         subprocess.run(
             [qemu, "-d", "in_asm", "-D", trace, binary, *args],
