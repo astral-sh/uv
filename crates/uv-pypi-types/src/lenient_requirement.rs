@@ -1,4 +1,4 @@
-use regex::regex;
+use regex::{Regex, regex};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::borrow::Cow;
 use std::str::FromStr;
@@ -31,7 +31,7 @@ static FIXUPS: &[(FixUp, &str)] = &[
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        |input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*"),
+        |input| replace_before_marker(input, regex!(r"(\d+\.\d+)\*"), r"${1}.*"),
         "inserting missing dot",
     ),
     // Given `>=3.6,`, rewrite to `>=3.6`
@@ -49,21 +49,22 @@ static FIXUPS: &[(FixUp, &str)] = &[
         |input| regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}"),
         "removing trailing zero",
     ),
-    (remove_stray_quotes, "removing stray quotes"),
+    // Given `>= 2.7'`, rewrite to `>= 2.7`.
+    (
+        |input| replace_before_marker(input, regex!(r#"['"]"#), ""),
+        "removing stray quotes",
+    ),
 ];
 
-// Given `>= 2.7'`, rewrite to `>= 2.7`
-fn remove_stray_quotes(input: &str) -> Cow<'_, str> {
-    // Ex) `'>= 2.7'`, `>=3.6'`
-    let stray_quotes = regex!(r#"['"]"#);
-
-    // make sure not to touch markers, which can have quotes (e.g. `python_version >= '3.7'`)
-    match input.find(';') {
-        Some(markers) => {
-            let requirement = stray_quotes.replace_all(&input[..markers], "");
-            format!("{}{}", requirement, &input[markers..]).into()
+/// Apply a replacement without changing quoted values in the environment marker.
+fn replace_before_marker<'a>(input: &'a str, pattern: &Regex, replacement: &str) -> Cow<'a, str> {
+    let (requirement, marker) = input.split_at(input.find(';').unwrap_or(input.len()));
+    match pattern.replace_all(requirement, replacement) {
+        Cow::Borrowed(_) => Cow::Borrowed(input),
+        Cow::Owned(mut patched) => {
+            patched.push_str(marker);
+            Cow::Owned(patched)
         }
-        None => stray_quotes.replace_all(input, ""),
     }
 }
 
@@ -229,6 +230,18 @@ mod tests {
             .unwrap()
             .into();
         let expected: Requirement = Requirement::from_str("requests==2.32.3.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// Inserting a dot in the marker would change the comparison on Linux releases like `6.12+`.
+    #[test]
+    fn requirement_missing_dot_preserves_marker() {
+        let actual: Requirement =
+            LenientRequirement::from_str("requests!=3.0*; platform_release < '6.12*'")
+                .unwrap()
+                .into();
+        let expected: Requirement =
+            Requirement::from_str("requests!=3.0.*; platform_release < '6.12*'").unwrap();
         assert_eq!(actual, expected);
     }
 
