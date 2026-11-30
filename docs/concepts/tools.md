@@ -132,13 +132,13 @@ $ uv tool upgrade black --upgrade-package click
 ```
 
 Tool upgrades will respect the version constraints provided when installing the tool. For example,
-`uv tool install black >=23,<24` followed by `uv tool upgrade black` will upgrade Black to the
+`uv tool install "black>=23,<24"` followed by `uv tool upgrade black` will upgrade Black to the
 latest version in the range `>=23,<24`.
 
 To instead replace the version constraints, reinstall the tool with `uv tool install`:
 
 ```console
-$ uv tool install black>=24
+$ uv tool install "black>=24"
 ```
 
 Similarly, tool upgrades will retain the settings provided when installing the tool. For example,
