@@ -353,17 +353,26 @@ class CaptureServer(ThreadingHTTPServer):
         self.pending: tuple[dict, str | MultipartUpload, dict] | None = None
         self.lock = threading.Lock()
         self.partial = directory / "profile.partial"
+        self.partial_metadata = directory / "metadata.partial"
+        self.multipart_uploaded = False
         self.complete = False
 
     @property
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.server_port}/{self.nonce}"
 
-    def publish(self, metadata: dict) -> None:
-        self.partial.replace(self.directory / "profile.tar")
-        (self.directory / "metadata.json").write_text(
-            json.dumps(metadata) + "\n", encoding="utf-8"
-        )
+    def stage_metadata(self, metadata: dict) -> None:
+        self.partial_metadata.write_text(json.dumps(metadata) + "\n", encoding="utf-8")
+
+    def publish(self) -> None:
+        profile = self.directory / "profile.tar"
+        try:
+            self.partial.replace(profile)
+        except FileNotFoundError:
+            # A previous publication attempt may have already moved the profile.
+            if not profile.is_file():
+                raise
+        self.partial_metadata.replace(self.directory / "metadata.json")
         self.complete = True
 
 
@@ -396,12 +405,15 @@ class CaptureHandler(BaseHTTPRequestHandler):
                 # Build the completion from the ETags storage returned. Neither
                 # the client nor a retained artifact can choose an upload URL.
                 with self.server.lock:
-                    if not self.server.complete:
+                    if not self.server.multipart_uploaded:
                         if len(upload.etags) != len(upload.parts):
                             raise ValueError("Missing profile parts")
                         verify_profile(self.server.partial, metadata)
+                        self.server.stage_metadata(metadata)
                         upload.finish()
-                        self.server.publish(metadata)
+                        self.server.multipart_uploaded = True
+                    if not self.server.complete:
+                        self.server.publish()
                 self.respond(200, {})
                 return
             if self.path != f"/{self.server.nonce}/upload":
@@ -489,7 +501,8 @@ class CaptureHandler(BaseHTTPRequestHandler):
                         output.writelines(chunks(self.rfile, length))
                     verify_profile(self.server.partial, metadata)
                     upload_profile(upload, self.server.partial, metadata)
-                    self.server.publish(metadata)
+                    self.server.stage_metadata(metadata)
+                    self.server.publish()
             self.respond(200, {})
         except (KeyError, OSError, RuntimeError, ValueError) as error:
             print(f"CodSpeed capture failed: {type(error).__name__}", flush=True)
