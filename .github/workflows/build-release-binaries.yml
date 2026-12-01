@@ -94,7 +94,7 @@ jobs:
           name: build-sdist-uv_build
           path: crates/uv-build/dist
 
-  macos-x86_64:
+  macos-x86_64-uv:
     name: "uv on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
@@ -188,7 +188,7 @@ jobs:
           name: build-wheels-uv_build-x86_64-apple-darwin
           path: crates/uv-build/dist
 
-  macos-aarch64:
+  macos-aarch64-uv:
     name: "uv on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
@@ -299,7 +299,7 @@ jobs:
           name: build-wheels-uv_build-aarch64-apple-darwin
           path: crates/uv-build/dist
 
-  windows:
+  windows-uv:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: namespace-profile-windows-2022-x86-64-16x32
     strategy:
@@ -441,7 +441,7 @@ jobs:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
 
-  linux:
+  linux-uv:
     name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-latest-4
     strategy:
@@ -601,7 +601,7 @@ jobs:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
 
-  linux-arm:
+  linux-arm-uv:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
@@ -764,7 +764,7 @@ jobs:
           path: crates/uv-build/dist
 
   # Like `linux-arm`.
-  linux-s390x:
+  linux-s390x-uv:
     name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
@@ -873,7 +873,7 @@ jobs:
           path: crates/uv-build/dist
 
   # Like `linux-arm`, but install the `gcc-powerpc64-linux-gnu` package.
-  linux-powerpc:
+  linux-powerpc-uv:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-4
     strategy:
@@ -997,7 +997,7 @@ jobs:
           path: crates/uv-build/dist
 
   # Like `linux-arm`.
-  linux-riscv64:
+  linux-riscv64-uv:
     name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
@@ -1100,7 +1100,7 @@ jobs:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
 
-  musllinux:
+  musllinux-uv:
     name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-24.04-4
     strategy:
@@ -1202,7 +1202,7 @@ jobs:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
 
-  musllinux-cross:
+  musllinux-cross-uv:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-8
     env:
