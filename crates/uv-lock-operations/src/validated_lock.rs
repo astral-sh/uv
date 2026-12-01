@@ -327,6 +327,9 @@ impl ValidatedLock {
         {
             LockSatisfaction::Satisfied => {
                 debug!("Existing `uv.lock` satisfies workspace requirements");
+                lock.validate_dynamic_version_scopes(
+                    preview.is_enabled(PreviewFeature::RejectDynamicVersionExact),
+                )?;
                 Ok(Self::Satisfies(lock))
             }
             LockSatisfaction::Mismatch(mismatch) => {

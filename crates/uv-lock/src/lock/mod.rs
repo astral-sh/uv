@@ -42,6 +42,7 @@ use uv_distribution_types::{
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
     StaticMetadata, ToUrlError, UrlString, VersionId,
 };
+use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
@@ -66,7 +67,7 @@ use uv_resolver_types::{
 };
 use uv_small_str::SmallString;
 use uv_types::{BuildContext, HashStrategy};
-use uv_warnings::warn_user_once;
+use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::dependency_groups::{DependencyGroupError, FlatDependencyGroups};
 use uv_workspace::{Editability, WorkspaceMember};
 
@@ -2726,6 +2727,9 @@ impl Lock {
             vec![],
             fork_markers,
         )?;
+        lock.validate_dynamic_version_scopes(uv_preview::is_enabled(
+            PreviewFeature::RejectDynamicVersionExact,
+        ))?;
         let lock = if uv_preview::is_enabled(PreviewFeature::ResolutionInputs) {
             lock.prune_constraints()
         } else {
@@ -3877,6 +3881,53 @@ impl Lock {
     /// Returns the TOML representation of this lockfile.
     pub fn to_toml(&self) -> Result<String, toml_edit::ser::Error> {
         serialize::to_toml(self)
+    }
+
+    /// Warn about or reject version scopes that could select different dependencies between builds
+    /// without a corresponding change to the locked parent version.
+    pub fn validate_dynamic_version_scopes(&self, reject: bool) -> Result<(), LockError> {
+        let overrides = self
+            .manifest
+            .overrides
+            .iter()
+            .filter_map(|entry| match entry {
+                Override::Requirement(_) => None,
+                Override::Package(entry) => Some((
+                    "override-dependencies",
+                    entry.package.name(),
+                    entry.package.version()?,
+                )),
+            });
+        let excludes = self
+            .manifest
+            .excludes
+            .iter()
+            .filter_map(|entry| match entry {
+                ExcludeDependency::Dependency(_) => None,
+                ExcludeDependency::Package(entry) => {
+                    Some(("exclude-dependencies", entry.package(), entry.version()?))
+                }
+            });
+        for (setting, name, version) in overrides.chain(excludes) {
+            if self
+                .packages_for_name(name)
+                .iter()
+                .any(|package| package.is_dynamic() && package.id.source.is_source_tree())
+            {
+                let error = LockError::from(LockErrorKind::DynamicVersionScope {
+                    setting,
+                    name: name.clone(),
+                    version: version.clone(),
+                });
+                if reject {
+                    return Err(error);
+                }
+                let mut hints = error.hints();
+                hints.push("This warning will become an error in a future release.");
+                warn_user_once_with_chain!(&error, hints);
+            }
+        }
+        Ok(())
     }
 
     /// Locate every locked version without scanning unrelated sorted packages.
@@ -9921,12 +9972,16 @@ impl std::error::Error for LockError {
     }
 }
 
-impl uv_errors::Hinted for LockError {
-    fn hints(&self) -> uv_errors::Hints<'_> {
-        if let Some(hint) = &self.hint {
-            uv_errors::Hints::from(hint.to_string())
+impl Hinted for LockError {
+    fn hints(&self) -> Hints<'_> {
+        if let LockErrorKind::DynamicVersionScope { name, .. } = &*self.kind {
+            Hints::from(format!(
+                "Remove `version` from the scope or declare a static version for `{name}`."
+            ))
+        } else if let Some(hint) = &self.hint {
+            Hints::from(hint.to_string())
         } else {
-            uv_errors::Hints::none()
+            Hints::none()
         }
     }
 }
@@ -9938,6 +9993,11 @@ impl std::fmt::Display for LockError {
 }
 
 impl LockError {
+    /// Returns true if a version scope targets a dynamic local package.
+    pub fn is_dynamic_version_scope(&self) -> bool {
+        matches!(&*self.kind, LockErrorKind::DynamicVersionScope { .. })
+    }
+
     /// Returns true if the [`LockError`] is a resolver error.
     pub fn is_resolution(&self) -> bool {
         matches!(&*self.kind, LockErrorKind::Resolution { .. })
@@ -10307,6 +10367,15 @@ impl std::fmt::Display for WheelTagHint {
 /// is with the caller somewhere in such cases.
 #[derive(DebugNoInline, thiserror::Error)]
 enum LockErrorKind {
+    #[error(
+        "Scoping `{setting}` to `{name}=={version}` may select stale dependencies because \
+         the local package's dynamic version is omitted from the lockfile"
+    )]
+    DynamicVersionScope {
+        setting: &'static str,
+        name: PackageName,
+        version: Version,
+    },
     /// An error that occurs when collecting dependency-group settings.
     #[error(transparent)]
     DependencyGroups(#[from] DependencyGroupError),
