@@ -54,7 +54,10 @@ fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Resul
         err.as_ref(),
         &hints_for_error(err),
         uv_errors::ErrorOptions::default()
-            .with_diagnostic(diagnostic_for_error)
+            .with_diagnostic(|error| {
+                diagnostic_for_error(error)
+                    .or_else(|| uv_publish_commands::diagnostic_for_error(error))
+            })
             .with_stream(stream),
     )
 }

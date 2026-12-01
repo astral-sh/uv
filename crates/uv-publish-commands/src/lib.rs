@@ -30,6 +30,8 @@ use uv_warnings::{warn_user, warn_user_once};
 
 use crate::reporters::PublishReporter;
 
+pub use uv_publish::diagnostic_for_error;
+
 /// Publish distributions to a package index.
 pub async fn publish(
     paths: Vec<String>,
