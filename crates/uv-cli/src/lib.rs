@@ -3948,6 +3948,32 @@ pub struct AddArgs {
     )]
     pub requirements: Vec<RequirementsInput>,
 
+    /// Add a dependency from the given local path.
+    ///
+    /// The path can point to a directory, a source distribution, or a wheel. A package name, with
+    /// optional extras, version specifiers, and markers, can be provided alongside it, e.g., `uv
+    /// add "foo>=1.0" --path ./foo`.
+    #[arg(
+        long,
+        group = "sources",
+        conflicts_with_all = ["url", "requirements", "rev", "tag", "branch"],
+        value_hint = ValueHint::AnyPath,
+    )]
+    pub path: Option<PathBuf>,
+
+    /// Add a dependency from the given URL.
+    ///
+    /// The URL should point to a source distribution or a wheel. A package name, with optional
+    /// extras, version specifiers, and markers, can be provided alongside it, e.g., `uv add
+    /// "foo>=1.0" --url https://example.com/foo-1.0.tar.gz`.
+    #[arg(
+        long,
+        group = "sources",
+        conflicts_with_all = ["path", "requirements", "rev", "tag", "branch"],
+        value_hint = ValueHint::Url,
+    )]
+    pub url: Option<String>,
+
     /// Constrain versions using the given requirements files [env: `UV_CONSTRAINT`=]
     ///
     /// Constraints files are `requirements.txt`-like files that only control the _version_ of a

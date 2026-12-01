@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::error::{ContextKind, ContextValue};
 use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
@@ -45,9 +45,9 @@ use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
 #[cfg(feature = "self-update")]
 use uv_pep440::release_specifiers_to_ranges;
-use uv_pep508::VersionOrUrl;
+use uv_pep508::{MarkerTree, UnnamedRequirement, UnnamedRequirementUrl, VersionOrUrl};
 use uv_preview::PreviewFeature;
-use uv_pypi_types::{ParsedDirectoryUrl, ParsedUrl};
+use uv_pypi_types::{ParsedDirectoryUrl, ParsedUrl, VerbatimParsedUrl};
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_types::PythonRequest;
 use uv_requirements::{GroupsSpecification, RequirementsSource};
@@ -2204,6 +2204,79 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     }
 }
 
+/// Build the requirements for `uv add` when the source is passed separately from the package, as
+/// in `uv add "foo>=1.0" --path ./foo`.
+///
+/// Without a package, this is the same as passing the path or URL as an unnamed requirement. With
+/// a package, the source is attached to a requirement for that package. A PEP 508 requirement
+/// can't include both a URL and version specifiers, so any version specifiers are passed as a
+/// second requirement for the same package, which `uv add` merges into the dependency entry
+/// while keeping the source in `tool.uv.sources`.
+fn add_source_requirements(
+    packages: &[String],
+    url: VerbatimParsedUrl,
+    flag: &str,
+    raw: bool,
+) -> Result<Vec<RequirementsSource>> {
+    let package = match packages {
+        [] => {
+            return Ok(vec![RequirementsSource::Package(
+                RequirementsTxtRequirement::Unnamed(UnnamedRequirement {
+                    url,
+                    extras: Box::default(),
+                    marker: MarkerTree::TRUE,
+                    origin: None,
+                }),
+            )]);
+        }
+        [package] => package,
+        _ => bail!("`{flag}` can only be used with a single package"),
+    };
+
+    let mut requirement = match RequirementsTxtRequirement::parse(package, &*CWD, false)
+        .with_context(|| format!("Failed to parse: `{package}`"))?
+    {
+        RequirementsTxtRequirement::Named(requirement) => requirement,
+        RequirementsTxtRequirement::Unnamed(_) => {
+            bail!("Expected a package name alongside `{flag}`, but found `{package}`")
+        }
+    };
+
+    let specifiers = match requirement.version_or_url.take() {
+        None => None,
+        Some(VersionOrUrl::VersionSpecifier(specifiers)) if specifiers.is_empty() => None,
+        Some(VersionOrUrl::VersionSpecifier(specifiers)) => Some(specifiers),
+        Some(VersionOrUrl::Url(_)) => {
+            bail!("`{package}` already includes a URL, which can't be combined with `{flag}`")
+        }
+    };
+
+    let mut requirements = vec![RequirementsSource::Package(
+        RequirementsTxtRequirement::Named(uv_pep508::Requirement {
+            version_or_url: Some(VersionOrUrl::Url(url)),
+            ..requirement.clone()
+        }),
+    )];
+
+    if let Some(specifiers) = specifiers {
+        // With `--raw`, the source is written into the requirement itself, so the version
+        // specifiers would replace it.
+        if raw {
+            bail!(
+                "Version specifiers can't be combined with `{flag}` and `--raw`, since the requirement would need to include both a URL and version specifiers"
+            );
+        }
+        requirements.push(RequirementsSource::Package(
+            RequirementsTxtRequirement::Named(uv_pep508::Requirement {
+                version_or_url: Some(VersionOrUrl::VersionSpecifier(specifiers)),
+                ..requirement
+            }),
+        ));
+    }
+
+    Ok(requirements)
+}
+
 fn map_settings_error(err: uv_settings::Error) -> anyhow::Error {
     match err {
         uv_settings::Error::RequiredVersion {
@@ -2562,17 +2635,26 @@ async fn run_project(
                 .map(ScriptPath::Script)
                 .or(args.script.map(ScriptPath::Path));
 
-            let requirements = args
-                .packages
-                .iter()
-                .map(String::as_str)
-                .map(RequirementsSource::from_package_argument)
-                .chain(
-                    args.requirements
-                        .into_iter()
-                        .map(RequirementsSource::from_requirements_file),
-                )
-                .collect::<Result<Vec<_>>>()?;
+            let mut requirements = if let Some(path) = args.path.as_deref() {
+                let url = VerbatimParsedUrl::parse_path(path, &*CWD)
+                    .with_context(|| format!("Failed to parse path: `{}`", path.user_display()))?
+                    .with_given(path.to_string_lossy());
+                add_source_requirements(&args.packages, url, "--path", args.raw)?
+            } else if let Some(url) = args.url.as_deref() {
+                let url = VerbatimParsedUrl::parse_unnamed_url(url)
+                    .with_context(|| format!("Failed to parse URL: `{url}`"))?
+                    .with_given(url);
+                add_source_requirements(&args.packages, url, "--url", args.raw)?
+            } else {
+                args.packages
+                    .iter()
+                    .map(String::as_str)
+                    .map(RequirementsSource::from_package_argument)
+                    .collect::<Result<Vec<_>>>()?
+            };
+            for requirement in args.requirements {
+                requirements.push(RequirementsSource::from_requirements_file(requirement)?);
+            }
 
             // Special-case: any local source trees specified on the command-line are automatically
             // reinstalled.
