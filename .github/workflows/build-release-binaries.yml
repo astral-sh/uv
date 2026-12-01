@@ -95,32 +95,31 @@ jobs:
           path: crates/uv-build/dist
 
   macos-x86_64:
-    name: ${{ matrix.package == 'uv' && 'x86_64-apple-darwin' || 'uv-build (x86_64-apple-darwin)' }}
+    name: "uv on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [uv, uv-build]
     steps:
-      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &wheel-demudhra
+        uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - &wheel-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - &wheel-python-x64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
-      - name: "Prep README.md"
+      - &wheel-readme
+        name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
-      - name: "Install cargo extensions"
+      - &wheel-cargo-extensions
+        name: "Install cargo extensions"
         shell: bash
         run: scripts/install-cargo-extensions.sh
 
-      # uv
-      - name: "Build wheels - x86_64"
-        if: ${{ matrix.package == 'uv' }}
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -133,13 +132,11 @@ jobs:
           # ICF reduces the macOS x86_64 uv binary size by ~2%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-x86_64-apple-darwin
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         run: |
           TARGET=x86_64-apple-darwin
           ARCHIVE_NAME=uv-$TARGET
@@ -151,7 +148,6 @@ jobs:
           tar czvf $ARCHIVE_FILE $ARCHIVE_NAME
           shasum -a 256 $ARCHIVE_FILE > $ARCHIVE_FILE.sha256
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-x86_64-apple-darwin
@@ -159,9 +155,18 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build - x86_64"
-        if: ${{ matrix.package == 'uv-build' }}
+  macos-x86_64-uv-build:
+    name: "uv-build on x86_64-apple-darwin"
+    runs-on: namespace-profile-macos-15
+    steps:
+      - *wheel-demudhra
+      - *wheel-checkout
+
+      - *wheel-python-x64
+      - *wheel-readme
+      - *wheel-cargo-extensions
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -173,42 +178,31 @@ jobs:
           # Use Rust's bundled Mach-O LLD, which supports ICF.
           # ICF reduces the macOS x86_64 uv-build binary size by ~0.7%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-x86_64-apple-darwin
           path: crates/uv-build/dist
 
   macos-aarch64:
-    name: ${{ matrix.package == 'uv' && 'aarch64-apple-darwin' || 'uv-build (aarch64-apple-darwin)' }}
+    name: "uv on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [uv, uv-build]
     steps:
-      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-demudhra
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - &wheel-python-arm64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: arm64
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
-      - name: "Install cargo extensions"
-        shell: bash
-        run: scripts/install-cargo-extensions.sh
+      - *wheel-readme
+      - *wheel-cargo-extensions
 
       - name: "Install LLVM profiling tools"
-        if: ${{ matrix.package == 'uv' }}
         run: rustup component add llvm-tools-preview
       - name: "Train PGO uv"
-        if: ${{ matrix.package == 'uv' }}
         run: |
           python scripts/build_uv_pgo.py \
             --target aarch64-apple-darwin \
@@ -220,9 +214,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
 
-      # uv
-      - name: "Build wheels - aarch64"
-        if: ${{ matrix.package == 'uv' }}
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -238,13 +230,11 @@ jobs:
           CFLAGS: "-fno-profile-generate -fno-profile-use"
           CXXFLAGS: "-fno-profile-generate -fno-profile-use"
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-aarch64-apple-darwin
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         run: |
           TARGET=aarch64-apple-darwin
           ARCHIVE_NAME=uv-$TARGET
@@ -256,7 +246,6 @@ jobs:
           tar czvf $ARCHIVE_FILE $ARCHIVE_NAME
           shasum -a 256 $ARCHIVE_FILE > $ARCHIVE_FILE.sha256
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-aarch64-apple-darwin
@@ -264,9 +253,18 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build - aarch64"
-        if: ${{ matrix.package == 'uv-build' }}
+  macos-aarch64-uv-build:
+    name: "uv-build on aarch64-apple-darwin"
+    runs-on: namespace-profile-macos-15
+    steps:
+      - *wheel-demudhra
+      - *wheel-checkout
+
+      - *wheel-python-arm64
+      - *wheel-readme
+      - *wheel-cargo-extensions
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -278,20 +276,18 @@ jobs:
           # Use Rust's bundled Mach-O LLD, which supports ICF.
           # ICF reduces the macOS aarch64 uv-build binary size by ~0.7%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-aarch64-apple-darwin
           path: crates/uv-build/dist
 
   windows:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     runs-on: namespace-profile-windows-2022-x86-64-16x32
-    strategy:
+    strategy: &windows-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           - target: x86_64-pc-windows-msvc
             arch: x64
@@ -300,21 +296,18 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: x64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - &wheel-python-windows
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: ${{ matrix.platform.arch }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
-      - name: "Install cargo extensions"
-        shell: bash
-        run: scripts/install-cargo-extensions.sh
-      - name: "Install NASM"
+      - *wheel-readme
+      - *wheel-cargo-extensions
+      - &wheel-nasm
+        name: "Install NASM"
         # NASM is required for x86/x86-64 Windows targets by aws-lc-sys.
         # On aarch64-pc-windows-msvc, it uses clang-cl instead.
         # See: https://aws.github.io/aws-lc-rs/requirements/windows.html#build-requirements
@@ -334,10 +327,10 @@ jobs:
           }
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: "Install LLVM profiling tools"
-        if: ${{ matrix.package == 'uv' && matrix.platform.target == 'x86_64-pc-windows-msvc' }}
+        if: ${{ matrix.platform.target == 'x86_64-pc-windows-msvc' }}
         run: rustup component add llvm-tools-preview
       - name: "Train PGO uv"
-        if: ${{ matrix.package == 'uv' && matrix.platform.target == 'x86_64-pc-windows-msvc' }}
+        if: ${{ matrix.platform.target == 'x86_64-pc-windows-msvc' }}
         shell: bash
         run: |
           export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"
@@ -349,9 +342,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.cmd
           AWS_LC_SYS_PREBUILT_NASM: "0"
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -365,13 +356,11 @@ jobs:
           # Target-specific flags preserve the static CRT configured in .cargo/config.toml.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ${{ matrix.platform.target == 'x86_64-pc-windows-msvc' && format('-Cprofile-use={0}/target/uv-pgo/uv.profdata', github.workspace) || '' }}
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_FILE=uv-${PLATFORM_TARGET}.zip
@@ -382,7 +371,6 @@ jobs:
         env:
           PLATFORM_TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -390,9 +378,18 @@ jobs:
             *.zip
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  windows-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    runs-on: namespace-profile-windows-2022-x86-64-16x32
+    strategy: *windows-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python-windows
+      - *wheel-readme
+      - *wheel-cargo-extensions
+      - *wheel-nasm
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -401,40 +398,28 @@ jobs:
           args: --profile minimal-size --locked --out crates/uv-build/dist -m crates/uv-build/Cargo.toml --compatibility pypi
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.cmd
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
 
   linux:
-    name: ${{ matrix.package == 'uv' && matrix.target || format('uv-build ({0})', matrix.target) }}
+    name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-latest-4
-    strategy:
+    strategy: &linux-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
-        target: [i686-unknown-linux-gnu, x86_64-unknown-linux-gnu]
         include:
           - { target: "i686-unknown-linux-gnu", cc: "gcc -m32" }
           - { target: "x86_64-unknown-linux-gnu", cc: "gcc" }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-          architecture: x64
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python-x64
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -492,13 +477,11 @@ jobs:
           CC: ${{ matrix.cc }}
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -512,7 +495,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.target }}
@@ -520,9 +502,17 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  linux-uv-build:
+    name: "uv-build on ${{ matrix.target }}"
+    runs-on: depot-ubuntu-latest-4
+    strategy: *linux-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python-x64
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -549,21 +539,19 @@ jobs:
             fi
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
 
   linux-arm:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
-    strategy:
+    strategy: &linux-arm-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           # PGO requires a native runner; the 32-bit ARM targets are cross-compiled.
           - target: aarch64-unknown-linux-gnu
@@ -591,20 +579,16 @@ jobs:
             manylinux: auto
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - &wheel-python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -633,13 +617,11 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -653,7 +635,6 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -661,9 +642,18 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  linux-arm-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
+    strategy: *linux-arm-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -676,8 +666,7 @@ jobs:
             scripts/install-cargo-extensions.sh
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
@@ -685,32 +674,23 @@ jobs:
 
   # Like `linux-arm`.
   linux-s390x:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy:
+    strategy: &linux-s390x-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           - target: s390x-unknown-linux-gnu
             arch: s390x
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -729,13 +709,11 @@ jobs:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
 
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -749,7 +727,6 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -757,9 +734,18 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  linux-s390x-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    timeout-minutes: 30
+    runs-on: depot-ubuntu-latest-4
+    strategy: *linux-s390x-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -772,8 +758,7 @@ jobs:
             scripts/install-cargo-extensions.sh
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
@@ -781,12 +766,11 @@ jobs:
 
   # Like `linux-arm`, but install the `gcc-powerpc64-linux-gnu` package.
   linux-powerpc:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy:
+    strategy: &linux-powerpc-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           - target: powerpc64le-unknown-linux-gnu
             arch: ppc64le
@@ -797,20 +781,12 @@ jobs:
             maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16 -e AWS_LC_SYS_CFLAGS_powerpc64le_unknown_linux_gnu=-DAT_HWCAP2=26
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -830,13 +806,11 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -850,7 +824,6 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -858,9 +831,17 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  linux-powerpc-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    runs-on: depot-ubuntu-24.04-4
+    strategy: *linux-powerpc-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -879,8 +860,7 @@ jobs:
             scripts/install-cargo-extensions.sh
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
@@ -888,32 +868,23 @@ jobs:
 
   # Like `linux-arm`.
   linux-riscv64:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy:
+    strategy: &linux-riscv64-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           - target: riscv64gc-unknown-linux-gnu
             arch: riscv64
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -927,13 +898,11 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -947,7 +916,6 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -955,9 +923,18 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  linux-riscv64-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    timeout-minutes: 30
+    runs-on: depot-ubuntu-latest-4
+    strategy: *linux-riscv64-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -970,39 +947,28 @@ jobs:
             scripts/install-cargo-extensions.sh
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
 
   musllinux:
-    name: ${{ matrix.package == 'uv' && matrix.target || format('uv-build ({0})', matrix.target) }}
+    name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy:
+    strategy: &musllinux-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         target:
           - x86_64-unknown-linux-musl
           - i686-unknown-linux-musl
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-          architecture: x64
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python-x64
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -1016,13 +982,11 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -1036,7 +1000,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.target }}
@@ -1044,9 +1007,17 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
-      - name: "Build wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+  musllinux-uv-build:
+    name: "uv-build on ${{ matrix.target }}"
+    runs-on: depot-ubuntu-24.04-4
+    strategy: *musllinux-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python-x64
+      - *wheel-readme
+
+      - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -1059,22 +1030,20 @@ jobs:
             scripts/install-cargo-extensions.sh
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
-      - name: "Upload wheels uv-build"
-        if: ${{ matrix.package == 'uv-build' }}
+      - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
 
   musllinux-cross:
-    name: ${{ matrix.package == 'uv' && matrix.platform.target || format('uv-build ({0})', matrix.platform.target) }}
+    name: "uv on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-8
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
-    strategy:
+    strategy: &musllinux-cross-wheel-strategy
       fail-fast: false
       matrix:
-        package: [uv, uv-build]
         platform:
           - target: aarch64-unknown-linux-musl
             arch: aarch64
@@ -1085,20 +1054,12 @@ jobs:
             arch: riscv64
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *wheel-checkout
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          cache: ""
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: "Prep README.md"
-        run: python scripts/transform_readme.py --target pypi
+      - *wheel-python
+      - *wheel-readme
 
-      # uv
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -1114,13 +1075,11 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
       - name: "Archive binary"
-        if: ${{ matrix.package == 'uv' }}
         shell: bash
         run: |
           ARCHIVE_NAME=uv-$TARGET
@@ -1135,7 +1094,6 @@ jobs:
           TARGET: ${{ matrix.platform.target }}
           PROFILE: ${{ matrix.platform.arch == 'ppc64le' && 'release-no-lto' || 'release' }}
       - name: "Upload binary"
-        if: ${{ matrix.package == 'uv' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
@@ -1143,9 +1101,19 @@ jobs:
             *.tar.gz
             *.sha256
 
-      # uv-build
+  musllinux-cross-uv-build:
+    name: "uv-build on ${{ matrix.platform.target }}"
+    runs-on: depot-ubuntu-24.04-8
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+    strategy: *musllinux-cross-wheel-strategy
+    steps:
+      - *wheel-checkout
+
+      - *wheel-python
+      - *wheel-readme
+
       - name: "Build wheels"
-        if: ${{ matrix.package == 'uv-build' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
@@ -1160,7 +1128,6 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        if: ${{ matrix.package == 'uv-build' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
