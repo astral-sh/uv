@@ -2906,7 +2906,7 @@ mod tests {
 
     use pubgrub::{DefaultStringReporter, Reporter};
     use uv_distribution_types::{
-        IndexName, IndexStatusCodeStrategy, ProxyIndex, ProxyUpstreamIndex, RequiresPython,
+        IndexName, IndexStatusCodeStrategy, ProxyIndex, ProxyIndexUpstream, RequiresPython,
     };
     use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder};
     use uv_redacted::SafeUrl;
@@ -2991,7 +2991,7 @@ mod tests {
 
         let mut proxy = ProxyIndex::new(
             physical.clone(),
-            ProxyUpstreamIndex::Name(name),
+            ProxyIndexUpstream::Name(name),
             SafeUrl::parse("https://proxy-user:proxy-secret@proxy.example.com/files/")?
                 .with_policy(Stripped),
         );

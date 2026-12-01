@@ -3,7 +3,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use http::{HeaderValue, StatusCode};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 use uv_auth::{AuthPolicy, Credentials, CredentialsFromUrlError};
@@ -17,7 +17,7 @@ use crate::exclude_newer::ExcludeNewerOverride;
 use crate::index_name::{IndexName, IndexNameError};
 use crate::origin::Origin;
 use crate::{
-    IndexStatusCodeStrategy, IndexUrl, IndexUrlError, ProxyUpstreamIndex, SerializableStatusCode,
+    IndexStatusCodeStrategy, IndexUrl, IndexUrlError, ProxyIndexUpstream, SerializableStatusCode,
 };
 
 /// HTTP status and cache policies borrowed from a package index.
@@ -354,8 +354,7 @@ pub struct ProxyIndex {
     pub url: IndexUrl,
     /// The upstream index's name or Simple API URL.
     #[cfg_attr(feature = "schemars", schemars(with = "String"))]
-    #[serde(deserialize_with = "deserialize_proxy_for")]
-    pub proxy_for: Option<ProxyUpstreamIndex>,
+    pub proxy_for: ProxyIndexUpstream,
     /// The URL prefix under which the proxy serves package files.
     pub artifact_base_url: SafeUrl<Stripped>,
     /// When to authenticate requests to the proxy's Simple API.
@@ -369,25 +368,17 @@ pub struct ProxyIndex {
     pub cache_control: Option<IndexCacheControl>,
 }
 
-/// `proxy-for` is required. Discard invalid strings and defer the error to
-/// [`crate::IndexLocations::new`] so TOML diagnostics don't echo credentials.
-fn deserialize_proxy_for<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ProxyUpstreamIndex>, D::Error> {
-    Ok(String::deserialize(deserializer)?.parse().ok())
-}
-
 impl ProxyIndex {
     /// Create a proxy for an upstream index.
     pub fn new(
         url: IndexUrl,
-        proxy_for: ProxyUpstreamIndex,
+        proxy_for: ProxyIndexUpstream,
         artifact_base_url: SafeUrl<Stripped>,
     ) -> Self {
         Self {
             name: None,
             url,
-            proxy_for: Some(proxy_for),
+            proxy_for,
             artifact_base_url,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
@@ -957,7 +948,7 @@ mod tests {
         )?;
 
         assert_eq!(index.name.as_deref(), Some("socket"));
-        assert_eq!(index.proxy_for, Some("pypi".parse()?));
+        assert_eq!(index.proxy_for, "pypi".parse()?);
         assert_eq!(index.url.url().username(), "simple-user");
         assert_eq!(index.url.url().password(), Some("simple-secret"));
         assert_eq!(index.artifact_base_url.as_url().username(), "artifact-user");
@@ -981,7 +972,7 @@ mod tests {
 
         let restored: ProxyIndex = toml::from_str(&serialized)?;
         assert_eq!(restored.name.as_deref(), Some("socket"));
-        assert_eq!(restored.proxy_for, Some("pypi".parse()?));
+        assert_eq!(restored.proxy_for, "pypi".parse()?);
         assert!(restored.url.url().username().is_empty());
         assert!(restored.url.url().password().is_none());
         let artifact_base = restored.artifact_base_url;
