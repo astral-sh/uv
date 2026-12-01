@@ -2,8 +2,6 @@
 #
 # Generates both wheels (for PyPI) and archived binaries (for GitHub releases).
 # Creates `build-wheels-*`, `build-sdist-*`, and `build-github-archives-*` artifacts.
-# Validation runs separately in test-release-artifacts.yml.
-# Build each package's wheels in its own job so failures can be retried independently.
 #
 # Called from:
 # - .github/workflows/ci.yml (when release-relevant files change)
