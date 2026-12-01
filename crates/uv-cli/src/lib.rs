@@ -3964,7 +3964,7 @@ pub struct AddArgs {
     pub constraints: Vec<Maybe<RequirementsInput>>,
 
     /// Apply this marker to all added packages.
-    #[arg(long, short, value_parser = MarkerTree::from_str, value_hint = ValueHint::Other)]
+    #[arg(long, short, value_parser = MarkerTree::parse_environment, value_hint = ValueHint::Other)]
     pub marker: Option<MarkerTree>,
 
     /// Add the requirements to the development dependency group [env: UV_DEV=]
