@@ -7,7 +7,9 @@ use std::{
 use jiff::Timestamp;
 use rustc_hash::FxHashSet;
 use serde::ser::SerializeMap;
-use uv_distribution_types::{ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue};
+use uv_distribution_types::{
+    ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, IndexLocations,
+};
 use uv_normalize::PackageName;
 use uv_preview::PreviewFeature;
 use uv_warnings::warn_user_once;
@@ -287,9 +289,13 @@ impl ExcludeNewerPackage {
         self.0.is_empty()
     }
 
-    fn compare(&self, other: &Self) -> Option<ExcludeNewerPackageChange> {
+    fn compare(
+        &self,
+        other: &ExcludeNewer,
+        indexes: &IndexLocations,
+    ) -> Option<ExcludeNewerPackageChange> {
         for (package, setting) in self {
-            match (setting, other.get(package)) {
+            match (setting, other.package.get(package)) {
                 (
                     ExcludeNewerOverride::Enabled(self_timestamp),
                     Some(ExcludeNewerOverride::Enabled(other_timestamp)),
@@ -316,13 +322,15 @@ impl ExcludeNewerPackage {
                     ));
                 }
                 (ExcludeNewerOverride::Disabled, Some(ExcludeNewerOverride::Disabled)) => {}
+                (ExcludeNewerOverride::Enabled(locked), None)
+                    if other.covers_package_cutoff(package, locked, indexes) => {}
                 (_, None) => {
                     return Some(ExcludeNewerPackageChange::PackageRemoved(package.clone()));
                 }
             }
         }
 
-        for (package, value) in other {
+        for (package, value) in &other.package {
             if !self.contains_key(package)
                 && let ExcludeNewerOverride::Enabled(_) = value
             {
@@ -450,6 +458,33 @@ impl ExcludeNewer {
         }
     }
 
+    /// Return whether every fallback permits the uploads allowed by a removed absolute cutoff.
+    fn covers_package_cutoff(
+        &self,
+        package: &PackageName,
+        locked: &ExcludeNewerValue,
+        indexes: &IndexLocations,
+    ) -> bool {
+        let Some(global) = &self.global else {
+            return false;
+        };
+        if locked.span().is_some() || compare_exclude_newer_value(locked, global).is_some() {
+            return false;
+        }
+
+        // Backtracking can consult indexes absent from the final resolution. Check every
+        // known index using the same URL-based precedence as the resolver.
+        indexes
+            .known_indexes()
+            .filter_map(|index| indexes.exclude_newer_for(index.url(), package))
+            .all(|setting| match setting {
+                ExcludeNewerOverride::Disabled => true,
+                ExcludeNewerOverride::Enabled(cutoff) => {
+                    compare_exclude_newer_value(locked, cutoff).is_none()
+                }
+            })
+    }
+
     /// Compare against current configuration when deciding whether a lockfile may be reused.
     ///
     /// Relative cutoffs are compared by span since their timestamps depend on the current time,
@@ -458,7 +493,7 @@ impl ExcludeNewer {
     ///
     /// A later absolute timestamp permits every artifact in an existing lockfile, so it does not
     /// invalidate that lockfile. It will be recorded when another change triggers a resolution.
-    pub fn compare(&self, other: &Self) -> Option<ExcludeNewerChange> {
+    pub fn compare(&self, other: &Self, indexes: &IndexLocations) -> Option<ExcludeNewerChange> {
         match (&self.global, &other.global) {
             (Some(self_global), Some(other_global)) => {
                 if let Some(change) = compare_exclude_newer_value(self_global, other_global) {
@@ -472,7 +507,7 @@ impl ExcludeNewer {
             (None, None) => (),
         }
         self.package
-            .compare(&other.package)
+            .compare(other, indexes)
             .map(ExcludeNewerChange::Package)
     }
 }
