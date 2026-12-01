@@ -3,6 +3,22 @@
 <!-- prettier-ignore-start -->
 
 
+## 0.13.12
+
+Released on 2026-12-01.
+
+### Python
+
+- Update the latest managed CPython 3.11 through 3.16 builds to include OpenSSL 3.5.10 ([astral-sh/uv#23494](https://github.com/astral-sh/uv/pull/23494))
+
+### Preview features
+
+- Warn when version-scoped overrides or exclusions target dynamic local packages, and reject them with `reject-dynamic-version-exact` enabled ([astral-sh/uv#23380](https://github.com/astral-sh/uv/pull/23380))
+
+### Documentation
+
+- Quote version specifiers in shell commands so shells pass them to uv instead of treating `>` as redirection ([astral-sh/uv#23479](https://github.com/astral-sh/uv/pull/23479))
+
 ## 0.13.11
 
 Released on 2026-12-01.
