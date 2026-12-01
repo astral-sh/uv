@@ -308,6 +308,8 @@ impl Hinted for LockError {
                 Hints::from(format!("replace `{rhs}` with `{replacement}`"))
             }
             Self::Preview(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Resolve(error) => error.hints(),
             Self::Lock(error) => error.hints(),
             Self::PythonSelection(error) => error.hints(),
@@ -323,8 +325,6 @@ impl Hinted for LockError {
             | Self::MissingGroupScript(_)
             | Self::ClientBuild(_)
             | Self::FlatIndex(_)
-            | Self::Lowering(_)
-            | Self::Metadata(_)
             | Self::ExtraBuildRequires(_)
             | Self::IndexCredentials(_)
             | Self::IndexUrl(_)

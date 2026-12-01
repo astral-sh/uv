@@ -14126,6 +14126,53 @@ fn sync_script() -> Result<()> {
     Ok(())
 }
 
+/// A frozen sync still lowers the script's extra build dependencies during installation.
+#[test]
+fn sync_frozen_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    let script = context.temp_dir.child("script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    context
+        .lock()
+        .arg("--script")
+        .arg("script.py")
+        .assert()
+        .success();
+
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        #
+        # [tool.uv.extra-build-dependencies]
+        # example = ["hatchling"]
+        #
+        # [tool.uv.sources]
+        # hatchling = { index = "private" }
+        # ///
+    "#})?;
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    error: Package `hatchling` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
+    ");
+
+    Ok(())
+}
+
 /// Frozen script locks are read before selecting or creating the script environment.
 #[test]
 fn sync_frozen_script_lockfile_before_environment() -> Result<()> {

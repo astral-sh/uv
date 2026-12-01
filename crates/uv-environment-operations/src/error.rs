@@ -272,6 +272,8 @@ impl uv_errors::Hinted for EnvironmentError {
             Self::Resolve(error) => error.hints(),
             Self::Install(error) => error.hints(),
             Self::Client(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Conflict(..)
             | Self::MissingGroupProject(..)
             | Self::MissingGroupProjects(..)
@@ -299,8 +301,6 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::Interpreter(..)
             | Self::Name(..)
             | Self::Requirements(..)
-            | Self::Metadata(..)
-            | Self::Lowering(..)
             | Self::Workspace(..)
             | Self::DefaultGroups(..)
             | Self::ExtraBuildRequires(..)
