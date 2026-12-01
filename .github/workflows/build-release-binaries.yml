@@ -701,18 +701,15 @@ jobs:
   linux-arm-uv-build:
     name: "uv-build on ${{ matrix.platform.target }}"
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
+    timeout-minutes: ${{ matrix.platform.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
         platform:
-          # PGO requires a native runner; the 32-bit ARM targets are cross-compiled.
           - target: aarch64-unknown-linux-gnu
             arch: aarch64
-            # The instrumented PGO build can exceed 32 GB of RAM and be reaped
-            # so we use a 64 GB runner for headroom
             runner: depot-ubuntu-24.04-arm-16
-            pgo: true
+            timeout_minutes: 60
             # see https://github.com/astral-sh/ruff/issues/3791
             # and https://github.com/gnzlbg/jemallocator/issues/170#issuecomment-1503228963
             maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16
@@ -721,12 +718,12 @@ jobs:
           - target: armv7-unknown-linux-gnueabihf
             arch: armv7
             runner: depot-ubuntu-24.04-8
-            pgo: false
+            timeout_minutes: 30
             manylinux: 2_17
           - target: arm-unknown-linux-musleabihf
             arch: arm
             runner: depot-ubuntu-24.04-8
-            pgo: false
+            timeout_minutes: 30
             # Special case: armv6l is linux_armv6l, no manylinux or musllinux.
             # "auto" instead of "off" to get the cross container
             manylinux: auto
