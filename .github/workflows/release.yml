@@ -62,6 +62,7 @@ jobs:
       tag: ${{ steps.release-tag.outputs.tag }}
       tag-flag: ${{ !inputs.dry-run && format('--tag={0}', steps.release-tag.outputs.tag) || '' }}
       publishing: ${{ !inputs.dry-run }}
+      assemble-release-artifacts: ${{ github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main' }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -135,7 +136,7 @@ jobs:
       - plan
       - build-release-artifacts
       - release-gate
-    if: ${{ github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main' }}
+    if: ${{ needs.plan.outputs.assemble-release-artifacts == 'true' }}
     uses: $/.github/workflows/sign-release-binaries.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
@@ -143,6 +144,23 @@ jobs:
     permissions:
       contents: read
       id-token: write
+
+  test-release-artifacts:
+    needs:
+      - plan
+      - build-release-artifacts
+      - assemble-release-artifacts
+    if: >-
+      ${{
+        !cancelled() && needs.build-release-artifacts.result == 'success' &&
+        (needs.assemble-release-artifacts.result == 'success' ||
+          (needs.plan.outputs.assemble-release-artifacts == 'false' && needs.assemble-release-artifacts.result == 'skipped'))
+      }}
+    uses: $/.github/workflows/test-release-artifacts.yml
+    with:
+      assembled-artifacts: ${{ needs.assemble-release-artifacts.result == 'success' && toJSON(needs.assemble-release-artifacts.outputs) || '' }}
+    permissions:
+      contents: read
 
   generate-local-dist-manifest:
     needs:
@@ -260,8 +278,9 @@ jobs:
       - build-global-dist-artifacts
       - generate-local-dist-manifest
       - assemble-release-artifacts
-    # Only run if we're publishing and the required builds and signing succeeded (skipped builds are fine).
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && needs.assemble-release-artifacts.result == 'success' && (needs.build-global-dist-artifacts.result == 'skipped' || needs.build-global-dist-artifacts.result == 'success') && (needs.build-release-artifacts.result == 'skipped' || needs.build-release-artifacts.result == 'success') && (needs.build-docker.result == 'skipped' || needs.build-docker.result == 'success') }}
+      - test-release-artifacts
+    # Publication requires successful artifact tests as well as builds and signing.
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && needs.assemble-release-artifacts.result == 'success' && needs.test-release-artifacts.result == 'success' && (needs.build-global-dist-artifacts.result == 'skipped' || needs.build-global-dist-artifacts.result == 'success') && (needs.build-release-artifacts.result == 'skipped' || needs.build-release-artifacts.result == 'success') && (needs.build-docker.result == 'skipped' || needs.build-docker.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "depot-ubuntu-latest-4"
