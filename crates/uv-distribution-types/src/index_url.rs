@@ -56,7 +56,7 @@ impl IndexUrl {
     }
 
     /// Return whether this URL and `other` refer to the same package index.
-    pub fn is_same_index(&self, other: &Self) -> bool {
+    pub(crate) fn is_same_index(&self, other: &Self) -> bool {
         RealmRef::from(self.url()) == RealmRef::from(other.url())
             && CanonicalUrl::new(self.url().clone()) == CanonicalUrl::new(other.url().clone())
     }

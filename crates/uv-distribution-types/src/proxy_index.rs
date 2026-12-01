@@ -29,7 +29,8 @@ pub enum ProxyIndexUpstream {
 }
 
 impl ProxyIndexUpstream {
-    /// Compare names exactly and URLs with [`IndexUrl::is_same_index`].
+    /// Compare names exactly. For URLs, `IndexUrl::is_same_index` checks that both
+    /// the authentication realm and the canonical URL match.
     /// A name and a URL never match.
     pub fn is_same_index(&self, other: &Self) -> bool {
         match (self, other) {
