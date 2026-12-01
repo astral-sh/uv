@@ -77,22 +77,6 @@ pub(super) async fn run(
             .unwrap_or(BinVersion::Default);
 
         let resolved = match bin_version {
-            BinVersion::Default => {
-                let constraints = Binary::Ty.default_constraints();
-                let resolved = find_matching_version(
-                    Binary::Ty,
-                    Some(&constraints),
-                    exclude_newer,
-                    &ty_client,
-                    &retry_policy,
-                )
-                .await
-                .with_context(|| {
-                    format!("Failed to find ty version matching default constraints: {constraints}")
-                })?;
-                debug!("Resolved `ty@{constraints}` to `ty=={}`", resolved.version);
-                resolved
-            }
             BinVersion::Pinned(version) => {
                 if exclude_newer.is_some() {
                     debug!("`--exclude-newer` is ignored for pinned version `{version}`");
@@ -101,7 +85,7 @@ pub(super) async fn run(
                 debug!("Using `ty=={}`", resolved.version);
                 resolved
             }
-            BinVersion::Latest => {
+            BinVersion::Default | BinVersion::Latest => {
                 let resolved = find_matching_version(
                     Binary::Ty,
                     None,
