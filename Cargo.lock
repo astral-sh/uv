@@ -8075,6 +8075,7 @@ dependencies = [
  "tracing",
  "uv-audit",
  "uv-audit-operations",
+ "uv-auth",
  "uv-cache",
  "uv-cache-info",
  "uv-cache-key",
