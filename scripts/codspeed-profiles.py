@@ -599,7 +599,7 @@ def find_source_run(sha: str, run_id: str | None = None) -> str | None:
             continue
         source_run = str(run["id"])
         jobs = github_items(
-            f"repos/{SOURCE_REPOSITORY}/actions/runs/{source_run}/jobs?per_page=100",
+            f"repos/{SOURCE_REPOSITORY}/actions/runs/{source_run}/jobs?per_page=30",
             "jobs",
         )
         successful = {job["name"] for job in jobs if job["conclusion"] == "success"}
