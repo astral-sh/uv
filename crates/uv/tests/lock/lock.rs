@@ -47401,6 +47401,139 @@ fn lock_supported_environment_wheel_only_package_requires_compatible_wheels() ->
     Ok(())
 }
 
+/// Python reports `arm64` on Apple Silicon. Requirements that split on
+/// `platform_machine == 'aarch64'` should therefore fork only the Linux environment.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_prunes_macos_aarch64_fork() -> Result<()> {
+    let server = PackseServer::from_toml(indoc! {r#"
+        name = "prune-macos-aarch64-fork"
+
+        [root]
+
+        [expected]
+        satisfiable = true
+
+        [packages.a.versions."1.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-manylinux_2_17_aarch64"]
+
+        [packages.a.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-macosx_11_0_arm64", "py3-none-manylinux_2_17_x86_64"]
+    "#})?;
+    let context = uv_test::test_context!("3.12").with_filters(
+        server
+            .files()
+            .map(|(filename, hash)| (hash.to_owned(), format!("[SHA256:{filename}]"))),
+    );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = [
+                "a==1.0.0; platform_machine == 'aarch64'",
+                "a==2.0.0; platform_machine != 'aarch64'",
+            ]
+
+            [tool.uv]
+            environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'darwin'",
+            "platform_machine == 'aarch64' and sys_platform == 'linux'",
+            "platform_machine != 'aarch64' and sys_platform == 'linux'",
+        ]
+        supported-markers = [
+            "sys_platform == 'darwin'",
+            "sys_platform == 'linux'",
+        ]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "a"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "platform_machine == 'aarch64' and sys_platform == 'linux'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/a-1.0.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:[SHA256:a-1.0.0-py3-none-manylinux_2_17_aarch64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "a"
+        version = "2.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "sys_platform == 'darwin'",
+            "platform_machine != 'aarch64' and sys_platform == 'linux'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/a-2.0.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:[SHA256:a-2.0.0-py3-none-macosx_11_0_arm64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/a-2.0.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:[SHA256:a-2.0.0-py3-none-manylinux_2_17_x86_64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "a", version = "1.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+            { name = "a", version = "2.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "platform_machine != 'aarch64' or sys_platform != 'linux'" },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "a", marker = "platform_machine != 'aarch64'", specifier = "==2.0.0" },
+            { name = "a", marker = "platform_machine == 'aarch64'", specifier = "==1.0.0" },
+        ]
+        "#);
+    });
+
+    // A targeted upgrade uses the resolution markers from the lockfile, which can include
+    // an impossible macOS fork if the lockfile was written by an older version of uv.
+    let legacy_lock = lock.replacen(
+        r#""sys_platform == 'darwin'""#,
+        r#""platform_machine == 'aarch64' and sys_platform == 'darwin'",
+    "platform_machine != 'aarch64' and sys_platform == 'darwin'""#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&legacy_lock)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--upgrade-package")
+        .arg("a"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+    assert_eq!(context.read("uv.lock"), lock);
+
+    Ok(())
+}
+
 /// An abi3 wheel (e.g., `cp37-abi3`) should be considered compatible with any Python version at or
 /// above the tag's version. When `tool.uv.environments` constrains to a specific Python version
 /// (e.g., 3.12), the resolver should recognize that a `cp37-abi3` wheel covers that environment
