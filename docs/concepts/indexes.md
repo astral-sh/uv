@@ -166,6 +166,40 @@ advertised by the proxy. The `artifact-base-url` mapping does not apply to this 
 If artifact downloads require authentication on a different host, configure the credentials on
 `artifact-base-url`.
 
+### Sharing a mirror with older versions of uv
+
+If you already set `UV_DEFAULT_INDEX` to your PyPI mirror, you can leave it set and declare the
+mirror as a proxy.
+
+```bash
+export UV_DEFAULT_INDEX=https://proxy.example.com/simple/
+export UV_PROXY_INDEX="mirror=$UV_DEFAULT_INDEX"
+export UV_PROXY_INDEX_MIRROR_PROXY_FOR=https://pypi.org/simple/
+export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
+export UV_ALLOW_PROXY_DEFAULT=1
+```
+
+Run `uv lock` to update the lockfile. uv looks up packages and downloads files through the mirror,
+and writes PyPI and `files.pythonhosted.org` URLs to `uv.lock`. The upstream keeps the priority of
+the default it replaces, whether you set that default on the command line, in the environment, or in
+a file. Here, PyPI still takes precedence over the project's default.
+
+This works when the default is just the proxy URL and `proxy-for` selects a default index. For
+example, if you also pass `--index https://pypi.org/simple/`, the URL matches that extra index first
+and uv rejects the configuration. You can declare the proxy in a config file, but keep it in the
+environment if an older uv reads the same file and would reject `[[proxy-index]]`.
+
+Versions that ignore `UV_PROXY_INDEX` still resolve against the mirror. Given the new lockfile, an
+older `uv sync --frozen` can download directly from `files.pythonhosted.org`. `uv lock --check` can
+fail, and `uv lock` can write the mirror URLs back.
+
+`uv add --default-index <mirror-url>` leaves the mirror out of `pyproject.toml`. Pass the option
+again on subsequent commands or keep `UV_DEFAULT_INDEX` set.
+
+If you switch back to using the mirror as an ordinary index, `uv tool upgrade` can conflict with the
+proxy saved in a tool's receipt. Reinstall the tool with `uv tool install --force` and its original
+arguments.
+
 ## Pinning a package to an index
 
 A package can be pinned to a specific index by specifying the index in its `tool.uv.sources` entry.

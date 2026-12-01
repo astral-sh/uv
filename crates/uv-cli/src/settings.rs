@@ -46,10 +46,10 @@ use uv_redacted::SafeUrl;
 use uv_redacted::policy::Stripped;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
-    IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options, PipOptions,
-    PreviewFeaturesOption, PreviewOption, PublishOptions, PythonInstallMirrors, PythonListKinds,
-    ResolverInstallerOptions, ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings,
-    resolve_build_hash_checking, resolve_prerelease,
+    IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
+    PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
+    PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
+    ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::EnvVars;
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -4488,7 +4488,7 @@ fn apply_resolver_installer_env_defaults(
 /// settings contained in the `[tool.uv.pip]` table.
 #[derive(Debug, Clone)]
 pub struct PipSettings {
-    pub index_locations: IndexLocations,
+    pub index_locations: PipIndexOptions,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
     pub system: bool,
@@ -4734,7 +4734,7 @@ impl PipSettings {
         };
 
         Ok(Self {
-            index_locations: environment.resolve_index_locations(indexes)?,
+            index_locations: environment.pip_indexes(indexes)?,
             extras: ExtrasSpecification::from_args(
                 args.extra.combine(extra).unwrap_or_default(),
                 args.no_extra.combine(no_extra).unwrap_or_default(),

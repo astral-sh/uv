@@ -28,7 +28,7 @@ pub enum ProxyIndexUpstream {
 
 impl ProxyIndexUpstream {
     /// Whether this selector refers to the given Simple API index.
-    fn matches(&self, index: &Index) -> bool {
+    pub(crate) fn matches(&self, index: &Index) -> bool {
         index.format == IndexFormat::Simple
             && match self {
                 Self::Name(name) => index.name.as_ref() == Some(name),
