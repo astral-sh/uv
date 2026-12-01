@@ -1,11 +1,11 @@
-# Test unsigned CI distributions or the completed release after signing and assembly.
+# Test unsigned build artifacts or the completed release after signing and assembly.
 name: Test release artifacts
 
 on:
   workflow_call:
     inputs:
       signed:
-        description: Test the assembled signed release artifacts instead of unsigned CI artifacts
+        description: Test the assembled signed release artifacts instead of unsigned build artifacts
         type: boolean
         default: false
         required: false

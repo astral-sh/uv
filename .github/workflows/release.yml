@@ -161,6 +161,13 @@ jobs:
     permissions:
       contents: read
 
+  test-unsigned-release-artifacts:
+    needs: build-release-artifacts
+    if: ${{ github.repository != 'astral-sh/uv' || github.ref != 'refs/heads/main' }}
+    uses: $/.github/workflows/test-release-artifacts.yml
+    permissions:
+      contents: read
+
   generate-local-dist-manifest:
     needs:
       - plan
