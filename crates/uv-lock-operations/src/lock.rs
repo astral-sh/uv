@@ -47,26 +47,50 @@ use crate::{
 pub enum LockResult {
     /// The lock was unchanged.
     Unchanged(Lock),
-    /// The lock was changed.
-    Changed(Option<Lock>, Lock),
+    /// A new lockfile was created.
+    Created(Lock),
+    /// An existing lockfile was discarded and replaced.
+    Replaced(Lock),
+    /// An existing lockfile was updated. Both locks are available for comparison.
+    Updated(Lock, Lock),
 }
 
 impl LockResult {
-    /// Return the resolved lockfile.
+    /// Return the resulting lockfile.
     pub fn lock(&self) -> &Lock {
         match self {
-            Self::Unchanged(lock) => lock,
-            Self::Changed(_, lock) => lock,
+            Self::Unchanged(lock)
+            | Self::Created(lock)
+            | Self::Replaced(lock)
+            | Self::Updated(_, lock) => lock,
         }
     }
 
-    /// Consume the result and return the resolved lockfile.
+    /// Consume the result and return the resulting lockfile.
     pub fn into_lock(self) -> Lock {
         match self {
-            Self::Unchanged(lock) => lock,
-            Self::Changed(_, lock) => lock,
+            Self::Unchanged(lock)
+            | Self::Created(lock)
+            | Self::Replaced(lock)
+            | Self::Updated(_, lock) => lock,
         }
     }
+
+    /// The locks used to report package changes. A discarded lock cannot be compared.
+    pub fn changes(&self) -> Option<(Option<&Lock>, &Lock)> {
+        match self {
+            Self::Unchanged(_) => None,
+            Self::Created(lock) | Self::Replaced(lock) => Some((None, lock)),
+            Self::Updated(previous, lock) => Some((Some(previous), lock)),
+        }
+    }
+}
+
+#[expect(clippy::large_enum_variant)]
+enum LockInput {
+    Missing,
+    Discarded,
+    Parsed(Lock),
 }
 
 /// The validation and persistence policy for a lock operation.
@@ -207,7 +231,7 @@ impl<'env> LockOperation<'env> {
                 let (result, reason) = Box::pin(do_lock(
                     target,
                     interpreter,
-                    Some(existing),
+                    LockInput::Parsed(existing),
                     self.mode,
                     check_lockfile_contents,
                     self.constraints,
@@ -226,11 +250,11 @@ impl<'env> LockOperation<'env> {
                 .await?;
 
                 // If the lockfile changed, return an error.
-                if let LockResult::Changed(_, resolved) = result {
+                if result.changes().is_some() {
                     return Err(LockError::LockMismatch {
                         filename: lock_filename,
                         lock_source,
-                        resolved: Some(Box::new(resolved)),
+                        resolved: Some(Box::new(result.into_lock())),
                         reason: reason.map(Box::new),
                     });
                 }
@@ -239,25 +263,25 @@ impl<'env> LockOperation<'env> {
             }
             LockMode::Write(interpreter) | LockMode::DryRun(interpreter) => {
                 // Read the existing lockfile.
-                let (existing, existing_contents) = match target
+                let existing = target
                     .read_with_contents(self.allow_preview_downgrade)
-                    .await
-                {
+                    .await;
+                let (existing, existing_contents) = match existing {
                     Ok(Some((existing, existing_contents))) => {
-                        (Some(existing), Some(existing_contents))
+                        (LockInput::Parsed(existing), Some(existing_contents))
                     }
-                    Ok(None) => (None, None),
+                    Ok(None) => (LockInput::Missing, None),
                     Err(LockError::Preview(err))
                         if self.allow_preview_downgrade && self.settings.upgrade.is_all() =>
                     {
                         warn_user!("{err}. Regenerating the lockfile without locked hashes.");
-                        (None, None)
+                        (LockInput::Discarded, None)
                     }
                     Err(LockError::Lock(err)) => {
                         warn_user!(
                             "Failed to read existing lockfile; ignoring locked requirements: {err}"
                         );
-                        (None, None)
+                        (LockInput::Discarded, None)
                     }
                     Err(err) => return Err(err),
                 };
@@ -292,7 +316,7 @@ impl<'env> LockOperation<'env> {
 
                 // If the lockfile changed, write it to disk.
                 if !matches!(self.mode, LockMode::DryRun(_)) {
-                    if let LockResult::Changed(_, lock) = &result {
+                    if let Some((_, lock)) = result.changes() {
                         target.commit(lock).await?;
                     }
                 }
@@ -307,7 +331,7 @@ impl<'env> LockOperation<'env> {
 async fn do_lock(
     target: LockTarget<'_>,
     interpreter: &Interpreter,
-    existing_lock: Option<Lock>,
+    input: LockInput,
     mode: LockMode<'_>,
     check_lockfile_contents: Option<String>,
     external: Vec<NameRequirementSpecification>,
@@ -678,6 +702,12 @@ async fn do_lock(
         .artifact_environments(artifact_environments.clone())
         .minimum_libc_version(minimum_libc_version)
         .build();
+    let missing = matches!(input, LockInput::Missing);
+    let existing_lock = match input {
+        LockInput::Parsed(lock) => Some(lock),
+        LockInput::Missing | LockInput::Discarded => None,
+    };
+
     // Checking an existing lockfile may build metadata and install build dependencies. Verify any
     // artifacts recorded in that lockfile, including for an ordinary unlocked command.
     let (locked_hasher, locked_build_hasher) = if let Some(existing_lock) = existing_lock.as_ref() {
@@ -1085,7 +1115,12 @@ async fn do_lock(
             if unchanged {
                 Ok((LockResult::Unchanged(lock), None))
             } else {
-                Ok((LockResult::Changed(previous, lock), reason))
+                let result = match previous {
+                    Some(previous) => LockResult::Updated(previous, lock),
+                    None if missing => LockResult::Created(lock),
+                    None => LockResult::Replaced(lock),
+                };
+                Ok((result, reason))
             }
         }
     }

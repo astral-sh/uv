@@ -20,7 +20,7 @@ use uv_environment_operations::{
     ProjectEnvironmentPolicy, ProjectEnvironmentTarget, ProjectInterpreter,
 };
 use uv_lock::implicit_constraints_marker;
-use uv_lock_operations::{LockMode, LockOperation, LockResult, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockTarget};
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version, VersionSpecifier, VersionSpecifiers};
 use uv_pep508::{MarkerTree, Pep508ErrorSource, Requirement, VerbatimUrl, VersionOrUrl};
@@ -517,17 +517,15 @@ pub async fn upgrade(
         None
     };
 
-    let events = match &result {
-        LockResult::Changed(previous, lock) => {
-            LockEvent::detect_changes(previous.as_ref(), lock, DryRun::Enabled)
-                .filter(|event| {
-                    selected_packages
-                        .iter()
-                        .any(|package| event.package() == package)
-                })
-                .collect::<Vec<_>>()
-        }
-        LockResult::Unchanged(_) => Vec::new(),
+    let events = match result.changes() {
+        Some((previous, lock)) => LockEvent::detect_changes(previous, lock, DryRun::Enabled)
+            .filter(|event| {
+                selected_packages
+                    .iter()
+                    .any(|package| event.package() == package)
+            })
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
     };
     for package in &selected_packages {
         if !declaration_outcomes
