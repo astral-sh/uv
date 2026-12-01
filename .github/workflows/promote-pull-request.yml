@@ -109,7 +109,7 @@ jobs:
 
       - name: Get promotion token
         id: token
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -463,7 +463,7 @@ jobs:
       - name: Get promotion token
         id: token
         if: steps.verify.outputs.head_sha != ''
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -780,7 +780,7 @@ jobs:
     steps:
       - name: Get promotion token
         id: token
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

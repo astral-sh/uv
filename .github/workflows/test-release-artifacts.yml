@@ -43,7 +43,7 @@ jobs:
           path: crates/uv-build/dist
 
       - name: Test sdist
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: python:3.11-bookworm@sha256:35d3a4a3d5e42e02ab916d44513a050689f12c0533d45598d229672503fe77ca
           artifacts: dist
@@ -59,7 +59,7 @@ jobs:
             uvx --help
 
       - name: Test sdist uv-build
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: python:3.11-bookworm@sha256:35d3a4a3d5e42e02ab916d44513a050689f12c0533d45598d229672503fe77ca
           artifacts: crates/uv-build/dist
@@ -76,7 +76,7 @@ jobs:
     if: ${{ inputs.assembled-artifacts == '' }}
     runs-on: namespace-profile-macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -238,7 +238,7 @@ jobs:
           merge-multiple: true
 
       - name: Test wheel uv
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: ${{ matrix.platform.test_image }}
           platform: ${{ matrix.platform.test_platform }}
@@ -254,7 +254,7 @@ jobs:
             uvx --help
 
       - name: Test wheel uv-build
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: ${{ matrix.platform.test_image }}
           platform: ${{ matrix.platform.test_platform }}
@@ -280,7 +280,7 @@ jobs:
           merge-multiple: true
 
       - name: Test wheel uv
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: alpine:3.12@sha256:c75ac27b49326926b803b9ed43bf088bc220d22556de1bc5f72d742c91398f69
           artifacts: dist
@@ -295,7 +295,7 @@ jobs:
             .venv/bin/uvx --help
 
       - name: Test wheel uv-build
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: alpine:3.12@sha256:c75ac27b49326926b803b9ed43bf088bc220d22556de1bc5f72d742c91398f69
           artifacts: dist
@@ -336,7 +336,7 @@ jobs:
           merge-multiple: true
 
       - name: Test wheel uv
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: ${{ matrix.platform.test_image }}
           platform: ${{ matrix.platform.test_platform }}
@@ -351,7 +351,7 @@ jobs:
             .venv/bin/uvx --help
 
       - name: Test wheel uv (manylinux)
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         if: matrix.platform.arch == 'aarch64'
         with:
           image: arm64v8/ubuntu:20.04@sha256:0908a765aeb02fe4e564b543eaed1d77839b7a08de94041e24328b2cb62ac553
@@ -368,7 +368,7 @@ jobs:
             uvx --help
 
       - name: Test wheel uv-build
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           image: ${{ matrix.platform.test_image }}
           platform: ${{ matrix.platform.test_platform }}
@@ -382,7 +382,7 @@ jobs:
             # .venv/bin/python -m ${MODULE_NAME}_build --help
 
       - name: Test wheel uv-build (manylinux)
-        uses: astral-sh/github-actions/release-smoke-test@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/release-smoke-test@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         if: matrix.platform.arch == 'aarch64'
         with:
           image: arm64v8/ubuntu:20.04@sha256:0908a765aeb02fe4e564b543eaed1d77839b7a08de94041e24328b2cb62ac553
@@ -410,7 +410,7 @@ jobs:
     env:
       TARGET: ${{ matrix.platform.target }}
     steps:
-      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -443,7 +443,7 @@ jobs:
           merge-multiple: true
 
       - name: Verify signed release artifacts
-        uses: astral-sh/github-actions/verify-release@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/verify-release@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           target: ${{ toJSON(matrix.platform) }}
           signed-directory: signed/${{ matrix.platform.target }}
@@ -498,7 +498,7 @@ jobs:
           merge-multiple: true
 
       - name: Verify signed release artifacts
-        uses: astral-sh/github-actions/verify-release@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/verify-release@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           target: ${{ toJSON(matrix.platform) }}
           signed-directory: signed/${{ matrix.platform.target }}
