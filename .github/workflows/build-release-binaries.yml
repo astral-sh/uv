@@ -98,24 +98,19 @@ jobs:
     name: "uv on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - &wheel-demudhra
-        uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
-      - &wheel-checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - &wheel-python-x64
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
-      - &wheel-readme
-        name: "Prep README.md"
+      - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
-      - &wheel-cargo-extensions
-        name: "Install cargo extensions"
+      - name: "Install cargo extensions"
         shell: bash
         run: scripts/install-cargo-extensions.sh
 
@@ -159,12 +154,21 @@ jobs:
     name: "uv-build on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - *wheel-demudhra
-      - *wheel-checkout
+      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-x64
-      - *wheel-readme
-      - *wheel-cargo-extensions
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Install cargo extensions"
+        shell: bash
+        run: scripts/install-cargo-extensions.sh
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -188,17 +192,21 @@ jobs:
     name: "uv on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - *wheel-demudhra
-      - *wheel-checkout
+      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - &wheel-python-arm64
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: arm64
-      - *wheel-readme
-      - *wheel-cargo-extensions
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Install cargo extensions"
+        shell: bash
+        run: scripts/install-cargo-extensions.sh
 
       - name: "Install LLVM profiling tools"
         run: rustup component add llvm-tools-preview
@@ -257,12 +265,21 @@ jobs:
     name: "uv-build on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - *wheel-demudhra
-      - *wheel-checkout
+      - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-arm64
-      - *wheel-readme
-      - *wheel-cargo-extensions
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: arm64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Install cargo extensions"
+        shell: bash
+        run: scripts/install-cargo-extensions.sh
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -285,7 +302,7 @@ jobs:
   windows:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: namespace-profile-windows-2022-x86-64-16x32
-    strategy: &windows-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -296,18 +313,21 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: x64
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - &wheel-python-windows
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: ${{ matrix.platform.arch }}
-      - *wheel-readme
-      - *wheel-cargo-extensions
-      - &wheel-nasm
-        name: "Install NASM"
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Install cargo extensions"
+        shell: bash
+        run: scripts/install-cargo-extensions.sh
+      - name: "Install NASM"
         # NASM is required for x86/x86-64 Windows targets by aws-lc-sys.
         # On aarch64-pc-windows-msvc, it uses clang-cl instead.
         # See: https://aws.github.io/aws-lc-rs/requirements/windows.html#build-requirements
@@ -381,14 +401,50 @@ jobs:
   windows-uv-build:
     name: "uv-build on ${{ matrix.platform.target }}"
     runs-on: namespace-profile-windows-2022-x86-64-16x32
-    strategy: *windows-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: i686-pc-windows-msvc
+            arch: x86
+          - target: aarch64-pc-windows-msvc
+            arch: x64
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-windows
-      - *wheel-readme
-      - *wheel-cargo-extensions
-      - *wheel-nasm
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.platform.arch }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Install cargo extensions"
+        shell: bash
+        run: scripts/install-cargo-extensions.sh
+      - name: "Install NASM"
+        # NASM is required for x86/x86-64 Windows targets by aws-lc-sys.
+        # On aarch64-pc-windows-msvc, it uses clang-cl instead.
+        # See: https://aws.github.io/aws-lc-rs/requirements/windows.html#build-requirements
+        if: contains(matrix.platform.target, 'x86') || contains(matrix.platform.target, 'i686')
+        run: |
+          # Namespace runners do not include winget.
+          $version = '3.02'
+          $sha256 = '0DDB40310861EB29F4D649FEB9466779982A2D251C0DB2B9CF0D21CF591171F3'
+          $installer = Join-Path $env:RUNNER_TEMP "nasm-${version}-installer-x64.exe"
+          Invoke-WebRequest "https://www.nasm.us/pub/nasm/releasebuilds/$version/win64/nasm-${version}-installer-x64.exe" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'NASM installer checksum mismatch'
+          }
+          $installation = Start-Process $installer -ArgumentList '/S' -Wait -PassThru
+          if ($installation.ExitCode -ne 0) {
+            throw "NASM installation failed: $($installation.ExitCode)"
+          }
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -407,17 +463,24 @@ jobs:
   linux:
     name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-latest-4
-    strategy: &linux-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         include:
           - { target: "i686-unknown-linux-gnu", cc: "gcc -m32" }
           - { target: "x86_64-unknown-linux-gnu", cc: "gcc" }
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-x64
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -505,12 +568,24 @@ jobs:
   linux-uv-build:
     name: "uv-build on ${{ matrix.target }}"
     runs-on: depot-ubuntu-latest-4
-    strategy: *linux-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: "i686-unknown-linux-gnu", cc: "gcc -m32" }
+          - { target: "x86_64-unknown-linux-gnu", cc: "gcc" }
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-x64
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -549,7 +624,7 @@ jobs:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
-    strategy: &linux-arm-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -579,14 +654,16 @@ jobs:
             manylinux: auto
 
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - &wheel-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
-      - *wheel-readme
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -646,12 +723,45 @@ jobs:
     name: "uv-build on ${{ matrix.platform.target }}"
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.platform.pgo && 60 || 30 }}
-    strategy: *linux-arm-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          # PGO requires a native runner; the 32-bit ARM targets are cross-compiled.
+          - target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            # The instrumented PGO build can exceed 32 GB of RAM and be reaped
+            # so we use a 64 GB runner for headroom
+            runner: depot-ubuntu-24.04-arm-16
+            pgo: true
+            # see https://github.com/astral-sh/ruff/issues/3791
+            # and https://github.com/gnzlbg/jemallocator/issues/170#issuecomment-1503228963
+            maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16
+            # Build fails with 2_17 container: https://github.com/astral-sh/uv/actions/runs/20850906093/job/59905482208?pr=17358
+            manylinux: 2_28
+          - target: armv7-unknown-linux-gnueabihf
+            arch: armv7
+            runner: depot-ubuntu-24.04-8
+            pgo: false
+            manylinux: 2_17
+          - target: arm-unknown-linux-musleabihf
+            arch: arm
+            runner: depot-ubuntu-24.04-8
+            pgo: false
+            # Special case: armv6l is linux_armv6l, no manylinux or musllinux.
+            # "auto" instead of "off" to get the cross container
+            manylinux: auto
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -677,7 +787,7 @@ jobs:
     name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy: &linux-s390x-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -685,10 +795,16 @@ jobs:
             arch: s390x
 
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -738,12 +854,23 @@ jobs:
     name: "uv-build on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy: *linux-s390x-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: s390x-unknown-linux-gnu
+            arch: s390x
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -768,7 +895,7 @@ jobs:
   linux-powerpc:
     name: "uv on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy: &linux-powerpc-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -781,10 +908,16 @@ jobs:
             maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16 -e AWS_LC_SYS_CFLAGS_powerpc64le_unknown_linux_gnu=-DAT_HWCAP2=26
 
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -834,12 +967,28 @@ jobs:
   linux-powerpc-uv-build:
     name: "uv-build on ${{ matrix.platform.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy: *linux-powerpc-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: powerpc64le-unknown-linux-gnu
+            arch: ppc64le
+            # see https://github.com/astral-sh/uv/issues/6528
+            # Older PowerPC build images lack AT_HWCAP2 in their glibc headers.
+            # Use the Linux ABI value until bundled AWS-LC includes:
+            # https://github.com/aws/aws-lc/pull/3429
+            maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16 -e AWS_LC_SYS_CFLAGS_powerpc64le_unknown_linux_gnu=-DAT_HWCAP2=26
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -871,7 +1020,7 @@ jobs:
     name: "uv on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy: &linux-riscv64-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -879,10 +1028,16 @@ jobs:
             arch: riscv64
 
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -927,12 +1082,23 @@ jobs:
     name: "uv-build on ${{ matrix.platform.target }}"
     timeout-minutes: 30
     runs-on: depot-ubuntu-latest-4
-    strategy: *linux-riscv64-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: riscv64gc-unknown-linux-gnu
+            arch: riscv64
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -956,17 +1122,24 @@ jobs:
   musllinux:
     name: "uv on ${{ matrix.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy: &musllinux-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         target:
           - x86_64-unknown-linux-musl
           - i686-unknown-linux-musl
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-x64
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -1010,12 +1183,24 @@ jobs:
   musllinux-uv-build:
     name: "uv-build on ${{ matrix.target }}"
     runs-on: depot-ubuntu-24.04-4
-    strategy: *musllinux-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - i686-unknown-linux-musl
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python-x64
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -1041,7 +1226,7 @@ jobs:
     runs-on: depot-ubuntu-24.04-8
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
-    strategy: &musllinux-cross-wheel-strategy
+    strategy:
       fail-fast: false
       matrix:
         platform:
@@ -1054,10 +1239,16 @@ jobs:
             arch: riscv64
 
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -1106,12 +1297,28 @@ jobs:
     runs-on: depot-ubuntu-24.04-8
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
-    strategy: *musllinux-cross-wheel-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16
+          - target: armv7-unknown-linux-musleabihf
+            arch: armv7
+          - target: riscv64gc-unknown-linux-musl
+            arch: riscv64
     steps:
-      - *wheel-checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - *wheel-python
-      - *wheel-readme
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
