@@ -10,7 +10,7 @@ use arcstr::literal;
 use rustc_hash::FxHashMap;
 
 use super::{InternerGuard, Node, NodeId, Variable};
-use crate::MarkerValueString::{OsName, PlatformSystem, SysPlatform};
+use crate::MarkerValueString::{OsName, PlatformMachine, PlatformSystem, SysPlatform};
 use crate::marker::lowering::CanonicalMarkerValueString;
 use crate::{MarkerExpression, MarkerOperator};
 
@@ -33,6 +33,7 @@ fn is_platform_key(var: &Variable) -> bool {
             CanonicalMarkerValueString::OsName
                 | CanonicalMarkerValueString::SysPlatform
                 | CanonicalMarkerValueString::PlatformSystem
+                | CanonicalMarkerValueString::PlatformMachine
         )
     )
 }
@@ -209,6 +210,7 @@ impl InternerGuard<'_> {
         let sys_platform_emscripten = equals(SysPlatform, literal!("emscripten"));
         let sys_platform_cygwin = equals(SysPlatform, literal!("cygwin"));
         let sys_platform_wasi = equals(SysPlatform, literal!("wasi"));
+        let platform_machine_aarch64 = equals(PlatformMachine, literal!("aarch64"));
 
         // Pairs of `os_name` and `sys_platform` that are known to be incompatible.
         //
@@ -219,6 +221,9 @@ impl InternerGuard<'_> {
             (os_name_nt, sys_platform_ios),
             (os_name_posix, sys_platform_win32),
         ];
+
+        // Native Python on Apple Silicon reports `arm64` for `platform.machine()`.
+        pairs.push((sys_platform_darwin, platform_machine_aarch64));
 
         // Pairs of `platform_system` and `sys_platform` that are known to be incompatible.
         //

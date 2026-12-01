@@ -909,6 +909,8 @@ async fn do_lock(
                             .iter()
                             .copied()
                             .map(UniversalMarker::combined)
+                            // Older locks can contain forks ruled out by platform exclusions.
+                            .filter(|marker| !marker.is_false())
                             .collect()
                     })
                     .unwrap_or_else(|| {
