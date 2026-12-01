@@ -3,6 +3,29 @@
 <!-- prettier-ignore-start -->
 
 
+## 0.13.11
+
+Released on 2026-12-01.
+
+### Preview features
+
+- Respect required preview features in uv.lock ([#23382](https://github.com/astral-sh/uv/pull/23382))
+
+### Bug fixes
+
+- Preserve the version when inserting a missing dot before `*` ([#23447](https://github.com/astral-sh/uv/pull/23447))
+- Render venv activator templates correctly even when using unusual substitutions ([#23278](https://github.com/astral-sh/uv/pull/23278))
+
+### Other changes
+
+- Add the Python 3.15 hardened Docker image ([#23407](https://github.com/astral-sh/uv/pull/23407))
+- Allow ty 1.x by default in `uv check` ([#23482](https://github.com/astral-sh/uv/pull/23482))
+- Bump CodSpeed action to v5.8.0 ([#23477](https://github.com/astral-sh/uv/pull/23477))
+- Bump `tar-codec` to 0.0.18 ([#23466](https://github.com/astral-sh/uv/pull/23466))
+- Parse wheel variant dependency markers ([#23374](https://github.com/astral-sh/uv/pull/23374))
+- Prefer the longest matching URL prefix in the credential cache ([#23456](https://github.com/astral-sh/uv/pull/23456))
+- Support multipart uploads for CodSpeed profiles ([#23378](https://github.com/astral-sh/uv/pull/23378))
+
 ## 0.13.10
 
 Released on 2026-11-24.
