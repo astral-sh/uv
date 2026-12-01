@@ -1,6 +1,7 @@
 //! Generate a Markdown-compatible listing of configuration options for `pyproject.toml`.
 //!
 //! Based on: <https://github.com/astral-sh/ruff/blob/dc8db1afb08704ad6a788c497068b01edf8b460d/crates/ruff_dev/src/generate_options.rs>
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -314,18 +315,24 @@ fn emit_field(output: &mut String, name: &str, field: &OptionField, parents: &[S
 }
 
 /// Make explicit `pyproject.toml` table headers relative to the root of `uv.toml`.
-fn uv_toml_example(example: &str) -> String {
-    example
-        .split('\n')
-        .map(|line| {
-            let header = line.trim_start();
-            if header.starts_with("[[tool.uv.") || header.starts_with("[tool.uv.") {
-                line.replacen("tool.uv.", "", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .join("\n")
+fn uv_toml_example(example: &str) -> Cow<'_, str> {
+    let is_uv_table = |line: &str| {
+        let header = line.trim_start();
+        header.starts_with("[[tool.uv.") || header.starts_with("[tool.uv.")
+    };
+    if !example.lines().any(is_uv_table) {
+        return Cow::Borrowed(example);
+    }
+
+    let mut output = String::with_capacity(example.len());
+    for line in example.split_inclusive('\n') {
+        if is_uv_table(line) {
+            output.push_str(&line.replacen("tool.uv.", "", 1));
+        } else {
+            output.push_str(line);
+        }
+    }
+    Cow::Owned(output)
 }
 
 fn format_tab(tab_name: &str, header: &str, content: &str) -> String {
