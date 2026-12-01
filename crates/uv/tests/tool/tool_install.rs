@@ -6008,6 +6008,8 @@ fn tool_install_lock_dynamic_version_scope() -> Result<()> {
     warning: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+
+    hint: This warning will become an error in a future release.
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + simple-launcher==0.1.0 (from file://[TEMP_DIR]/demo)

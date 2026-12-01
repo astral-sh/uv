@@ -3872,7 +3872,9 @@ impl Lock {
                 if reject {
                     return Err(error);
                 }
-                warn_user_once_with_chain!(&error, error.hints());
+                let mut hints = error.hints();
+                hints.push("This warning will become an error in a future release.");
+                warn_user_once_with_chain!(&error, hints);
             }
         }
         Ok(())
