@@ -378,10 +378,10 @@ mod tests {
 
         ### `reject-dynamic-version-exact` {#reject-dynamic-version-exact}
 
-        When creating or validating a lockfile, uv rejects overrides and exclusions scoped to an
-        exact version of a local package whose dynamic version is omitted from the lockfile.
-        The version can change between builds, even if the scope does not match the current build.
-        Omit `version` from the scope or declare a static package version.
+        uv rejects overrides and exclusions scoped to an exact version of a local package whose
+        dynamic version is omitted from the lockfile. The version can change between builds, even if
+        the scope does not match the current build. Omit `version` from the scope or declare a
+        static package version.
 
         ### `relocatable-envs-default` {#relocatable-envs-default}
 

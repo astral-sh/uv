@@ -5991,7 +5991,7 @@ fn tool_install_lock_dynamic_version_scope() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    error: Cannot scope `override-dependencies` to `simple-launcher==2.0` because the local package has a dynamic version that is omitted from the lockfile
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
     ");
@@ -6005,6 +6005,9 @@ fn tool_install_lock_dynamic_version_scope() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
+    warning: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + simple-launcher==0.1.0 (from file://[TEMP_DIR]/demo)
@@ -6019,7 +6022,7 @@ fn tool_install_lock_dynamic_version_scope() -> Result<()> {
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Cannot scope `override-dependencies` to `simple-launcher==2.0` because the local package has a dynamic version that is omitted from the lockfile
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
     ");

@@ -23251,6 +23251,12 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     ");
 
     uv_snapshot!(context.filters(), context.lock()
@@ -23263,6 +23269,12 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     Resolved 5 packages in [TIME]
     ");
 
@@ -23277,6 +23289,12 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 2 packages in [TIME]
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
       cause: Resolved dependencies for `provider` differ; removed: anyio==4.4.0
 
@@ -24578,7 +24596,7 @@ fn lock_dynamic_version_scoped_override_preview() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    error: Cannot scope `override-dependencies` to `project==2.0.0` because the local package has a dynamic version that is omitted from the lockfile
+    error: Scoping `override-dependencies` to `project==2.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `project`.
     ");
@@ -24663,6 +24681,9 @@ fn lock_metadata_free_dynamic_version_excluded_source() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
+    warning: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     ");
 
     // Enabling the restriction must also reject an otherwise reusable lock.
@@ -24674,7 +24695,7 @@ fn lock_metadata_free_dynamic_version_excluded_source() -> Result<()> {
         .arg("--no-index"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Cannot scope `exclude-dependencies` to `provider==1.0.0` because the local package has a dynamic version that is omitted from the lockfile
+    error: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `provider`.
     ");
@@ -24688,6 +24709,9 @@ fn lock_metadata_free_dynamic_version_excluded_source() -> Result<()> {
         .arg("--no-index"), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     Resolved 3 packages in [TIME]
     ");
 
