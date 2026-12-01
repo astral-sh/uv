@@ -1202,6 +1202,13 @@ impl RegistryClient {
 
         // If the metadata file is available at its own url (PEP 658), download it from there.
         if let Some(hashes) = &file.dist_info_metadata {
+            let cache_key = format!(
+                "metadata-{}",
+                cache_digest(&(
+                    url.as_str(),
+                    hashes.iter().map(ToString::to_string).collect::<Vec<_>>()
+                ))
+            );
             let mut url = url;
             let path = format!("{}.metadata", url.path());
             url.set_path(&path);
@@ -1209,7 +1216,7 @@ impl RegistryClient {
             let cache_entry = self.cache.entry(
                 CacheBucket::Wheels,
                 WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
-                format!("{}.msgpack", filename.cache_key()),
+                format!("{cache_key}.msgpack"),
             );
             // Select the sidecar policy through the original index, even if another index shares
             // the proxy's URL. The cache entry itself belongs to the effective endpoint.
@@ -1222,7 +1229,7 @@ impl RegistryClient {
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
             let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
+                let lock_entry = cache_entry.with_file(format!("{cache_key}.lock"));
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 

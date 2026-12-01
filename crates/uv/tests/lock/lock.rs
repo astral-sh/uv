@@ -13404,6 +13404,103 @@ async fn lock_core_metadata_hash() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_core_metadata_cache_key_includes_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
+    let index_server = MockServer::start().await;
+    let artifact_server = MockServer::start().await;
+
+    let first_metadata = indoc! {"
+        Metadata-Version: 2.1
+        Name: basic-package
+        Version: 0.1.0
+    "};
+    let second_metadata = format!("{first_metadata}\n");
+    let first_hash = hex::encode(Sha256::digest(first_metadata.as_bytes()));
+    let second_hash = hex::encode(Sha256::digest(second_metadata.as_bytes()));
+    let simple_index = |hash: &str| {
+        json!({
+            "meta": {
+                "api-version": "1.1"
+            },
+            "name": "basic-package",
+            "files": [{
+                "filename": "basic_package-0.1.0-py3-none-any.whl",
+                "url": format!("{}/files/basic_package-0.1.0-py3-none-any.whl", artifact_server.uri()),
+                "hashes": {
+                    "sha256": "7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82"
+                },
+                "core-metadata": { "sha256": hash },
+                "upload-time": "2024-03-24T00:00:00Z"
+            }]
+        })
+    };
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package"]
+
+        [[tool.uv.index]]
+        name = "test-registry"
+        url = "{}/simple"
+        default = true
+        cache-control = {{ api = "no-store", files = "max-age=3600, immutable" }}
+    "#, index_server.uri()})?;
+
+    let first_index = Mock::given(method("GET"))
+        .and(path("/simple/basic-package/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index(&first_hash).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .expect(1)
+        .mount_as_scoped(&index_server)
+        .await;
+    let first_sidecar = Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(first_metadata))
+        .expect(1)
+        .mount_as_scoped(&artifact_server)
+        .await;
+
+    context.lock().assert().success();
+    index_server.verify().await;
+    artifact_server.verify().await;
+    drop(first_index);
+    drop(first_sidecar);
+    index_server.reset().await;
+    artifact_server.reset().await;
+
+    fs_err::remove_file(context.temp_dir.join("uv.lock"))?;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/basic-package/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index(&second_hash).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .expect(1)
+        .mount(&index_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(second_metadata))
+        .expect(1)
+        .mount(&artifact_server)
+        .await;
+
+    context.lock().assert().success();
+    index_server.verify().await;
+    artifact_server.verify().await;
+
+    Ok(())
+}
+
 /// Lock with an index that advertises multiple hashes, then require SHA256 for that index.
 /// The CPython 3.12 wheel only advertises SHA512 and is excluded by `requires-python`.
 #[cfg(feature = "test-universal")]
