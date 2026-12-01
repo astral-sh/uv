@@ -82,7 +82,7 @@ fn list_editable_non_file_url() -> Result<()> {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-python"))]
 fn list_json_preserves_editable_path_without_color() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let dist_info = ChildPath::new(context.site_packages()).child("project-1.0.0.dist-info");
