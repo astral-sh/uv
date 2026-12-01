@@ -36,8 +36,8 @@ permissions:
   contents: read
 
 jobs:
-  sdist:
-    name: sdist
+  sdist-uv:
+    name: "uv sdist"
     runs-on: depot-ubuntu-24.04-4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,7 +49,6 @@ jobs:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # uv
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
       - name: "Check Cargo.lock"
@@ -73,20 +72,37 @@ jobs:
           name: build-sdist-uv
           path: dist
 
-      # uv-build
-      - name: "Build sdist uv-build"
+  sdist-uv-build:
+    name: "uv-build sdist"
+    runs-on: depot-ubuntu-24.04-4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          cache: ""
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: "Prep README.md"
+        run: python scripts/transform_readme.py --target pypi
+      - name: "Check Cargo.lock"
+        # `maturin sdist` resolves the workspace without --locked.
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: "Build sdist"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
           command: sdist
           args: --out crates/uv-build/dist -m crates/uv-build/Cargo.toml
-      - name: "Fix Cargo.lock in sdist uv-build"
+      - name: "Fix Cargo.lock in sdist"
         run: |
           # Ensure maturin did not update the workspace Cargo.lock.
           git diff --exit-code -- Cargo.lock
           python scripts/repair-sdist-cargo-lock.py crates/uv-build/dist/${PACKAGE_NAME}_build-*.tar.gz
-      - name: "Upload sdist uv-build"
+      - name: "Upload sdist"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-sdist-uv_build
