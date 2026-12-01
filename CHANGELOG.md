@@ -3,6 +3,22 @@
 <!-- prettier-ignore-start -->
 
 
+## 0.13.12
+
+Released on 2026-12-01.
+
+### Documentation
+
+- Quote version specifiers in documentation shell commands ([#23479](https://github.com/astral-sh/uv/pull/23479))
+
+### Other changes
+
+- Reject version-scoped overrides and exclusions for dynamic local packages in preview ([#23380](https://github.com/astral-sh/uv/pull/23380))
+- Separate release artifact tests from builds and signing ([#23493](https://github.com/astral-sh/uv/pull/23493))
+- Split `uv` and `uv-build` release wheel jobs ([#23495](https://github.com/astral-sh/uv/pull/23495))
+- Sync latest Python releases, pbs 20261201 including OpenSSL 3.5.10 ([#23494](https://github.com/astral-sh/uv/pull/23494))
+- Update Rooster to 0.2.0 ([#23496](https://github.com/astral-sh/uv/pull/23496))
+
 ## 0.13.11
 
 Released on 2026-12-01.
