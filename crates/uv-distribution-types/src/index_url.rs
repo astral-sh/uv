@@ -410,10 +410,9 @@ impl IndexLocations {
         Ok(self)
     }
 
-    /// Returns `true` if no index configuration is set, i.e., the [`IndexLocations`] matches the
-    /// default configuration.
-    pub fn is_none(&self) -> bool {
-        *self == Self::default()
+    /// Whether the user configured package sources. Proxies only change how uv accesses them.
+    pub fn has_configured_sources(&self) -> bool {
+        self.no_index || !self.indexes.is_empty() || !self.flat_index.is_empty()
     }
 }
 
