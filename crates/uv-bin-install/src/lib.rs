@@ -43,7 +43,10 @@ pub enum Binary {
 }
 
 impl Binary {
-    /// Get the default version constraints for this binary, or an empty set for the latest version.
+    /// Get the default version constraints for this binary.
+    ///
+    /// Returns a version range constraint (e.g., `>=0.15,<0.16`) rather than a pinned version,
+    /// allowing compatible updates without requiring a uv release.
     pub fn default_constraints(&self) -> VersionSpecifiers {
         match self {
             // TODO(zanieb): Figure out a nice way to automate updating this
@@ -53,7 +56,13 @@ impl Binary {
             ]
             .into_iter()
             .collect(),
-            Self::Ty | Self::Uv => VersionSpecifiers::empty(),
+            Self::Ty => [
+                VersionSpecifier::greater_than_equal_version(Version::new([0])),
+                VersionSpecifier::less_than_version(Version::new([2])),
+            ]
+            .into_iter()
+            .collect(),
+            Self::Uv => VersionSpecifiers::empty(),
         }
     }
 
@@ -233,7 +242,7 @@ impl From<ArchiveFormat> for SourceDistExtension {
 /// Specifies which version of a binary to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinVersion {
-    /// Use the binary's default version selection.
+    /// Use the binary's default pinned version.
     Default,
     /// Fetch the latest version from the manifest.
     Latest,
