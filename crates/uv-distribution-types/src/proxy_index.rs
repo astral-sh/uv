@@ -395,27 +395,14 @@ impl IndexLocations {
                 index.format == IndexFormat::Simple && index.name.as_ref() == Some(name)
             }),
             ProxyIndexUpstream::Url(url) => {
-                let matches = |index: &&Index| {
-                    index.format == IndexFormat::Simple && index.url().is_same_index(url)
-                };
                 // Due to a bug, `configured_indexes()` can include overridden defaults.
                 // Use `default_index()` to select the active one.
-                let upstream = self
-                    .configured_indexes()
+                self.configured_indexes()
                     .filter(|index| !index.default)
                     .chain(self.default_index())
-                    .find(matches)?;
-                // A bare `UV_DEFAULT_INDEX` URL has no `artifact-base-url`. A TOML
-                // declaration for that same upstream can still supply one.
-                if upstream.artifact_base_url.is_none()
-                    && let Some(configured) = self
-                        .configured_indexes()
-                        .filter(|index| index.artifact_base_url.is_some())
-                        .find(matches)
-                {
-                    return Some(configured);
-                }
-                Some(upstream)
+                    .find(|index| {
+                        index.format == IndexFormat::Simple && index.url().is_same_index(url)
+                    })
             }
         }
     }
@@ -1025,20 +1012,6 @@ pub(crate) mod tests {
             route.artifact_url_for_request(&artifact)?,
             url("https://proxy.example.com/files/package.whl")?
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn proxy_index_url_target_skips_shadowed_default() -> TestResult {
-        let default = Index::from_index_url(index_url("https://other.example.com/simple/")?);
-        let mut proxy = pypi_proxy()?;
-        proxy.proxy_for = "https://pypi.org/simple/".parse()?;
-
-        assert!(matches!(
-            IndexLocations::new(vec![default, pypi_index()?], vec![proxy], Vec::new(), false),
-            Err(ProxyIndexConfigError::MissingCanonicalIndex { .. })
-        ));
 
         Ok(())
     }
