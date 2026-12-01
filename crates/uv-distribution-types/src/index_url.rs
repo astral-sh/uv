@@ -20,7 +20,7 @@ use uv_warnings::warn_user;
 
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
-    ProxyRoute, ProxyUpstreamIndex, Verbatim,
+    ProxyIndexUpstream, ProxyRoute, Verbatim,
 };
 
 pub static PYPI_URL: LazyLock<SafeUrl> =
@@ -56,7 +56,7 @@ impl IndexUrl {
     }
 
     /// Return whether this URL and `other` refer to the same package index.
-    pub(crate) fn is_same_index(&self, other: &Self) -> bool {
+    pub fn is_same_index(&self, other: &Self) -> bool {
         RealmRef::from(self.url()) == RealmRef::from(other.url())
             && CanonicalUrl::new(self.url().clone()) == CanonicalUrl::new(other.url().clone())
     }
@@ -293,14 +293,12 @@ pub struct IndexLocations {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProxyIndexDefinition {
     pub(super) index: Arc<Index>,
-    pub(super) proxy_for: ProxyUpstreamIndex,
+    pub(super) proxy_for: ProxyIndexUpstream,
     pub(super) artifact_base_url: SafeUrl<Stripped>,
 }
 
-impl TryFrom<ProxyIndex> for ProxyIndexDefinition {
-    type Error = ProxyIndexConfigError;
-
-    fn try_from(proxy: ProxyIndex) -> Result<Self, Self::Error> {
+impl From<ProxyIndex> for ProxyIndexDefinition {
+    fn from(proxy: ProxyIndex) -> Self {
         let ProxyIndex {
             name,
             url,
@@ -310,8 +308,7 @@ impl TryFrom<ProxyIndex> for ProxyIndexDefinition {
             ignore_error_codes,
             cache_control,
         } = proxy;
-        let proxy_for = proxy_for.ok_or(ProxyIndexConfigError::InvalidTarget)?;
-        Ok(Self {
+        Self {
             index: Arc::new(Index {
                 name,
                 authenticate,
@@ -321,7 +318,7 @@ impl TryFrom<ProxyIndex> for ProxyIndexDefinition {
             }),
             proxy_for,
             artifact_base_url,
-        })
+        }
     }
 }
 
@@ -354,8 +351,8 @@ impl IndexLocations {
         Self {
             proxy_indexes: proxy_indexes
                 .into_iter()
-                .map(ProxyIndexDefinition::try_from)
-                .collect::<Result<_, _>>()?,
+                .map(ProxyIndexDefinition::from)
+                .collect(),
             ..Self::default()
         }
         .combine(indexes, flat_index, no_index)
@@ -384,7 +381,7 @@ impl IndexLocations {
     }
 
     /// Return the upstream selector for a named proxy index.
-    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyUpstreamIndex> {
+    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyIndexUpstream> {
         self.proxy_definitions()
             .find(|proxy| proxy.index.name.as_ref() == Some(name))
             .map(|proxy| &proxy.proxy_for)

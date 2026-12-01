@@ -69,11 +69,7 @@ pub(crate) fn combine_tool_options(
     ) {
         for saved in saved_proxies.iter_mut() {
             if let Some(position) = configured_proxies.iter().position(|configured| {
-                let (Some(upstream), Some(target)) = (&saved.proxy_for, &configured.proxy_for)
-                else {
-                    return false;
-                };
-                upstream.is_same_index(target)
+                saved.proxy_for.is_same_index(&configured.proxy_for)
                     && saved.name == configured.name
                     && saved.url.without_credentials() == configured.url.without_credentials()
                     && saved.artifact_base_url.without_credentials()
