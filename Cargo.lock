@@ -8283,7 +8283,6 @@ dependencies = [
 name = "uv-workspace-commands"
 version = "0.0.104"
 dependencies = [
- "anstream",
  "anyhow",
  "owo-colors",
  "tracing",

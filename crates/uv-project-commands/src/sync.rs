@@ -1100,15 +1100,6 @@ impl LockReport {
     }
 }
 
-impl Report {
-    fn format(&self, output_format: SyncFormat) -> Option<String> {
-        match output_format {
-            SyncFormat::Json => serde_json::to_string_pretty(self).ok(),
-            SyncFormat::Text => None,
-        }
-    }
-}
-
 fn write_sync_report(
     target: &SyncTarget<'_>,
     environment: &SyncEnvironment,
@@ -1134,8 +1125,8 @@ fn write_sync_report(
         dry_run: dry_run.enabled(),
     };
 
-    if let Some(output) = report.format(output_format) {
-        writeln!(printer.stdout_important(), "{output}")?;
+    if matches!(output_format, SyncFormat::Json) {
+        printer.write_json(&serde_json::to_string_pretty(&report)?)?;
     }
 
     Ok(())

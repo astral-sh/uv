@@ -81,6 +81,30 @@ fn list_editable_non_file_url() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn list_json_preserves_editable_path_without_color() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let dist_info = ChildPath::new(context.site_packages()).child("project-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: project
+        Version: 1.0.0
+    "})?;
+    dist_info
+        .child("direct_url.json")
+        .write_str(r#"{"url":"file:///src%7Fcase","dir_info":{"editable":true}}"#)?;
+    let output = context
+        .pip_list()
+        .args(["--format=json", "--color=never"])
+        .assert()
+        .success();
+    let rows: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    assert_eq!(rows[0]["editable_project_location"], "/src\u{7f}case");
+    Ok(())
+}
+
 /// An invalid direct URL emits a warning and leaves the installed distribution usable by version.
 #[test]
 #[cfg(feature = "test-python")]
