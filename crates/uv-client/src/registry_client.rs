@@ -45,10 +45,10 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::{CacheControl, DataWithCachePolicy};
+use crate::cached_client::{CacheControl, DataWithCachePolicy, SerdeCacheable};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
-use crate::httpcache::CachePolicyBuilder;
+use crate::httpcache::CachePolicy;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
@@ -1219,7 +1219,22 @@ impl RegistryClient {
                 &filename.name,
                 Some(&wheel.index),
             )?;
-            let shared_entry = match cache_control {
+            let request = self
+                .uncached_client(&url)
+                .get(url.clone())
+                .build()
+                .map_err(|err| {
+                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+                })?;
+
+            // Acquire an advisory lock, to guard against concurrent writes.
+            #[cfg(windows)]
+            let _lock = {
+                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
+                lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
+            };
+
+            let shared_entry = || match &cache_control {
                 CacheControl::None | CacheControl::AllowStale
                     if !self.cache.must_revalidate_package(&filename.name) =>
                 {
@@ -1233,68 +1248,52 @@ impl RegistryClient {
                 _ => None,
             };
 
-            let request = self
-                .uncached_client(&url)
-                .get(url.clone())
-                .build()
-                .map_err(|err| {
-                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
-                })?;
-
-            // A wheel's own entry takes precedence so it can be revalidated at its original URL.
-            if let Some(entry) = &shared_entry
-                && matches!(fs_err::tokio::try_exists(&cache_entry).await, Ok(false))
-                && let Some(metadata) =
-                    read_shared_metadata(entry, &request, &url, hashes, self.connectivity).await
-            {
+            let on_missing = async || {
+                let entry = shared_entry()?;
+                let metadata =
+                    read_shared_metadata(&entry, &request, &url, hashes, self.connectivity).await?;
                 trace!("Reusing verified metadata for {filename}");
-                return Ok(metadata);
-            }
-
-            // Acquire an advisory lock, to guard against concurrent writes.
-            #[cfg(windows)]
-            let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
-                lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
+                Some(metadata)
             };
-
-            let shared = shared_entry.map(|entry| (entry, CachePolicyBuilder::new(&request)));
-            let fetch = request.try_clone().expect("GET request must be cloneable");
-            let response_callback = async |response: Response, _: &mut RetryState| {
-                let shared_response = shared.as_ref().and_then(|(entry, builder)| {
-                    let policy = builder.clone().build(&response);
-                    policy
-                        .to_archived()
-                        .allows_metadata_reuse(&request, Connectivity::Online)
-                        .then_some((entry, policy))
-                });
-                let bytes = response.bytes().await.map_err(|err| {
-                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
-                })?;
-
-                // Verify the downloaded bytes before parsing or caching the metadata.
-                verify_metadata_hashes(&url, &bytes, hashes)?;
-
-                let metadata = info_span!("parse_metadata21")
-                    .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
-                    .map_err(|err| {
-                        Error::from(ErrorKind::MetadataParseError(
-                            filename.clone(),
-                            url.to_string(),
-                            Box::new(err),
-                        ))
+            let response_callback =
+                async |response: Response, _: &mut RetryState, policy: Option<&CachePolicy>| {
+                    let bytes = response.bytes().await.map_err(|err| {
+                        ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                     })?;
 
-                if let Some((entry, policy)) = shared_response
-                    && let Err(err) = DataWithCachePolicy::write(entry, &policy, &bytes).await
-                {
-                    debug!("Unable to store verified sidecar for {filename}: {err}");
-                }
-                Ok::<_, Error>(metadata)
-            };
+                    // Verify the downloaded bytes before parsing or caching the metadata.
+                    verify_metadata_hashes(&url, &bytes, hashes)?;
+
+                    let metadata = info_span!("parse_metadata21")
+                        .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
+                        .map_err(|err| {
+                            Error::from(ErrorKind::MetadataParseError(
+                                filename.clone(),
+                                url.to_string(),
+                                Box::new(err),
+                            ))
+                        })?;
+
+                    if let Some(policy) = policy
+                        && let Some(entry) = shared_entry()
+                        && policy
+                            .to_archived()
+                            .allows_metadata_reuse(&request, Connectivity::Online)
+                        && let Err(err) = DataWithCachePolicy::write(&entry, policy, &bytes).await
+                    {
+                        debug!("Unable to store verified sidecar for {filename}: {err}");
+                    }
+                    Ok::<_, Error>(SerdeCacheable { inner: metadata })
+                };
             Ok(self
                 .cached_client()
-                .get_serde_with_retry(fetch, &cache_entry, cache_control, response_callback)
+                .get_cacheable_with_fallback(
+                    &request,
+                    &cache_entry,
+                    &cache_control,
+                    on_missing,
+                    response_callback,
+                )
                 .await?)
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.

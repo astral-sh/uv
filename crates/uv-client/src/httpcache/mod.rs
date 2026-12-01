@@ -180,7 +180,7 @@ struct CacheConfig {
 /// The main idea of a builder is that it manages the flow of data needed to
 /// construct a `CachePolicy`. That is, you start with an HTTP request, then
 /// you get a response and finally a new `CachePolicy`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct CachePolicyBuilder {
     /// The configuration controlling the behavior of the cache.
     config: CacheConfig,
@@ -1054,7 +1054,7 @@ pub(crate) enum AfterResponse {
     Modified(CachePolicy),
 }
 
-#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 struct Request {
     uri: String,
@@ -1074,7 +1074,7 @@ impl<'a> From<&'a reqwest::Request> for Request {
     }
 }
 
-#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 struct RequestHeaders {
     /// The cache control directives from the `Cache-Control` header.
@@ -1098,7 +1098,7 @@ impl<'a> From<&'a http::HeaderMap> for RequestHeaders {
 /// We don't both representing methods of requests whose responses we won't
 /// cache. Instead, we treat them as "unrecognized" and consider the responses
 /// not-storable.
-#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 #[repr(u8)]
 enum Method {

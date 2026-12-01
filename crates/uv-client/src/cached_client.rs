@@ -57,8 +57,8 @@ pub(crate) trait Cacheable: Sized {
 /// implement `Cacheable`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
-struct SerdeCacheable<T> {
-    inner: T,
+pub(crate) struct SerdeCacheable<T> {
+    pub(crate) inner: T,
 }
 
 impl<T: Serialize + DeserializeOwned + Send + 'static> Cacheable for SerdeCacheable<T> {
@@ -245,12 +245,13 @@ impl CachedClient {
     async fn get_cacheable<
         Payload: Cacheable + 'static,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(Response, Option<&CachePolicy>) -> Result<Payload, CallBackError>,
     >(
         &self,
         req: Request,
         cache_entry: &CacheEntry,
         cache_control: CacheControl,
+        on_missing: &impl AsyncFn() -> Option<Payload::Target>,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let start = Instant::now();
@@ -270,6 +271,9 @@ impl CachedClient {
                         "No cache entry exists for `{}`",
                         cache_entry.path().display()
                     );
+                    if let Some(payload) = on_missing().await {
+                        return Ok(payload);
+                    }
                 }
                 Err(err) => {
                     warn!(
@@ -294,7 +298,7 @@ impl CachedClient {
 
         let fresh_req = req.try_clone().expect("HTTP request must be cloneable");
         let (req, cached) = self
-            .read_cache::<Payload>(req, cache_entry, cache_control.clone())
+            .read_cache::<Payload>(req, cache_entry, cache_control.clone(), on_missing)
             .await;
         let cached_response = match cached {
             Some(CachedEntry::Fresh(payload)) => {
@@ -426,10 +430,16 @@ impl CachedClient {
         let (response, cache_policy) = self.fresh_request(req, cache_control).await?;
 
         let payload = self
-            .run_response_callback(cache_entry, cache_policy, start, response, async |resp| {
-                let payload = response_callback(resp).await?;
-                Ok(SerdeCacheable { inner: payload })
-            })
+            .run_response_callback(
+                cache_entry,
+                cache_policy,
+                start,
+                response,
+                async |resp, _| {
+                    let payload = response_callback(resp).await?;
+                    Ok(SerdeCacheable { inner: payload })
+                },
+            )
             .await?;
 
         Ok(payload)
@@ -438,7 +448,7 @@ impl CachedClient {
     async fn resend_and_heal_cache<
         Payload: Cacheable,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(Response, Option<&CachePolicy>) -> Result<Payload, CallBackError>,
     >(
         &self,
         req: Request,
@@ -462,7 +472,7 @@ impl CachedClient {
     async fn run_response_callback<
         Payload: Cacheable,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(Response, Option<&CachePolicy>) -> Result<Payload, CallBackError>,
     >(
         &self,
         cache_entry: &CacheEntry,
@@ -472,7 +482,7 @@ impl CachedClient {
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let new_cache = info_span!("new_cache", file = %cache_entry.path().display());
-        let data = response_callback(response)
+        let data = response_callback(response, cache_policy.as_deref())
             .boxed_local()
             .await
             .map_err(|err| CachedClientError::Callback {
@@ -502,6 +512,7 @@ impl CachedClient {
         mut req: Request,
         cache_entry: &CacheEntry,
         cache_control: CacheControl,
+        on_missing: &impl AsyncFn() -> Option<Payload::Target>,
     ) -> (Request, Option<CachedEntry<Payload::Target>>) {
         let path = cache_entry.path().to_path_buf();
         let span = Span::current();
@@ -546,21 +557,21 @@ impl CachedClient {
             .expect("cache read and payload decoding task panicked");
         let cached = match cached {
             Ok(cached) => cached,
+            Err(err) if err.is_file_not_exists() => {
+                trace!(
+                    "No cache entry exists for `{}`",
+                    cache_entry.path().display()
+                );
+                on_missing()
+                    .await
+                    .map(|payload| CachedEntry::Fresh(Ok(payload)))
+            }
             Err(err) => {
-                // When we know the cache entry doesn't exist, then things are
-                // normal and we shouldn't emit a WARN.
-                if err.is_file_not_exists() {
-                    trace!(
-                        "No cache entry exists for `{}`",
-                        cache_entry.path().display()
-                    );
-                } else {
-                    warn!(
-                        "Broken cache policy entry at `{}`, removing: {err}",
-                        cache_entry.path().display()
-                    );
-                    let _ = fs_err::tokio::remove_file(&cache_entry.path()).await;
-                }
+                warn!(
+                    "Broken cache policy entry at `{}`, removing: {err}",
+                    cache_entry.path().display()
+                );
+                let _ = fs_err::tokio::remove_file(&cache_entry.path()).await;
                 None
             }
         };
@@ -758,6 +769,33 @@ impl CachedClient {
         cache_control: CacheControl,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
+        self.get_cacheable_with_fallback(
+            &req,
+            cache_entry,
+            &cache_control,
+            async || None,
+            async |response, state, _| response_callback(response, state).await,
+        )
+        .await
+    }
+
+    /// Consult the fallback only when the requested cache file is absent. A downloaded
+    /// response can be stored at both locations using its original HTTP cache policy.
+    pub(crate) async fn get_cacheable_with_fallback<
+        Payload: Cacheable + 'static,
+        CallBackError: std::error::Error + 'static,
+    >(
+        &self,
+        req: &Request,
+        cache_entry: &CacheEntry,
+        cache_control: &CacheControl,
+        on_missing: impl AsyncFn() -> Option<Payload::Target>,
+        response_callback: impl AsyncFn(
+            Response,
+            &mut RetryState,
+            Option<&CachePolicy>,
+        ) -> Result<Payload, CallBackError>,
+    ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let mut retry_state = RetryState::start(self.uncached().retry_policy(), req.url().clone());
         loop {
             let fresh_req = req.try_clone().expect("HTTP request must be cloneable");
@@ -766,9 +804,12 @@ impl CachedClient {
                     fresh_req,
                     cache_entry,
                     cache_control.clone(),
-                    async |response| {
+                    &on_missing,
+                    async |response, policy| {
                         retry_state
-                            .handle_response(response, &response_callback)
+                            .handle_response(response, async |response, state| {
+                                response_callback(response, state, policy).await
+                            })
                             .await
                     },
                 )
