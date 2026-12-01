@@ -281,18 +281,11 @@ impl ValidatedLock {
             return Ok(Self::Preferable(lock, LockMismatchReason::Refresh));
         }
 
-        // If the user provided at least one index URL (from the command line, or from a configuration
-        // file), don't use the existing lockfile if it references any registries that are no longer
-        // included in the current configuration.
-        //
-        // However, if _no_ indexes were provided, we assume that the user wants to reuse the existing
-        // distributions, even though a failure to reuse the lockfile will result in re-resolving
-        // against PyPI by default.
-        let indexes = if index_locations.is_none() {
-            None
-        } else {
-            Some(index_locations)
-        };
+        // Only check locked registries against the configured sources if the user specified any.
+        // Otherwise, reuse the locked distributions even if a fresh resolution would use PyPI.
+        let indexes = index_locations
+            .has_configured_sources()
+            .then_some(index_locations);
 
         // Determine whether the lockfile satisfies the workspace requirements.
         match Box::pin(lock.satisfies(
