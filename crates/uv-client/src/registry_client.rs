@@ -10,7 +10,7 @@ use async_http_range_reader::AsyncHttpRangeReader;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::{HeaderMap, StatusCode};
 use itertools::Either;
-use reqwest::{Proxy, Response};
+use reqwest::{Proxy, Request, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,9 +45,10 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::CacheControl;
+use crate::cached_client::{CacheControl, DataWithCachePolicy};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
+use crate::httpcache::CachePolicyBuilder;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
@@ -1218,6 +1219,37 @@ impl RegistryClient {
                 &filename.name,
                 Some(&wheel.index),
             )?;
+            let shared_entry = match cache_control {
+                CacheControl::None | CacheControl::AllowStale
+                    if !self.cache.must_revalidate_package(&filename.name) =>
+                {
+                    hashes.iter().find_map(|hash| match hash {
+                        HashDigest::Sha256(digest) => Some(
+                            cache_entry.with_file(format!("metadata-{}.http", digest.as_str())),
+                        ),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+
+            let request = self
+                .uncached_client(&url)
+                .get(url.clone())
+                .build()
+                .map_err(|err| {
+                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+                })?;
+
+            // A wheel's own entry takes precedence so it can be revalidated at its original URL.
+            if let Some(entry) = &shared_entry
+                && matches!(fs_err::tokio::try_exists(&cache_entry).await, Ok(false))
+                && let Some(metadata) =
+                    read_shared_metadata(entry, &request, &url, hashes, self.connectivity).await
+            {
+                trace!("Reusing verified metadata for {filename}");
+                return Ok(metadata);
+            }
 
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
@@ -1226,7 +1258,16 @@ impl RegistryClient {
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
+            let shared = shared_entry.map(|entry| (entry, CachePolicyBuilder::new(&request)));
+            let fetch = request.try_clone().expect("GET request must be cloneable");
             let response_callback = async |response: Response, _: &mut RetryState| {
+                let shared_response = shared.as_ref().and_then(|(entry, builder)| {
+                    let policy = builder.clone().build(&response);
+                    policy
+                        .to_archived()
+                        .allows_metadata_reuse(&request, Connectivity::Online)
+                        .then_some((entry, policy))
+                });
                 let bytes = response.bytes().await.map_err(|err| {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
@@ -1234,7 +1275,7 @@ impl RegistryClient {
                 // Verify the downloaded bytes before parsing or caching the metadata.
                 verify_metadata_hashes(&url, &bytes, hashes)?;
 
-                info_span!("parse_metadata21")
+                let metadata = info_span!("parse_metadata21")
                     .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
                     .map_err(|err| {
                         Error::from(ErrorKind::MetadataParseError(
@@ -1242,18 +1283,18 @@ impl RegistryClient {
                             url.to_string(),
                             Box::new(err),
                         ))
-                    })
+                    })?;
+
+                if let Some((entry, policy)) = shared_response
+                    && let Err(err) = DataWithCachePolicy::write(entry, &policy, &bytes).await
+                {
+                    debug!("Unable to store verified sidecar for {filename}: {err}");
+                }
+                Ok::<_, Error>(metadata)
             };
-            let req = self
-                .uncached_client(&url)
-                .get(url.clone())
-                .build()
-                .map_err(|err| {
-                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
-                })?;
             Ok(self
                 .cached_client()
-                .get_serde_with_retry(req, &cache_entry, cache_control, response_callback)
+                .get_serde_with_retry(fetch, &cache_entry, cache_control, response_callback)
                 .await?)
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.
@@ -1565,6 +1606,29 @@ impl FlatIndexCache {
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
+}
+
+/// Read another wheel's metadata only if the response policy permits reuse and its bytes
+/// match every metadata hash advertised for this wheel.
+async fn read_shared_metadata(
+    entry: &CacheEntry,
+    request: &Request,
+    url: &SafeUrl,
+    hashes: &HashDigests,
+    connectivity: Connectivity,
+) -> Option<ResolutionMetadata> {
+    let bytes = fs_err::tokio::read(entry).await.ok()?;
+    let response = DataWithCachePolicy::from_reader(bytes.as_slice()).ok()?;
+    if !response
+        .cache_policy()
+        .allows_metadata_reuse(request, connectivity)
+    {
+        return None;
+    }
+
+    let body = response.into_data();
+    verify_metadata_hashes(url, &body, hashes).ok()?;
+    ResolutionMetadata::parse_metadata(&body).ok()
 }
 
 /// Verify all hashes advertised for a metadata file.

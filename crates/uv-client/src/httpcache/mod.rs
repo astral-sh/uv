@@ -180,7 +180,7 @@ struct CacheConfig {
 /// The main idea of a builder is that it manages the flow of data needed to
 /// construct a `CachePolicy`. That is, you start with an HTTP request, then
 /// you get a response and finally a new `CachePolicy`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CachePolicyBuilder {
     /// The configuration controlling the behavior of the cache.
     config: CacheConfig,
@@ -278,6 +278,19 @@ impl CachePolicy {
 }
 
 impl ArchivedCachePolicy {
+    /// For hash-verified wheel metadata the digest identifies the body across URLs.
+    /// Offline requests can use an expired response.
+    pub(crate) fn allows_metadata_reuse(
+        &self,
+        request: &reqwest::Request,
+        connectivity: crate::Connectivity,
+    ) -> bool {
+        self.is_storable()
+            && self.vary.matches(request.headers())
+            && !self.response.headers.cc.no_cache()
+            && (connectivity.is_offline() || self.is_fresh(SystemTime::now(), request))
+    }
+
     /// Returns whether this cached response matches a request that permits stale data.
     ///
     /// This applies only the conditions from [`Self::before_request`] that produce
@@ -1041,7 +1054,7 @@ pub(crate) enum AfterResponse {
     Modified(CachePolicy),
 }
 
-#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 struct Request {
     uri: String,
@@ -1061,7 +1074,7 @@ impl<'a> From<&'a reqwest::Request> for Request {
     }
 }
 
-#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 struct RequestHeaders {
     /// The cache control directives from the `Cache-Control` header.
@@ -1085,7 +1098,7 @@ impl<'a> From<&'a http::HeaderMap> for RequestHeaders {
 /// We don't both representing methods of requests whose responses we won't
 /// cache. Instead, we treat them as "unrecognized" and consider the responses
 /// not-storable.
-#[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
 #[repr(u8)]
 enum Method {

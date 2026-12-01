@@ -486,14 +486,7 @@ impl CachedClient {
             return Ok(data.into_target());
         };
         async {
-            fs_err::tokio::create_dir_all(cache_entry.dir())
-                .await
-                .map_err(ErrorKind::CacheWrite)?;
-            let data_with_cache_policy_bytes =
-                DataWithCachePolicy::serialize(&cache_policy, &data.to_bytes()?)?;
-            write_atomic(cache_entry.path(), data_with_cache_policy_bytes)
-                .await
-                .map_err(ErrorKind::CacheWrite)?;
+            DataWithCachePolicy::write(cache_entry, &cache_policy, data.to_bytes()?).await?;
             Ok(data.into_target())
         }
         .instrument(new_cache)
@@ -1007,8 +1000,25 @@ impl DataWithCachePolicy {
         })
     }
 
+    /// Atomically write the payload and the HTTP policy that governs its reuse.
+    pub(crate) async fn write(
+        entry: &CacheEntry,
+        policy: &CachePolicy,
+        data: impl AsRef<[u8]>,
+    ) -> Result<(), Error> {
+        let bytes = Self::serialize(policy, data)?;
+        fs_err::tokio::create_dir_all(entry.dir())
+            .await
+            .map_err(ErrorKind::CacheWrite)?;
+        write_atomic(entry, bytes)
+            .await
+            .map_err(ErrorKind::CacheWrite)?;
+        Ok(())
+    }
+
     /// Serialize a new response with a unique entry ID for atomic publication.
-    fn serialize(policy: &CachePolicy, data: &[u8]) -> Result<Vec<u8>, Error> {
+    fn serialize(policy: &CachePolicy, data: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
+        let data = data.as_ref();
         let entry_id = *Id::secure()
             .as_bytes()
             .as_array::<16>()
@@ -1059,7 +1069,7 @@ impl DataWithCachePolicy {
     }
 
     /// Borrow the policy from the validated, immutable portion of the shared buffer.
-    fn cache_policy(&self) -> &ArchivedCachePolicy {
+    pub(crate) fn cache_policy(&self) -> &ArchivedCachePolicy {
         // SAFETY: `from_aligned_bytes` validates this exact aligned slice as an
         // `ArchivedCachePolicy`. The private buffer and its bounds remain immutable until
         // `into_data` consumes `self`, so the archive remains valid for the returned lifetime.
