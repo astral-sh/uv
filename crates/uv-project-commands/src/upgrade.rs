@@ -647,7 +647,8 @@ fn select_requirements(
         }
 
         found_packages.insert(requirement.name.clone());
-        let mut effective_marker = requirement.marker.and(resolution_marker);
+        let marker = requirement.marker.resolve_variants_off();
+        let mut effective_marker = marker.and(resolution_marker);
         if effective_marker.is_false() {
             skipped.push(SkippedRequirement {
                 package: requirement.name.clone(),

@@ -31,7 +31,7 @@ static FIXUPS: &[(FixUp, &str)] = &[
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        |input| regex!(r"(\d\.\d)+\*").replace_all(input, r"${1}.*"),
+        |input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*"),
         "inserting missing dot",
     ),
     // Given `>=3.6,`, rewrite to `>=3.6`
@@ -222,6 +222,16 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// <https://github.com/astral-sh/uv/issues/23406>
+    #[test]
+    fn requirement_missing_dot_preserves_version() {
+        let actual: Requirement = LenientRequirement::from_str("requests==2.32.3*")
+            .unwrap()
+            .into();
+        let expected: Requirement = Requirement::from_str("requests==2.32.3.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn requirement_trailing_comma() {
         let actual: Requirement = LenientRequirement::from_str("pyzmq >=3.6,").unwrap().into();
@@ -284,6 +294,15 @@ mod tests {
                 .into();
         let expected: VersionSpecifiers =
             VersionSpecifiers::from_str(">=2.7,!=3.0.*,!=3.1.*,!=3.2.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn specifier_missing_dot_multiple_digits() {
+        let actual: VersionSpecifiers = LenientVersionSpecifiers::from_str("!=12.34*")
+            .unwrap()
+            .into();
+        let expected: VersionSpecifiers = VersionSpecifiers::from_str("!=12.34.*").unwrap();
         assert_eq!(actual, expected);
     }
 

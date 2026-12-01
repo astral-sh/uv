@@ -121,9 +121,9 @@ dependencies = [
 
 [[package]]
 name = "archive-trait"
-version = "0.0.16"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5040ca935c09888e7dfb04383b4d62fa3571e25bc66b6f345b591e97958524"
+checksum = "53f50fcbc4079db999da03e10f4f1aa2661d77de78b49e816573107d7d2354ee"
 dependencies = [
  "cap-std",
  "thiserror",
@@ -355,9 +355,9 @@ dependencies = [
 
 [[package]]
 name = "astral_async_zip"
-version = "0.0.22"
+version = "0.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f8508d09c6bc6abd42767d1d43c7702891691484875ce94f7997da1301d95e9"
+checksum = "adefb98234d90e98944c7b952ad0882ccd9009f9a8fe65d086f199fc49a3f19f"
 dependencies = [
  "async-compression",
  "crc32fast",
@@ -1079,7 +1079,7 @@ checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
 dependencies = [
  "encode_unicode",
  "libc",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
  "windows-sys 0.61.2",
 ]
 
@@ -1943,9 +1943,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "globset"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c34a9410465b45bd9787443bc7370f37735bad04b0f0cd57ff1a3186c98988"
+checksum = "f98b0d85522dc0a824cfebbc9594ff4a9b289c568bea0370319dfbdf20ccdd2d"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -2379,7 +2379,7 @@ checksum = "9433806cd6b4ec1aba79c021c7e4c58fb4c3b9977c085062e611ac929998fb0c"
 dependencies = [
  "console",
  "portable-atomic",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
  "unit-prefix",
 ]
 
@@ -4041,9 +4041,9 @@ dependencies = [
 
 [[package]]
 name = "resvg"
-version = "0.48.1"
+version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67e3803f97b999e80cbf7c6ecdd07a8102204d92e1633cf48783720c521196bd"
+checksum = "1572844b6727a1bf842190e9947641a68ac44bed83f50afb4bd1407a2564bee8"
 dependencies = [
  "bytemuck",
  "log",
@@ -4208,9 +4208,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -4472,9 +4472,9 @@ checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 
 [[package]]
 name = "self-replace"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03ec815b5eab420ab893f63393878d89c90fdd94c0bcc44c07abb8ad95552fb7"
+checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
 dependencies = [
  "fastrand",
  "tempfile",
@@ -4688,9 +4688,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "similar"
-version = "3.2.0"
+version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f66ca1f7aca2474dc10c942eb22feffc897735f54cd1db90138c2fddb490987"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
 dependencies = [
  "bstr",
 ]
@@ -4915,9 +4915,9 @@ checksum = "eddb6b06d20fba9ed21fca3d696ee1b6e870bca0bcf9fa2971f6ae2436de576a"
 
 [[package]]
 name = "tar-codec"
-version = "0.0.16"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6875ba507bbec6022500f46477159a03f07ebdffdb4ea043254974531df1dac2"
+checksum = "57e49f65fba3d570e68ef8130a09ed553e6ab88d2596488e0a6d8e2fb0fc679f"
 dependencies = [
  "archive-trait",
  "tar-framing",
@@ -4927,9 +4927,9 @@ dependencies = [
 
 [[package]]
 name = "tar-framing"
-version = "0.0.16"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49727b1a300514960d425d0e741a7da3e693170f3db39de3180fdbbc07e542c5"
+checksum = "33e7456b6adc17327405b2c68a8725b129ce4c540f04cfa56a4ba69a04268566"
 dependencies = [
  "thiserror",
  "tokio",
@@ -5051,7 +5051,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
 dependencies = [
  "smawk",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -5560,9 +5560,9 @@ checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
 name = "unicode-width"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unit-prefix"
@@ -5597,9 +5597,9 @@ dependencies = [
 
 [[package]]
 name = "usvg"
-version = "0.48.1"
+version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
+checksum = "d09b73ee83641d390ad7ffd9000f347b16eb128e437675b6ff277ea5c7fcf22c"
 dependencies = [
  "base64 0.23.1",
  "data-url",
@@ -5648,7 +5648,7 @@ dependencies = [
 
 [[package]]
 name = "uv"
-version = "0.13.9"
+version = "0.13.11"
 dependencies = [
  "anstream",
  "anyhow",
@@ -5770,7 +5770,7 @@ dependencies = [
 
 [[package]]
 name = "uv-audit"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "astral-reqwest-middleware",
  "clap",
@@ -5801,7 +5801,7 @@ dependencies = [
 
 [[package]]
 name = "uv-audit-operations"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "indicatif",
@@ -5828,7 +5828,7 @@ dependencies = [
 
 [[package]]
 name = "uv-auth"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-reqwest-middleware",
@@ -5865,7 +5865,7 @@ dependencies = [
 
 [[package]]
 name = "uv-bench"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral_async_zip",
@@ -5919,7 +5919,7 @@ dependencies = [
 
 [[package]]
 name = "uv-bin-install"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "astral-reqwest-middleware",
  "astral-reqwest-retry",
@@ -5947,7 +5947,7 @@ dependencies = [
 
 [[package]]
 name = "uv-build"
-version = "0.13.9"
+version = "0.13.11"
 dependencies = [
  "anstream",
  "anyhow",
@@ -5962,7 +5962,7 @@ dependencies = [
 
 [[package]]
 name = "uv-build-backend"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "astral-tokio-tar",
@@ -6013,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "uv-build-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -6059,7 +6059,7 @@ dependencies = [
 
 [[package]]
 name = "uv-build-frontend"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "fs-err",
@@ -6099,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "uv-cache"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "clap",
  "fs-err",
@@ -6125,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "uv-cache-info"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -6144,7 +6144,7 @@ dependencies = [
 
 [[package]]
 name = "uv-cache-key"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "hex",
  "memchr",
@@ -6155,7 +6155,7 @@ dependencies = [
 
 [[package]]
 name = "uv-cli"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "clap",
@@ -6190,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "uv-client"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-html",
@@ -6272,7 +6272,7 @@ dependencies = [
 
 [[package]]
 name = "uv-command-support"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -6296,7 +6296,7 @@ dependencies = [
 
 [[package]]
 name = "uv-configuration"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -6338,14 +6338,14 @@ dependencies = [
 
 [[package]]
 name = "uv-console"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "console",
 ]
 
 [[package]]
 name = "uv-dev"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -6403,7 +6403,7 @@ dependencies = [
 
 [[package]]
 name = "uv-dirs"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "assert_fs",
  "etcetera",
@@ -6415,7 +6415,7 @@ dependencies = [
 
 [[package]]
 name = "uv-dispatch"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "futures",
@@ -6450,7 +6450,7 @@ dependencies = [
 
 [[package]]
 name = "uv-distribution"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-reqwest-middleware",
@@ -6509,7 +6509,7 @@ dependencies = [
 
 [[package]]
 name = "uv-distribution-filename"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "insta",
  "memchr",
@@ -6527,7 +6527,7 @@ dependencies = [
 
 [[package]]
 name = "uv-distribution-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "astral-version-ranges",
  "bitflags 2.13.2",
@@ -6571,7 +6571,7 @@ dependencies = [
 
 [[package]]
 name = "uv-environment-operations"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -6624,7 +6624,7 @@ dependencies = [
 
 [[package]]
 name = "uv-errors"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -6639,7 +6639,7 @@ dependencies = [
 
 [[package]]
 name = "uv-extract"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-tokio-tar",
@@ -6673,7 +6673,7 @@ dependencies = [
 
 [[package]]
 name = "uv-fastid"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "rand 0.10.3",
  "serde",
@@ -6682,14 +6682,14 @@ dependencies = [
 
 [[package]]
 name = "uv-flags"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "uv-fs"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "backon",
  "clap",
@@ -6722,7 +6722,7 @@ dependencies = [
 
 [[package]]
 name = "uv-git"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-reqwest-middleware",
@@ -6748,7 +6748,7 @@ dependencies = [
 
 [[package]]
 name = "uv-git-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -6761,7 +6761,7 @@ dependencies = [
 
 [[package]]
 name = "uv-globfilter"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "fs-err",
@@ -6778,7 +6778,7 @@ dependencies = [
 
 [[package]]
 name = "uv-install-operations"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -6815,7 +6815,7 @@ dependencies = [
 
 [[package]]
 name = "uv-install-wheel"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -6854,7 +6854,7 @@ dependencies = [
 
 [[package]]
 name = "uv-installer"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -6902,7 +6902,7 @@ dependencies = [
 
 [[package]]
 name = "uv-keyring"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -6918,7 +6918,7 @@ dependencies = [
 
 [[package]]
 name = "uv-lock"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "either",
  "fs-err",
@@ -6975,7 +6975,7 @@ dependencies = [
 
 [[package]]
 name = "uv-lock-operations"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -7020,7 +7020,7 @@ dependencies = [
 
 [[package]]
 name = "uv-logging"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "owo-colors",
@@ -7030,7 +7030,7 @@ dependencies = [
 
 [[package]]
 name = "uv-macros"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7043,7 +7043,7 @@ dependencies = [
 
 [[package]]
 name = "uv-metadata"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "astral_async_zip",
  "fs-err",
@@ -7060,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "uv-netrc"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "fs-err",
  "indoc",
@@ -7071,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "uv-normalize"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "rkyv",
  "schemars",
@@ -7082,7 +7082,7 @@ dependencies = [
 
 [[package]]
 name = "uv-once-map"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "futures",
  "papaya",
@@ -7091,28 +7091,28 @@ dependencies = [
 
 [[package]]
 name = "uv-options-metadata"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "uv-pep440"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "astral-version-ranges",
  "indoc",
  "rkyv",
  "serde",
  "tracing",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
  "unscanny",
  "uv-cache-key",
 ]
 
 [[package]]
 name = "uv-pep508"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "arcstr",
  "astral-version-ranges",
@@ -7131,7 +7131,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-test",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
  "url",
  "uv-cache-key",
  "uv-fs",
@@ -7142,7 +7142,7 @@ dependencies = [
 
 [[package]]
 name = "uv-performance-memory-allocator"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "mimalloc",
  "tikv-jemallocator",
@@ -7150,7 +7150,7 @@ dependencies = [
 
 [[package]]
 name = "uv-pip-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -7165,7 +7165,7 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
  "uv-cache",
  "uv-cache-info",
  "uv-client",
@@ -7206,7 +7206,7 @@ dependencies = [
 
 [[package]]
 name = "uv-platform"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "fs-err",
  "goblin",
@@ -7227,7 +7227,7 @@ dependencies = [
 
 [[package]]
 name = "uv-platform-tags"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "bitflags 2.13.2",
  "insta",
@@ -7242,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "uv-preview"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "enumflags2",
  "itertools 0.14.0",
@@ -7256,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "uv-project-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -7330,7 +7330,7 @@ dependencies = [
 
 [[package]]
 name = "uv-project-edit"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "glob",
@@ -7351,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "uv-publish"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "ambient-id",
  "anstream",
@@ -7396,7 +7396,7 @@ dependencies = [
 
 [[package]]
 name = "uv-publish-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "console",
@@ -7423,7 +7423,7 @@ dependencies = [
 
 [[package]]
 name = "uv-pypi-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-mail-headers",
@@ -7457,7 +7457,7 @@ dependencies = [
 
 [[package]]
 name = "uv-python-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "dunce",
@@ -7497,7 +7497,7 @@ dependencies = [
 
 [[package]]
 name = "uv-python-discovery"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -7546,7 +7546,7 @@ dependencies = [
 
 [[package]]
 name = "uv-python-interpreter"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-ini",
@@ -7584,7 +7584,7 @@ dependencies = [
 
 [[package]]
 name = "uv-python-managed"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-reqwest-middleware",
@@ -7633,7 +7633,7 @@ dependencies = [
 
 [[package]]
 name = "uv-python-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "assert_fs",
  "clap",
@@ -7652,7 +7652,7 @@ dependencies = [
 
 [[package]]
 name = "uv-redacted"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "indoc",
  "insta",
@@ -7666,7 +7666,7 @@ dependencies = [
 
 [[package]]
 name = "uv-requirements"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "astral-ini",
@@ -7701,7 +7701,7 @@ dependencies = [
 
 [[package]]
 name = "uv-requirements-txt"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -7734,7 +7734,7 @@ dependencies = [
 
 [[package]]
 name = "uv-resolve-operations"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -7777,7 +7777,7 @@ dependencies = [
 
 [[package]]
 name = "uv-resolver"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "arcstr",
  "astral-pubgrub",
@@ -7833,7 +7833,7 @@ dependencies = [
 
 [[package]]
 name = "uv-resolver-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "indexmap",
  "petgraph",
@@ -7854,7 +7854,7 @@ dependencies = [
 
 [[package]]
 name = "uv-scripts"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "fs-err",
  "ignore",
@@ -7880,7 +7880,7 @@ dependencies = [
 
 [[package]]
 name = "uv-settings"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "clap",
  "fs-err",
@@ -7916,7 +7916,7 @@ dependencies = [
 
 [[package]]
 name = "uv-shell"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -7934,7 +7934,7 @@ dependencies = [
 
 [[package]]
 name = "uv-small-str"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "arcstr",
  "rkyv",
@@ -7944,7 +7944,7 @@ dependencies = [
 
 [[package]]
 name = "uv-state"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "tempfile",
  "uv-dirs",
@@ -7952,7 +7952,7 @@ dependencies = [
 
 [[package]]
 name = "uv-static"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "thiserror",
  "uv-macros",
@@ -7960,7 +7960,7 @@ dependencies = [
 
 [[package]]
 name = "uv-test"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -7982,7 +7982,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "similar 3.2.0",
+ "similar 3.2.1",
  "tar-codec",
  "tempfile",
  "tokio",
@@ -8011,7 +8011,7 @@ dependencies = [
 
 [[package]]
 name = "uv-threads"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "rayon",
  "uv-static",
@@ -8019,14 +8019,14 @@ dependencies = [
 
 [[package]]
 name = "uv-toml"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "uv-tool"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "fs-err",
  "owo-colors",
@@ -8059,7 +8059,7 @@ dependencies = [
 
 [[package]]
 name = "uv-tool-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "console",
@@ -8120,7 +8120,7 @@ dependencies = [
 
 [[package]]
 name = "uv-torch"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "clap",
  "either",
@@ -8140,7 +8140,7 @@ dependencies = [
 
 [[package]]
 name = "uv-trampoline-builder"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -8160,7 +8160,7 @@ dependencies = [
 
 [[package]]
 name = "uv-types"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "papaya",
@@ -8184,7 +8184,7 @@ dependencies = [
 
 [[package]]
 name = "uv-unix"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "nix 0.31.3",
  "thiserror",
@@ -8192,17 +8192,18 @@ dependencies = [
 
 [[package]]
 name = "uv-version"
-version = "0.13.9"
+version = "0.13.11"
 
 [[package]]
 name = "uv-virtualenv"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "console",
  "fs-err",
  "itertools 0.14.0",
  "owo-colors",
  "pathdiff",
+ "regex",
  "thiserror",
  "tracing",
  "uv-console",
@@ -8218,7 +8219,7 @@ dependencies = [
 
 [[package]]
 name = "uv-warnings"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",
@@ -8230,7 +8231,7 @@ dependencies = [
 
 [[package]]
 name = "uv-windows"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "arrayvec",
  "windows",
@@ -8238,7 +8239,7 @@ dependencies = [
 
 [[package]]
 name = "uv-workspace"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -8278,7 +8279,7 @@ dependencies = [
 
 [[package]]
 name = "uv-workspace-commands"
-version = "0.0.101"
+version = "0.0.103"
 dependencies = [
  "anstream",
  "anyhow",

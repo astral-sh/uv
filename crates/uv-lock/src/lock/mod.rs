@@ -83,6 +83,7 @@ pub use crate::lock::map::PackageMap;
 pub use crate::lock::tree::{TreeDisplay, TreeJsonTarget};
 
 use self::requirements::{RequirementNormalizer, normalize_collection, normalize_requirement};
+use self::versions::VersionChecker;
 
 mod deserialize;
 pub(crate) mod export;
@@ -93,15 +94,59 @@ mod map;
 mod requirements;
 mod serialize;
 mod tree;
+mod versions;
 #[cfg(test)]
 mod windows_emulation_tests;
 
 /// The current version of the lockfile format.
 const VERSION: u32 = 1;
 
+/// A lockfile requires a preview that is unavailable in the current configuration.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct LockPreviewError {
+    reason: PreviewRequirement,
+    /// The preview header was readable, but the full lockfile failed to deserialize.
+    unreadable: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PreviewRequirement {
+    #[error(
+        "The lockfile requires {}: `{}`",
+        if .0.len() == 1 { "an unknown preview feature" } else { "unknown preview features" },
+        .0.join("`, `")
+    )]
+    Unknown(Vec<String>),
+    #[error("The lockfile requires preview features that are not enabled: `{}`", .0.join("`, `"))]
+    Disabled(Vec<String>),
+}
+
+impl uv_errors::Hinted for LockPreviewError {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        let regenerate = if self.unreadable {
+            "run `uv sync --refresh --upgrade` to regenerate the lockfile without the locked hashes"
+        } else {
+            "run `uv sync --refresh` to regenerate the lockfile"
+        };
+        uv_errors::Hints::from(match &self.reason {
+            PreviewRequirement::Unknown(_) => format!(
+                "Upgrade to a version of uv that supports the required preview features, or {regenerate}."
+            ),
+            PreviewRequirement::Disabled(features) => format!(
+                "Pass `--preview-features {}` to use this lockfile, or {regenerate}.",
+                features.join(",")
+            ),
+        })
+    }
+}
+
 /// An error returned when parsing a lockfile.
 #[derive(Debug, thiserror::Error)]
 pub enum LockParseError {
+    #[error(transparent)]
+    Preview(#[from] LockPreviewError),
+
     /// The lockfile uses an unsupported schema version.
     #[error("unsupported lockfile schema version (v{version}, but only v{supported} is supported)")]
     UnsupportedVersion { supported: u32, version: u32 },
@@ -327,6 +372,8 @@ pub struct Lock {
     /// In other words, versions of uv that only support revision 1 _will_ be able to read lockfiles
     /// with a revision greater than 1 (though they may ignore newer fields).
     revision: u32,
+    /// Names, rather than enum values, so an unknown feature also prevents reuse.
+    requires_preview_features: BTreeSet<String>,
     /// If this lockfile was built from a forking resolution with non-identical forks, store the
     /// forks in the lockfile so we can recreate them in subsequent resolutions.
     fork_markers: Vec<UniversalMarker>,
@@ -447,7 +494,7 @@ impl<'lock> DependencySelectionContext<'lock> {
 }
 
 /// The dependency section in which a locked edge is stored.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum DependencyContext<'a> {
     Production,
     Extra(&'a ExtraName),
@@ -455,6 +502,19 @@ enum DependencyContext<'a> {
 }
 
 impl DependencyContext<'_> {
+    /// Groups use global overrides and package-scoped exclusions. Without a parent version,
+    /// only global modifiers apply in any section.
+    fn modifier_scope<'a>(
+        self,
+        package: &'a PackageName,
+        version: Option<&'a Version>,
+    ) -> DependencyModifierScope<'a> {
+        version.map_or(DependencyModifierScope::Global, |version| match self {
+            Self::Production | Self::Extra(_) => DependencyModifierScope::Package(package, version),
+            Self::Group(_) => DependencyModifierScope::DependencyGroup(package, version),
+        })
+    }
+
     /// Specialize a requirement to the dependency section that can activate it.
     fn requirement_marker(self, marker: MarkerTree) -> MarkerTree {
         let extra = match self {
@@ -2824,9 +2884,11 @@ impl Lock {
                 }
             }
         }
+
         let lock = Self {
             version,
             revision,
+            requires_preview_features: BTreeSet::new(),
             fork_markers,
             conflicts,
             supported_environments,
@@ -3290,17 +3352,7 @@ impl Lock {
         requirement: &Requirement,
         package: &Package,
     ) -> Option<MarkerTree> {
-        let marker = if package.fork_markers.is_empty() {
-            requirement.marker
-        } else {
-            let mut combined = MarkerTree::FALSE;
-            for fork_marker in &package.fork_markers {
-                combined = combined.or(fork_marker.pep508());
-            }
-            combined = combined.and(requirement.marker);
-            combined
-        };
-
+        let marker = package.root_requirement_marker(requirement);
         (!marker.is_false()).then(|| self.simplify_environment(marker))
     }
 
@@ -3787,35 +3839,25 @@ impl Lock {
 
     /// Parses a canonical lockfile without falling back to the general TOML parser.
     ///
-    /// Use [`Self::from_toml`] when reading lockfiles that might not use uv's
-    /// canonical format.
+    /// Use [`Self::from_toml`] before using the resolution: it also checks schema
+    /// compatibility and required previews, and accepts noncanonical TOML.
     pub fn from_canonical_toml(input: &str) -> Result<Self, CanonicalLockError> {
         deserialize::from_str(input)
     }
 
-    /// Parses a lockfile, using the canonical fast path when possible.
-    ///
-    /// Lockfiles not written in uv's canonical layout fall back to the general
-    /// TOML parser, preserving its compatibility and error reporting. Lockfiles
-    /// that use an unsupported schema version are rejected.
+    /// Parse a lockfile, rejecting unsupported schema versions and inactive previews.
     pub fn from_toml(input: &str) -> Result<Self, LockParseError> {
+        let lock = Self::from_toml_for_inspection(input)?;
+        lock.check_preview_features()?;
+        Ok(lock)
+    }
+
+    /// Inspect workspace membership or recorded hashes even if a required preview is disabled.
+    /// Call [`Self::check_preview_features`] before using the locked resolution.
+    pub fn from_toml_for_inspection(input: &str) -> Result<Self, LockParseError> {
         let lock = match Self::from_canonical_toml(input) {
             Ok(lock) => lock,
-            Err(_) => match toml::from_str(input) {
-                Ok(lock) => lock,
-                Err(source) => {
-                    if let Ok(lock) = toml::from_str::<LockVersion>(input)
-                        && lock.version() != VERSION
-                    {
-                        return Err(LockParseError::UnparsableVersion {
-                            supported: VERSION,
-                            version: lock.version(),
-                            source,
-                        });
-                    }
-                    return Err(LockParseError::Toml(source));
-                }
-            },
+            Err(_) => deserialize::from_general_toml(input)?,
         };
 
         if lock.version() != VERSION {
@@ -3826,6 +3868,14 @@ impl Lock {
         }
 
         Ok(lock)
+    }
+
+    /// Check that the required previews are active before using the locked resolution.
+    pub fn check_preview_features(&self) -> Result<(), LockPreviewError> {
+        check_preview_features(&self.requires_preview_features).map_err(|reason| LockPreviewError {
+            reason,
+            unreadable: false,
+        })
     }
 
     /// Returns the TOML representation of this lockfile.
@@ -4447,7 +4497,7 @@ impl Lock {
         let filter = ManifestFilter::from_lock(self);
         let omit_constraints = uv_preview::is_enabled(PreviewFeature::ResolutionInputs);
 
-        let normalized_constraints = {
+        let normalized_constraints: BTreeSet<_> = {
             let expected = normalizer.constraints(
                 constraints
                     .iter()
@@ -4472,7 +4522,13 @@ impl Lock {
                     ),
                 ));
             }
-            expected.into_iter().collect()
+            expected
+                .into_iter()
+                .map(|mut requirement| {
+                    requirement.marker = requirement.marker.resolve_variants_off();
+                    requirement
+                })
+                .collect()
         };
 
         let normalized_overrides = {
@@ -4606,12 +4662,27 @@ impl Lock {
             }
         }
 
-        let dependency_modifiers = if allow_missing_package_metadata {
-            DependencyModifiers::new(
-                Overrides::from_entries(normalized_overrides)
-                    .map_err(LockErrorKind::InvalidScopedOverride)?,
-                Excludes::from_entries(excludes.iter().cloned()),
+        let modifiers = Overrides::from_entries(normalized_overrides).map(|overrides| {
+            DependencyModifiers::new(overrides, Excludes::from_entries(excludes.iter().cloned()))
+        });
+        // Skip the version check if a package-scoped override uses an unsupported source, such as
+        // a direct URL or a named index. Standard validation can still compare the package's
+        // current requirements with those saved in the lockfile. The `lock-without-metadata`
+        // preview needs the overrides to check the resolved dependencies, so return the error below.
+        if let Ok(modifiers) = &modifiers
+            && let Some(mismatch) = VersionChecker::check(
+                self,
+                packages,
+                dependency_metadata,
+                Constraints::from_requirements(normalized_constraints.iter().cloned()),
+                modifiers,
             )
+        {
+            return Ok(LockSatisfaction::Mismatch(mismatch));
+        }
+
+        let dependency_modifiers = if allow_missing_package_metadata {
+            modifiers.map_err(LockErrorKind::InvalidScopedOverride)?
         } else {
             DependencyModifiers::default()
         };
@@ -5206,8 +5277,7 @@ impl Lock {
 
     /// Apply dependency policies before flattening recursive self-requirements.
     ///
-    /// Groups use only global overrides and are not flattened, but exclusions still use the
-    /// owning package's resolved version.
+    /// Dependency groups can depend on the parent package and keep those dependencies as edges.
     fn preprocess_requirements(
         package_name: &PackageName,
         package_version: Option<&Version>,
@@ -5215,15 +5285,7 @@ impl Lock {
         context: DependencyContext<'_>,
         modifiers: &DependencyModifiers,
     ) -> Vec<Requirement> {
-        let scope =
-            package_version.map_or(DependencyModifierScope::Global, |version| match context {
-                DependencyContext::Group(_) => {
-                    DependencyModifierScope::DependencyGroup(package_name, version)
-                }
-                DependencyContext::Production | DependencyContext::Extra(_) => {
-                    DependencyModifierScope::Package(package_name, version)
-                }
-            });
+        let scope = context.modifier_scope(package_name, package_version);
         let requirements = modifiers
             .apply(scope, requirements)
             .map(Cow::into_owned)
@@ -5656,7 +5718,13 @@ impl Lock {
         let global_source_overrides = dependency_modifiers
             .global_overrides()
             .filter(|requirement| !matches!(requirement.source, RequirementSource::Registry { .. }))
-            .cloned()
+            .filter_map(|requirement| {
+                let marker = requirement.marker.resolve_dependency_variants()?;
+                Some(Requirement {
+                    marker,
+                    ..requirement.clone()
+                })
+            })
             .collect::<Vec<_>>();
         if !global_source_overrides.is_empty() {
             source_requirements.retain(|requirement| {
@@ -6357,6 +6425,16 @@ pub enum LockSatisfactionError {
         BTreeSet<Requirement>,
         BTreeSet<Requirement>,
     ),
+    /// A locked dependency version violates a declared specifier.
+    #[error(
+        "Locked `{}` does not satisfy `{}`.",
+        package_label(.0, Some(.1)).cyan(),
+        .2.cyan(),
+    )]
+    MismatchedDependencyVersion(PackageName, Version, VersionSpecifiers),
+    /// Two locked packages with the same name can be selected together.
+    #[error("{0}")]
+    ConflictingDependencySelections(Box<DependencySelectionConflict>),
     /// Refreshed declarations regenerate different resolved dependency edges.
     #[error(
         "Resolved dependencies for `{}` {}",
@@ -6392,6 +6470,32 @@ pub enum LockSatisfactionError {
     /// The lockfile is missing a version.
     #[error("Package `{name}` is missing a locked version", name = .0.cyan())]
     MissingVersion(PackageName),
+}
+
+/// Two distinct locked packages with the same name that can be selected together.
+pub struct DependencySelectionConflict {
+    first: PackageId,
+    second: PackageId,
+}
+
+impl Display for DependencySelectionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Locked packages `{}` and `{}` can be selected together.",
+            selection_label(&self.first).cyan(),
+            selection_label(&self.second).cyan(),
+        )
+    }
+}
+
+impl Debug for DependencySelectionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencySelectionConflict")
+            .field("first", &selection_label(&self.first))
+            .field("second", &selection_label(&self.second))
+            .finish()
+    }
 }
 
 fn override_difference(
@@ -6616,6 +6720,27 @@ fn remote_index_label(index: &UrlString) -> String {
 
 fn package_label(name: &PackageName, version: Option<&Version>) -> String {
     version.map_or_else(|| name.to_string(), |version| format!("{name}=={version}"))
+}
+
+/// Use [`SafeUrl`]'s credential redaction and omit URL queries from conflict diagnostics.
+fn selection_label(id: &PackageId) -> String {
+    let url = match &id.source {
+        Source::Registry(RegistrySource::Url(url))
+        | Source::Direct(url, _)
+        | Source::Git(url, _) => url,
+        Source::Registry(RegistrySource::Path(_))
+        | Source::Path(_)
+        | Source::Directory(_)
+        | Source::Editable(_)
+        | Source::Virtual(_) => return id.to_string(),
+    };
+    let name = package_label(&id.name, id.version.as_ref());
+    let kind = id.source.name();
+    let Ok(mut url) = url.to_url() else {
+        return format!("{name} @ {kind}");
+    };
+    url.set_query(None);
+    format!("{name} @ {kind}+{url}")
 }
 
 /// We discard the lockfile if these options match.
@@ -6913,6 +7038,8 @@ impl ResolverManifest {
 struct LockWire {
     version: u32,
     revision: Option<u32>,
+    #[serde(default)]
+    requires_preview_features: BTreeSet<String>,
     requires_python: RequiresPython,
     /// If this lockfile was built from a forking resolution with non-identical forks, store the
     /// forks in the lockfile so we can recreate them in subsequent resolutions.
@@ -6987,7 +7114,7 @@ impl TryFrom<LockWire> for Lock {
             minimum_libc_version: options_wire.minimum_libc_version,
             exclude_newer: options_wire.exclude_newer.into(),
         };
-        let lock = Self::new(
+        let mut lock = Self::new(
             wire.version,
             wire.revision.unwrap_or(0),
             packages,
@@ -6999,24 +7126,29 @@ impl TryFrom<LockWire> for Lock {
             required_environments,
             fork_markers,
         )?;
-
+        lock.requires_preview_features = wire.requires_preview_features;
         Ok(lock)
     }
 }
 
-/// Like [`Lock`], but limited to the version field. Used for error reporting: by limiting parsing
-/// to the version field, we can verify compatibility for lockfiles that may otherwise be
-/// unparsable.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct LockVersion {
-    version: u32,
-}
-
-impl LockVersion {
-    /// Returns the lockfile version.
-    fn version(&self) -> u32 {
-        self.version
+/// Check the active preview configuration against the features required by a lockfile header.
+fn check_preview_features(features: &BTreeSet<String>) -> Result<(), PreviewRequirement> {
+    let mut unknown = Vec::new();
+    let mut disabled = Vec::new();
+    for name in features {
+        match name.parse() {
+            Ok(feature) if uv_preview::is_enabled(feature) => {}
+            Ok(_) => disabled.push(name.clone()),
+            Err(_) => unknown.push(name.clone()),
+        }
+    }
+    // Enabling known features cannot make this lock usable if any requirement is unknown.
+    if !unknown.is_empty() {
+        Err(PreviewRequirement::Unknown(unknown))
+    } else if !disabled.is_empty() {
+        Err(PreviewRequirement::Disabled(disabled))
+    } else {
+        Ok(())
     }
 }
 
@@ -7679,6 +7811,22 @@ impl Package {
     /// Return the fork markers for this package, if any.
     pub fn fork_markers(&self) -> &[UniversalMarker] {
         self.fork_markers.as_slice()
+    }
+
+    /// Intersect a root requirement with the forks that contain this package.
+    fn root_requirement_marker(&self, requirement: &Requirement) -> MarkerTree {
+        // TODO(konsti): Apply global overrides before evaluating variant markers on script
+        // and projectless group roots. Use the effective marker for audits too. Matching
+        // by name alone can audit a dependency active only in another group.
+        let marker = requirement.marker.resolve_variants_off();
+        if self.fork_markers.is_empty() {
+            return marker;
+        }
+        let forks = self
+            .fork_markers
+            .iter()
+            .fold(MarkerTree::FALSE, |markers, fork| markers.or(fork.pep508()));
+        marker.and(forks)
     }
 
     /// Returns whether this package is included by the given PEP 508 marker.
@@ -11035,6 +11183,51 @@ mod tests {
             let expr = format!("{}", anstream::adapter::strip_str(&expr));
             insta::assert_snapshot!(expr, @$snapshot);
         }};
+    }
+
+    /// Two sources can have the same diagnostic label after their URL queries are removed.
+    #[test]
+    fn selection_conflict_retains_distinct_sources() -> Result<(), Box<dyn Error>> {
+        let lock: Lock = toml::from_str(
+            r#"
+version = 1
+revision = 5
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [{ name = "demo" }]
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { registry = "https://example.org/simple?token=one" }
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { registry = "https://example.org/simple?token=two" }
+"#,
+        )?;
+        let Some(LockSatisfactionError::ConflictingDependencySelections(conflict)) =
+            VersionChecker::check(
+                &lock,
+                &BTreeMap::new(),
+                &DependencyMetadata::default(),
+                Constraints::default(),
+                &DependencyModifiers::default(),
+            )
+        else {
+            return Err("expected conflicting selections".into());
+        };
+        assert_ne!(conflict.first.source, conflict.second.source);
+        assert_stripped_snapshot!(conflict, @"Locked packages `demo==1.0.0 @ registry+https://example.org/simple` and `demo==1.0.0 @ registry+https://example.org/simple` can be selected together.");
+        insta::assert_debug_snapshot!(conflict, @r#"
+        DependencySelectionConflict {
+            first: "demo==1.0.0 @ registry+https://example.org/simple",
+            second: "demo==1.0.0 @ registry+https://example.org/simple",
+        }
+        "#);
+        Ok(())
     }
 
     fn marker_environment() -> MarkerEnvironment {

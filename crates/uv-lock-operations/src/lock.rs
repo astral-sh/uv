@@ -17,7 +17,7 @@ use uv_distribution_types::{
     UnresolvedRequirementSpecification,
 };
 use uv_git::ResolvedRepositoryReference;
-use uv_lock::{GroupMetadata, Lock, ResolverManifest};
+use uv_lock::{GroupMetadata, Lock, LockSatisfactionError, ResolverManifest};
 use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictKind, SupportedEnvironments};
@@ -88,6 +88,7 @@ pub struct LockOperation<'env> {
     constraints: Vec<NameRequirementSpecification>,
     first_party_exclusions: BTreeSet<PackageName>,
     refresh: Option<&'env Refresh>,
+    allow_preview_downgrade: bool,
     check_lockfile_contents: bool,
     settings: &'env ResolverSettings,
     client_builder: &'env BaseClientBuilder<'env>,
@@ -119,6 +120,7 @@ impl<'env> LockOperation<'env> {
             constraints: vec![],
             first_party_exclusions: BTreeSet::new(),
             refresh: None,
+            allow_preview_downgrade: false,
             check_lockfile_contents: false,
             settings,
             client_builder,
@@ -150,6 +152,13 @@ impl<'env> LockOperation<'env> {
     #[must_use]
     pub fn with_refresh(mut self, refresh: &'env Refresh) -> Self {
         self.refresh = Some(refresh);
+        self.with_preview_downgrade(matches!(refresh, Refresh::All(_)))
+    }
+
+    /// Only an explicit, full refresh can discard a lockfile that requires disabled previews.
+    #[must_use]
+    pub fn with_preview_downgrade(mut self, enabled: bool) -> Self {
+        self.allow_preview_downgrade = enabled;
         self
     }
 
@@ -174,7 +183,8 @@ impl<'env> LockOperation<'env> {
             LockMode::Locked(interpreter, lock_source) => {
                 // Read the existing lockfile.
                 let lock_filename = target.lock_filename();
-                let Some((existing, existing_contents)) = target.read_with_contents().await? else {
+                let Some((existing, existing_contents)) = target.read_with_contents(false).await?
+                else {
                     return Err(LockError::MissingLockfile(
                         lock_source.into(),
                         lock_filename,
@@ -216,24 +226,33 @@ impl<'env> LockOperation<'env> {
                 .await?;
 
                 // If the lockfile changed, return an error.
-                if let LockResult::Changed(prev, cur) = result {
-                    return Err(LockError::LockMismatch(
-                        prev.map(Box::new),
-                        Box::new(cur),
+                if let LockResult::Changed(_, resolved) = result {
+                    return Err(LockError::LockMismatch {
+                        filename: lock_filename,
                         lock_source,
-                        reason.map(Box::new),
-                    ));
+                        resolved: Some(Box::new(resolved)),
+                        reason: reason.map(Box::new),
+                    });
                 }
 
                 Ok(result)
             }
             LockMode::Write(interpreter) | LockMode::DryRun(interpreter) => {
                 // Read the existing lockfile.
-                let (existing, existing_contents) = match target.read_with_contents().await {
+                let (existing, existing_contents) = match target
+                    .read_with_contents(self.allow_preview_downgrade)
+                    .await
+                {
                     Ok(Some((existing, existing_contents))) => {
                         (Some(existing), Some(existing_contents))
                     }
                     Ok(None) => (None, None),
+                    Err(LockError::Preview(err))
+                        if self.allow_preview_downgrade && self.settings.upgrade.is_all() =>
+                    {
+                        warn_user!("{err}. Regenerating the lockfile without locked hashes.");
+                        (None, None)
+                    }
                     Err(LockError::Lock(err)) => {
                         warn_user!(
                             "Failed to read existing lockfile; ignoring locked requirements: {err}"
@@ -843,6 +862,22 @@ async fn do_lock(
     };
 
     match existing_lock {
+        // A known-invalid selection can be reported in locked mode without resolving again.
+        Some(ValidatedLock::Preferable(_, LockMismatchReason::Satisfaction(mismatch)))
+            if let LockMode::Locked(_, lock_source) = mode
+                && matches!(
+                    *mismatch,
+                    LockSatisfactionError::MismatchedDependencyVersion(..)
+                        | LockSatisfactionError::ConflictingDependencySelections(..)
+                ) =>
+        {
+            Err(LockError::LockMismatch {
+                filename: target.lock_filename(),
+                lock_source,
+                resolved: None,
+                reason: Some(Box::new(LockMismatchReason::Satisfaction(mismatch))),
+            })
+        }
         // Resolution from the lockfile succeeded.
         Some(ValidatedLock::Satisfies(lock)) => {
             // Print the success message after completing resolution.
@@ -912,6 +947,8 @@ async fn do_lock(
                             .iter()
                             .copied()
                             .map(UniversalMarker::combined)
+                            // Older locks can contain forks ruled out by platform exclusions.
+                            .filter(|marker| !marker.is_false())
                             .collect()
                     })
                     .unwrap_or_else(|| {
