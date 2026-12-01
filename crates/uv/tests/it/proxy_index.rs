@@ -559,11 +559,16 @@ async fn proxy_index_routes_implicit_and_unnamed_pypi_by_url() -> Result<()> {
     Ok(())
 }
 
-/// A URL target cannot restore an implicit default index that the user replaced.
+/// A URL target cannot restore PyPI after the user replaces it as the default.
 #[test]
-fn proxy_index_url_target_rejects_replaced_implicit_default() -> Result<()> {
+fn proxy_index_url_target_rejects_replaced_default() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple/"
+        default = true
+
         [[proxy-index]]
         url = "https://mirror.example.com/simple/"
         artifact-base-url = "https://mirror.example.com/files/"
@@ -580,12 +585,23 @@ fn proxy_index_url_target_rejects_replaced_implicit_default() -> Result<()> {
     Ok(())
 }
 
-/// A bare non-PyPI default index still needs its own `artifact-base-url` when proxied.
+/// A raw `UV_DEFAULT_INDEX` replaces the whole index, even when its URL is unchanged.
 #[test]
-fn proxy_index_url_target_requires_upstream_artifact_base() -> Result<()> {
+fn proxy_index_url_target_does_not_inherit_replaced_default_artifact_base() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
-        [[proxy-index]]
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [[tool.uv.index]]
+        url = "https://private.example.com/simple/"
+        artifact-base-url = "https://private.example.com/files/"
+        default = true
+
+        [[tool.uv.proxy-index]]
         url = "https://mirror.example.com/simple/"
         artifact-base-url = "https://mirror.example.com/files/"
         proxy-for = "https://private.example.com/simple/"
@@ -912,9 +928,7 @@ async fn proxy_index_locks_canonical_urls_without_origin_requests() -> Result<()
         "#);
     });
 
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--frozen")
-        .env(EnvVars::UV_DEFAULT_INDEX, format!("{}/simple/", canonical_index.uri())), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Prepared 1 package in [TIME]
