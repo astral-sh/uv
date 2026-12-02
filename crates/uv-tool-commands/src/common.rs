@@ -11,6 +11,7 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use thiserror::Error;
 use tracing::{debug, warn};
+use uv_auth::AuthPolicy;
 use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
@@ -78,7 +79,16 @@ pub(crate) fn combine_tool_options(
                 // Use the configured proxy, which may have credentials omitted from the receipt.
                 // Keep its position among the saved proxies. Any additional live declaration
                 // remains in the list and fails duplicate validation.
-                *saved = configured_proxies.remove(position);
+                let mut configured = configured_proxies.remove(position);
+
+                // An anonymous request can get a 404 and fall through to the next index.
+                // Keep the receipt's `always` for both implicit and explicit `auto`.
+                if saved.authenticate == AuthPolicy::Always
+                    && configured.authenticate == AuthPolicy::Auto
+                {
+                    configured.authenticate = AuthPolicy::Always;
+                }
+                *saved = configured;
             }
         }
     }

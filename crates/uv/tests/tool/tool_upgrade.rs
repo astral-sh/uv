@@ -3,19 +3,19 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
 use wiremock::{
-    Mock, ResponseTemplate,
+    Mock, Request, ResponseTemplate,
     matchers::{method, path},
 };
 
 use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
-use uv_test::packse::PackseServer;
+use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{uv_snapshot, venv_bin_path};
 
 #[test]
@@ -1831,6 +1831,99 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
       cause: Each index can have only one proxy, but both `http://proxy-user:****@[LOCALHOST]/simple` and `http://proxy-user:****@[LOCALHOST]/simple` are proxies for `https://pypi.org/simple`
     ");
 
+    Ok(())
+}
+
+/// If a private proxy returns 404 to anonymous requests, dropping the receipt's
+/// authentication requirement lets the upgrade install a same-named tool from the next index.
+#[tokio::test]
+async fn tool_upgrade_preserves_required_proxy_authentication() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let name = "simple-launcher".parse()?;
+    let proxy = PackageServer::new(&name).await;
+    let wheel = context.read_bytes(
+        context
+            .workspace_root
+            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+    );
+    mount_simple_launcher_index(
+        &proxy,
+        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
+        &wheel,
+    )
+    .await;
+    Mock::given(path("/simple/simple-launcher/"))
+        .and(|request: &Request| !request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .expect(0)
+        .mount(proxy.mock_server())
+        .await;
+
+    let fallback = PackageServer::new(&name).await;
+    let (filename, wheel) = WheelBuilder::new(&name, &"0.2.0".parse()?)
+        .entry_points(&["simple-launcher".to_string()])
+        .build();
+    fallback.serve(&filename, &wheel, None).await;
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&formatdoc! {r#"
+        preview-features = ["proxy-index"]
+
+        [[index]]
+        name = "private"
+        url = "https://private.example.com/simple"
+        artifact-base-url = "https://private.example.com/files/"
+
+        [[index]]
+        url = "{fallback_url}"
+        default = true
+
+        [[proxy-index]]
+        name = "mirror"
+        url = "{proxy_url}"
+        artifact-base-url = "{artifact_url}"
+        proxy-for = "private"
+        "#,
+        fallback_url = fallback.index_url(),
+        proxy_url = proxy.index_url(),
+        artifact_url = proxy.file_url(""),
+    })?;
+
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .env_remove(EnvVars::index_username("MIRROR"))
+        .env_remove(EnvVars::index_password("MIRROR"))
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: Missing credentials for: http://[LOCALHOST]/simple/simple-launcher/
+    ");
+
+    assert!(
+        fallback
+            .mock_server()
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
     Ok(())
 }
 
