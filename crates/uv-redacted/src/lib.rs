@@ -19,10 +19,12 @@ use policy::{InternalSerializationPolicy, Raw, SerializationPolicy, Unserializab
 
 const SENSITIVE_QUERY_PARAMETERS: &[&str] = &[
     "sig",
+    "Signature",
     "X-Amz-Credential",
     "X-Amz-Security-Token",
     "X-Amz-Signature",
-    "sig",
+    "X-Goog-Credential",
+    "X-Goog-Signature",
 ];
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -900,6 +902,30 @@ mod tests {
             log_safe_url.to_string(),
             "https://bucket.s3.amazonaws.com/dist.whl?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=****&X-Amz-Date=20260424T120000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=****&X-Amz-Security-Token=****"
         );
+    }
+
+    #[test]
+    fn redact_cloudfront_signed_url() -> Result<(), SafeUrlError> {
+        let url = SafeUrl::parse(
+            "https://example.cloudfront.net/dist.whl?Expires=1767290400&Signature=signature&Key-Pair-Id=key",
+        )?;
+        assert_eq!(
+            url.to_string(),
+            "https://example.cloudfront.net/dist.whl?Expires=1767290400&Signature=****&Key-Pair-Id=key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redact_google_cloud_storage_signed_url() -> Result<(), SafeUrlError> {
+        let url = SafeUrl::parse(
+            "https://storage.googleapis.com/bucket/dist.whl?X-Goog-Credential=credential&X-Goog-Expires=900&X-Goog-Signature=signature",
+        )?;
+        assert_eq!(
+            url.to_string(),
+            "https://storage.googleapis.com/bucket/dist.whl?X-Goog-Credential=****&X-Goog-Expires=900&X-Goog-Signature=****"
+        );
+        Ok(())
     }
 
     #[test]
