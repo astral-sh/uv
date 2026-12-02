@@ -154,6 +154,22 @@ The `foo` group would not be installed.
 See the [development dependencies](./dependencies.md#development-dependencies) documentation for
 details on how to manage development dependencies.
 
+### Syncing workspace packages
+
+In a [workspace](./workspaces.md), `uv sync` operates on the workspace root by default. To sync a
+specific workspace member and its dependencies instead, use the `--package` option:
+
+```console
+$ uv sync --package <package>
+```
+
+Because `uv sync` performs [exact syncing](#handling-of-extraneous-packages) by default, syncing a
+single workspace member removes dependencies that are only required by other workspace members. The
+`--package` option may be provided multiple times to sync multiple members, or `--all-packages` can
+be used to sync all workspace members.
+
+See the [workspaces](./workspaces.md#syncing-workspace-packages) documentation for details.
+
 ## Upgrading locked package versions
 
 With an existing `uv.lock` file, uv will prefer the previously locked versions of packages when

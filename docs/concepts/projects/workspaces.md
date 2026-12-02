@@ -56,6 +56,26 @@ By default, `uv run` and `uv sync` operate on the workspace root. In the example
 `uv run --package albatross` would be equivalent, while `uv run --package bird-feeder` would run the
 command in the `bird-feeder` package.
 
+## Syncing workspace packages
+
+By default, `uv sync` installs the workspace root and its dependencies into the workspace
+environment (`.venv`). To sync only a specific workspace member and its dependencies, e.g., to keep
+an environment or container minimal in a large workspace, use the `--package` option:
+
+```console
+$ uv sync --package bird-feeder
+```
+
+Because `uv sync` performs [exact syncing](./sync.md#handling-of-extraneous-packages) by default,
+syncing a single package removes dependencies that are only required by other workspace members.
+
+The `--package` option may be provided multiple times to sync a subset of workspace members. To sync
+every member in the workspace, use the `--all-packages` option:
+
+```console
+$ uv sync --all-packages
+```
+
 ## Workspace sources
 
 Within a workspace, dependencies on workspace members are facilitated via
