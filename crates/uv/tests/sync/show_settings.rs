@@ -3,6 +3,7 @@ use std::process::Command;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use uv_redacted::SafeUrl;
+use uv_settings::{Error as SettingsError, FilesystemOptions};
 use uv_static::EnvVars;
 
 use uv_test::{TestContext, capture_uv_snapshot, diff_uv_snapshot, get_bin, uv_snapshot};
@@ -2820,6 +2821,46 @@ fn unknown_pyproject_setting() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// In strict mode, an unknown setting in `pyproject.toml` is fatal even with `--quiet`.
+/// Discovery stops without falling back to a parent configuration file.
+#[test]
+fn strict_config_unknown_pyproject_setting() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let project = context.temp_dir.child("project");
+    project.create_dir_all()?;
+    let pyproject = project.child("pyproject.toml");
+    pyproject.write_str(indoc::indoc! {r#"
+        [tool.uv.pip]
+        "unknown.field" = true
+    "#})?;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"cache-dir = "parent-cache""#)?;
+
+    let result = FilesystemOptions::find(project.path(), true);
+    let Err(SettingsError::UnknownSetting { path, prefix, key }) = result else {
+        anyhow::bail!("Expected an unknown setting error, got {result:?}");
+    };
+    assert_eq!(path, pyproject.path());
+    assert_eq!(prefix, ["tool", "uv"]);
+    assert_eq!(
+        key.components().collect::<Vec<_>>(),
+        ["pip", "unknown.field"]
+    );
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .current_dir(project.path())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir", "--quiet"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Unrecognized configuration option `tool.uv.pip."unknown.field"` in `pyproject.toml`
+    "#);
+
+    Ok(())
+}
+
 /// Distinguish a literal dotted key from the supported nested key of the same spelling.
 #[test]
 fn unknown_uv_toml_settings() -> anyhow::Result<()> {
@@ -2858,6 +2899,149 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
     warning: Ignoring unknown setting `pip.unknown` in `uv.toml`
     warning: Ignoring unknown setting `pip."unknown\"\\.field\u202E"` in `uv.toml`
     "#);
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Unrecognized configuration option `"pip.index-url"` in `uv.toml`
+    "#);
+
+    Ok(())
+}
+
+#[test]
+fn strict_config_unknown_explicit_uv_toml_setting() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("settings.toml")
+        .write_str("audit.unknown = true")?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir", "--config-file", "settings.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Unrecognized configuration option `audit.unknown` in `settings.toml`
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn strict_config_required_version() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filter((uv_version::version(), "[UV_VERSION]"));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc::indoc! {r#"
+            [tool.uv]
+            required-version = "<0.1"
+            unknown = true
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.command()
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Required uv version `<0.1` does not match the running version `[UV_VERSION]`
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn strict_config_masked_pyproject_setting() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"cache-dir = "configured-cache""#)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc::indoc! {r"
+            [tool.uv]
+            offline = true
+            unknown = true
+        "})?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    configured-cache
+
+    ----- stderr -----
+    warning: Found both a `uv.toml` file and a `[tool.uv]` section in an adjacent `pyproject.toml`. The following fields from `[tool.uv]` will be ignored in favor of the `uv.toml` file:
+    - offline
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn strict_config_no_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("unknown = true")?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir", "--no-config", "--cache-dir", "cli-cache"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    cli-cache
+    ");
+
+    Ok(())
+}
+
+/// A type error prevents uv from checking for unknown keys in the child configuration.
+#[test]
+fn strict_config_known_type_error() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let project = context.temp_dir.child("project");
+    project.create_dir_all()?;
+    project.child("pyproject.toml").write_str(indoc::indoc! {r"
+        [tool.uv]
+        unknown = true
+        index-url = true
+    "})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc::indoc! {r#"
+            [tool.ruff]
+            line-length = 100
+
+            [tool.uv]
+            cache-dir = "parent-cache"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .current_dir(project.path())
+        .env(EnvVars::UV_STRICT_CONFIG, "1")
+        .args(["cache", "dir"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    parent-cache
+
+    ----- stderr -----
+    warning: Failed to parse `pyproject.toml` during settings discovery:
+      TOML parse error at line 3, column 13
+        |
+      3 | index-url = true
+        |             ^^^^
+      invalid type: boolean `true`, expected a string
+    ");
 
     Ok(())
 }

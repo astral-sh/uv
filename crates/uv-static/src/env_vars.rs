@@ -206,6 +206,11 @@ impl EnvVars {
     #[attr_added_in("0.2.30")]
     pub const UV_NO_CONFIG: &'static str = "UV_NO_CONFIG";
 
+    /// Set to `1` to make uv exit with an error on unknown settings in `uv.toml` or
+    /// `[tool.uv]` in `pyproject.toml`. By default, uv warns and uses the settings it recognizes.
+    #[attr_added_in("next release")]
+    pub const UV_STRICT_CONFIG: &'static str = "UV_STRICT_CONFIG";
+
     /// If set, uv will not read system-level configuration files.
     #[attr_added_in("0.11.16")]
     pub const UV_NO_SYSTEM_CONFIG: &'static str = "UV_NO_SYSTEM_CONFIG";
