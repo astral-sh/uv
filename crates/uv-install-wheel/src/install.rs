@@ -89,6 +89,9 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     // > 1.c If Root-Is-Purelib == ‘true’, unpack archive into purelib (site-packages).
     // > 1.d Else unpack archive into platlib (site-packages).
     let validated_wheel = ValidatedWheel::new(layout, wheel, &dist_info_prefix)?;
+    let (console_scripts, gui_scripts) =
+        parse_scripts(wheel, &dist_info_prefix, layout.python_version.1)?;
+
     trace!(?name, "Extracting wheel files");
     link_wheel_files(link_mode, site_packages, &validated_wheel, state, filename)?;
     trace!(?name, "Extracted wheel files");
@@ -96,9 +99,6 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     // Read the RECORD file.
     let mut record_file = File::open(wheel.join(format!("{dist_info_prefix}.dist-info/RECORD")))?;
     let mut record = read_record(&mut record_file)?;
-
-    let (console_scripts, gui_scripts) =
-        parse_scripts(wheel, &dist_info_prefix, layout.python_version.1)?;
 
     if console_scripts.is_empty() && gui_scripts.is_empty() {
         trace!(?name, "No entrypoints");

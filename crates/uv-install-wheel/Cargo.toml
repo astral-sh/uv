@@ -36,6 +36,7 @@ astral-mail-headers = { workspace = true }
 csv = { workspace = true }
 data-encoding = { workspace = true }
 fs-err = { workspace = true }
+icu_properties = { workspace = true }
 itertools = { workspace = true }
 owo-colors = { workspace = true }
 pathdiff = { workspace = true }

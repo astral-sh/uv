@@ -16745,6 +16745,13 @@ fn repacked_wheel_with_entrypoint(
     section: &str,
     entrypoint_name: &str,
 ) -> Result<PathBuf> {
+    repacked_wheel_with_entrypoints(
+        context,
+        &format!("[{section}]\n{entrypoint_name} = foo:main\n"),
+    )
+}
+
+fn repacked_wheel_with_entrypoints(context: &TestContext, entry_points: &str) -> Result<PathBuf> {
     let built_wheel = context.temp_dir.join("foo/dist/foo-0.1.0-py3-none-any.whl");
     let (_, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .requires_python(Some(&">=3.12".parse()?))
@@ -16757,11 +16764,7 @@ fn repacked_wheel_with_entrypoint(
 
     fs::write(
         unpacked.join("foo-0.1.0.dist-info/entry_points.txt"),
-        formatdoc! {"
-            [{section}]
-            {entrypoint_name} = foo:main
-            ",
-        },
+        entry_points,
     )?;
 
     let repacked_wheel = context.temp_dir.join("foo-0.1.0-py3-none-any.whl");
@@ -16808,7 +16811,7 @@ fn reject_wheel_entrypoint_paths() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: The wheel is invalid: Script path must resolve to a file within the scripts directory: [TEMP_DIR]/escaped-entrypoint
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"[TEMP_DIR]/escaped-entrypoint\"
     "
     );
 
@@ -16829,7 +16832,7 @@ fn reject_normalized_reserved_wheel_entrypoint_name() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: Scripts must not use the reserved name `python`, got: `nested/../python`
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"nested/../python\"
     "
     );
 
@@ -16889,7 +16892,7 @@ fn reject_normalized_reserved_gui_wheel_entrypoint_name() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: Scripts must not use the reserved name `python`, got: `nested/../python`
+      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"nested/../python\"
     "
     );
 
@@ -17008,10 +17011,10 @@ fn reject_windows_rewritten_pypy_wheel_entrypoint_name() -> Result<()> {
 }
 
 #[test]
-fn warn_normalized_activation_wheel_entrypoint_name() -> Result<()> {
+fn warn_activation_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "nested/../activate.bash")?;
+        repacked_wheel_with_entrypoint(&context, "console_scripts", "activate.bash")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
     exit_code: 0 (success)
@@ -17028,18 +17031,18 @@ fn warn_normalized_activation_wheel_entrypoint_name() -> Result<()> {
 }
 
 #[test]
-fn accept_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
+fn reject_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let repacked_wheel =
         repacked_wheel_with_entrypoint(&context, "gui_scripts", "nested/../normalized-gui")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 0 (success)
+    exit_code: 2 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"nested/../normalized-gui\"
     "
     );
 
@@ -17049,16 +17052,42 @@ fn accept_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
         "normalized-gui"
     };
     let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(normalized_script.exists());
+    assert!(!normalized_script.exists());
 
     Ok(())
 }
 
 #[test]
-fn accept_normalized_wheel_entrypoint_paths() -> Result<()> {
+fn reject_normalized_wheel_entrypoint_paths() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let repacked_wheel =
         repacked_wheel_with_entrypoint(&context, "console_scripts", "nested/../normalized-script")?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"nested/../normalized-script\"
+    "
+    );
+
+    let script_name = if cfg!(windows) {
+        "normalized-script.exe"
+    } else {
+        "normalized-script"
+    };
+    let normalized_script = venv_bin_path(&context.venv).join(script_name);
+    assert!(!normalized_script.exists());
+
+    Ok(())
+}
+
+#[test]
+fn install_valid_wheel_entrypoint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "Tool_2")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
     exit_code: 0 (success)
@@ -17071,13 +17100,39 @@ fn accept_normalized_wheel_entrypoint_paths() -> Result<()> {
     );
 
     let script_name = if cfg!(windows) {
-        "normalized-script.exe"
+        "Tool_2.exe"
     } else {
-        "normalized-script"
+        "Tool_2"
     };
-    let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(normalized_script.exists());
+    let wrapper = venv_bin_path(&context.venv).join(script_name);
+    assert!(wrapper.exists());
 
+    Ok(())
+}
+
+/// An invalid GUI name must fail before package files or console wrappers are installed.
+#[test]
+fn reject_invalid_gui_wheel_entrypoint_before_install() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let repacked_wheel = repacked_wheel_with_entrypoints(
+        &context,
+        "[console_scripts]\nvalid = foo:main\n[gui_scripts]\nfoo+bar = foo:main\n",
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"foo+bar\"
+    "
+    );
+
+    assert!(!context.site_packages().join("foo").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+    let wrapper = if cfg!(windows) { "valid.exe" } else { "valid" };
+    assert!(!venv_bin_path(&context.venv).join(wrapper).exists());
     Ok(())
 }
 

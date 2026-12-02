@@ -1,6 +1,9 @@
 use astral_ini::{Delimiters, Options, Section};
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use regex::regex;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
@@ -45,6 +48,49 @@ impl Script {
     }
 }
 
+/// Warehouse uses Python's `[\w.-]+`. Python's Unicode word characters are
+/// letters, numbers and underscore, which differ from Rust regex's `\w`.
+fn valid_script_char(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    GeneralCategoryGroup::Letter.contains(category)
+        || GeneralCategoryGroup::Number.contains(category)
+}
+
+/// `ConfigParser.read_string` splits only on LF, while astral-ini also splits
+/// on bare CR. Encode CR as whitespace, keeping indentation width and distinct
+/// keys and section names. Escape literal vertical tabs in the line body too.
+fn escape_bare_cr(ini: &str) -> Option<String> {
+    if !ini.lines().any(|line| line.contains('\r')) {
+        return None;
+    }
+    let mut escaped = String::with_capacity(ini.len());
+    for line in ini.lines() {
+        let mut indent = true;
+        for c in line.chars() {
+            indent &= c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}');
+            match c {
+                '\r' if indent => escaped.push(' '),
+                '\r' => escaped.push_str("\x0b\t"),
+                '\x0b' if !indent => escaped.push_str("\x0b "),
+                _ => escaped.push(c),
+            }
+        }
+        escaped.push('\n');
+    }
+    Some(escaped)
+}
+
+fn unescape_bare_cr(value: &str, escaped: bool) -> Cow<'_, str> {
+    if escaped && value.contains('\x0b') {
+        Cow::Owned(value.replace("\x0b\t", "\r").replace("\x0b ", "\x0b"))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 /// Console and GUI scripts declared by an `entry_points.txt` metadata file.
 #[derive(Default)]
 pub(crate) struct EntryPoints {
@@ -67,18 +113,36 @@ impl EntryPoints {
         // Per the Entry Points specification, `entry_points.txt` is a case-sensitive
         // INI file that only uses `=` as the field delimiter.
         // See: <https://packaging.python.org/en/latest/specifications/entry-points/#file-format>
+        let escaped = escape_bare_cr(ini);
         let entry_points = Options::default()
             .case_sensitive(true)
             .delimiters(Delimiters::Equals)
-            .parse(ini)
+            .parse(escaped.as_deref().unwrap_or(ini))
             .map_err(|err| Error::InvalidWheel(format!("`entry_points.txt` is invalid: {err}")))?;
+
+        for section in ["console_scripts", "gui_scripts"] {
+            for (name, _) in entry_points
+                .section(section)
+                .into_iter()
+                .flat_map(Section::iter)
+            {
+                if matches!(name, "" | "." | "..") || !name.chars().all(valid_script_char) {
+                    let name = unescape_bare_cr(name, escaped.is_some());
+                    return Err(Error::InvalidWheel(format!(
+                        "Invalid entry point name in [{section}]: {name:?}"
+                    )));
+                }
+            }
+        }
 
         let read_scripts = |section| {
             entry_points
                 .section(section)
                 .into_iter()
                 .flat_map(Section::iter)
-                .map(|(name, value)| Script::from_value(name, value))
+                .map(|(name, value)| {
+                    Script::from_value(name, &unescape_bare_cr(value, escaped.is_some()))
+                })
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut console_scripts = read_scripts("console_scripts")?;
@@ -116,6 +180,76 @@ mod test {
 
     use crate::Error;
     use crate::script::{EntryPoints, Script};
+
+    #[test]
+    fn warehouse_script_names() -> Result<(), Error> {
+        for section in ["console_scripts", "gui_scripts"] {
+            for name in [
+                "Tool_2", ".tool", "tool.", "café", "cmd²", "\u{088f}", "a-b",
+            ] {
+                let points = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12)?;
+                let scripts = if section == "console_scripts" {
+                    points.console_scripts
+                } else {
+                    points.gui_scripts
+                };
+                assert_eq!(scripts[0].name, name);
+            }
+            for name in [
+                ".",
+                "..",
+                "foo+bar",
+                "two words",
+                "tool[extra]",
+                "subdir/tool",
+                r"subdir\tool",
+                "cafe\u{301}",
+                "a\u{203f}b",
+                "[example",
+                "pip3.+1",
+                "a\rb",
+                "a\x0b\rb",
+                "a\tb",
+            ] {
+                let result = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12);
+                assert!(
+                    matches!(result, Err(Error::InvalidWheel(message)) if message == format!("Invalid entry point name in [{section}]: {name:?}")),
+                    "{name:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warehouse_ini_boundaries() -> Result<(), Error> {
+        for section in ["custom", "Console_scripts", "DEFAULT"] {
+            EntryPoints::parse(&format!("[{section}]\nsubdir/tool = pkg:main"), 12)?;
+        }
+        for section in ["console_scripts", "gui_scripts"] {
+            assert!(
+                EntryPoints::parse(
+                    &format!("[DEFAULT]\nsubdir/tool = pkg:main\n[{section}]"),
+                    12
+                )
+                .is_err()
+            );
+        }
+        let points = EntryPoints::parse(
+            "[console_scripts]\n[example] = pkg:main\nbad+key = value",
+            12,
+        )?;
+        assert!(points.console_scripts.is_empty());
+        for newline in ["\n", "\r\n"] {
+            assert!(
+                EntryPoints::parse(&format!("[console_scripts]{newline}bad+key = pkg:main"), 12)
+                    .is_err()
+            );
+        }
+        let points = EntryPoints::parse("[console_scripts]\rbad+key = pkg:main", 12)?;
+        assert!(points.console_scripts.is_empty());
+        Ok(())
+    }
 
     #[test_case("foomod:main"; "no extras")]
     #[test_case("foomod:main_bar [bar,baz]"; "multiple extras")]
