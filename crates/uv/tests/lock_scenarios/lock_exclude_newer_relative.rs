@@ -3,6 +3,7 @@ use assert_fs::fixture::{FileWriteStr, PathChild};
 use insta::assert_snapshot;
 use uv_static::EnvVars;
 
+use uv_test::packse::PackseServer;
 use uv_test::uv_snapshot;
 
 /// Lock with a relative exclude-newer value.
@@ -1394,6 +1395,45 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     Resolved 2 packages in [TIME]
     "#);
+
+    Ok(())
+}
+
+/// Changing a cutoff must not retain forks that omit newly supported environments.
+#[test]
+fn lock_changed_relative_cutoff_with_expanded_environments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/single-package.toml");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    let project = r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+    "#;
+
+    pyproject.write_str(&format!(
+        "{project}\n[tool.uv]\nenvironments = [\"sys_platform == 'linux'\"]\n"
+    ))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer").arg("1 hour"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    pyproject.write_str(project)?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer").arg("2 hours"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer span changed from `PT1H` to `PT2H`
+    Resolved 2 packages in [TIME]
+    Added a v2.0.0
+    ");
 
     Ok(())
 }
