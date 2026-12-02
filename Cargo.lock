@@ -7900,6 +7900,7 @@ dependencies = [
  "textwrap",
  "thiserror",
  "toml",
+ "toml_writer",
  "tracing",
  "uv-cache-info",
  "uv-client",
