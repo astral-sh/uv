@@ -1773,9 +1773,13 @@ fn python_find_search_path() {
     ");
 
     // We can use `UV_PYTHON_SEARCH_PATH` to control which Python versions are visible
+    // Match the directory name only, so a parent directory containing `3.12` (e.g. `uv-0.13.12`)
+    // does not select every Python.
     let python_path_3_12_only = std::env::join_paths(
-        std::env::split_paths(&context.python_path())
-            .filter(|p| p.to_string_lossy().contains("3.12")),
+        std::env::split_paths(&context.python_path()).filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("3.12"))
+        }),
     )
     .unwrap();
     uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PYTHON_SEARCH_PATH, python_path_3_12_only.as_os_str()), @"
