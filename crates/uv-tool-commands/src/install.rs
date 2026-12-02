@@ -465,7 +465,7 @@ pub async fn install(
     let receipt_excludes = spec.excludes.clone();
 
     // Convert to tool options.
-    let options = ToolOptions::from(options);
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     let lock_overrides = receipt_overrides
         .iter()
         .cloned()

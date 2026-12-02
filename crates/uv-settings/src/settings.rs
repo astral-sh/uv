@@ -2405,18 +2405,25 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
-impl From<ResolverInstallerOptions> for ToolOptions {
-    fn from(value: ResolverInstallerOptions) -> Self {
+impl ToolOptions {
+    /// Record the selected proxies and upstream artifact URLs used to resolve the tool.
+    pub fn from_options(value: ResolverInstallerOptions, locations: &IndexLocations) -> Self {
+        let proxies = locations.proxy_declarations();
         Self {
+            // Legacy index URLs follow the ordinary indexes and have their own receipt fields.
             index: value.indexes.index.map(|indexes| {
-                indexes
-                    .into_iter()
+                locations
+                    .index_declarations()
+                    .iter()
+                    .take(indexes.len())
+                    .cloned()
                     .map(Index::with_promoted_auth_policy)
                     .collect()
             }),
-            proxy_index: value.indexes.proxy_index.map(|proxies| {
+            proxy_index: value.indexes.proxy_index.map(|_| {
                 proxies
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(ProxyIndex::with_promoted_auth_policy)
                     .collect()
             }),

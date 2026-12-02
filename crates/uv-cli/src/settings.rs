@@ -5167,7 +5167,9 @@ mod tests {
             ..ResolverInstallerOptions::default()
         };
 
-        let receipt = uv_settings::ToolOptions::from(options);
+        let settings = ResolverInstallerSettings::try_from(options.clone())?;
+        let receipt =
+            uv_settings::ToolOptions::from_options(options, &settings.resolver.index_locations);
         let wire = uv_settings::ToolOptionsWire::from(receipt);
         let encoded = toml::to_string(&wire)?;
 

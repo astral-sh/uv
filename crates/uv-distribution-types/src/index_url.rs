@@ -329,6 +329,16 @@ impl IndexLocations {
         Ok(locations)
     }
 
+    /// All ordinary index declarations in their original order, including shadowed indexes.
+    pub fn index_declarations(&self) -> &[Index] {
+        &self.indexes
+    }
+
+    /// The proxy declarations to save in a tool receipt.
+    pub fn proxy_declarations(&self) -> &[ProxyIndex] {
+        &self.proxy_indexes
+    }
+
     /// Return configured package indexes in declaration order, excluding proxy indexes.
     ///
     /// When ordinary index names repeat, the first definition wins.

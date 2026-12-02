@@ -597,6 +597,7 @@ async fn upgrade_tool(
         (environment, outcome, None)
     };
 
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
@@ -617,7 +618,7 @@ async fn upgrade_tool(
             name,
             &entrypoints,
             installed_tools,
-            &ToolOptions::from(options),
+            &options,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -632,12 +633,8 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools.add_tool_receipt(
-            name,
-            existing_tool_receipt
-                .clone()
-                .with_options(ToolOptions::from(options)),
-        )?;
+        installed_tools
+            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
     }
 
     let constraint = match &outcome {
