@@ -481,8 +481,7 @@ async fn direct_url_http_500() {
 }
 
 /// Check the direct package URL error message when the server returns a non-standard HTTP status
-/// outside of the 100 to 599 range. The response body must not be read as the wheel, and the
-/// request is retried like a server error.
+/// outside of the 100 to 599 range. The response body must not be read as the wheel.
 #[tokio::test]
 async fn direct_url_http_618() {
     let context = uv_test::test_context!("3.12");
@@ -504,7 +503,6 @@ async fn direct_url_http_618() {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to download `tqdm @ http://[LOCALHOST]/packages/d0/30/dc54f88dd4a2b5dc8a0279bdd7270e735851848b762aeb1c1184ed1f6b14/tqdm-4.67.1-py3-none-any.whl`
-      cause: Request failed after 3 retries in [TIME]
       cause: Failed to fetch: http://[LOCALHOST]/packages/d0/30/dc54f88dd4a2b5dc8a0279bdd7270e735851848b762aeb1c1184ed1f6b14/tqdm-4.67.1-py3-none-any.whl
       cause: Non-standard HTTP status (618) for url (http://[LOCALHOST]/packages/d0/30/dc54f88dd4a2b5dc8a0279bdd7270e735851848b762aeb1c1184ed1f6b14/tqdm-4.67.1-py3-none-any.whl)
     ");

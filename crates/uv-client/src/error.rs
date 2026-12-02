@@ -12,7 +12,6 @@ use tracing::warn;
 
 use crate::base_client::CertificateSource;
 use crate::middleware::OfflineError;
-use crate::retry::is_non_standard_status;
 use crate::{FlatIndexError, html};
 use uv_cache::Error as CacheError;
 use uv_distribution_filename::{WheelFilename, WheelFilenameError};
@@ -615,7 +614,7 @@ impl NonStandardStatusError {
     /// Return an error if the response has a status code outside of the standard range.
     pub(crate) fn from_response(response: &Response) -> Option<Self> {
         let status = response.status();
-        is_non_standard_status(status).then(|| Self {
+        (status.as_u16() >= 600).then(|| Self {
             status,
             url: SafeUrl::from_url(response.url().clone()),
         })

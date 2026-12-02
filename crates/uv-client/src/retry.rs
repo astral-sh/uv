@@ -17,7 +17,7 @@ use tracing::{debug, trace};
 
 use uv_redacted::SafeUrl;
 
-use crate::{NonStandardStatusError, RequestBuilder, WrappedReqwestError};
+use crate::{RequestBuilder, WrappedReqwestError};
 
 /// Passes the request method to the retry strategy.
 pub(crate) struct UvRetryMiddleware(pub(crate) ExponentialBackoff);
@@ -46,7 +46,6 @@ struct UvRetryableStrategy(Method);
 impl RetryableStrategy for UvRetryableStrategy {
     fn handle(&self, res: &Result<Response, reqwest_middleware::Error>) -> Option<Retryable> {
         let retryable = match res {
-            Ok(success) if is_non_standard_status(success.status()) => Some(Retryable::Transient),
             Ok(success) => default_on_request_success(success),
             Err(err) => retryable_on_request_failure_inner(err, Some(&self.0)),
         };
@@ -283,9 +282,6 @@ fn retryable_on_request_failure_inner(
             }
 
             trace!("Fatal nested reqwest error");
-        } else if source.downcast_ref::<NonStandardStatusError>().is_some() {
-            trace!("Transient non-standard HTTP status error");
-            return Some(Retryable::Transient);
         } else if source.downcast_ref::<h2::Error>().is_some() {
             // All h2 errors look like errors that should be retried
             // https://github.com/astral-sh/uv/issues/15916
@@ -342,14 +338,6 @@ pub trait RetriableError: std::error::Error + Sized + 'static {
     /// Wrap the error to indicate that the operation was retried `retries` times before failing.
     #[must_use]
     fn into_retried(self, retries: u32, duration: Duration) -> Self;
-}
-
-/// Whether the status code is outside of the 100 to 599 range defined by RFC 9110.
-///
-/// [`reqwest::Response::error_for_status`] only treats 4xx and 5xx responses as errors, but some
-/// servers return non-standard status codes on outages, so we treat them like server errors.
-pub(crate) fn is_non_standard_status(status: StatusCode) -> bool {
-    status.as_u16() >= 600
 }
 
 /// Whether the error is a status code error that is retryable.
