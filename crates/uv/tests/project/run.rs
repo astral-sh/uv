@@ -852,6 +852,36 @@ fn run_pep723_script_index() -> Result<()> {
     Ok(())
 }
 
+/// An unlocked script can only reference indexes declared in its metadata or on the CLI.
+#[test]
+fn run_pep723_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    context.temp_dir.child("main.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["iniconfig"]
+        #
+        # [tool.uv.sources]
+        # iniconfig = { index = "private" }
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run().arg("--script").arg("main.py"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `iniconfig` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
+    ");
+
+    Ok(())
+}
+
 /// Run a PEP 723-compatible script with a relative index and pinned and unpinned dependencies.
 #[test]
 fn run_pep723_script_relative_index() -> Result<()> {
