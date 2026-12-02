@@ -2522,6 +2522,11 @@
           "const": "x86_64-unknown-linux-musl"
         },
         {
+          "description": "A 32-bit ARM Linux target. Equivalent to `armv7l-manylinux_2_28`.",
+          "type": "string",
+          "const": "armv7-unknown-linux-gnueabihf"
+        },
+        {
           "description": "An s390x Linux target. Equivalent to `s390x-manylinux_2_28`.",
           "type": "string",
           "const": "s390x-unknown-linux-gnu"
@@ -2670,6 +2675,71 @@
           "description": "An ARM64 target for the `manylinux_2_40` platform.",
           "type": "string",
           "const": "aarch64-manylinux_2_40"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux2014` platform. Equivalent to `armv7l-manylinux_2_17`.",
+          "type": "string",
+          "const": "armv7l-manylinux2014"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_17` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_17"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_28` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_28"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_31` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_31"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_32` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_32"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_33` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_33"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_34` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_34"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_35` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_35"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_36` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_36"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_37` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_37"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_38` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_38"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_39` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_39"
+        },
+        {
+          "description": "A 32-bit ARM target for the `manylinux_2_40` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_40"
         },
         {
           "description": "An s390x target for the `manylinux2014` platform. Equivalent to `s390x-manylinux_2_17`.",

@@ -78,6 +78,12 @@ pub enum TargetTriple {
     #[serde(alias = "x8664-unknown-linux-musl")]
     X8664UnknownLinuxMusl,
 
+    /// A 32-bit ARM Linux target. Equivalent to `armv7l-manylinux_2_28`.
+    #[cfg_attr(feature = "clap", value(name = "armv7-unknown-linux-gnueabihf"))]
+    #[serde(rename = "armv7-unknown-linux-gnueabihf")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7UnknownLinuxGnueabihf,
+
     /// An s390x Linux target. Equivalent to `s390x-manylinux_2_28`.
     #[cfg_attr(feature = "clap", value(name = "s390x-unknown-linux-gnu"))]
     #[serde(rename = "s390x-unknown-linux-gnu")]
@@ -359,6 +365,148 @@ pub enum TargetTriple {
     #[serde(alias = "aarch64-manylinux240")]
     #[serde(alias = "manylinux_2_40_aarch64")]
     Aarch64Manylinux240,
+
+    /// A 32-bit ARM target for the `manylinux2014` platform. Equivalent to `armv7l-manylinux_2_17`.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux2014", alias = "manylinux2014_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux2014")]
+    #[serde(alias = "manylinux2014_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux2014,
+
+    /// A 32-bit ARM target for the `manylinux_2_17` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_17", alias = "manylinux_2_17_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_17")]
+    #[serde(alias = "armv7l-manylinux217")]
+    #[serde(alias = "manylinux_2_17_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux217,
+
+    /// A 32-bit ARM target for the `manylinux_2_28` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_28", alias = "manylinux_2_28_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_28")]
+    #[serde(alias = "armv7l-manylinux228")]
+    #[serde(alias = "manylinux_2_28_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux228,
+
+    /// A 32-bit ARM target for the `manylinux_2_31` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_31", alias = "manylinux_2_31_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_31")]
+    #[serde(alias = "armv7l-manylinux231")]
+    #[serde(alias = "manylinux_2_31_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux231,
+
+    /// A 32-bit ARM target for the `manylinux_2_32` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_32", alias = "manylinux_2_32_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_32")]
+    #[serde(alias = "armv7l-manylinux232")]
+    #[serde(alias = "manylinux_2_32_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux232,
+
+    /// A 32-bit ARM target for the `manylinux_2_33` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_33", alias = "manylinux_2_33_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_33")]
+    #[serde(alias = "armv7l-manylinux233")]
+    #[serde(alias = "manylinux_2_33_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux233,
+
+    /// A 32-bit ARM target for the `manylinux_2_34` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_34", alias = "manylinux_2_34_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_34")]
+    #[serde(alias = "armv7l-manylinux234")]
+    #[serde(alias = "manylinux_2_34_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux234,
+
+    /// A 32-bit ARM target for the `manylinux_2_35` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_35", alias = "manylinux_2_35_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_35")]
+    #[serde(alias = "armv7l-manylinux235")]
+    #[serde(alias = "manylinux_2_35_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux235,
+
+    /// A 32-bit ARM target for the `manylinux_2_36` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_36", alias = "manylinux_2_36_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_36")]
+    #[serde(alias = "armv7l-manylinux236")]
+    #[serde(alias = "manylinux_2_36_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux236,
+
+    /// A 32-bit ARM target for the `manylinux_2_37` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_37", alias = "manylinux_2_37_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_37")]
+    #[serde(alias = "armv7l-manylinux237")]
+    #[serde(alias = "manylinux_2_37_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux237,
+
+    /// A 32-bit ARM target for the `manylinux_2_38` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_38", alias = "manylinux_2_38_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_38")]
+    #[serde(alias = "armv7l-manylinux238")]
+    #[serde(alias = "manylinux_2_38_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux238,
+
+    /// A 32-bit ARM target for the `manylinux_2_39` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_39", alias = "manylinux_2_39_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_39")]
+    #[serde(alias = "armv7l-manylinux239")]
+    #[serde(alias = "manylinux_2_39_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux239,
+
+    /// A 32-bit ARM target for the `manylinux_2_40` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_40", alias = "manylinux_2_40_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_40")]
+    #[serde(alias = "armv7l-manylinux240")]
+    #[serde(alias = "manylinux_2_40_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux240,
 
     /// An s390x target for the `manylinux2014` platform. Equivalent to `s390x-manylinux_2_17`.
     #[cfg_attr(
@@ -788,6 +936,13 @@ impl TargetTriple {
                 },
                 Arch::Aarch64,
             ),
+            Self::Armv7UnknownLinuxGnueabihf | Self::Armv7LManylinux228 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 28,
+                },
+                Arch::Armv7L,
+            ),
             Self::S390XUnknownLinuxGnu => Platform::new(
                 Os::Manylinux {
                     major: 2,
@@ -1003,6 +1158,83 @@ impl TargetTriple {
                     minor: 40,
                 },
                 Arch::Aarch64,
+            ),
+            Self::Armv7LManylinux2014 | Self::Armv7LManylinux217 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 17,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux231 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 31,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux232 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 32,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux233 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 33,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux234 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 34,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux235 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 35,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux236 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 36,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux237 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 37,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux238 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 38,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux239 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 39,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux240 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 40,
+                },
+                Arch::Armv7L,
             ),
             Self::S390XManylinux2014 => Platform::new(
                 Os::Manylinux {
@@ -1343,6 +1575,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "aarch64",
             Self::Aarch64Manylinux239 => "aarch64",
             Self::Aarch64Manylinux240 => "aarch64",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "armv7l",
             Self::S390XManylinux2014 => "s390x",
             Self::S390XManylinux217 => "s390x",
             Self::S390XManylinux228 => "s390x",
@@ -1427,6 +1673,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "Linux",
             Self::Aarch64Manylinux239 => "Linux",
             Self::Aarch64Manylinux240 => "Linux",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "Linux",
             Self::S390XManylinux2014 => "Linux",
             Self::S390XManylinux217 => "Linux",
             Self::S390XManylinux228 => "Linux",
@@ -1511,6 +1771,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "",
             Self::Aarch64Manylinux239 => "",
             Self::Aarch64Manylinux240 => "",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "",
             Self::S390XManylinux2014 => "",
             Self::S390XManylinux217 => "",
             Self::S390XManylinux228 => "",
@@ -1598,6 +1872,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "",
             Self::Aarch64Manylinux239 => "",
             Self::Aarch64Manylinux240 => "",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "",
             Self::S390XManylinux2014 => "",
             Self::S390XManylinux217 => "",
             Self::S390XManylinux228 => "",
@@ -1686,6 +1974,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "posix",
             Self::Aarch64Manylinux239 => "posix",
             Self::Aarch64Manylinux240 => "posix",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "posix",
             Self::S390XManylinux2014 => "posix",
             Self::S390XManylinux217 => "posix",
             Self::S390XManylinux228 => "posix",
@@ -1770,6 +2072,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => "linux",
             Self::Aarch64Manylinux239 => "linux",
             Self::Aarch64Manylinux240 => "linux",
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => "linux",
             Self::S390XManylinux2014 => "linux",
             Self::S390XManylinux217 => "linux",
             Self::S390XManylinux228 => "linux",
@@ -1854,6 +2170,20 @@ impl TargetTriple {
             Self::Aarch64Manylinux238 => true,
             Self::Aarch64Manylinux239 => true,
             Self::Aarch64Manylinux240 => true,
+            Self::Armv7UnknownLinuxGnueabihf
+            | Self::Armv7LManylinux2014
+            | Self::Armv7LManylinux217
+            | Self::Armv7LManylinux228
+            | Self::Armv7LManylinux231
+            | Self::Armv7LManylinux232
+            | Self::Armv7LManylinux233
+            | Self::Armv7LManylinux234
+            | Self::Armv7LManylinux235
+            | Self::Armv7LManylinux236
+            | Self::Armv7LManylinux237
+            | Self::Armv7LManylinux238
+            | Self::Armv7LManylinux239
+            | Self::Armv7LManylinux240 => true,
             Self::S390XManylinux2014 => true,
             Self::S390XManylinux217 => true,
             Self::S390XManylinux228 => true,

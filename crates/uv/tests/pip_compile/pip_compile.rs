@@ -14731,6 +14731,86 @@ fn python_platform() -> Result<()> {
     Ok(())
 }
 
+/// The GNU ARMv7 target can resolve both manylinux and plain Linux wheels, such as those on piwheels.
+#[test]
+fn python_platform_armv7() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"arm-linux".parse()?, &"1".parse()?)
+        .tag("py3-none-linux_armv7l")
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"arm-manylinux".parse()?, &"1".parse()?)
+        .tag("py3-none-manylinux_2_28_armv7l")
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"arm-manylinux".parse()?, &"2".parse()?)
+        .tag("py3-none-manylinux_2_29_armv7l")
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str(indoc! {"
+        arm-linux; platform_machine == 'armv7l'
+        arm-manylinux
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--python-platform").arg("armv7-unknown-linux-gnueabihf")
+        .arg("--offline")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-header")
+        .arg("--no-annotate"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    arm-linux==1
+    arm-manylinux==1
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// An explicit ARMv7 manylinux target excludes wheels built for a newer glibc.
+#[test]
+fn python_platform_armv7_manylinux() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"arm-manylinux".parse()?, &"1".parse()?)
+        .tag("py3-none-manylinux_2_17_armv7l")
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"arm-manylinux".parse()?, &"2".parse()?)
+        .tag("py3-none-manylinux_2_18_armv7l")
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("arm-manylinux")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--python-platform").arg("armv7l-manylinux_2_17")
+        .arg("--offline")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-header")
+        .arg("--no-annotate"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    arm-manylinux==1
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Resolve a specific source distribution via a Git HTTPS dependency.
 #[test]
 #[cfg(feature = "test-git")]
