@@ -657,46 +657,7 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
-/// Settings relevant to all resolver operations.
-#[derive(Debug, Clone, Default, CombineOptions)]
-pub struct ResolverOptions {
-    pub indexes: IndexOptions,
-    pub index_strategy: Option<IndexStrategy>,
-    pub keyring_provider: Option<KeyringProviderType>,
-    pub resolution: Option<ResolutionMode>,
-    pub prerelease: Option<PrereleaseMode>,
-    pub prerelease_package: Option<PrereleasePackage>,
-    pub fork_strategy: Option<ForkStrategy>,
-    pub dependency_metadata: Option<Vec<StaticMetadata>>,
-    pub config_settings: Option<ConfigSettings>,
-    pub config_settings_package: Option<PackageConfigSettings>,
-    pub exclude_newer: Option<ExcludeNewerOverride>,
-    pub exclude_newer_package: Option<ExcludeNewerPackage>,
-    pub link_mode: Option<LinkMode>,
-    pub torch_backend: Option<TorchMode>,
-    pub upgrade: Option<Upgrade>,
-    pub require_build_hashes: Option<bool>,
-    pub build_isolation: Option<BuildIsolation>,
-    pub no_build: Option<bool>,
-    pub no_build_package: Option<Vec<PackageName>>,
-    pub no_binary: Option<bool>,
-    pub no_binary_package: Option<Vec<PackageName>>,
-    pub extra_build_dependencies: Option<ExtraBuildDependencies>,
-    pub extra_build_variables: Option<ExtraBuildVariables>,
-    pub no_sources: Option<bool>,
-    pub no_sources_package: Option<Vec<PackageName>>,
-}
-
-impl ResolverOptions {
-    /// Resolve the [`ResolverOptions`] relative to the given root directory.
-    pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        self.indexes = self.indexes.relative_to(root_dir)?;
-        Ok(self)
-    }
-}
-
-/// Shared settings, relevant to all operations that must resolve and install dependencies. The
-/// union of [`InstallerOptions`] and [`ResolverOptions`].
+/// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
     pub indexes: IndexOptions,
@@ -796,7 +757,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             require_build_hashes,
             build_isolation: BuildIsolation::from_args(
                 no_build_isolation,
-                no_build_isolation_package.into_iter().flatten().collect(),
+                no_build_isolation_package.unwrap_or_default(),
             ),
             extra_build_dependencies,
             extra_build_variables,
@@ -2328,57 +2289,6 @@ impl PipOptions {
         )?;
 
         Ok(self)
-    }
-}
-
-impl From<ResolverInstallerSchema> for ResolverOptions {
-    fn from(value: ResolverInstallerSchema) -> Self {
-        Self {
-            indexes: IndexOptions {
-                index: value.index,
-                proxy_index: value.proxy_index,
-                index_url: value.index_url,
-                extra_index_url: value.extra_index_url,
-                no_index: value.no_index,
-                find_links: value.find_links,
-            },
-            index_strategy: value.index_strategy,
-            keyring_provider: value.keyring_provider,
-            resolution: value.resolution,
-            prerelease: value.prerelease,
-            prerelease_package: value.prerelease_package,
-            fork_strategy: value.fork_strategy,
-            dependency_metadata: value.dependency_metadata,
-            config_settings: value.config_settings,
-            config_settings_package: value.config_settings_package,
-            require_build_hashes: value.require_build_hashes,
-            exclude_newer: value.exclude_newer,
-            exclude_newer_package: value.exclude_newer_package,
-            link_mode: value.link_mode,
-            upgrade: Upgrade::from_args(
-                value.upgrade,
-                value
-                    .upgrade_package
-                    .into_iter()
-                    .flatten()
-                    .map(Into::into)
-                    .collect(),
-                Vec::new(),
-            ),
-            no_build: value.no_build,
-            no_build_package: value.no_build_package,
-            no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
-            build_isolation: BuildIsolation::from_args(
-                value.no_build_isolation,
-                value.no_build_isolation_package.unwrap_or_default(),
-            ),
-            extra_build_dependencies: value.extra_build_dependencies,
-            extra_build_variables: value.extra_build_variables,
-            no_sources: value.no_sources,
-            no_sources_package: value.no_sources_package,
-            torch_backend: value.torch_backend,
-        }
     }
 }
 
