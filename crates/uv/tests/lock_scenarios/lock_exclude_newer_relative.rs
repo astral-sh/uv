@@ -3,6 +3,7 @@ use assert_fs::fixture::{FileWriteStr, PathChild};
 use insta::assert_snapshot;
 use uv_static::EnvVars;
 
+use uv_test::packse::PackseServer;
 use uv_test::uv_snapshot;
 
 /// Lock with a relative exclude-newer value.
@@ -1394,6 +1395,63 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     Resolved 2 packages in [TIME]
     "#);
+
+    Ok(())
+}
+
+/// Tightening `exclude-newer` while expanding the supported environments should lock dependencies
+/// needed by the new environments.
+#[test]
+fn lock_changed_relative_cutoff_with_expanded_environments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/single-package.toml");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+
+    // Lock for Linux only, where the marker for `a` is false.
+    pyproject.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+
+        [tool.uv]
+        environments = ["sys_platform == 'linux'"]
+        exclude-newer = "1 hour"
+        "#,
+    )?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Remove the Linux restriction and tighten `exclude-newer` from one hour to two hours.
+    // The new resolution should include `a` for Windows.
+    pyproject.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+
+        [tool.uv]
+        exclude-newer = "2 hours"
+        "#,
+    )?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer span changed from `PT1H` to `PT2H`
+    Resolved 2 packages in [TIME]
+    Added a v2.0.0
+    ");
 
     Ok(())
 }
