@@ -1,6 +1,8 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
@@ -11,6 +13,9 @@ use uv_pep440::Version;
 use uv_settings::{FrozenSource, LockCheck};
 use uv_shell::shlex_posix;
 use uv_static::EnvVars;
+
+/// The oldest Pyrefly version that supports the flags that uv passes.
+static MINIMUM_PYREFLY_VERSION: LazyLock<Version> = LazyLock::new(|| Version::new([1, 5, 0]));
 
 /// Run a type check powered by Pyrefly.
 ///
@@ -37,20 +42,30 @@ pub(super) async fn run(
     color: ColorChoice,
     printer: Printer,
 ) -> Result<ExitStatus> {
+    // uv passes `--script-command`, `--exclude-scripts`, and `--force-exclude`, which Pyrefly
+    // supports as of 1.5.0. Older versions fail on the first unknown flag.
+    let output = Command::new(pyrefly_path)
+        .arg("--version")
+        .output()
+        .await
+        .context("Failed to query Pyrefly version")?;
+    if !output.status.success() {
+        anyhow::bail!("Failed to query Pyrefly version");
+    }
+    let version_output = String::from_utf8_lossy(&output.stdout);
+    let version_output = version_output.trim();
+    if let Some(version) = version_output
+        .strip_prefix("pyrefly ")
+        .and_then(|version| Version::from_str(version).ok())
+        && version < *MINIMUM_PYREFLY_VERSION
+    {
+        let minimum = &*MINIMUM_PYREFLY_VERSION;
+        anyhow::bail!(
+            "`--tool pyrefly` requires Pyrefly {minimum} or newer, but found {version}; run `uv add --dev 'pyrefly>={minimum}'` to upgrade it"
+        );
+    }
     if show_version {
-        let output = Command::new(pyrefly_path)
-            .arg("--version")
-            .output()
-            .await
-            .context("Failed to query Pyrefly version")?;
-        if !output.status.success() {
-            anyhow::bail!("Failed to query Pyrefly version");
-        }
-        writeln!(
-            printer.stderr(),
-            "Using {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        )?;
+        writeln!(printer.stderr(), "Using {version_output}")?;
     }
 
     let mut command = Command::new(pyrefly_path);

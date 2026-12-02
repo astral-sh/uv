@@ -3526,6 +3526,46 @@ fn check_pyrefly_rejects_fix() -> Result<()> {
     Ok(())
 }
 
+/// Reject a locked Pyrefly that does not support the flags that uv passes.
+#[test]
+#[cfg(feature = "test-pypi")]
+fn check_pyrefly_rejects_old_pyrefly() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = []
+
+            [dependency-groups]
+            dev = ["pyrefly==1.4.1"]
+        "#})?;
+    context.temp_dir.child("main.py").write_str("x = 1")?;
+
+    uv_snapshot!(
+        context.filters(),
+        context
+            .check()
+            .arg("--tool")
+            .arg("pyrefly")
+            .arg("--exclude-newer")
+            .arg("2026-11-19T12:00:00Z"),
+        @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
+    Installed 1 package in [TIME]
+    error: `--tool pyrefly` requires Pyrefly 1.5.0 or newer, but found 1.4.1; run `uv add --dev 'pyrefly>=1.5.0'` to upgrade it
+    "
+    );
+
+    Ok(())
+}
+
 /// Check the root project with Pyrefly by default, and every member with `--all-packages`.
 /// Pyrefly checks each selected directory as a project and skips the unselected nested members.
 #[test]
