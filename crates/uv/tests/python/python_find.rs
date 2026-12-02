@@ -10,7 +10,7 @@ use indoc::indoc;
 use uv_platform::{Arch, Os};
 use uv_static::EnvVars;
 
-use uv_test::{uv_snapshot, venv_bin_path};
+use uv_test::{TestContext, uv_snapshot, venv_bin_path};
 
 #[test]
 fn python_find_default_arch() -> Result<()> {
@@ -1753,10 +1753,17 @@ fn python_find_equal() {
 }
 
 /// Test that `UV_PYTHON_SEARCH_PATH` overrides `PATH` for Python discovery.
+///
+/// On Unix, the versioned test root mimics a downstream build directory whose
+/// name contains `3.12` even for the Python 3.11 fixture.
 #[test]
 fn python_find_search_path() {
-    let context =
-        uv_test::test_context_with_versions!(&["3.11", "3.12"]).with_filtered_python_sources();
+    let context = TestContext::new_with_temp_dir_builder(
+        &["3.11", "3.12"],
+        uv_test::get_bin!(),
+        tempfile::Builder::new().prefix("uv-0.13.12-"),
+    )
+    .with_filtered_python_sources();
 
     // When `UV_PYTHON_SEARCH_PATH` is empty, no interpreters are found
     uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PYTHON_SEARCH_PATH, ""), @"
@@ -1772,12 +1779,12 @@ fn python_find_search_path() {
     [PYTHON-3.11]
     ");
 
-    // We can use `UV_PYTHON_SEARCH_PATH` to control which Python versions are visible
-    let python_path_3_12_only = std::env::join_paths(
-        std::env::split_paths(&context.python_path())
-            .filter(|p| p.to_string_lossy().contains("3.12")),
-    )
-    .unwrap();
+    // Expose only the Python 3.12 directory, the second entry in fixture order.
+    let python_3_12_dir = std::env::split_paths(&context.python_path())
+        .nth(1)
+        .expect("Python 3.12 should be the second fixture");
+    let python_path_3_12_only =
+        std::env::join_paths([python_3_12_dir]).expect("Expected a valid Python search path");
     uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PYTHON_SEARCH_PATH, python_path_3_12_only.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
