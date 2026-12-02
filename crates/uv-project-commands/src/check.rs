@@ -416,7 +416,7 @@ pub async fn check(
                 printer,
                 preview,
             )
-            .execute(lock_target),
+            .execute(lock_target, project_dir),
         )
         .await
         {
@@ -599,7 +599,7 @@ pub async fn check(
                 project.project_name(),
                 &install_options,
             ))
-            .execute(project.workspace().into()),
+            .execute(project.workspace().into(), project_dir),
         )
         .await
         {

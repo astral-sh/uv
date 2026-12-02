@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use owo_colors::OwoColorize;
 
@@ -14,6 +14,7 @@ use uv_distribution_types::{
     ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError, RequiresPython,
 };
 use uv_errors::{Hinted, Hints};
+use uv_fs::{CWD, Simplified};
 use uv_lock::{
     Lock, LockError as LockDataError, LockParseError, LockPreviewError, LockSatisfactionError,
 };
@@ -26,9 +27,104 @@ use uv_python_discovery::PythonSelectionError;
 use uv_requirements::ScriptRequirementsError;
 use uv_resolve_operations::Error as ResolveError;
 use uv_settings::{FrozenSource, LockedSource};
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_types::HashStrategyError;
 use uv_workspace::dependency_groups::DependencyGroupError;
 use uv_workspace::{DefaultGroupsError, WorkspaceError};
+
+use crate::LockTarget;
+
+/// The input and environment restrictions to account for when creating a lockfile.
+#[derive(Debug)]
+pub struct LockfileCreationHint {
+    target: LockfileCreationTarget,
+    locked: bool,
+    frozen: bool,
+    retry_edit: bool,
+}
+
+/// The input to select when creating a missing lockfile.
+#[derive(Debug)]
+enum LockfileCreationTarget {
+    Project(PathBuf),
+    Script {
+        path: PathBuf,
+        project_dir: Option<PathBuf>,
+    },
+    UnsavedScript,
+}
+
+impl LockfileCreationHint {
+    /// A script from stdin or a URL has no local lock target until it is saved.
+    pub fn new(target: Option<LockTarget<'_>>, project_dir: &Path) -> Self {
+        // An absolute path identifies the input even when the command changes directory.
+        let absolute =
+            |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let project_dir = absolute(project_dir);
+        let target = match target {
+            Some(LockTarget::Workspace(_)) => LockfileCreationTarget::Project(project_dir),
+            Some(LockTarget::Script(script)) => LockfileCreationTarget::Script {
+                path: absolute(&script.path),
+                project_dir: (project_dir != *CWD).then_some(project_dir),
+            },
+            None => LockfileCreationTarget::UnsavedScript,
+        };
+        // A fresh invocation inherits both environment settings, including any shadowed by flags.
+        let enabled = |var| matches!(parse_boolish_environment_variable(var), Ok(Some(true)));
+        Self {
+            target,
+            locked: enabled(EnvVars::UV_LOCKED),
+            frozen: enabled(EnvVars::UV_FROZEN),
+            retry_edit: false,
+        }
+    }
+}
+
+impl fmt::Display for LockfileCreationHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let locked = if self.locked { " --no-locked" } else { "" };
+        let frozen = if self.frozen { " --no-frozen" } else { "" };
+        // An edit only writes a script lockfile if one already exists.
+        if self.retry_edit && matches!(self.target, LockfileCreationTarget::Script { .. }) {
+            write!(
+                f,
+                "To edit the script, rerun the command with `--no-locked{frozen}`. "
+            )?;
+        } else if self.retry_edit {
+            return write!(
+                f,
+                "To allow this command to create the lockfile with your changes, rerun it with `--no-locked{frozen}`."
+            );
+        }
+        let (flag, path) = match &self.target {
+            LockfileCreationTarget::Project(directory) => ("--project", directory),
+            LockfileCreationTarget::Script { path, .. } => ("--script", path),
+            LockfileCreationTarget::UnsavedScript => {
+                return write!(
+                    f,
+                    "Save the script to a local file, then run `uv lock{locked}{frozen} --script <path>` for that file with the same global and resolution options."
+                );
+            }
+        };
+        write!(
+            f,
+            "To create the lockfile, run `uv lock{locked}{frozen}` with `{flag}` set to `{}`",
+            path.simplified_display(),
+        )?;
+        if let LockfileCreationTarget::Script {
+            project_dir: Some(directory),
+            ..
+        } = &self.target
+        {
+            write!(
+                f,
+                ", `--project` set to `{}`,",
+                directory.simplified_display()
+            )?;
+        }
+        f.write_str(" and the same global and resolution options.")
+    }
+}
 
 /// The source of a missing lockfile error.
 #[derive(Debug, Clone, Copy)]
@@ -134,10 +230,8 @@ pub enum LockError {
     )]
     LockFormat(PathBuf, usize, LockedSource),
 
-    #[error(
-        "Unable to find lockfile at `{1}`, but {0} was provided. To create a lockfile, run `uv lock` or `uv sync` without the flag."
-    )]
-    MissingLockfile(MissingLockfileSource, PathBuf),
+    #[error("Unable to find lockfile at `{1}`, but {0} was provided.")]
+    MissingLockfile(MissingLockfileSource, PathBuf, LockfileCreationHint),
 
     #[error(
         "The lockfile at `uv.lock` needs to be updated, but {1} was provided: Missing workspace member `{0}`."
@@ -295,6 +389,18 @@ impl From<LockError> for UvError {
     }
 }
 
+impl LockError {
+    /// An edit is rolled back on failure, so creating a lockfile separately would
+    /// resolve the manifest without the requested changes.
+    #[must_use]
+    pub fn for_edit(mut self) -> Self {
+        if let Self::MissingLockfile(_, _, hint) = &mut self {
+            hint.retry_edit = true;
+        }
+        self
+    }
+}
+
 impl Hinted for LockError {
     fn hints(&self) -> Hints<'_> {
         match self {
@@ -313,8 +419,8 @@ impl Hinted for LockError {
             Self::Resolve(error) => error.hints(),
             Self::Lock(error) => error.hints(),
             Self::PythonSelection(error) => error.hints(),
-            Self::MissingLockfile(..)
-            | Self::UnsupportedLockVersion(..)
+            Self::MissingLockfile(_, _, hint) => Hints::from(hint.to_string()),
+            Self::UnsupportedLockVersion(..)
             | Self::UnparsableLockVersion(..)
             | Self::LockSerialization(_)
             | Self::DisjointEnvironment(..)

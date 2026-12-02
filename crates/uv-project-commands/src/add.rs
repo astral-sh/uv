@@ -204,11 +204,6 @@ pub async fn add(
                 "`--package` is a no-op for Python scripts with inline metadata, which always run in isolation"
             );
         }
-        if let LockCheck::Enabled(lock_check) = lock_check {
-            warn_user_once!(
-                "`{lock_check}` is a no-op for Python scripts with inline metadata, which always run in isolation"
-            );
-        }
         if frozen.is_some() {
             warn_user_once!(
                 "`--frozen` is a no-op for Python scripts with inline metadata, which always run in isolation"
@@ -791,6 +786,7 @@ pub async fn add(
     let python_minor = python_target.interpreter().python_minor();
 
     match Box::pin(lock_and_sync(
+        project_dir,
         target,
         &python_target,
         &mut toml,
@@ -1079,6 +1075,7 @@ fn edits(
 /// Re-lock and re-sync the project after a series of edits.
 #[expect(clippy::fn_params_excessive_bools)]
 async fn lock_and_sync(
+    project_dir: &Path,
     mut target: EditTarget,
     python_target: &PythonTarget,
     toml: &mut PyProjectTomlMut,
@@ -1150,9 +1147,10 @@ async fn lock_and_sync(
         )
         .with_constraints(constraints)
         .with_first_party_exclusions(first_party_exclusions.clone())
-        .execute((&target).into()),
+        .execute((&target).into(), project_dir),
     )
-    .await?
+    .await
+    .map_err(LockError::for_edit)?
     .into_lock();
 
     // Avoid modifying the user request further if `--raw-sources` is set.
@@ -1279,9 +1277,10 @@ async fn lock_and_sync(
                     preview,
                 )
                 .with_first_party_exclusions(first_party_exclusions)
-                .execute((&target).into()),
+                .execute((&target).into(), project_dir),
             )
-            .await?
+            .await
+            .map_err(LockError::for_edit)?
             .into_lock();
         }
     }

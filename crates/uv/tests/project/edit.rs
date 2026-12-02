@@ -8569,6 +8569,76 @@ fn remove_include_default_groups() -> Result<()> {
     Ok(())
 }
 
+/// Retrying the edit must include the requested dependency and allow the lockfile to be written.
+#[test]
+fn add_locked_missing_lockfile() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .env(EnvVars::UV_FROZEN, "1")
+        .args(["iniconfig", "--locked", "--no-sync"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: Ignoring `UV_FROZEN` because `--locked` was provided
+    error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
+
+    hint: To allow this command to create the lockfile with your changes, rerun it with `--no-locked --no-frozen`.
+    ");
+
+    context
+        .add()
+        .env(EnvVars::UV_FROZEN, "1")
+        .args(["iniconfig", "--no-locked", "--no-frozen", "--no-sync"])
+        .assert()
+        .success();
+    assert!(context.read("uv.lock").contains("name = \"iniconfig\""));
+    Ok(())
+}
+
+/// A script edit leaves a new lockfile for an explicit lock command to create.
+#[test]
+fn add_locked_script_missing_lockfile() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("app.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add().args(["--script", "app.py", "iniconfig", "--locked"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile at `app.py.lock`, but `--locked` was provided.
+
+    hint: To edit the script, rerun the command with `--no-locked`. To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/app.py` and the same global and resolution options.
+    ");
+
+    context
+        .add()
+        .args(["--script", "app.py", "iniconfig", "--no-locked"])
+        .assert()
+        .success();
+    assert!(!context.temp_dir.child("app.py.lock").exists());
+    context
+        .lock()
+        .arg("--script")
+        .arg(context.temp_dir.join("app.py"))
+        .assert()
+        .success();
+    assert!(context.read("app.py.lock").contains("name = \"iniconfig\""));
+    Ok(())
+}
+
 /// A failed removal must not leave the manifest inconsistent with its lockfile.
 #[test]
 fn remove_locked_reverts_project() -> Result<()> {

@@ -125,6 +125,7 @@ pub async fn project_version(
     if let Some(frozen_source) = frozen {
         if is_read_only {
             return print_frozen_version(
+                project_dir,
                 project,
                 &name,
                 frozen_source,
@@ -458,6 +459,7 @@ fn update_project(
 
 /// Print the project's version from its existing lockfile.
 async fn print_frozen_version(
+    project_dir: &Path,
     project: VirtualProject,
     name: &PackageName,
     frozen_source: FrozenSource,
@@ -467,7 +469,7 @@ async fn print_frozen_version(
 ) -> Result<ExitStatus> {
     let target = LockTarget::Workspace(project.workspace());
     let lock = target
-        .read_frozen(frozen_source.into())
+        .read_frozen(frozen_source.into(), project_dir)
         .await
         .map_err(UvError::from)?;
 
@@ -608,12 +610,12 @@ async fn lock_and_sync(
             printer,
             preview,
         )
-        .execute(project.workspace().into()),
+        .execute(project.workspace().into(), project_dir),
     )
     .await
     {
         Ok(result) => result.into_lock(),
-        Err(err) => return Err(UvError::from(err).into()),
+        Err(err) => return Err(UvError::from(err.for_edit()).into()),
     };
 
     let PythonTarget::Environment(venv) = &python_target else {
