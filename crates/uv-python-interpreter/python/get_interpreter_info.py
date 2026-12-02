@@ -842,7 +842,11 @@ def _windows_x86_64_cpu_info():
     # cache coherence before executing dynamically generated code:
     # https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc#remarks
     # 0x3000 = MEM_COMMIT | MEM_RESERVE; 0x04 = PAGE_READWRITE.
-    address = kernel32.VirtualAlloc(None, len(code), 0x3000, 0x04)
+    try:
+        address = kernel32.VirtualAlloc(None, len(code), 0x3000, 0x04)
+    except (ctypes.ArgumentError, NotImplementedError) as error:
+        # GraalPy 25.0 on Windows lacks the c_ulonglong setter used by c_size_t.
+        return {"unavailable": f"ctypes does not support CPU probing: {error}"}
     if not address:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
