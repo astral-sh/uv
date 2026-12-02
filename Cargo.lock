@@ -6838,6 +6838,7 @@ dependencies = [
  "csv",
  "data-encoding",
  "fs-err",
+ "icu_properties",
  "indoc",
  "itertools 0.14.0",
  "owo-colors",

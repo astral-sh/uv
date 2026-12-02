@@ -116,6 +116,8 @@ pub enum FormatError {
     UnknownWheelDataType(OsString),
     #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
     InvalidEntryPoints(astral_ini::Error),
+    #[error("The wheel is invalid: Invalid entry point name in [{section}]: {name:?}")]
+    InvalidEntryPointName { section: &'static str, name: String },
     #[error("The wheel is invalid: invalid console script: '{0}'")]
     InvalidConsoleScript(String),
     #[error(
