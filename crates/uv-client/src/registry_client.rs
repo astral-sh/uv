@@ -2079,7 +2079,8 @@ mod tests {
     use uv_cache::Cache;
     use uv_distribution_types::{
         CanonicalFileLocation, FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations,
-        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ToUrlError, VariantsJsonFilename,
+        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ProxyIndexUpstream, ToUrlError,
+        VariantsJsonFilename,
     };
     use uv_small_str::SmallString;
     use wiremock::matchers::{basic_auth, method, path, path_regex};
@@ -2162,7 +2163,7 @@ mod tests {
             name: Some(IndexName::from_str("proxy")?),
             ..ProxyIndex::new(
                 IndexUrl::from_str(&format!("{}/simple/", proxy_server.uri()))?,
-                canonical_name,
+                ProxyIndexUpstream::Name(canonical_name),
                 SafeUrl::parse(&format!("{}/files/", proxy_server.uri()))?.with_policy(Stripped),
             )
         };
@@ -2358,7 +2359,7 @@ mod tests {
                     "http://proxy-user:proxy-password@{}/simple/",
                     proxy_server.address()
                 ))?,
-                canonical_name,
+                ProxyIndexUpstream::Name(canonical_name),
                 SafeUrl::parse(&format!("{}/files/", artifact_server.uri()))?.with_policy(Stripped),
             )
         };

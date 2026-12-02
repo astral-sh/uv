@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow};
 use assert_fs::prelude::*;
-use indoc::formatdoc;
+use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wiremock::matchers::{basic_auth, method, path};
@@ -218,7 +218,7 @@ async fn proxy_index_rejects_duplicate_definitions_across_configuration_files() 
             name = "socket"
             url = "https://other-user:other-secret@other-proxy.example.com/simple/"
             artifact-base-url = "https://other-proxy.example.com/files/"
-            proxy-for = "pypi"
+            proxy-for = "https://pypi.org/simple/"
         "#})?;
 
     let physical_index_url = physical_index.uri();
@@ -407,14 +407,53 @@ fn proxy_index_rejects_named_proxy_in_project_sources() -> Result<()> {
     ----- stderr -----
     error: Failed to build `project @ file://[TEMP_DIR]/`
       cause: Failed to parse entry: `basic-package`
-      cause: Package `basic-package` references proxy index `mirror` in `tool.uv.sources`. Use its upstream index `upstream` instead
+      cause: Package `basic-package` references proxy index `mirror` in `tool.uv.sources`
+
+    hint: Use its upstream index `upstream` instead
     ");
 
     Ok(())
 }
 
+#[test]
+fn proxy_index_rejects_named_proxy_with_url_target_in_project_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package"]
+
+        [tool.uv]
+        preview-features = ["proxy-index"]
+
+        [tool.uv.sources]
+        basic-package = { index = "mirror" }
+
+        [[tool.uv.proxy-index]]
+        name = "mirror"
+        url = "https://mirror.example.com/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+        proxy-for = "https://pypi.org/simple/"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to parse entry: `basic-package`
+      cause: Package `basic-package` references proxy index `mirror` in `tool.uv.sources`
+
+    hint: To pin this package, name the upstream index `https://pypi.org/simple/` in `[[tool.uv.index]]` and use that name in `tool.uv.sources`
+    ");
+    Ok(())
+}
+
+/// A URL target matches both implicit PyPI and an unnamed default index.
 #[tokio::test]
-async fn proxy_index_routes_explicit_pypi_without_a_second_resolution_index() -> Result<()> {
+async fn proxy_index_routes_implicit_and_unnamed_pypi_by_url() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = fixture(&context, WHEEL_FILENAME)?;
     let source = fixture(&context, SOURCE_FILENAME)?;
@@ -452,16 +491,11 @@ async fn proxy_index_routes_explicit_pypi_without_a_second_resolution_index() ->
         [tool.uv]
         preview-features = ["proxy-index"]
 
-        [[tool.uv.index]]
-        name = "pypi"
-        url = "https://pypi.org/simple"
-        default = true
-
         [[tool.uv.proxy-index]]
         name = "socket"
         url = "{physical_index_url}/simple/"
         artifact-base-url = "{physical_artifact_url}/files/"
-        proxy-for = "pypi"
+        proxy-for = "https://pypi.org/simple/"
     "#,
         physical_index_url = physical_index.uri(),
         physical_artifact_url = physical_artifacts.uri(),
@@ -510,7 +544,9 @@ async fn proxy_index_routes_explicit_pypi_without_a_second_resolution_index() ->
         "#);
     });
 
-    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .env(EnvVars::UV_DEFAULT_INDEX, "https://pypi.org/simple/"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Prepared 1 package in [TIME]
@@ -520,6 +556,87 @@ async fn proxy_index_routes_explicit_pypi_without_a_second_resolution_index() ->
 
     assert_requested_once(&physical_index, "/simple/basic-package/").await?;
     assert_requested_once(&physical_artifacts, &format!("/files/{WHEEL_FILENAME}")).await?;
+    Ok(())
+}
+
+/// A URL target cannot restore PyPI after the user replaces it as the default.
+#[test]
+fn proxy_index_url_target_rejects_replaced_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple/"
+        default = true
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+        proxy-for = "https://pypi.org/simple/"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--offline")
+        .env(EnvVars::UV_DEFAULT_INDEX, "https://private.example.com/simple/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
+    ");
+    Ok(())
+}
+
+/// A raw `UV_DEFAULT_INDEX` replaces the whole index, even when its URL is unchanged.
+#[test]
+fn proxy_index_url_target_does_not_inherit_replaced_default_artifact_base() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [[tool.uv.index]]
+        url = "https://private.example.com/simple/"
+        artifact-base-url = "https://private.example.com/files/"
+        default = true
+
+        [[tool.uv.proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+        proxy-for = "https://private.example.com/simple/"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--offline")
+        .env(EnvVars::UV_DEFAULT_INDEX, "https://private.example.com/simple/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Non-PyPI indexes require an `artifact-base-url` when proxied, but `https://private.example.com/simple/` does not have one configured
+    ");
+    Ok(())
+}
+
+#[test]
+fn proxy_index_url_target_rejects_credentials() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+        proxy-for = "https://user@pypi.org/simple/"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 4, column 13
+               |
+             4 | proxy-for = "https://user@pypi.org/simple/"
+               |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+             `proxy-for` must be an index name or an absolute HTTP(S) URL without credentials, a query, or a fragment
+    "#);
     Ok(())
 }
 
@@ -751,7 +868,6 @@ async fn proxy_index_locks_canonical_urls_without_origin_requests() -> Result<()
         preview-features = ["proxy-index"]
 
         [[tool.uv.index]]
-        name = "canonical"
         url = "{canonical_index_url}/simple/"
         artifact-base-url = "{canonical_artifact_url}/packages/"
         default = true
@@ -760,7 +876,7 @@ async fn proxy_index_locks_canonical_urls_without_origin_requests() -> Result<()
         name = "socket"
         url = "{physical_index_url}/simple/"
         artifact-base-url = "{physical_artifact_url}/files/"
-        proxy-for = "canonical"
+        proxy-for = "{canonical_index_url}/simple"
     "#,
         canonical_index_url = canonical_index.uri(),
         canonical_artifact_url = canonical_artifacts.uri(),

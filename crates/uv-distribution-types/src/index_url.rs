@@ -20,7 +20,7 @@ use uv_warnings::warn_user;
 
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
-    ProxyRoute, Verbatim,
+    ProxyIndexUpstream, ProxyRoute, Verbatim,
 };
 
 pub static PYPI_URL: LazyLock<SafeUrl> =
@@ -293,7 +293,7 @@ pub struct IndexLocations {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProxyIndexDefinition {
     pub(super) index: Arc<Index>,
-    pub(super) proxy_for: IndexName,
+    pub(super) proxy_for: ProxyIndexUpstream,
     pub(super) artifact_base_url: SafeUrl<Stripped>,
 }
 
@@ -380,8 +380,8 @@ impl IndexLocations {
         self.proxy_indexes.iter().filter(|_| !self.no_index)
     }
 
-    /// Return the upstream index named by a proxy configuration.
-    pub fn proxy_target(&self, name: &IndexName) -> Option<&IndexName> {
+    /// Return the upstream selector for a named proxy index.
+    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyIndexUpstream> {
         self.proxy_definitions()
             .find(|proxy| proxy.index.name.as_ref() == Some(name))
             .map(|proxy| &proxy.proxy_for)
@@ -410,10 +410,9 @@ impl IndexLocations {
         Ok(self)
     }
 
-    /// Returns `true` if no index configuration is set, i.e., the [`IndexLocations`] matches the
-    /// default configuration.
-    pub fn is_none(&self) -> bool {
-        *self == Self::default()
+    /// Whether the user configured package sources. Proxies only change how uv accesses them.
+    pub fn has_configured_sources(&self) -> bool {
+        self.no_index || !self.indexes.is_empty() || !self.flat_index.is_empty()
     }
 }
 

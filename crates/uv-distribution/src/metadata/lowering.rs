@@ -11,7 +11,7 @@ use uv_cache::Cache;
 use uv_distribution_filename::DistExtension;
 use uv_distribution_types::{
     Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, Origin, ProxyIndex,
-    Requirement, RequirementScope, RequirementSource,
+    ProxyIndexUpstream, Requirement, RequirementScope, RequirementSource,
 };
 use uv_fs::{Simplified, normalize_absolute_path, normalize_path};
 use uv_git_types::{GitLfs, GitReference, GitUrl, GitUrlParseError};
@@ -563,13 +563,11 @@ pub enum LoweringError {
         index: IndexName,
         hint: Option<String>,
     },
-    #[error(
-        "Package `{package}` references proxy index `{index}` in `tool.uv.sources`. Use its upstream index `{upstream}` instead"
-    )]
+    #[error("Package `{package}` references proxy index `{index}` in `tool.uv.sources`")]
     ProxyIndexSource {
         package: PackageName,
         index: IndexName,
-        upstream: IndexName,
+        upstream: ProxyIndexUpstream,
     },
     #[error("Workspace members are not allowed in non-workspace contexts")]
     WorkspaceMember,
@@ -617,6 +615,14 @@ impl uv_errors::Hinted for LoweringError {
             Self::MissingIndex {
                 hint: Some(hint), ..
             } => uv_errors::Hints::from(hint.clone()),
+            Self::ProxyIndexSource { upstream, .. } => uv_errors::Hints::from(match upstream {
+                ProxyIndexUpstream::Name(name) => {
+                    format!("Use its upstream index `{name}` instead")
+                }
+                ProxyIndexUpstream::Url(url) => format!(
+                    "To pin this package, name the upstream index `{url}` in `[[tool.uv.index]]` and use that name in `tool.uv.sources`"
+                ),
+            }),
             _ => uv_errors::Hints::none(),
         }
     }
