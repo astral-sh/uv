@@ -12,12 +12,10 @@ use uv_redacted::SafeUrl;
 #[cfg(test)]
 use uv_redacted::policy::Stripped;
 
-#[cfg(test)]
-use crate::ProxyIndex;
 use crate::index_url::PYPI_ARTIFACT_BASE_URL;
 use crate::{
     CanonicalFileLocation, File, FileLocation, Index, IndexFormat, IndexLocations, IndexName,
-    IndexUrl, ToUrlError, VerbatimFile,
+    IndexUrl, ProxyIndex, ToUrlError, VerbatimFile,
 };
 
 /// A reference to an upstream package index by name or Simple API URL.
@@ -46,7 +44,7 @@ impl ProxyIndexUpstream {
             (Self::Name(left), Self::Name(right)) => left == right,
             (Self::Url(left), Self::Url(right)) => left.is_same_index(right),
             (Self::Name(_), Self::Url(_)) | (Self::Url(_), Self::Name(_)) => {
-                let (Some(left), Some(right)) = (
+                let (Ok(left), Ok(right)) = (
                     locations.resolve_proxy_target(self),
                     locations.resolve_proxy_target(other),
                 ) else {
@@ -326,7 +324,7 @@ pub struct ProxyRoute {
     canonical: IndexUrlPrefix,
     url: IndexUrlPrefix,
     artifact_mapping: ArtifactUrlMapping,
-    index: Arc<Index>,
+    index: Index,
 }
 
 impl ProxyRoute {
@@ -334,7 +332,7 @@ impl ProxyRoute {
         canonical: IndexUrlPrefix,
         url: IndexUrlPrefix,
         artifact_mapping: ArtifactUrlMapping,
-        index: Arc<Index>,
+        index: Index,
     ) -> Self {
         Self {
             canonical,
@@ -411,19 +409,24 @@ impl IndexRoute {
 
 impl IndexLocations {
     /// Resolve the upstream, including implicit PyPI if it is the active default.
-    fn resolve_proxy_target(&self, target: &ProxyIndexUpstream) -> Option<&Index> {
+    fn resolve_proxy_target(
+        &self,
+        target: &ProxyIndexUpstream,
+    ) -> Result<&Index, ProxyIndexConfigError> {
         let matches = |index: &&Index| target.matches(index);
         match target {
             ProxyIndexUpstream::Name(_) => self.configured_indexes().find(matches),
             ProxyIndexUpstream::Url(_) => {
-                // Due to a bug, `configured_indexes()` can include overridden defaults.
-                // Use `default_index()` to select the active one.
+                // Only the active default can be targeted by URL.
                 self.configured_indexes()
                     .filter(|index| !index.default)
                     .chain(self.default_index())
                     .find(matches)
             }
         }
+        .ok_or_else(|| ProxyIndexConfigError::MissingCanonicalIndex {
+            target: target.clone(),
+        })
     }
 
     /// Borrow the configured [`ProxyRoute`] for a canonical index, if any.
@@ -462,8 +465,9 @@ impl IndexLocations {
     }
 }
 
-pub(crate) fn build_routes(
+pub(super) fn build_routes(
     locations: &IndexLocations,
+    proxies: &[ProxyIndex],
 ) -> Result<Vec<Arc<ProxyRoute>>, ProxyIndexConfigError> {
     let mut indexes_by_name: FxHashMap<_, _> = locations
         .configured_indexes()
@@ -471,13 +475,15 @@ pub(crate) fn build_routes(
         .collect();
     let mut routes: Vec<Arc<ProxyRoute>> = Vec::new();
 
-    for configured in locations.proxy_definitions() {
-        let proxy = configured.index.as_ref();
-        let canonical = locations
-            .resolve_proxy_target(&configured.proxy_for)
-            .ok_or_else(|| ProxyIndexConfigError::MissingCanonicalIndex {
-                target: configured.proxy_for.clone(),
-            })?;
+    for configured in proxies {
+        let canonical = locations.resolve_proxy_target(&configured.proxy_for)?;
+        let proxy = Index {
+            name: configured.name.clone(),
+            authenticate: configured.authenticate,
+            ignore_error_codes: configured.ignore_error_codes.clone(),
+            cache_control: configured.cache_control.clone(),
+            ..Index::from_extra_index_url(configured.url.clone())
+        };
 
         if let Some(route) = routes.iter().find(|route| {
             route
@@ -492,8 +498,8 @@ pub(crate) fn build_routes(
             });
         }
 
-        if let Some(name) = proxy.name.as_ref()
-            && let Some(index) = indexes_by_name.insert(name, proxy.raw_url())
+        if let Some(name) = &configured.name
+            && let Some(index) = indexes_by_name.insert(name, configured.url.url())
         {
             return Err(ProxyIndexConfigError::DuplicateIndexName {
                 name: name.clone(),
@@ -534,7 +540,7 @@ pub(crate) fn build_routes(
             canonical_url,
             proxy_url,
             artifact_mapping,
-            Arc::clone(&configured.index),
+            proxy,
         )));
     }
 
@@ -951,6 +957,17 @@ pub(crate) mod tests {
                     && index.as_str() == "https://proxy.example.com/simple/"
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_checks_names_when_adding_indexes() -> TestResult {
+        let locations = pypi_locations(pypi_proxy()?)?;
+        let ordinary = named_index("socket", "https://ordinary.example.com/simple/", None)?;
+        assert!(matches!(
+            locations.combine(vec![ordinary], Vec::new(), false),
+            Err(ProxyIndexConfigError::DuplicateIndexName { .. })
+        ));
         Ok(())
     }
 
