@@ -213,8 +213,18 @@ fn emit_field(output: &mut String, name: &str, field: &OptionField, parents: &[S
     let parents_anchor = parents.iter().filter_map(|parent| parent.name()).join("_");
 
     if parents_anchor.is_empty() {
+        // The same option name (e.g. `index`) appears in both the project-metadata
+        // and the configuration reference. Give the configuration copy a distinct
+        // anchor so the generated page does not emit duplicate `id` attributes.
+        let anchor = match parents.first() {
+            Some(Set::Global {
+                option_type: OptionType::Configuration,
+                ..
+            }) => format!("config_{name}"),
+            _ => name.to_string(),
+        };
         output.push_str(&format!(
-            "{header_level} [`{name}`](#{name}) {{: #{name} }}\n"
+            "{header_level} [`{name}`](#{anchor}) {{: #{anchor} }}\n"
         ));
     } else {
         output.push_str(&format!(
@@ -485,5 +495,36 @@ mod tests {
             # [tool.uv.pip]
             ```
         "#);
+    }
+
+    #[test]
+    fn configuration_fields_get_distinct_anchors() {
+        let field = OptionField {
+            doc: "Example configuration.",
+            default: "[]",
+            value_type: "dict",
+            scope: None,
+            example: "[[tool.uv.index]]\nname = \"first\"\n",
+            deprecated: None,
+            possible_values: None,
+            uv_toml_only: false,
+        };
+        let project = [Set::Global {
+            option_type: OptionType::ProjectMetadata,
+            set: SettingsOptions::metadata(),
+        }];
+        let config = [Set::Global {
+            option_type: OptionType::Configuration,
+            set: SettingsOptions::metadata(),
+        }];
+
+        let mut project_output = String::new();
+        emit_field(&mut project_output, "index", &field, &project);
+        assert!(project_output.starts_with("### [`index`](#index) {: #index }"));
+
+        let mut config_output = String::new();
+        emit_field(&mut config_output, "index", &field, &config);
+        assert!(config_output.starts_with("### [`index`](#config_index) {: #config_index }"));
+        assert!(!config_output.contains("{: #index }"));
     }
 }
