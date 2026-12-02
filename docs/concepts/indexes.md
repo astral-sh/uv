@@ -131,10 +131,22 @@ url = "https://packages.example.com/simple/"
 artifact-base-url = "https://downloads.example.com/packages/"
 
 [[proxy-index]]
-name = "private-proxy"
+name = "private-mirror"
 url = "https://proxy.example.com/simple/"
 artifact-base-url = "https://proxy.example.com/files/"
 proxy-for = "private"
+```
+
+For a named upstream, use `UV_INDEX_{name}_ARTIFACT_BASE_URL` to set or override its
+`artifact-base-url`. For example, the following environment variables give `uv lock` the same
+configuration as the `uv.toml` above.
+
+```bash
+export UV_INDEX=private=https://packages.example.com/simple/
+export UV_INDEX_PRIVATE_ARTIFACT_BASE_URL=https://downloads.example.com/packages/
+export UV_PROXY_INDEX=private-mirror=https://proxy.example.com/simple/
+export UV_PROXY_INDEX_PRIVATE_MIRROR_PROXY_FOR=private
+export UV_PROXY_INDEX_PRIVATE_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
 ```
 
 Package files must have the same path after each index's `artifact-base-url`. For example,
