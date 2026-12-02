@@ -708,7 +708,11 @@ pub enum TargetTriple {
 
     /// A wasm32 target using the Pyodide 2025 platform. Meant for use with Python 3.13.
     /// See <https://pyodide.org/en/stable/development/abi/313.html>
-    #[cfg_attr(feature = "clap", value(name = "wasm32-pyodide2025"))]
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "wasm32-pyodide2025", alias = "wasm32-pyemscripten_2025_0")
+    )]
+    #[serde(alias = "wasm32-pyemscripten_2025_0")]
     Wasm32Pyodide2025,
 
     /// A wasm32 target using the `pyemscripten_2026_0` platform. Meant for use with Python 3.14.
