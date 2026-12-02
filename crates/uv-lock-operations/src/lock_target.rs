@@ -29,6 +29,7 @@ use uv_workspace::dependency_groups::{
 use uv_workspace::pyproject::{BuildConstraintDependency, OverrideDependency};
 use uv_workspace::{Editability, Workspace, WorkspaceCache, WorkspaceMember};
 
+use crate::error::LockfileCreationHint;
 use crate::{LockError, MissingLockfileSource};
 
 /// A target that can be resolved into a lockfile.
@@ -361,13 +362,25 @@ impl<'lock> LockTarget<'lock> {
             .map(|(lock, _contents)| lock))
     }
 
+    /// Report a missing lockfile with a command to create it for this target.
+    pub fn missing_lockfile(self, source: MissingLockfileSource, project_dir: &Path) -> LockError {
+        LockError::MissingLockfile(
+            source,
+            self.lock_filename(),
+            LockfileCreationHint::new(Some(self), project_dir),
+        )
+    }
+
     /// Read an existing lockfile and validate that it contains the discovered workspace members.
-    pub async fn read_frozen(self, source: MissingLockfileSource) -> Result<Lock, LockError> {
-        let lock_filename = self.lock_filename();
+    pub async fn read_frozen(
+        self,
+        source: MissingLockfileSource,
+        project_dir: &Path,
+    ) -> Result<Lock, LockError> {
         let existing = self
             .read()
             .await?
-            .ok_or(LockError::MissingLockfile(source, lock_filename))?;
+            .ok_or_else(|| self.missing_lockfile(source, project_dir))?;
 
         // Check if the discovered workspace members match the locked workspace members.
         if let Self::Workspace(workspace) = self {
