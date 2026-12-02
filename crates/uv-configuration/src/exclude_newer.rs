@@ -458,7 +458,8 @@ impl ExcludeNewer {
         }
     }
 
-    /// Return whether every fallback permits the uploads allowed by a removed absolute cutoff.
+    /// Return whether the global cutoff and every enabled index cutoff for `package` are at
+    /// least as late as `locked`. All of these cutoffs must be absolute.
     fn covers_package_cutoff(
         &self,
         package: &PackageName,
@@ -493,6 +494,9 @@ impl ExcludeNewer {
     ///
     /// A later absolute timestamp permits every artifact in an existing lockfile, so it does not
     /// invalidate that lockfile. It will be recorded when another change triggers a resolution.
+    ///
+    /// Removing a package override can expose a stricter index cutoff. We check the cutoff for
+    /// the package on each known index before treating the override as redundant.
     pub fn compare(&self, other: &Self, indexes: &IndexLocations) -> Option<ExcludeNewerChange> {
         match (&self.global, &other.global) {
             (Some(self_global), Some(other_global)) => {

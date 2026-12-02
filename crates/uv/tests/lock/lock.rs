@@ -22269,7 +22269,8 @@ fn lock_check_allows_relaxed_exclude_newer_package() -> Result<()> {
     Ok(())
 }
 
-/// Once the global cutoff covers a package override, removing it should reuse the lock offline.
+/// With only the global cutoff to fall back to, removing an absolute package override should
+/// allow offline lock reuse once the global cutoff covers the override.
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_check_remove_redundant_exclude_newer_package() -> Result<()> {
@@ -22347,7 +22348,8 @@ fn lock_check_remove_exclude_newer_package_with_stricter_index() -> Result<()> {
         default = true
     "#, index = server.index_url()})?;
 
-    // The CLI shadows the named index, but the default index shares its URL and cutoff.
+    // The CLI shadows `releases` by name. Looking up the default index by URL still
+    // selects the cutoff from the shadowed definition.
     uv_snapshot!(context.filters(), context.lock()
         .arg("--index").arg(&releases)
         .arg("--exclude-newer-package").arg("a=2024-03-25T00:00:00Z"), @"
