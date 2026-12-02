@@ -7920,8 +7920,16 @@ impl Package {
     }
 
     /// Returns the extras the package provides, if any.
-    pub fn provides_extras(&self) -> &[ExtraName] {
+    fn provides_extras(&self) -> &[ExtraName] {
         &self.metadata.provides_extra
+    }
+
+    /// Iterate over extra names from package metadata and resolved optional dependencies.
+    /// Names present in both sources appear twice.
+    pub fn extra_names(&self) -> impl Iterator<Item = &ExtraName> {
+        self.provides_extras()
+            .iter()
+            .chain(self.optional_dependencies().keys())
     }
 
     /// Return whether a declared extra has any resolved dependency edges.
@@ -7934,6 +7942,14 @@ impl Package {
     /// Returns the dependency groups the package provides, if any.
     pub fn dependency_groups(&self) -> &BTreeMap<GroupName, Box<[Requirement]>> {
         &self.metadata.dependency_groups
+    }
+
+    /// Iterate over group names from package metadata and resolved dependency groups.
+    /// Names present in both sources appear twice.
+    pub fn group_names(&self) -> impl Iterator<Item = &GroupName> {
+        self.dependency_groups()
+            .keys()
+            .chain(self.resolved_dependency_groups().keys())
     }
 
     /// Returns the dependencies of the package.
