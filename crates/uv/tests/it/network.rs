@@ -480,6 +480,34 @@ async fn direct_url_http_500() {
     ");
 }
 
+/// A CDN can return an invalid status code with an error page in place of a wheel.
+/// Report the status without retrying or trying to unpack the page.
+#[tokio::test]
+async fn direct_url_http_618() {
+    let context = uv_test::test_context!("3.12");
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(618).set_body_string("<html>Error 618</html>"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tqdm_url = format!(
+        "{}/tqdm-4.67.1-py3-none-any.whl?sig=signature",
+        server.uri()
+    );
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("tqdm @ {tqdm_url}")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****`
+      cause: Failed to fetch: http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****
+      cause: Invalid HTTP status code 618 for `http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****`
+    ");
+}
+
 /// Check the direct package URL error message when the server returns a retryable IO error.
 #[tokio::test]
 async fn direct_url_io_error() {

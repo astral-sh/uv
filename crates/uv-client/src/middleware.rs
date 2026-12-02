@@ -1,12 +1,40 @@
-use http::Extensions;
 use std::fmt::Debug;
+
+use anyhow::anyhow;
+use http::Extensions;
+use reqwest::header::HeaderValue;
+use reqwest::{Request, Response};
+use reqwest_middleware::{Middleware, Next};
+
 use uv_auth::AzureEndpointProvider;
 use uv_preview::Preview;
 use uv_redacted::SafeUrl;
 
-use reqwest::header::HeaderValue;
-use reqwest::{Request, Response};
-use reqwest_middleware::{Middleware, Next};
+/// Reject invalid HTTP status codes ([RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15)).
+///
+/// [`http::StatusCode`] accepts codes up to 999, but [`Response::error_for_status`] only
+/// rejects 4xx and 5xx responses.
+pub(crate) struct StatusCodeMiddleware;
+
+#[async_trait::async_trait]
+impl Middleware for StatusCodeMiddleware {
+    async fn handle(
+        &self,
+        request: Request,
+        extensions: &mut Extensions,
+        next: Next<'_>,
+    ) -> reqwest_middleware::Result<Response> {
+        let response = next.run(request, extensions).await?;
+        let status = response.status().as_u16();
+        if status >= 600 {
+            return Err(reqwest_middleware::Error::Middleware(anyhow!(
+                "Invalid HTTP status code {status} for `{}`",
+                SafeUrl::ref_cast(response.url())
+            )));
+        }
+        Ok(response)
+    }
+}
 
 pub(crate) struct AzureStorageMiddleware {
     pub(crate) preview: Preview,
