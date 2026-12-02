@@ -33,7 +33,7 @@ use uv_distribution_types::{
 use uv_extract::dirhash::{DirectoryDigest, HashedFile};
 use uv_extract::hash::Hasher;
 use uv_fs::{LockedFile, write_atomic};
-use uv_git::{Fetch, GIT_LFS, GitError};
+use uv_git::Fetch;
 use uv_metadata::read_archive_wheel_variant;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -586,17 +586,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             )
             .await?;
 
-        if wheel.git.lfs().enabled() && !fetch.lfs_ready() {
-            let error = if GIT_LFS.is_err() {
-                GitError::GitLfsNotFound
-            } else {
-                GitError::GitLfsNotConfigured
-            };
-            return Err(Error::MissingWheelGitLfsArtifacts(
-                wheel.url.to_url(),
-                error,
-            ));
-        }
+        fetch
+            .check_lfs()
+            .map_err(|error| Error::MissingWheelGitLfsArtifacts(wheel.url.to_url(), error))?;
 
         Ok(fetch)
     }

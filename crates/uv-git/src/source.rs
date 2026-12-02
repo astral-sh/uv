@@ -14,7 +14,7 @@ use uv_git_types::{GitOid, GitUrl};
 use uv_redacted::SafeUrl;
 
 use crate::credentials::GIT_STORE;
-use crate::git::{GitDatabase, GitRemote};
+use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote};
 
 /// A remote Git source that can be checked out locally.
 pub(crate) struct GitSource {
@@ -172,8 +172,15 @@ impl Fetch {
         &self.path
     }
 
-    pub fn lfs_ready(&self) -> &bool {
-        &self.lfs_ready
+    /// Check that the checkout contains the requested Git LFS artifacts.
+    pub fn check_lfs(&self) -> Result<(), GitError> {
+        if !self.git.lfs().enabled() || self.lfs_ready {
+            Ok(())
+        } else if GIT_LFS.is_err() {
+            Err(GitError::GitLfsNotFound)
+        } else {
+            Err(GitError::GitLfsNotConfigured)
+        }
     }
 }
 
