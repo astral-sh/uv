@@ -295,13 +295,12 @@ pub async fn sync(
         })
         .ok();
 
-    let sync_report = SyncReport {
-        dry_run: dry_run.enabled(),
-        environment: EnvironmentReport::from(&environment),
-        action: SyncAction::from(&environment),
-        target: TargetName::from(&target),
-        changes: PackageChangesReport::default(),
-    };
+    let sync_report = SyncReport::new(
+        &target,
+        &environment,
+        PackageChangesReport::default(),
+        dry_run,
+    );
 
     // Show the intermediate results if relevant
     if let Some(message) = sync_report.format(output_format) {
@@ -869,24 +868,32 @@ enum SyncAction {
     Create,
 }
 
-impl From<&SyncEnvironment> for SyncAction {
-    fn from(env: &SyncEnvironment) -> Self {
-        match &env {
-            SyncEnvironment::Project(ProjectEnvironment::Existing(..)) => Self::Check,
-            SyncEnvironment::Project(ProjectEnvironment::Created(..)) => Self::Create,
-            SyncEnvironment::Project(ProjectEnvironment::WouldCreate(..)) => Self::Create,
-            SyncEnvironment::Project(ProjectEnvironment::WouldReplace(..)) => Self::Replace,
-            SyncEnvironment::Project(ProjectEnvironment::Replaced(..)) => Self::Update,
-            SyncEnvironment::Script(ScriptEnvironment::Existing(..)) => Self::Check,
-            SyncEnvironment::Script(ScriptEnvironment::Created(..)) => Self::Create,
-            SyncEnvironment::Script(ScriptEnvironment::WouldCreate(..)) => Self::Create,
-            SyncEnvironment::Script(ScriptEnvironment::WouldReplace(..)) => Self::Replace,
-            SyncEnvironment::Script(ScriptEnvironment::Replaced(..)) => Self::Update,
+impl SyncAction {
+    fn from_changes(env: &SyncEnvironment, changes: &PackageChangesReport) -> Self {
+        match env {
+            SyncEnvironment::Project(ProjectEnvironment::Existing(..))
+            | SyncEnvironment::Script(ScriptEnvironment::Existing(..)) => {
+                if changes.is_empty() {
+                    Self::Check
+                } else {
+                    Self::Update
+                }
+            }
+            SyncEnvironment::Project(
+                ProjectEnvironment::Created(..) | ProjectEnvironment::WouldCreate(..),
+            )
+            | SyncEnvironment::Script(
+                ScriptEnvironment::Created(..) | ScriptEnvironment::WouldCreate(..),
+            ) => Self::Create,
+            SyncEnvironment::Project(
+                ProjectEnvironment::Replaced(..) | ProjectEnvironment::WouldReplace(..),
+            )
+            | SyncEnvironment::Script(
+                ScriptEnvironment::Replaced(..) | ScriptEnvironment::WouldReplace(..),
+            ) => Self::Replace,
         }
     }
-}
 
-impl SyncAction {
     fn message(&self, target: TargetName, dry_run: bool) -> Option<&'static str> {
         let message = if dry_run {
             match self {
@@ -896,12 +903,11 @@ impl SyncAction {
                 Self::Create => "Would create",
             }
         } else {
-            // For projects, we omit some of these messages when we're not in dry-run mode
-            let is_project = matches!(target, TargetName::Project);
+            // Project environment creation and removal already have dedicated messages.
+            if matches!(target, TargetName::Project) {
+                return None;
+            }
             match self {
-                Self::Check | Self::Update | Self::Create if is_project => {
-                    return None;
-                }
                 Self::Check => "Using",
                 Self::Update => "Updating",
                 Self::Replace => "Replacing",
@@ -1005,6 +1011,21 @@ struct SyncReport {
 }
 
 impl SyncReport {
+    fn new(
+        target: &SyncTarget<'_>,
+        environment: &SyncEnvironment,
+        changes: PackageChangesReport,
+        dry_run: DryRun,
+    ) -> Self {
+        Self {
+            environment: EnvironmentReport::from(environment),
+            action: SyncAction::from_changes(environment, &changes),
+            changes,
+            dry_run: dry_run.enabled(),
+            target: TargetName::from(target),
+        }
+    }
+
     fn format(&self, output_format: SyncFormat) -> Option<String> {
         match output_format {
             // This is an intermediate report, when using JSON, it's only rendered at the end
@@ -1069,8 +1090,8 @@ impl From<(&LockTarget<'_>, &LockMode<'_>, &Outcome<'_>)> for LockReport {
                     }
                 }
                 Outcome::Frozen(_) => LockAction::Use,
-                // TODO(zanieb): We don't have a way to report the outcome of the lock yet
-                Outcome::LockMismatch { .. } => LockAction::Check,
+                // A dry run continues with the new resolution even if locked mode fails.
+                Outcome::LockMismatch { .. } => LockAction::Update,
             },
             dry_run: matches!(mode, LockMode::DryRun(_)),
         }
@@ -1120,13 +1141,12 @@ fn write_sync_report(
         target: TargetName::from(target),
         project: target.project_report(),
         script: target.script().map(ScriptReport::from),
-        sync: SyncReport {
-            environment: EnvironmentReport::from(environment),
-            action: SyncAction::from(environment),
-            changes: PackageChangesReport::from_changelog(changelog),
-            dry_run: dry_run.enabled(),
-            target: TargetName::from(target),
-        },
+        sync: SyncReport::new(
+            target,
+            environment,
+            PackageChangesReport::from_changelog(changelog),
+            dry_run,
+        ),
         lock,
         dry_run: dry_run.enabled(),
     };
