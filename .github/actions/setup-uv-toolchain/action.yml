@@ -15,37 +15,10 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: "Select uv release"
-      id: release
-      shell: bash
-      run: |
-        case "$RUNNER_OS/$RUNNER_ARCH" in
-          Linux/X64)
-            uv_version="0.13.9"
-            uv_checksum="a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
-            ;;
-          macOS/ARM64)
-            uv_version="0.13.9"
-            uv_checksum="5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca"
-            ;;
-          Windows/X64)
-            uv_version="0.13.9"
-            uv_checksum="edd61f7f5728a56cc62455386661860bdfc7bab65872f39b0c25bdcc1d8e1beb"
-            ;;
-          *)
-            echo "Unsupported uv runner: $RUNNER_OS/$RUNNER_ARCH" >&2
-            exit 1
-            ;;
-        esac
-        {
-          echo "version=$uv_version"
-          echo "checksum=$uv_checksum"
-        } >> "$GITHUB_OUTPUT"
-
     - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
-        version: ${{ steps.release.outputs.version }}
-        checksum: ${{ steps.release.outputs.checksum }}
+        version: latest-known
+        require-checksums: true
         enable-cache: ${{ inputs.enable-cache }}
         save-cache: ${{ inputs.save-cache }}
         working-directory: ${{ inputs.enable-cache == 'false' && github.action_path || github.workspace }}
