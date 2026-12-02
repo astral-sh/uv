@@ -107,7 +107,9 @@ impl ValidatedLock {
         // Stored cutoffs can belong to packages considered during backtracking. New cutoffs for
         // packages outside the lock take effect when another change triggers resolution.
         let exclude_newer = lock.filter_exclude_newer(options.exclude_newer.clone());
-        let exclude_newer_change = lock.exclude_newer().compare(&exclude_newer);
+        let exclude_newer_change = lock
+            .exclude_newer()
+            .compare(&exclude_newer, index_locations);
         if let Some(change) = &exclude_newer_change {
             let _ = writeln!(
                 printer.stderr(),

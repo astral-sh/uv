@@ -22323,6 +22323,108 @@ fn lock_check_allows_relaxed_exclude_newer_package() -> Result<()> {
     Ok(())
 }
 
+/// With only the global cutoff to fall back to, removing an absolute package override should
+/// allow offline lock reuse once the global cutoff covers the override.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_remove_redundant_exclude_newer_package() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-23T00:00:00Z");
+    let server = PackseServer::new("simple/single-package.toml");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1.0.0"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer-package").arg("a=2024-03-25T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer override removed for package `a`
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 was published after the exclude newer time and your project depends on a==1.0.0, we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env(EnvVars::UV_EXCLUDE_NEWER, "2024-03-26T00:00:00Z")
+        .arg("--check").arg("--offline").arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Removing a package override can expose an index cutoff stricter than the global cutoff.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_remove_exclude_newer_package_with_stricter_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-26T00:00:00Z");
+    let server = PackseServer::new("simple/single-package.toml");
+    let empty = PackseServer::empty();
+    let releases = format!("releases={}", empty.index_url());
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1.0.0"]
+
+        [tool.uv]
+        preview-features = ["index-exclude-newer"]
+
+        [[tool.uv.index]]
+        name = "releases"
+        url = "{index}"
+        exclude-newer = "2024-03-23T00:00:00Z"
+
+        [[tool.uv.index]]
+        url = "{index}"
+        default = true
+    "#, index = server.index_url()})?;
+
+    // The CLI shadows `releases` by name. Looking up the default index by URL still
+    // selects the cutoff from the shadowed definition.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index").arg(&releases)
+        .arg("--exclude-newer-package").arg("a=2024-03-25T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index").arg(&releases)
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer override removed for package `a`
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 was published after the exclude newer time and your project depends on a==1.0.0, we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
 /// Checks that relaxing a package-specific cutoff does not prevent `--upgrade` from upgrading the
 /// package.
 #[cfg(feature = "test-universal")]
