@@ -45,7 +45,9 @@ use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
 #[cfg(feature = "self-update")]
 use uv_pep440::release_specifiers_to_ranges;
-use uv_pep508::{MarkerTree, UnnamedRequirement, UnnamedRequirementUrl, VersionOrUrl};
+use uv_pep508::{
+    MarkerTree, UnnamedRequirement, UnnamedRequirementUrl, VersionOrUrl, expand_env_vars,
+};
 use uv_preview::PreviewFeature;
 use uv_pypi_types::{ParsedDirectoryUrl, ParsedUrl, VerbatimParsedUrl};
 use uv_python_discovery::ConfigDiscovery;
@@ -2641,9 +2643,12 @@ async fn run_project(
                     .with_given(path.to_string_lossy());
                 add_source_requirements(&args.packages, url, "--path", args.raw)?
             } else if let Some(url) = args.url.as_deref() {
-                let url = VerbatimParsedUrl::parse_unnamed_url(url)
+                // Expand environment variables, as for a URL given in a requirement string.
+                let expanded = expand_env_vars(url);
+                let url = VerbatimParsedUrl::parse_unnamed_url(&*expanded)
                     .with_context(|| format!("Failed to parse URL: `{url}`"))?
-                    .with_given(url);
+                    .with_given(url)
+                    .with_expanded(expanded != url);
                 add_source_requirements(&args.packages, url, "--url", args.raw)?
             } else {
                 args.packages
