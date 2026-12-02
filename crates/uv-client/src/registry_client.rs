@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_http_range_reader::AsyncHttpRangeReader;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use itertools::Either;
-use reqwest::{Proxy, Request, Response};
+use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,10 +45,9 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::{CacheControl, DataWithCachePolicy, SerdeCacheable};
+use crate::cached_client::{CacheControl, CacheKey};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
-use crate::httpcache::CachePolicy;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
@@ -769,8 +768,8 @@ impl RegistryClient {
         let simple = self
             .cached_client()
             .get_cacheable_with_retry(
-                simple_request,
-                cache_entry,
+                &simple_request,
+                CacheKey::Url(cache_entry),
                 cache_control,
                 parse_simple_response,
             )
@@ -959,8 +958,8 @@ impl RegistryClient {
         let index = self
             .cached_client()
             .get_cacheable_with_retry(
-                simple_request,
-                &cache_entry,
+                &simple_request,
+                CacheKey::Url(&cache_entry),
                 cache_control,
                 parse_simple_response,
             )
@@ -1207,19 +1206,64 @@ impl RegistryClient {
             let path = format!("{}.metadata", url.path());
             url.set_path(&path);
 
+            // Use the original index's policy even when the cache is scoped to a proxy.
+            let override_header = self
+                .indexes
+                .request_policy(&wheel.index)
+                .artifact_cache_control();
+            let allow_shared_metadata = override_header.is_none();
+            // A sole SHA-256 identifies all advertised hashes. Offline, check verified
+            // entries for this URL even if the index now has a cache-control override.
+            let digest = match hashes.as_slice() {
+                [HashDigest::Sha256(digest)]
+                    if allow_shared_metadata || self.connectivity.is_offline() =>
+                {
+                    Some(digest)
+                }
+                _ => None,
+            };
+            let wheel_dir = WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref());
+            let (directory, entry_key) = match digest {
+                Some(digest) => (
+                    wheel_dir.join(format!("metadata-sha256-{}", digest.as_str())),
+                    cache_digest(&url),
+                ),
+                None => (wheel_dir.clone(), filename.cache_key()),
+            };
             let cache_entry = self.cache.entry(
                 CacheBucket::Wheels,
-                WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
-                format!("{}.msgpack", filename.cache_key()),
+                directory,
+                format!("{entry_key}.msgpack"),
             );
-            // Select the sidecar policy through the original index, even if another index shares
-            // the proxy's URL. The cache entry itself belongs to the effective endpoint.
-            let cache_control = self.wheel_metadata_cache_control(
-                &cache_entry,
-                &filename.name,
-                Some(&wheel.index),
-            )?;
-            let request = self
+            let cache_control =
+                self.wheel_metadata_cache_control(&cache_entry, &filename.name, override_header)?;
+
+            // Acquire an advisory lock, to guard against concurrent writes.
+            #[cfg(windows)]
+            let _lock = {
+                let lock_entry = cache_entry.with_file(format!("{entry_key}.lock"));
+                lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
+            };
+
+            let response_callback = async |response: Response, _: &mut RetryState| {
+                let bytes = response.bytes().await.map_err(|err| {
+                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+                })?;
+
+                // Verify the downloaded bytes before parsing or caching the metadata.
+                verify_metadata_hashes(&url, &bytes, hashes)?;
+
+                info_span!("parse_metadata21")
+                    .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
+                    .map_err(|err| {
+                        Error::from(ErrorKind::MetadataParseError(
+                            filename.clone(),
+                            url.to_string(),
+                            Box::new(err),
+                        ))
+                    })
+            };
+            let req = self
                 .uncached_client(&url)
                 .get(url.clone())
                 .build()
@@ -1227,74 +1271,43 @@ impl RegistryClient {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
 
-            // Acquire an advisory lock, to guard against concurrent writes.
-            #[cfg(windows)]
-            let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
-                lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
+            let client = self.cached_client();
+            let cache_key = if digest.is_some()
+                && allow_shared_metadata
+                && (self.connectivity.is_offline()
+                    || !self.cache.must_revalidate_package(&filename.name))
+            {
+                CacheKey::Content(&cache_entry)
+            } else {
+                CacheKey::Url(&cache_entry)
             };
 
-            let shared_entry = || match &cache_control {
-                CacheControl::None | CacheControl::AllowStale
-                    if !self.cache.must_revalidate_package(&filename.name) =>
-                {
-                    hashes.iter().find_map(|hash| match hash {
-                        HashDigest::Sha256(digest) => Some(
-                            cache_entry.with_file(format!("metadata-{}.http", digest.as_str())),
-                        ),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            };
+            let result = client
+                .get_serde_with_retry_for_key(&req, cache_key, cache_control, response_callback)
+                .await
+                .map_err(Error::from);
 
-            let on_missing = async || {
-                let entry = shared_entry()?;
-                let metadata =
-                    read_shared_metadata(&entry, &request, &url, hashes, self.connectivity).await?;
-                trace!("Reusing verified metadata for {filename}");
-                Some(metadata)
-            };
-            let response_callback =
-                async |response: Response, _: &mut RetryState, policy: Option<&CachePolicy>| {
-                    let bytes = response.bytes().await.map_err(|err| {
-                        ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
-                    })?;
-
-                    // Verify the downloaded bytes before parsing or caching the metadata.
-                    verify_metadata_hashes(&url, &bytes, hashes)?;
-
-                    let metadata = info_span!("parse_metadata21")
-                        .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
-                        .map_err(|err| {
-                            Error::from(ErrorKind::MetadataParseError(
-                                filename.clone(),
-                                url.to_string(),
-                                Box::new(err),
-                            ))
-                        })?;
-
-                    if let Some(policy) = policy
-                        && let Some(entry) = shared_entry()
-                        && policy
-                            .to_archived()
-                            .allows_metadata_reuse(&request, Connectivity::Online)
-                        && let Err(err) = DataWithCachePolicy::write(&entry, policy, &bytes).await
-                    {
-                        debug!("Unable to store verified sidecar for {filename}: {err}");
-                    }
-                    Ok::<_, Error>(SerdeCacheable { inner: metadata })
-                };
-            Ok(self
-                .cached_client()
-                .get_cacheable_with_fallback(
-                    &request,
-                    &cache_entry,
-                    &cache_control,
-                    on_missing,
-                    response_callback,
-                )
-                .await?)
+            // Filename-keyed entries can still supply metadata for the same URL offline.
+            // These entries hold parsed metadata and the original HTTP policy.
+            if let Err(err) = &result
+                && matches!(err.kind(), ErrorKind::Offline(_))
+                && digest.is_some()
+            {
+                let legacy_entry = self.cache.entry(
+                    CacheBucket::Wheels,
+                    wheel_dir,
+                    format!("{}.msgpack", filename.cache_key()),
+                );
+                return Ok(client
+                    .get_serde_with_retry(
+                        req,
+                        &legacy_entry,
+                        CacheControl::AllowStale,
+                        response_callback,
+                    )
+                    .await?);
+            }
+            result
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.
             // If the server doesn't support range requests, fall back to streaming the wheel.
@@ -1393,8 +1406,10 @@ impl RegistryClient {
                 .map_err(|err| Error::from(ErrorKind::Metadata(url.to_string(), err)))
         };
 
+        let override_header = effective_index
+            .and_then(|index| self.indexes.request_policy(index).artifact_cache_control());
         let cache_control =
-            self.wheel_metadata_cache_control(&cache_entry, &filename.name, effective_index)?;
+            self.wheel_metadata_cache_control(&cache_entry, &filename.name, override_header)?;
 
         // Acquire an advisory lock, to guard against concurrent writes.
         #[cfg(windows)]
@@ -1536,14 +1551,10 @@ impl RegistryClient {
         &self,
         cache_entry: &CacheEntry,
         package_name: &PackageName,
-        policy_index: Option<&IndexUrl>,
+        override_header: Option<HeaderValue>,
     ) -> Result<CacheControl, Error> {
         Ok(match self.connectivity {
-            Connectivity::Online
-                if let Some(index) = policy_index
-                    && let Some(header) =
-                        self.indexes.request_policy(index).artifact_cache_control() =>
-            {
+            Connectivity::Online if let Some(header) = override_header => {
                 CacheControl::Override(header)
             }
             Connectivity::Online => CacheControl::from(
@@ -1605,29 +1616,6 @@ impl FlatIndexCache {
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
-}
-
-/// Read another wheel's metadata only if the response policy permits reuse and its bytes
-/// match every metadata hash advertised for this wheel.
-async fn read_shared_metadata(
-    entry: &CacheEntry,
-    request: &Request,
-    url: &SafeUrl,
-    hashes: &HashDigests,
-    connectivity: Connectivity,
-) -> Option<ResolutionMetadata> {
-    let bytes = fs_err::tokio::read(entry).await.ok()?;
-    let response = DataWithCachePolicy::from_reader(bytes.as_slice()).ok()?;
-    if !response
-        .cache_policy()
-        .allows_metadata_reuse(request, connectivity)
-    {
-        return None;
-    }
-
-    let body = response.into_data();
-    verify_metadata_hashes(url, &body, hashes).ok()?;
-    ResolutionMetadata::parse_metadata(&body).ok()
 }
 
 /// Verify all hashes advertised for a metadata file.

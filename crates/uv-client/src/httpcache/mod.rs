@@ -278,17 +278,17 @@ impl CachePolicy {
 }
 
 impl ArchivedCachePolicy {
-    /// For hash-verified wheel metadata the digest identifies the body across URLs.
-    /// Offline requests can use an expired response.
-    pub(crate) fn allows_metadata_reuse(
+    /// Check a verified response from another URL without borrowing its validators.
+    pub(crate) fn matches_content_request(
         &self,
         request: &reqwest::Request,
-        connectivity: crate::Connectivity,
+        allow_stale: bool,
     ) -> bool {
-        self.is_storable()
+        request.method() == http::Method::GET
+            && self.is_storable()
             && self.vary.matches(request.headers())
             && !self.response.headers.cc.no_cache()
-            && (connectivity.is_offline() || self.is_fresh(SystemTime::now(), request))
+            && (allow_stale || self.is_fresh(SystemTime::now(), request))
     }
 
     /// Returns whether this cached response matches a request that permits stale data.
