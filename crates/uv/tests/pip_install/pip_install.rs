@@ -804,20 +804,19 @@ fn invalid_pyproject_toml_syntax() -> Result<()> {
         .arg("pyproject.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 1, column 5
+    warning: Failed to parse `pyproject.toml` during settings discovery
+      cause: key with no value, expected `=`
+       --> pyproject.toml:1:5
         |
       1 | 123 - 456
         |     ^
-      key with no value, expected `=`
-
     error: Failed to parse: pyproject.toml
       cause: Invalid `pyproject.toml`
-      cause: TOML parse error at line 1, column 5
-               |
-             1 | 123 - 456
-               |     ^
-             key with no value, expected `=`
+      cause: key with no value, expected `=`
+       --> pyproject.toml:1:5
+        |
+      1 | 123 - 456
+        |     ^
     "
     );
 
@@ -836,11 +835,11 @@ fn invalid_pyproject_toml_project_schema() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: pyproject.toml
-      cause: TOML parse error at line 1, column 1
-               |
-             1 | [project]
-               | ^^^^^^^^^
-             `pyproject.toml` is using the `[project]` table, but the required `project.name` field is not set
+      cause: `pyproject.toml` is using the `[project]` table, but the required `project.name` field is not set
+       --> pyproject.toml:1:1
+        |
+      1 | [project]
+        | ^^^^^^^^^
     "
     );
 
@@ -860,13 +859,12 @@ fn invalid_pyproject_toml_option_schema() -> Result<()> {
         .arg("iniconfig"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 13
+    warning: Failed to parse `pyproject.toml` during settings discovery
+      cause: invalid type: boolean `true`, expected a string
+       --> pyproject.toml:2:13
         |
       2 | index-url = true
         |             ^^^^
-      invalid type: boolean `true`, expected a string
-
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
