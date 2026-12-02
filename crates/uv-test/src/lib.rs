@@ -961,21 +961,10 @@ impl TestContext {
     ///
     /// This is called by the `test_context_with_versions!` macro.
     pub fn new_with_versions_and_bin(python_versions: &[&str], uv_bin: PathBuf) -> Self {
-        Self::new_with_temp_dir_builder(python_versions, uv_bin, &tempfile::Builder::new())
-    }
-
-    /// Create a test context with a custom temporary directory builder.
-    pub fn new_with_temp_dir_builder(
-        python_versions: &[&str],
-        uv_bin: PathBuf,
-        temp_dir_builder: &tempfile::Builder<'_, '_>,
-    ) -> Self {
         let bucket = Self::test_bucket_dir();
         fs_err::create_dir_all(&bucket).expect("Failed to create test bucket");
 
-        let root = temp_dir_builder
-            .tempdir_in(bucket)
-            .expect("Failed to create test root directory");
+        let root = tempfile::TempDir::new_in(bucket).expect("Failed to create test root directory");
 
         // Create a `.git` directory to isolate tests that search for git boundaries from the state
         // of the file system
