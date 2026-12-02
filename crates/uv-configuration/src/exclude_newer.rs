@@ -31,16 +31,8 @@ pub enum ExcludeNewerValueChange {
     SpanAdded(ExcludeNewerSpan),
     /// A relative span was removed
     SpanRemoved,
-    /// A relative span is present and the timestamp changed
-    RelativeTimestampChanged(Timestamp, Timestamp, ExcludeNewerSpan),
-    /// The timestamp changed and a relative span is not present
+    /// An absolute timestamp moved earlier
     AbsoluteTimestampChanged(Timestamp, Timestamp),
-}
-
-impl ExcludeNewerValueChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        matches!(self, Self::RelativeTimestampChanged(_, _, _))
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerValueChange {
@@ -55,12 +47,6 @@ impl std::fmt::Display for ExcludeNewerValueChange {
             Self::SpanRemoved => {
                 write!(f, "Exclude-newer span removed")
             }
-            Self::RelativeTimestampChanged(old, new, span) => {
-                write!(
-                    f,
-                    "Exclude-newer timestamp calculated from `{span}` changed from `{old}` to `{new}`"
-                )
-            }
             Self::AbsoluteTimestampChanged(old, new) => {
                 write!(f, "Exclude-newer timestamp changed from `{old}` to `{new}`")
             }
@@ -74,17 +60,6 @@ pub enum ExcludeNewerChange {
     GlobalAdded(ExcludeNewerValue),
     GlobalRemoved,
     Package(ExcludeNewerPackageChange),
-}
-
-impl ExcludeNewerChange {
-    /// Whether the change is due to a change in a relative timestamp.
-    pub fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::GlobalChanged(change) => change.is_relative_timestamp_change(),
-            Self::GlobalAdded(_) | Self::GlobalRemoved => false,
-            Self::Package(change) => change.is_relative_timestamp_change(),
-        }
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerChange {
@@ -109,15 +84,6 @@ pub enum ExcludeNewerPackageChange {
     PackageAdded(PackageName, ExcludeNewerOverride),
     PackageRemoved(PackageName),
     PackageChanged(PackageName, Box<ExcludeNewerOverrideChange>),
-}
-
-impl ExcludeNewerPackageChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::PackageAdded(_, _) | Self::PackageRemoved(_) => false,
-            Self::PackageChanged(_, change) => change.is_relative_timestamp_change(),
-        }
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerPackageChange {
@@ -151,13 +117,6 @@ fn compare_exclude_newer_value(
         (Some(self_span), Some(other_span)) if self_span != other_span => Some(
             ExcludeNewerValueChange::SpanChanged(*self_span, *other_span),
         ),
-        (Some(_), Some(span)) if this.timestamp() != other.timestamp() => {
-            Some(ExcludeNewerValueChange::RelativeTimestampChanged(
-                this.timestamp(),
-                other.timestamp(),
-                *span,
-            ))
-        }
         (None, None) if other.timestamp() < this.timestamp() => Some(
             ExcludeNewerValueChange::AbsoluteTimestampChanged(this.timestamp(), other.timestamp()),
         ),
@@ -260,15 +219,6 @@ where
 pub enum ExcludeNewerOverrideChange {
     Enabled { now: ExcludeNewerValue },
     TimestampChanged(ExcludeNewerValueChange),
-}
-
-impl ExcludeNewerOverrideChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::Enabled { .. } => false,
-            Self::TimestampChanged(change) => change.is_relative_timestamp_change(),
-        }
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerOverrideChange {
@@ -502,15 +452,17 @@ impl ExcludeNewer {
 
     /// Compare against current configuration when deciding whether a lockfile may be reused.
     ///
+    /// Relative cutoffs are compared by span since their timestamps depend on the current time,
+    /// which can advance while we are performing comparisons. If the span is unchanged, we apply
+    /// the updated cutoff the next time we resolve.
+    ///
     /// A later absolute timestamp permits every artifact in an existing lockfile, so it does not
     /// invalidate that lockfile. It will be recorded when another change triggers a resolution.
     pub fn compare(&self, other: &Self) -> Option<ExcludeNewerChange> {
         match (&self.global, &other.global) {
             (Some(self_global), Some(other_global)) => {
                 if let Some(change) = compare_exclude_newer_value(self_global, other_global) {
-                    if !change.is_relative_timestamp_change() {
-                        return Some(ExcludeNewerChange::GlobalChanged(change));
-                    }
+                    return Some(ExcludeNewerChange::GlobalChanged(change));
                 }
             }
             (None, Some(global)) => {
