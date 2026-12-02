@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use async_http_range_reader::AsyncHttpRangeReaderError;
 use async_zip::error::ZipError;
 use owo_colors::OwoColorize;
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use tracing::warn;
 
 use crate::base_client::CertificateSource;
 use crate::middleware::OfflineError;
+use crate::retry::is_non_standard_status;
 use crate::{FlatIndexError, html};
 use uv_cache::Error as CacheError;
 use uv_distribution_filename::{WheelFilename, WheelFilenameError};
@@ -189,6 +190,7 @@ impl Error {
             ErrorKind::WrappedReqwestError(_, error) => error.is_user_failure(),
             ErrorKind::Flat(error) => error.is_user_failure(),
             ErrorKind::AsyncHttpRangeReader(..)
+            | ErrorKind::NonStandardStatus(..)
             | ErrorKind::CacheWrite(_)
             | ErrorKind::CacheLock(_)
             | ErrorKind::Io(_)
@@ -505,6 +507,10 @@ pub enum ErrorKind {
     #[error("Failed to fetch: {0}")]
     WrappedReqwestError(SafeUrl, #[source] WrappedReqwestError),
 
+    /// The server responded with a status code outside of the standard range.
+    #[error("Failed to fetch: {0}")]
+    NonStandardStatus(SafeUrl, #[source] NonStandardStatusError),
+
     #[error("Received some unexpected JSON from `{}`", url)]
     BadJson {
         source: serde_json::Error,
@@ -591,6 +597,28 @@ impl ErrorKind {
             url,
             WrappedReqwestError::with_problem_details(error.into(), problem_details),
         )
+    }
+}
+
+/// A response with a status code outside of the 100 to 599 range defined by RFC 9110.
+///
+/// Unlike 4xx and 5xx responses, [`reqwest::Response::error_for_status`] lets these through as
+/// successful responses.
+#[derive(Debug, thiserror::Error)]
+#[error("Non-standard HTTP status ({}) for url ({url})", .status.as_u16())]
+pub struct NonStandardStatusError {
+    status: StatusCode,
+    url: SafeUrl,
+}
+
+impl NonStandardStatusError {
+    /// Return an error if the response has a status code outside of the standard range.
+    pub(crate) fn from_response(response: &Response) -> Option<Self> {
+        let status = response.status();
+        is_non_standard_status(status).then(|| Self {
+            status,
+            url: SafeUrl::from_url(response.url().clone()),
+        })
     }
 }
 

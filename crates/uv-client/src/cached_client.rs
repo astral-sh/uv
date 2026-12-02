@@ -22,7 +22,9 @@ use crate::base_client::CertificateSource;
 use crate::httpcache::{
     AfterResponse, ArchivedCachePolicy, BeforeRequest, CachePolicy, CachePolicyBuilder,
 };
-use crate::{BaseClient, Error, ErrorKind, OwnedArchive, ProblemDetails, RetryState};
+use crate::{
+    BaseClient, Error, ErrorKind, NonStandardStatusError, OwnedArchive, ProblemDetails, RetryState,
+};
 
 /// A trait the generalizes (de)serialization at a high level.
 ///
@@ -639,6 +641,13 @@ impl CachedClient {
                 start.elapsed(),
             ));
         }
+        if let Some(status_error) = NonStandardStatusError::from_response(&response) {
+            return Err(Error::new(
+                ErrorKind::NonStandardStatus(url, status_error),
+                retry_count.unwrap_or_default(),
+                start.elapsed(),
+            ));
+        }
 
         // If the user set a custom `Cache-Control` header, override it.
         if let CacheControl::Override(header) = &cache_control {
@@ -706,6 +715,13 @@ impl CachedClient {
             let problem_details = ProblemDetails::try_from_response(response).await;
             return Err(Error::new(
                 ErrorKind::from_reqwest_with_problem_details(url, status_error, problem_details),
+                retry_count.unwrap_or_default(),
+                start.elapsed(),
+            ));
+        }
+        if let Some(status_error) = NonStandardStatusError::from_response(&response) {
+            return Err(Error::new(
+                ErrorKind::NonStandardStatus(url, status_error),
                 retry_count.unwrap_or_default(),
                 start.elapsed(),
             ));
