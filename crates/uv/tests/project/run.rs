@@ -2782,11 +2782,19 @@ fn run_missing_script_lockfile_configuration() -> Result<()> {
         .arg(nested.path())
         .assert()
         .success();
-    assert!(
-        context
-            .read("nested/app.py.lock")
-            .contains("resolution-mode = \"lowest-direct\"")
-    );
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("nested/app.py.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        resolution-mode = "lowest-direct"
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
     context
         .run()
         .args(["--locked", "nested/app.py"])
@@ -2841,8 +2849,24 @@ fn run_missing_lockfile_hint_overrides_environment() -> Result<()> {
     Resolved 1 package in [TIME]
     ");
 
-    let lock = fs_err::read_to_string(context.temp_dir.child("uv.lock"))?;
-    assert!(lock.contains("resolution-mode = \"lowest-direct\""));
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        resolution-mode = "lowest-direct"
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        "#);
+    });
 
     uv_snapshot!(context.filters(), context.run()
         .env(EnvVars::UV_FROZEN, "yes")
