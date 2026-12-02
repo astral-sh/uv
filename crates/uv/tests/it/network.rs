@@ -9,7 +9,7 @@ use anyhow::Result;
 use assert_fs::fixture::{ChildPath, FileWriteStr, PathChild};
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -480,31 +480,41 @@ async fn direct_url_http_500() {
     ");
 }
 
-/// A CDN can return an invalid status code with an error page in place of a wheel.
-/// Report the status without retrying or trying to unpack the page.
+/// A CDN can return an error page with an invalid status code in place of a wheel.
+/// Report the status and CDN origin without exposing the signed redirect URL.
 #[tokio::test]
 async fn direct_url_http_618() {
     let context = uv_test::test_context!("3.12");
 
     let server = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let cdn_url = cdn.uri();
+
     Mock::given(any())
-        .respond_with(ResponseTemplate::new(618).set_body_string("<html>Error 618</html>"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::FOUND)
+                .insert_header(LOCATION, format!("{cdn_url}/private/tqdm.whl?token=secret")),
+        )
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(618).set_body_string("<html>Error 618</html>"))
+        .expect(1)
+        .mount(&cdn)
+        .await;
 
-    let tqdm_url = format!(
-        "{}/tqdm-4.67.1-py3-none-any.whl?sig=signature",
-        server.uri()
-    );
-    uv_snapshot!(context.filters(), context
+    let mut filters = context.filters();
+    filters.insert(0, (&cdn_url, "[CDN]"));
+    let tqdm_url = format!("{}/tqdm-4.67.1-py3-none-any.whl", server.uri());
+    uv_snapshot!(filters, context
         .pip_install()
         .arg(format!("tqdm @ {tqdm_url}")), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****`
-      cause: Failed to fetch: http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****
-      cause: Invalid HTTP status code 618 for `http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl?sig=****`
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl`
+      cause: Failed to fetch: http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl
+      cause: Invalid HTTP status code 618 from `[CDN]`
     ");
 }
 
