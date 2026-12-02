@@ -711,6 +711,68 @@ fn x86_64_without_ctypes_installs_v2() -> Result<()> {
     Ok(())
 }
 
+/// An interpreter with incomplete ctypes support, such as GraalPy 25.0, falls back to v2.
+#[cfg(windows)]
+#[test]
+fn x86_64_with_incomplete_ctypes_installs_v2() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_toml(X86_64_VARIANTS)?;
+    fs_err::write(
+        context.site_packages().join("sitecustomize.py"),
+        indoc! {r#"
+            import ctypes
+            import sysconfig
+
+            def virtual_alloc(*args):
+                raise ctypes.ArgumentError("argument 2:")
+
+            original_cdll = ctypes.CDLL
+
+            def load_library(name, *args, **kwargs):
+                library = original_cdll(name, *args, **kwargs)
+                if name == "kernel32.dll":
+                    library.VirtualAlloc = virtual_alloc
+                return library
+
+            ctypes.CDLL = load_library
+            # Exercise the x86-64 probe on arm64 runners too.
+            sysconfig.get_platform = lambda: "win-amd64"
+        "#},
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-cache")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--preview-features")
+        .arg("wheel-variants")
+        .arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    let installed = context.read(
+        context
+            .site_packages()
+            .join("ok-1.0.0.dist-info/variant.json"),
+    );
+    assert_json_snapshot!(serde_json::from_str::<Value>(&installed)?["variants"], @r#"
+    {
+      "v2": {
+        "x86_64": {
+          "level": [
+            "v2"
+          ]
+        }
+      }
+    }
+    "#);
+    Ok(())
+}
+
 /// Fall back to an older release and reject its otherwise preferred incompatible NVIDIA variant.
 #[test]
 fn backtrack_to_compatible_nvidia_variant() -> Result<()> {
