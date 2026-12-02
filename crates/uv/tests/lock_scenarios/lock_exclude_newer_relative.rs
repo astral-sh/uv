@@ -1399,35 +1399,53 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
     Ok(())
 }
 
-/// Changing a cutoff must not retain forks that omit newly supported environments.
+/// Tightening `exclude-newer` while expanding the supported environments should lock dependencies
+/// needed by the new environments.
 #[test]
 fn lock_changed_relative_cutoff_with_expanded_environments() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = PackseServer::new("simple/single-package.toml");
     let pyproject = context.temp_dir.child("pyproject.toml");
-    let project = r#"
+
+    // Lock for Linux only, where the marker for `a` is false.
+    pyproject.write_str(
+        r#"
         [project]
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
         dependencies = ["a; sys_platform == 'win32'"]
-    "#;
 
-    pyproject.write_str(&format!(
-        "{project}\n[tool.uv]\nenvironments = [\"sys_platform == 'linux'\"]\n"
-    ))?;
+        [tool.uv]
+        environments = ["sys_platform == 'linux'"]
+        exclude-newer = "1 hour"
+        "#,
+    )?;
     uv_snapshot!(context.filters(), context.lock()
         .arg("--default-index").arg(server.index_url())
-        .arg("--exclude-newer").arg("1 hour"), @"
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
     ");
 
-    pyproject.write_str(project)?;
+    // Remove the Linux restriction and tighten `exclude-newer` from one hour to two hours.
+    // The new resolution should include `a` for Windows.
+    pyproject.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+
+        [tool.uv]
+        exclude-newer = "2 hours"
+        "#,
+    )?;
     uv_snapshot!(context.filters(), context.lock()
         .arg("--default-index").arg(server.index_url())
-        .arg("--exclude-newer").arg("2 hours"), @"
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolving despite existing lockfile: Exclude-newer span changed from `PT1H` to `PT2H`

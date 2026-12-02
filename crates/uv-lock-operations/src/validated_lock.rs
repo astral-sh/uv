@@ -102,17 +102,17 @@ impl ValidatedLock {
         // Stored cutoffs can belong to packages considered during backtracking. New cutoffs for
         // packages outside the lock take effect when another change triggers resolution.
         let exclude_newer = lock.filter_exclude_newer(options.exclude_newer.clone());
-        // If a relative value is used, we won't invalidate on every tick of the clock unless
-        // the span duration changed or some other operation causes a new resolution.
-        let exclude_newer_change = lock
-            .exclude_newer()
-            .compare(&exclude_newer)
-            .filter(|change| !change.is_relative_timestamp_change());
-        if let Some(change) = &exclude_newer_change {
-            let _ = writeln!(
-                printer.stderr(),
-                "Resolving despite existing lockfile: {change}",
-            );
+        let mut exclude_newer_change = None;
+        if let Some(change) = lock.exclude_newer().compare(&exclude_newer) {
+            // If a relative value is used, we won't invalidate on every tick of the clock unless
+            // the span duration changed or some other operation causes a new resolution
+            if !change.is_relative_timestamp_change() {
+                let _ = writeln!(
+                    printer.stderr(),
+                    "Resolving despite existing lockfile: {change}",
+                );
+                exclude_newer_change = Some(change);
+            }
         }
 
         if upgrade.is_all() {
