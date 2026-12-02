@@ -84,7 +84,7 @@ fn list_editable_non_file_url() -> Result<()> {
 #[test]
 #[cfg(all(unix, feature = "test-python"))]
 fn list_json_preserves_editable_path_without_color() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filter((r"\x7f", "[DEL]"));
     let dist_info = ChildPath::new(context.site_packages()).child("project-1.0.0.dist-info");
     dist_info.create_dir_all()?;
     dist_info.child("METADATA").write_str(indoc! {"
@@ -95,13 +95,11 @@ fn list_json_preserves_editable_path_without_color() -> Result<()> {
     dist_info
         .child("direct_url.json")
         .write_str(r#"{"url":"file:///src%7Fcase","dir_info":{"editable":true}}"#)?;
-    let output = context
-        .pip_list()
-        .args(["--format=json", "--color=never"])
-        .assert()
-        .success();
-    let rows: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
-    assert_eq!(rows[0]["editable_project_location"], "/src\u{7f}case");
+    uv_snapshot!(context.filters(), context.pip_list().args(["--format=json", "--color=never"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [{"name":"project","version":"1.0.0","editable_project_location":"/src[DEL]case"}]
+    "#);
     Ok(())
 }
 

@@ -1125,8 +1125,9 @@ fn write_sync_report(
         dry_run: dry_run.enabled(),
     };
 
-    if matches!(output_format, SyncFormat::Json) {
-        printer.write_json(&serde_json::to_string_pretty(&report)?)?;
+    match output_format {
+        SyncFormat::Text => {}
+        SyncFormat::Json => printer.write_json(&serde_json::to_string_pretty(&report)?)?,
     }
 
     Ok(())
