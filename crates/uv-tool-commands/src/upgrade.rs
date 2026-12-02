@@ -27,12 +27,12 @@ use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::RequirementsSpecification;
-use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
+use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_tool::{InstalledTools, Tool};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
-use crate::common::{ToolLock, combine_tool_options, remove_entrypoints, tool_environment_spec};
+use crate::common::{ToolLock, remove_entrypoints, tool_environment_spec};
 use uv_command_support::{ExitStatus, Printer, conjunction};
 use uv_environment_operations::{
     EnvironmentResolution, EnvironmentUpdate, resolve_environment, sync_environment,
@@ -347,7 +347,7 @@ async fn upgrade_tool(
         }
     }
 
-    let options = combine_tool_options(args.clone(), receipt, filesystem.clone())?;
+    let options = args.clone().combine(receipt.combine(filesystem.clone()));
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();

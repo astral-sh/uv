@@ -316,16 +316,40 @@ impl IndexLocations {
         flat_index: Vec<Index>,
         no_index: bool,
     ) -> Result<Self, ProxyIndexConfigError> {
+        Self::new_with_saved_proxies(indexes, proxy_indexes, flat_index, no_index, None)
+    }
+
+    /// Construct routes using saved tool proxies as fallbacks.
+    pub fn new_with_saved_proxies(
+        indexes: Vec<Index>,
+        configured: Vec<ProxyIndex>,
+        flat_index: Vec<Index>,
+        no_index: bool,
+        saved: Option<Vec<ProxyIndex>>,
+    ) -> Result<Self, ProxyIndexConfigError> {
         let mut locations = Self {
             indexes,
-            proxy_indexes,
             flat_index,
             no_index,
             ..Self::default()
         };
-        if !no_index && !locations.proxy_indexes.is_empty() {
-            locations.routes = build_routes(&locations, &locations.proxy_indexes)?;
+        if configured.is_empty() && saved.is_none() {
+            return Ok(locations);
         }
+        // Check names before precedence discards shadowed declarations.
+        locations.check_names(&configured)?;
+        if no_index {
+            if let Some(saved) = &saved {
+                locations.check_names(saved)?;
+            }
+            locations.proxy_indexes = saved.unwrap_or(configured);
+            return Ok(locations);
+        }
+
+        let selected = locations.select_proxies(configured, saved)?;
+        let routes = build_routes(&locations, &selected)?;
+        locations.proxy_indexes = selected.into_iter().map(|(_, proxy)| proxy).collect();
+        locations.routes = routes;
         Ok(locations)
     }
 

@@ -179,10 +179,9 @@ async fn assert_no_origin_requests(
     windows,
     ignore = "Configuration tests are not yet supported on Windows"
 )]
-async fn proxy_index_rejects_duplicate_definitions_across_configuration_files() -> Result<()> {
+async fn proxy_index_project_overrides_user_proxy_for_same_upstream() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let physical_index = MockServer::start().await;
-    let physical_artifacts = MockServer::start().await;
+    let proxy = MockServer::start().await;
     let pyproject = context.temp_dir.child("pyproject.toml");
     pyproject.write_str(&formatdoc! {r#"
         [project]
@@ -194,44 +193,41 @@ async fn proxy_index_rejects_duplicate_definitions_across_configuration_files() 
         [tool.uv]
         preview-features = ["proxy-index"]
 
-        [[tool.uv.index]]
-        name = "pypi"
-        url = "https://pypi.org/simple"
-        default = true
-
         [[tool.uv.proxy-index]]
         name = "socket"
-        url = "{physical_index_url}/simple/"
-        artifact-base-url = "{physical_artifact_url}/files/"
-        proxy-for = "pypi"
-    "#,
-        physical_index_url = physical_index.uri(),
-        physical_artifact_url = physical_artifacts.uri(),
-    })?;
+        url = "{url}/simple/"
+        artifact-base-url = "{url}/files/"
+        proxy-for = "https://pypi.org/simple/"
+    "#, url = proxy.uri()})?;
 
     let user_config_dir = context.user_config_dir.child("uv");
     user_config_dir.create_dir_all()?;
-    user_config_dir
-        .child("uv.toml")
-        .write_str(indoc::indoc! {r#"
-            [[proxy-index]]
-            name = "socket"
-            url = "https://other-user:other-secret@other-proxy.example.com/simple/"
-            artifact-base-url = "https://other-proxy.example.com/files/"
-            proxy-for = "https://pypi.org/simple/"
-        "#})?;
+    user_config_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        name = "user-proxy"
+        url = "https://other-proxy.example.com/simple/"
+        artifact-base-url = "https://other-proxy.example.com/files/"
+        proxy-for = "https://pypi.org/simple"
+    "#})?;
 
-    let physical_index_url = physical_index.uri();
-    let mut filters = context.filters();
-    filters.insert(0, (physical_index_url.as_str(), "[PHYSICAL_INDEX]"));
-    uv_snapshot!(filters, context.lock(), @r"
-    exit_code: 2 (failure)
+    mount_simple(
+        &proxy,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", proxy.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+    mount_metadata(&proxy, WHEEL_FILENAME, WHEEL_METADATA, 1).await;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
     ----- stderr -----
-    error: Each index can have only one proxy, but both `[PHYSICAL_INDEX]/simple/` and `https://other-user:****@other-proxy.example.com/simple/` are proxies for `https://pypi.org/simple`
+    Resolved 2 packages in [TIME]
     ");
-
-    assert_no_requests(&physical_index, "physical proxy index").await?;
-    assert_no_requests(&physical_artifacts, "physical artifact origin").await?;
     Ok(())
 }
 
@@ -877,26 +873,32 @@ fn proxy_index_from_env_rejects_credentials_in_target() {
     ");
 }
 
-/// An override must not change the lockfile URLs for two distinct upstreams.
 #[test]
-fn proxy_index_from_env_rejects_ambiguous_upstream_override() {
+fn proxy_index_rejects_invalid_artifact_override_without_proxy() {
     let context = uv_test::test_context!("3.12");
     uv_snapshot!(context.filters(), context.lock()
-        .env(EnvVars::UV_INDEX, "my-index=https://one.example.com/simple/ my_index=https://two.example.com/simple/")
-        .env(EnvVars::UV_PROXY_INDEX, "a=https://a.example.com/simple/ b=https://b.example.com/simple/")
-        .env(EnvVars::proxy_index_proxy_for("A"), "my-index")
-        .env(EnvVars::proxy_index_artifact_base_url("A"), "https://a.example.com/files/")
-        .env(EnvVars::proxy_index_proxy_for("B"), "my_index")
-        .env(EnvVars::proxy_index_artifact_base_url("B"), "https://b.example.com/files/")
-        .env(EnvVars::index_artifact_base_url("MY_INDEX"), "https://one.example.com/files/"), @"
+        .env(EnvVars::UV_INDEX, "private=https://private.example.com/simple/")
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), "invalid"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Upstream indexes `my-index` and `my_index` share the environment variable `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`
+    error: Invalid URL in `UV_INDEX_PRIVATE_ARTIFACT_BASE_URL`
+      cause: relative URL without a base
     ");
 }
 
-/// The CLI `my-index` shadows the one in `pyproject.toml` and points to a different URL.
-/// Only `my_index` matches the proxy target, so `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL` is unambiguous.
+#[test]
+fn proxy_index_rejects_ambiguous_artifact_override_without_proxy() {
+    let context = uv_test::test_context!("3.12");
+    uv_snapshot!(context.filters(), context.lock()
+        .env(EnvVars::UV_INDEX, "my-index=https://one.example.com/simple/ my_index=https://two.example.com/simple/")
+        .env(EnvVars::index_artifact_base_url("MY_INDEX"), "https://one.example.com/files/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Indexes `my-index` and `my_index` share the environment variable `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`
+    ");
+}
+
+/// The CLI index shadows the project index, so only one index uses the override.
 #[test]
 fn proxy_index_artifact_override_ignores_shadowed_names() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -911,11 +913,10 @@ fn proxy_index_artifact_override_ignores_shadowed_names() -> Result<()> {
 
         [[tool.uv.index]]
         name = "my-index"
-        url = "https://private.example.com/simple/"
+        url = "https://other.example.com/simple/"
     "#})?;
     uv_snapshot!(context.filters(), context.lock()
-        .args(["--index", "my-index=https://other.example.com/simple/"])
-        .args(["--index", "my_index=https://private.example.com/simple/"])
+        .args(["--index", "my-index=https://private.example.com/simple/"])
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
         .env(EnvVars::UV_PROXY_INDEX, "mirror=https://proxy.example.com/simple/")
         .env(EnvVars::proxy_index_proxy_for("MIRROR"), "https://private.example.com/simple/")
@@ -928,28 +929,111 @@ fn proxy_index_artifact_override_ignores_shadowed_names() -> Result<()> {
     Ok(())
 }
 
-/// A proxy from the environment cannot shadow a proxy declared in a configuration file.
+/// A shadowed proxy must still have a unique name.
 #[test]
-fn proxy_index_from_env_combines_with_pip_configuration() -> Result<()> {
+fn proxy_index_from_env_rejects_duplicate_proxy_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        name = "mirror"
+        proxy-for = "https://pypi.org/simple/"
+        url = "https://old.example.com/simple/"
+        artifact-base-url = "https://old.example.com/files/"
+    "#})?;
+    uv_snapshot!(context.filters(), context.pip_freeze()
+        .env(EnvVars::UV_PROXY_INDEX, "mirror=https://user:secret@proxy.example.com/simple/")
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "https://pypi.org/simple/")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), "https://proxy.example.com/files/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Duplicate index name `mirror`: proxy index `https://old.example.com/simple/` conflicts with index `https://user:****@proxy.example.com/simple/`
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_index_from_env_uses_first_proxy_for_upstream() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    mount_simple(
+        &first,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", first.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+    mount_metadata(&first, WHEEL_FILENAME, WHEEL_METADATA, 1).await;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--dry-run", "basic-package"])
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_DEFAULT_INDEX, "pypi=https://pypi.org/simple/")
+        .env(EnvVars::UV_PROXY_INDEX, format!("first={}/simple/ second={}/simple/", first.uri(), second.uri()))
+        .env(EnvVars::proxy_index_proxy_for("FIRST"), "pypi")
+        .env(EnvVars::proxy_index_artifact_base_url("FIRST"), format!("{}/files/", first.uri()))
+        .env(EnvVars::proxy_index_proxy_for("SECOND"), "https://pypi.org/simple")
+        .env(EnvVars::proxy_index_artifact_base_url("SECOND"), format!("{}/files/", second.uri())), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Would download 1 package
+    Would install 1 package
+     + basic-package==0.1.0
+    ");
+    assert_no_requests(&second, "second proxy").await?;
+    Ok(())
+}
+
+/// The configured URL matches `alias` first, but both proxies target the same upstream.
+#[tokio::test]
+async fn proxy_index_from_env_overrides_unnamed_proxy() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let proxy = MockServer::start().await;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "alias"
+        url = "https://private.example.com/simple/"
+        explicit = true
+
         [[index]]
         name = "private"
         url = "https://private.example.com/simple/"
+        default = true
 
         [[proxy-index]]
         proxy-for = "https://private.example.com/simple"
         url = "https://other.example.com/simple/"
         artifact-base-url = "https://other.example.com/files/"
     "#})?;
-    uv_snapshot!(context.filters(), context.pip_install().arg("basic-package")
-        .env(EnvVars::UV_PROXY_INDEX, "mirror=https://user:secret@proxy.example.com/simple/")
+    mount_simple(
+        &proxy,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", proxy.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+    mount_metadata(&proxy, WHEEL_FILENAME, WHEEL_METADATA, 1).await;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--dry-run", "basic-package"])
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
         .env(EnvVars::index_artifact_base_url("PRIVATE"), "https://private.example.com/files/")
         .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
-        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), "https://proxy.example.com/files/"), @"
-    exit_code: 2 (failure)
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @"
+    exit_code: 0 (success)
     ----- stderr -----
-    error: Each index can have only one proxy, but both `https://user:****@proxy.example.com/simple/` and `https://other.example.com/simple/` are proxies for `https://private.example.com/simple/`
+    Resolved 1 package in [TIME]
+    Would download 1 package
+    Would install 1 package
+     + basic-package==0.1.0
     ");
     Ok(())
 }

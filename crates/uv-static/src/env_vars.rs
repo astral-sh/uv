@@ -63,8 +63,8 @@ impl EnvVars {
         format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
     }
 
-    /// Sets or overrides `artifact-base-url` for a named upstream index that has a proxy.
-    /// For an upstream named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
     #[attr_added_in("next release")]
     #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
     pub fn index_artifact_base_url(name: &str) -> String {

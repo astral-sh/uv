@@ -981,7 +981,7 @@ impl ToolRunSettings {
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             filesystem,
             &environment,
-        )?;
+        );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
@@ -1094,7 +1094,7 @@ impl ToolInstallSettings {
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             filesystem,
             &environment,
-        )?;
+        );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
@@ -4425,7 +4425,7 @@ fn combine_resolver_installer_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverInstallerSettings> {
-    let options = combine_resolver_installer_options(args, filesystem, environment)?;
+    let options = combine_resolver_installer_options(args, filesystem, environment);
     let base = ResolverInstallerSettings::try_from(options)?;
     Ok(ResolverInstallerSettings {
         resolver: ResolverSettings {
@@ -4441,10 +4441,12 @@ fn combine_resolver_installer_options(
     args: ResolverInstallerOptions,
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
-) -> Result<ResolverInstallerOptions> {
+) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
-    let configured = configured_resolver_installer_options(filesystem, environment);
-    Ok(args.combine_with_configured(configured)?)
+    args.combine(configured_resolver_installer_options(
+        filesystem,
+        environment,
+    ))
 }
 
 fn configured_resolver_installer_options(
@@ -4456,7 +4458,6 @@ fn configured_resolver_installer_options(
         .map(|options| ResolverInstallerOptions::from(options.top_level))
         .unwrap_or_default();
     ResolverInstallerOptions {
-        // Tool commands need proxies from both sources to match those saved in the receipt.
         indexes: environment.indexes.clone().combine(options.indexes),
         ..options
     }
@@ -4727,6 +4728,7 @@ impl PipSettings {
             extra_index_url,
             index_url,
             proxy_index: args.proxy_index.combine(proxy_index),
+            saved_proxy_index: None,
             find_links: args.find_links.combine(find_links),
             no_index: args.no_index.combine(no_index),
         };
@@ -5200,7 +5202,7 @@ mod tests {
         )?;
         expected.authenticate = AuthPolicy::Always;
 
-        assert_eq!(restored.indexes.proxy_index, Some(vec![expected]));
+        assert_eq!(restored.indexes.saved_proxy_index, Some(vec![expected]));
         Ok(())
     }
 

@@ -11,7 +11,6 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use thiserror::Error;
 use tracing::{debug, warn};
-use uv_auth::AuthPolicy;
 use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
@@ -48,9 +47,7 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{FlatIndex, OptionsBuilder, Preference, ResolverOutput};
-use uv_settings::{
-    Combine, IndexSettingsError, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
-};
+use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
 use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -58,59 +55,6 @@ use uv_warnings::warn_user_once;
 use uv_workspace::WorkspaceCache;
 
 use uv_resolve_operations::{Error as ResolveError, resolution_markers, resolution_tags};
-
-/// Merge CLI options, the tool receipt, and current configuration, in order of precedence.
-///
-/// A configured proxy replaces its saved copy in place.
-pub(crate) fn combine_tool_options(
-    args: ResolverInstallerOptions,
-    receipt: ResolverInstallerOptions,
-    filesystem: ResolverInstallerOptions,
-) -> Result<ResolverInstallerOptions, IndexSettingsError> {
-    // Include saved and configured proxies when applying upstream artifact URL overrides.
-    // We need the effective URLs to tell whether a name and a URL select the same upstream.
-    let cli_count = args.indexes.proxy_index.as_ref().map_or(0, Vec::len);
-    let saved_count = receipt.indexes.proxy_index.as_ref().map_or(0, Vec::len);
-    let mut options = args.combine_with_configured(receipt.combine(filesystem))?;
-
-    // Set the proxies aside while building `IndexLocations` so the saved copy
-    // doesn't count as a second proxy for the same upstream.
-    let Some(mut proxies) = options.indexes.proxy_index.take() else {
-        return Ok(options);
-    };
-    if saved_count > 0 && proxies.len() > cli_count + saved_count {
-        let mut configured_proxies = proxies.split_off(cli_count + saved_count);
-        let locations = IndexLocations::try_from(options.indexes.clone())?;
-        for saved in &mut proxies[cli_count..] {
-            if let Some(position) = configured_proxies.iter().position(|configured| {
-                saved
-                    .proxy_for
-                    .is_same_index(&configured.proxy_for, &locations)
-                    && saved.name == configured.name
-                    && saved.url.without_credentials() == configured.url.without_credentials()
-                    && saved.artifact_base_url.without_credentials()
-                        == configured.artifact_base_url.without_credentials()
-            }) {
-                // Use the configured proxy, which may have credentials omitted from the receipt.
-                // Keep its position among the saved proxies. Any additional live declaration
-                // remains in the list and fails duplicate validation.
-                let mut configured = configured_proxies.remove(position);
-
-                // An anonymous request can get a 404 and fall through to the next index.
-                // Keep the receipt's `always` for both implicit and explicit `auto`.
-                if saved.authenticate == AuthPolicy::Always
-                    && configured.authenticate == AuthPolicy::Auto
-                {
-                    configured.authenticate = AuthPolicy::Always;
-                }
-                *saved = configured;
-            }
-        }
-        proxies.extend(configured_proxies);
-    }
-    options.indexes.proxy_index = Some(proxies);
-    Ok(options)
-}
 
 /// An error raised when a tool package provides no executables.
 #[derive(Debug, Error)]

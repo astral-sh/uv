@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 
 use thiserror::Error;
-use uv_distribution_types::{IndexLocations, IndexName, ProxyIndex, ProxyIndexConfigError};
+use uv_distribution_types::{Index, IndexLocations, IndexName, ProxyIndex, ProxyIndexConfigError};
 use uv_pep508::VerbatimUrl;
 use uv_redacted::policy::Stripped;
 use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_static::EnvVars;
 
-use crate::{Combine, EnvironmentOptions, IndexOptions, ResolverInstallerOptions};
+use crate::{Combine, EnvironmentOptions, IndexOptions};
 
 /// Errors identify the setting without echoing values that may contain credentials.
 #[derive(Debug, Error)]
@@ -31,7 +31,7 @@ pub enum IndexSettingsError {
         "Ambiguous URL authority in `{0}`. Percent-encode special characters in the username and password"
     )]
     AmbiguousAuthority(String),
-    #[error("Upstream indexes `{0}` and `{1}` share the environment variable `{2}`")]
+    #[error("Indexes `{0}` and `{1}` share the environment variable `{2}`")]
     AmbiguousName(IndexName, IndexName, String),
 }
 
@@ -92,60 +92,33 @@ impl EnvironmentOptions {
         &self,
         indexes: IndexOptions,
     ) -> Result<IndexLocations, IndexSettingsError> {
-        let indexes = self.indexes.clone().combine(indexes);
-        Ok(indexes.with_artifact_base_urls()?.try_into()?)
+        self.indexes.clone().combine(indexes).try_into()
     }
 }
 
-impl ResolverInstallerOptions {
-    /// Merge CLI options with the current configuration and any saved tool receipt.
-    ///
-    /// Apply upstream URLs to the merged options so tool receipts retain the same URLs as
-    /// the resolved settings.
-    pub fn combine_with_configured(self, configured: Self) -> Result<Self, IndexSettingsError> {
-        let options = self.combine(configured);
-        Ok(Self {
-            indexes: options.indexes.with_artifact_base_urls()?,
-            ..options
-        })
-    }
-}
-
-impl IndexOptions {
-    /// Apply upstream artifact URLs after combining indexes from all configuration sources.
-    fn with_artifact_base_urls(mut self) -> Result<Self, IndexSettingsError> {
-        let (Some(indexes), Some(proxies)) = (&mut self.index, &self.proxy_index) else {
-            return Ok(self);
+pub(crate) fn apply_artifact_base_urls(indexes: &mut [Index]) -> Result<(), IndexSettingsError> {
+    let mut overrides = BTreeMap::new();
+    for index in indexes {
+        let Some(name) = &index.name else {
+            continue;
         };
-        if self.no_index == Some(true) {
-            return Ok(self);
+        let env_name = name.to_env_var();
+        let key = EnvVars::index_artifact_base_url(&env_name);
+        let Some(value) = index_env_var(&key)? else {
+            continue;
+        };
+        if let Some(other) = overrides.insert(env_name, name) {
+            // Only the first declaration of an index name is active.
+            if other == name {
+                continue;
+            }
+            return Err(IndexSettingsError::AmbiguousName(
+                other.clone(),
+                name.clone(),
+                key,
+            ));
         }
-        let mut seen = BTreeSet::new();
-        let mut overrides = BTreeMap::new();
-        for index in indexes {
-            let Some(name) = &index.name else {
-                continue;
-            };
-            if !seen.insert(name) {
-                continue;
-            }
-            if !proxies.iter().any(|proxy| proxy.proxy_for.matches(index)) {
-                continue;
-            }
-            let env_name = name.to_env_var();
-            let key = EnvVars::index_artifact_base_url(&env_name);
-            let Some(value) = index_env_var(&key)? else {
-                continue;
-            };
-            if let Some(other) = overrides.insert(env_name, name) {
-                return Err(IndexSettingsError::AmbiguousName(
-                    other.clone(),
-                    name.clone(),
-                    key,
-                ));
-            }
-            index.artifact_base_url = Some(parse_url(&key, &value)?);
-        }
-        Ok(self)
+        index.artifact_base_url = Some(parse_url(&key, &value)?);
     }
+    Ok(())
 }

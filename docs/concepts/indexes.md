@@ -100,9 +100,14 @@ export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
 `UV_PROXY_INDEX` accepts one or more `name=URL` entries separated by whitespace. Each proxy requires
 both companion variables. As with [index credentials](#authentication), uppercase the proxy name and
 replace hyphens and periods with underscores in the variable names. Set
-`UV_PROXY_INDEX_{name}_PROXY_FOR` to the upstream's Simple API URL or its exact name. uv prepends
-the proxies listed in `UV_PROXY_INDEX` to those declared in configuration files. If two declarations
-target the same upstream, uv reports an error.
+`UV_PROXY_INDEX_{name}_PROXY_FOR` to the upstream's Simple API URL or its exact name.
+
+For each upstream, uv uses the first matching proxy declaration in full. uv reads proxies in
+declaration order within each source, starting with `UV_PROXY_INDEX`, followed by project, user, and
+system configuration.
+
+Proxy names must be unique across the environment and configuration files, even when one proxy
+overrides another.
 
 For a proxy named `mirror`, use `UV_INDEX_MIRROR_USERNAME` and `UV_INDEX_MIRROR_PASSWORD` for
 authentication.
@@ -132,9 +137,9 @@ artifact-base-url = "https://proxy.example.com/files/"
 proxy-for = "private"
 ```
 
-An index can have at most one proxy. Package files must have the same path after each index's
-`artifact-base-url`. For example, `https://downloads.example.com/packages/example/package.whl` maps
-to `https://proxy.example.com/files/example/package.whl`. Proxies that change package file paths are
+Package files must have the same path after each index's `artifact-base-url`. For example,
+`https://downloads.example.com/packages/example/package.whl` maps to
+`https://proxy.example.com/files/example/package.whl`. Proxies that change package file paths are
 not supported. uv does not check the upstream path when locking, so a proxy that changes it can
 produce a lockfile that works only through the proxy. To check, try a frozen install without the
 proxy in a fresh environment with an empty cache.

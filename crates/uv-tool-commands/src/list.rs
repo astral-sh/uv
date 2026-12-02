@@ -15,16 +15,14 @@ use uv_distribution_types::{IndexCapabilities, RequiresPython};
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
 use uv_python_types::LenientImplementationName;
-use uv_settings::ResolverInstallerOptions;
+use uv_settings::{Combine, ResolverInstallerOptions, ResolverInstallerSettings};
 use uv_tool::InstalledTools;
 use uv_warnings::warn_user;
 
-use crate::common::combine_tool_options;
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
-use uv_settings::ResolverInstallerSettings;
 
 /// List installed tools.
 #[expect(clippy::fn_params_excessive_bools)]
@@ -131,9 +129,10 @@ pub async fn list(
                 let filesystem = filesystem.clone();
                 async move {
                     let capabilities = IndexCapabilities::default();
-                    let options =
-                        combine_tool_options(args, tool.options().clone().into(), filesystem)?;
-                    let settings = ResolverInstallerSettings::try_from(options)?;
+                    let receipt = ResolverInstallerOptions::from(tool.options().clone());
+                    let settings = ResolverInstallerSettings::try_from(
+                        args.combine(receipt.combine(filesystem)),
+                    )?;
                     let interpreter = tool_env.environment().interpreter();
 
                     let client = RegistryClientBuilder::new(
