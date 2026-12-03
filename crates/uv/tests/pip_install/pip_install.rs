@@ -17013,8 +17013,10 @@ fn reject_windows_rewritten_pypy_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn warn_activation_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "activate.bash")?;
+    let repacked_wheel = repacked_wheel_with_entrypoints(
+        &context,
+        "[console_scripts]\nactivate.bash = foo:main\nTool_2 = foo:main\n",
+    )?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
     exit_code: 0 (success)
@@ -17026,6 +17028,10 @@ fn warn_activation_wheel_entrypoint_name() -> Result<()> {
      + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
     "
     );
+
+    let wrapper =
+        venv_bin_path(&context.venv).join(format!("Tool_2{}", std::env::consts::EXE_SUFFIX));
+    assert!(wrapper.is_file());
 
     Ok(())
 }
@@ -17046,13 +17052,9 @@ fn reject_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
     "
     );
 
-    let script_name = if cfg!(windows) {
-        "normalized-gui.exe"
-    } else {
-        "normalized-gui"
-    };
-    let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(!normalized_script.exists());
+    let wrapper = venv_bin_path(&context.venv)
+        .join(format!("normalized-gui{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
 
     Ok(())
 }
@@ -17073,39 +17075,9 @@ fn reject_normalized_wheel_entrypoint_paths() -> Result<()> {
     "
     );
 
-    let script_name = if cfg!(windows) {
-        "normalized-script.exe"
-    } else {
-        "normalized-script"
-    };
-    let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(!normalized_script.exists());
-
-    Ok(())
-}
-
-#[test]
-fn install_valid_wheel_entrypoint() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "Tool_2")?;
-
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
-    "
-    );
-
-    let script_name = if cfg!(windows) {
-        "Tool_2.exe"
-    } else {
-        "Tool_2"
-    };
-    let wrapper = venv_bin_path(&context.venv).join(script_name);
-    assert!(wrapper.exists());
+    let wrapper = venv_bin_path(&context.venv)
+        .join(format!("normalized-script{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
 
     Ok(())
 }
@@ -17131,8 +17103,9 @@ fn reject_invalid_gui_wheel_entrypoint_before_install() -> Result<()> {
 
     assert!(!context.site_packages().join("foo").exists());
     assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
-    let wrapper = if cfg!(windows) { "valid.exe" } else { "valid" };
-    assert!(!venv_bin_path(&context.venv).join(wrapper).exists());
+    let wrapper =
+        venv_bin_path(&context.venv).join(format!("valid{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
     Ok(())
 }
 

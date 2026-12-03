@@ -68,16 +68,12 @@ fn escape_bare_cr(ini: &str) -> Option<String> {
     }
     let mut escaped = String::with_capacity(ini.len());
     for line in ini.lines() {
-        let mut indent = true;
-        for c in line.chars() {
-            indent &= c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}');
-            match c {
-                '\r' if indent => escaped.push(' '),
-                '\r' => escaped.push_str("\x0b\t"),
-                '\x0b' if !indent => escaped.push_str("\x0b "),
-                _ => escaped.push(c),
-            }
-        }
+        // Only the number of leading whitespace characters matters for continuations.
+        let body = line
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+        let indent = &line[..line.len() - body.len()];
+        escaped.extend(indent.chars().map(|_| ' '));
+        escaped.push_str(&body.replace('\x0b', "\x0b ").replace('\r', "\x0b\t"));
         escaped.push('\n');
     }
     Some(escaped)
@@ -120,12 +116,14 @@ impl EntryPoints {
             .parse(escaped.as_deref().unwrap_or(ini))
             .map_err(|err| Error::InvalidWheel(format!("`entry_points.txt` is invalid: {err}")))?;
 
-        for section in ["console_scripts", "gui_scripts"] {
-            for (name, _) in entry_points
+        let scripts = |section| {
+            entry_points
                 .section(section)
                 .into_iter()
                 .flat_map(Section::iter)
-            {
+        };
+        for section in ["console_scripts", "gui_scripts"] {
+            for (name, _) in scripts(section) {
                 if matches!(name, "" | "." | "..") || !name.chars().all(valid_script_char) {
                     let name = unescape_bare_cr(name, escaped.is_some());
                     return Err(Error::InvalidWheel(format!(
@@ -136,10 +134,7 @@ impl EntryPoints {
         }
 
         let read_scripts = |section| {
-            entry_points
-                .section(section)
-                .into_iter()
-                .flat_map(Section::iter)
+            scripts(section)
                 .map(|(name, value)| {
                     Script::from_value(name, &unescape_bare_cr(value, escaped.is_some()))
                 })
@@ -183,18 +178,17 @@ mod test {
 
     #[test]
     fn warehouse_script_names() -> Result<(), Error> {
+        for name in [
+            "Tool_2", ".tool", "tool.", "café", "cmd²", "\u{088f}", "a-b",
+        ] {
+            let points = EntryPoints::parse(
+                &format!("[console_scripts]\n{name} = pkg:main\n[gui_scripts]\n{name} = pkg:main"),
+                12,
+            )?;
+            assert_eq!(points.console_scripts[0].name, name);
+            assert_eq!(points.gui_scripts[0].name, name);
+        }
         for section in ["console_scripts", "gui_scripts"] {
-            for name in [
-                "Tool_2", ".tool", "tool.", "café", "cmd²", "\u{088f}", "a-b",
-            ] {
-                let points = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12)?;
-                let scripts = if section == "console_scripts" {
-                    points.console_scripts
-                } else {
-                    points.gui_scripts
-                };
-                assert_eq!(scripts[0].name, name);
-            }
             for name in [
                 ".",
                 "..",
