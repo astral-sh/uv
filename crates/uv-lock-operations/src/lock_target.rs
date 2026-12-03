@@ -709,17 +709,17 @@ requires-dist = [{ name = "sniffio" }]
         assert_eq!(find_lock_format_error(FORMATTED), None);
     }
 
-    #[test_case(FORMATTED.replacen("\n    {", "\n{", 1); "unindented table")]
-    #[test_case(FORMATTED.replacen("\n    \"", "\n\"", 1); "unindented string")]
-    #[test_case(FORMATTED.replacen(" = ", "  = ", 1); "extra equals space")]
-    #[test_case(FORMATTED.replacen(" = ", "=", 1); "no equals spaces")]
-    #[test_case(FORMATTED.replacen(", ", ",  ", 1); "extra comma space")]
-    #[test_case(FORMATTED.replacen("{ ", "{", 1); "no opening brace space")]
-    #[test_case(FORMATTED.replacen(" }", "}", 1); "no closing brace space")]
-    #[test_case(FORMATTED.replacen('\n', "\r\n", 1); "carriage return")]
-    #[test_case(FORMATTED.replacen('\n', " \n", 1); "trailing space")]
-    #[test_case(FORMATTED.trim_end_matches('\n').to_owned(); "missing final newline")]
-    fn rejects_lock_format_changes(unformatted: String) {
-        assert!(find_lock_format_error(&unformatted).is_some());
+    #[test_case(&FORMATTED.replacen("\n    {", "\n{", 1); "unindented table")]
+    #[test_case(&FORMATTED.replacen("\n    \"", "\n\"", 1); "unindented string")]
+    #[test_case(&FORMATTED.replacen(" = ", "  = ", 1); "extra equals space")]
+    #[test_case(&FORMATTED.replacen(" = ", "=", 1); "no equals spaces")]
+    #[test_case(&FORMATTED.replacen(", ", ",  ", 1); "extra comma space")]
+    #[test_case(&FORMATTED.replacen("{ ", "{", 1); "no opening brace space")]
+    #[test_case(&FORMATTED.replacen(" }", "}", 1); "no closing brace space")]
+    #[test_case(&FORMATTED.replacen('\n', "\r\n", 1); "carriage return")]
+    #[test_case(&FORMATTED.replacen('\n', " \n", 1); "trailing space")]
+    #[test_case(FORMATTED.trim_end_matches('\n'); "missing final newline")]
+    fn rejects_lock_format_changes(unformatted: &str) {
+        assert!(find_lock_format_error(unformatted).is_some());
     }
 }
