@@ -37,6 +37,7 @@ uv-warnings = { workspace = true }
 bitflags = { workspace = true }
 fs-err = { workspace = true }
 http = { workspace = true }
+indexmap = { workspace = true, features = ["serde"] }
 itertools = { workspace = true }
 jiff = { workspace = true, features = [
   "tz-system",

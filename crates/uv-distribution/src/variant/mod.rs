@@ -63,11 +63,17 @@ trait VendoredVariantProvider: Sync {
     fn properties(&self, target: &Platform) -> Option<&[SupportedVariantFeature]>;
 }
 
-/// Collect the variant properties supported by enabled static and vendored providers.
+/// Collect the platform's supported properties from the package's enabled providers unless
+/// an explicit variants target overrides them.
 pub fn supported_variant_properties(
     metadata: &VariantsJsonContent,
-    target: &Platform,
+    platform: &Platform,
+    variants_target: Option<&SupportedVariantProperties>,
 ) -> SupportedVariantProperties {
+    if let Some(target) = variants_target {
+        return target.clone();
+    }
+
     let detected = metadata
         .provider_requests()
         .filter_map(|(namespace, request)| {
@@ -89,7 +95,7 @@ pub fn supported_variant_properties(
                 }
                 return None;
             };
-            Some((namespace, provider.properties(target)?))
+            Some((namespace, provider.properties(platform)?))
         });
     metadata.supported_properties(detected)
 }

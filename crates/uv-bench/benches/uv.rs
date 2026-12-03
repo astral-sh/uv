@@ -647,6 +647,7 @@ mod resolver {
             &cache,
             &build_constraints,
             interpreter,
+            None,
             &index_locations,
             &flat_index,
             &dependency_metadata,

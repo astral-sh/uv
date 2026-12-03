@@ -12,7 +12,7 @@ use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
     BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, DistributionId,
     ExtraBuildRequires, ExtraBuildVariables, IndexCapabilities, IndexLocations, InstalledDist,
-    IsBuildBackendError, PackageConfigSettings, Requirement,
+    IsBuildBackendError, PackageConfigSettings, Requirement, SupportedVariantProperties,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -99,6 +99,9 @@ pub trait BuildContext {
     // run async code to get the interpreter, to resolve the Python version.
     /// Return a reference to the interpreter.
     fn interpreter(&self) -> impl Future<Output = &Interpreter> + '_;
+
+    /// The explicit wheel variant target, if the user supplied one.
+    fn variants_target(&self) -> Option<&SupportedVariantProperties>;
 
     /// Return a reference to the cache.
     fn cache(&self) -> &Cache;

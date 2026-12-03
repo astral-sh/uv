@@ -10,7 +10,7 @@ use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     BuildInfo, BuildVariables, CachedRegistryDist, ConfigSettings, ExtraBuildRequirement,
     ExtraBuildRequires, ExtraBuildVariables, Hashed, Index, IndexFormat, IndexLocations, IndexUrl,
-    PackageConfigSettings, RegistryBuiltDist, RegistrySourceDist,
+    PackageConfigSettings, RegistryBuiltDist, RegistrySourceDist, SupportedVariantProperties,
 };
 use uv_fs::{directories, files};
 use uv_normalize::PackageName;
@@ -79,6 +79,7 @@ impl IndexEntry<'_> {
 pub struct RegistryWheelIndex<'a> {
     cache: &'a Cache,
     tags: &'a Tags,
+    variants_target: Option<&'a SupportedVariantProperties>,
     index_locations: &'a IndexLocations,
     hasher: &'a HashStrategy,
     index: FxHashMap<&'a PackageName, Vec<IndexEntry<'a>>>,
@@ -93,6 +94,7 @@ impl<'a> RegistryWheelIndex<'a> {
     pub fn new(
         cache: &'a Cache,
         tags: &'a Tags,
+        variants_target: Option<&'a SupportedVariantProperties>,
         index_locations: &'a IndexLocations,
         hasher: &'a HashStrategy,
         config_settings: &'a ConfigSettings,
@@ -103,6 +105,7 @@ impl<'a> RegistryWheelIndex<'a> {
         Self {
             cache,
             tags,
+            variants_target,
             index_locations,
             hasher,
             config_settings,
@@ -217,7 +220,8 @@ impl<'a> RegistryWheelIndex<'a> {
         name: &'a PackageName,
         matches: impl Fn(&IndexEntry<'_>) -> bool,
     ) -> impl Iterator<Item = &IndexEntry<'_>> {
-        let target = self.tags.python_platform();
+        let platform = self.tags.python_platform();
+        let variants_target = self.variants_target;
         self.get_impl(name)
             .iter()
             .rev()
@@ -227,7 +231,8 @@ impl<'a> RegistryWheelIndex<'a> {
                     && check_wheel_variant_compatibility(
                         &entry.dist.filename,
                         &entry.dist.path,
-                        target,
+                        platform,
+                        variants_target,
                     )
                     .is_ok()
             })
