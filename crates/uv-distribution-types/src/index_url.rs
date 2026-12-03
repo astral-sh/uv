@@ -388,6 +388,14 @@ impl IndexLocations {
         &self.indexes
     }
 
+    /// Remove proxy declarations and routes, keeping the resolved upstream indexes.
+    #[must_use]
+    pub fn without_proxies(mut self) -> Self {
+        self.proxy_indexes.clear();
+        self.routes.clear();
+        self
+    }
+
     /// Return configured package indexes in declaration order, excluding proxy indexes.
     pub(crate) fn configured_indexes(&self) -> impl Iterator<Item = &Index> {
         declared_indexes(self.indexes.iter()).filter(|_| !self.no_index)

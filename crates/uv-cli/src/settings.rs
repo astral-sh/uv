@@ -5028,7 +5028,10 @@ impl PublishSettings {
                 .unwrap_or_default(),
             check_url: args.check_url.combine(check_url),
             index: args.index,
-            index_locations: environment.resolve_index_locations(indexes)?,
+            // A proxy can hide recently published files. Bypass it after validating the configuration.
+            index_locations: environment
+                .resolve_index_locations(indexes)?
+                .without_proxies(),
         })
     }
 }
