@@ -31,10 +31,11 @@ use crate::dirhash::{
 use crate::{Error, insecure_no_validate};
 
 mod zip_download;
-pub use zip_download::ZipRanges;
+pub use zip_download::{ZipRange, ZipRanges};
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
+const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalHeaderEntry {
@@ -99,8 +100,6 @@ pub async fn unzip_streaming<R: tokio::io::AsyncRead + Unpin>(
     hash_contents: bool,
     ranges: Option<ZipRanges>,
 ) -> Result<(TempDir, UnzipOutput), Error> {
-    const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
-
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
     let backend = ZipBackend::current();
