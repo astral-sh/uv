@@ -133,6 +133,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-trait"
+version = "0.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fa7891d7630585924411f7a2ab5caf128f07fce3bb5176b83c473221eeceaca"
+dependencies = [
+ "cap-std",
+ "thiserror",
+ "tokio",
+ "walkdir",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "arcstr"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4919,7 +4932,7 @@ version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57e49f65fba3d570e68ef8130a09ed553e6ab88d2596488e0a6d8e2fb0fc679f"
 dependencies = [
- "archive-trait",
+ "archive-trait 0.0.18",
  "tar-framing",
  "thiserror",
  "tokio",
@@ -9082,11 +9095,11 @@ dependencies = [
 
 [[package]]
 name = "zip-codec"
-version = "0.0.18"
+version = "0.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8f8a1884005ebd655623da4272c6e9415c6b4f44976588ef027e1aa716db67a"
+checksum = "db3c1cb06528978d626166f53364b0f7446d747d6a905b2adc0847c3b5b79574"
 dependencies = [
- "archive-trait",
+ "archive-trait 0.0.19",
  "crc32fast",
  "flate2",
  "thiserror",
@@ -9096,9 +9109,9 @@ dependencies = [
 
 [[package]]
 name = "zip-framing"
-version = "0.0.18"
+version = "0.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08664b81b2871bd2e0edeaa9c9ae3f2486ae40251b7575fef935e31fa7340fce"
+checksum = "ccc1a5369aa21959df3784e3429011867e926102a9fd7d7170a00e514021b2e7"
 dependencies = [
  "crc32fast",
  "memchr",

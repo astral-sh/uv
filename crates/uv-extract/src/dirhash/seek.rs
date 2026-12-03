@@ -17,7 +17,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
 use uv_preview::ZipBackend;
 use uv_threads::initialize_rayon_once;
-use zip_codec::{IndexedEntry, Limits, Member, MemberPayload, ZipArchive};
+use zip_codec::{IndexedEntry, Member, MemberPayload, ZipArchive};
 
 use super::{
     DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
@@ -152,34 +152,18 @@ fn hashed_output(
     })
 }
 
-/// Open an independent decoder per worker over the same immutable file.
+/// Share the central directory across workers with independent file cursors.
 pub(crate) fn unzip_codec(
     file: fs_err::File,
     target: &Path,
     hash_contents: bool,
 ) -> Result<UnzipOutput, Error> {
-    let length = file.metadata().map_err(Error::Io)?.len();
     let reader = CloneableSeekableReader::new(file);
-    let open = || block_on(crate::open_zip(AllowStdIo::new(reader.clone()).compat()));
-    let archive = open()?;
+    let archive = block_on(crate::open_zip(AllowStdIo::new(reader.clone()).compat()))?;
     let entries = codec_paths(archive.entries())?;
 
-    // Each decoder accounts for local headers independently. All bytes outside
-    // the compressed payloads bound the total metadata. Use a single decoder
-    // if that bound exceeds its budget, and limit duplication of large indexes.
-    let overhead = archive
-        .entries()
-        .iter()
-        .try_fold(length, |remaining, entry| {
-            remaining.checked_sub(entry.directory().compressed_size())
-        });
-    let budget = Limits::default().metadata_size;
-    let copies = (budget / overhead.unwrap_or(budget).max(1)).max(1);
     initialize_rayon_once();
-    let workers = rayon::current_num_threads()
-        .min(entries.len())
-        .min(usize::try_from(copies).unwrap_or(usize::MAX))
-        .min(8);
+    let workers = rayon::current_num_threads().min(entries.len()).min(8);
 
     let directories = Mutex::new(FxHashSet::default());
     let mut extracted: Vec<_> = entries.iter().map(|_| None).collect();
@@ -188,10 +172,20 @@ pub(crate) fn unzip_codec(
     let mut pending: Vec<_> = entries.into_iter().zip(&mut extracted).collect();
     pending.sort_unstable_by_key(|((index, _), _)| archive.entries()[*index].directory().size());
     let pending = Mutex::new(pending);
-    // Rayon can split a parallel iterator into many more jobs than threads.
-    // Schedule the decoders explicitly so each parses the directory only once.
-    rayon::iter::once(Some(archive))
-        .chain((1..workers).into_par_iter().map(|_| None))
+    // Clone before resolving any entries. If local records could exceed the
+    // metadata budget, the codec requires a single decoder to account for them.
+    let mut archives = Vec::with_capacity(workers);
+    for _ in 1..workers {
+        let Some(worker) =
+            archive.try_clone_with_reader(AllowStdIo::new(reader.clone()).compat())?
+        else {
+            break;
+        };
+        archives.push(worker);
+    }
+    archives.push(archive);
+    archives
+        .into_par_iter()
         .try_for_each(|mut archive| -> Result<(), Error> {
             let mut buffer = Vec::new();
             loop {
@@ -202,12 +196,8 @@ pub(crate) fn unzip_codec(
                 let Some(((index, path), output)) = next else {
                     return Ok(());
                 };
-                let archive = match &mut archive {
-                    Some(archive) => archive,
-                    None => archive.insert(open()?),
-                };
                 let result = block_on(extract_codec_entry(
-                    archive,
+                    &mut archive,
                     index,
                     path,
                     target,
