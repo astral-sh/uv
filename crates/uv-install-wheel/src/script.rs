@@ -3,7 +3,6 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use regex::regex;
 use serde::Serialize;
-use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
@@ -59,34 +58,6 @@ fn valid_script_char(c: char) -> bool {
         || GeneralCategoryGroup::Number.contains(category)
 }
 
-/// `ConfigParser.read_string` splits only on LF, while astral-ini also splits
-/// on bare CR. Encode CR as whitespace, keeping indentation width and distinct
-/// keys and section names. Escape literal vertical tabs in the line body too.
-fn escape_bare_cr(ini: &str) -> Option<String> {
-    if !ini.lines().any(|line| line.contains('\r')) {
-        return None;
-    }
-    let mut escaped = String::with_capacity(ini.len());
-    for line in ini.lines() {
-        // Only the number of leading whitespace characters matters for continuations.
-        let body = line
-            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
-        let indent = &line[..line.len() - body.len()];
-        escaped.extend(indent.chars().map(|_| ' '));
-        escaped.push_str(&body.replace('\x0b', "\x0b ").replace('\r', "\x0b\t"));
-        escaped.push('\n');
-    }
-    Some(escaped)
-}
-
-fn unescape_bare_cr(value: &str, escaped: bool) -> Cow<'_, str> {
-    if escaped && value.contains('\x0b') {
-        Cow::Owned(value.replace("\x0b\t", "\r").replace("\x0b ", "\x0b"))
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
 /// Console and GUI scripts declared by an `entry_points.txt` metadata file.
 #[derive(Default)]
 pub(crate) struct EntryPoints {
@@ -109,11 +80,10 @@ impl EntryPoints {
         // Per the Entry Points specification, `entry_points.txt` is a case-sensitive
         // INI file that only uses `=` as the field delimiter.
         // See: <https://packaging.python.org/en/latest/specifications/entry-points/#file-format>
-        let escaped = escape_bare_cr(ini);
         let entry_points = Options::default()
             .case_sensitive(true)
             .delimiters(Delimiters::Equals)
-            .parse(escaped.as_deref().unwrap_or(ini))
+            .parse(ini)
             .map_err(FormatError::InvalidEntryPoints)?;
 
         let scripts = |section| {
@@ -125,10 +95,9 @@ impl EntryPoints {
         for section in ["console_scripts", "gui_scripts"] {
             for (name, _) in scripts(section) {
                 if matches!(name, "" | "." | "..") || !name.chars().all(valid_script_char) {
-                    let name = unescape_bare_cr(name, escaped.is_some());
                     return Err(FormatError::InvalidEntryPointName {
                         section,
-                        name: name.into_owned(),
+                        name: name.to_owned(),
                     });
                 }
             }
@@ -136,9 +105,7 @@ impl EntryPoints {
 
         let read_scripts = |section| {
             scripts(section)
-                .map(|(name, value)| {
-                    Script::from_value(name, &unescape_bare_cr(value, escaped.is_some()))
-                })
+                .map(|(name, value)| Script::from_value(name, value))
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut console_scripts = read_scripts("console_scripts")?;
@@ -203,7 +170,6 @@ mod test {
                 "[example",
                 "pip3.+1",
                 "a\rb",
-                "a\x0b\rb",
                 "a\tb",
             ] {
                 let result = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12);
