@@ -16,9 +16,10 @@ use hyper::body::Frame;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use indoc::{formatdoc, indoc};
-use insta::{allow_duplicates, assert_snapshot};
+use insta::assert_snapshot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use test_case::test_case;
 use tokio_stream::wrappers::ReceiverStream;
 use wiremock::matchers::{any, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -26,7 +27,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 #[cfg(feature = "test-pypi")]
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
-use uv_test::{TestContext, uv_snapshot};
+use uv_test::{TestContext, capture_uv_snapshot, uv_snapshot};
 
 /// Creates a CONNECT tunnel proxy that forwards connections to the target.
 ///
@@ -1354,7 +1355,13 @@ fn wheel_server(
     (server, guard, requests, hash)
 }
 
-fn assert_wheel_download(
+#[test_case(RangeResponse::Supported, 1, 3, 1; "range supported")]
+#[test_case(RangeResponse::Limited { known_length: true }, 1, 3, 2; "partial range")]
+#[test_case(RangeResponse::Limited { known_length: false }, 1, 3, 2; "partial range of unknown length")]
+#[test_case(RangeResponse::Ignored, 1, 3, 1; "range ignored")]
+#[test_case(RangeResponse::NotAdvertised, 1, 4, 0; "range not advertised")]
+#[test_case(RangeResponse::Unsatisfiable, 2, 5, 1; "unsatisfiable range retries in full")]
+fn direct_url_range_resume(
     range_response: RangeResponse,
     retries: usize,
     full_requests: usize,
@@ -1363,23 +1370,18 @@ fn assert_wheel_download(
     let context = uv_test::test_context!("3.12");
     let (server, _guard, requests, hash) = wheel_server(&context, range_response, retries);
     write_wheel_lockfile(&context, &server, 932, &hash)?;
-    allow_duplicates! {
-        uv_snapshot!(context.filters(), context
+    let snapshot = capture_uv_snapshot!(
+        context.filters(),
+        context
             .pip_sync()
             .arg("--preview")
             .arg("pylock.toml")
             .env(EnvVars::UV_HTTP_RETRIES, retries.to_string())
             .env(EnvVars::UV_HTTP_TIMEOUT, "1")
             .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
-            .env(EnvVars::RUST_LOG, "warn"), @"
-        exit_code: 0 (success)
-        ----- stderr -----
-        WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
-        Prepared 1 package in [TIME]
-        Installed 1 package in [TIME]
-         + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
-        ");
-    }
+            .env(EnvVars::RUST_LOG, "warn")
+    );
+    assert_snapshot!("direct_url_range_resume", snapshot);
     assert_eq!(requests.full.load(Ordering::Relaxed), full_requests);
     assert_eq!(requests.resumed.load(Ordering::Relaxed), resumed_requests);
 
@@ -1393,24 +1395,16 @@ fn assert_wheel_download(
     );
     let metadata = context.read(site_packages.join("build_tag-1.0.0.dist-info/METADATA"));
     let wheel = context.read(site_packages.join("build_tag-1.0.0.dist-info/WHEEL"));
-    allow_duplicates! {
-        assert_snapshot!(metadata, @"
-        Metadata-Version: 2.3
-        Name: build-tag
-        Version: 1.0.0
-        ");
-        assert_snapshot!(wheel, @"
-        Wheel-Version: 1.0
-        Generator: hatchling 1.26.3
-        Root-Is-Purelib: true
-        Tag: py2-none-any
-        Tag: py3-none-any
-        ");
-    }
+    assert_snapshot!("direct_url_range_resume_metadata", metadata);
+    assert_snapshot!("direct_url_range_resume_wheel", wheel);
     Ok(())
 }
 
-fn assert_wheel_download_timeout(
+#[test_case(RangeResponse::Unsatisfiable, 1, 3, 1; "unsatisfiable range does not bypass retry")]
+#[test_case(RangeResponse::Supported, 0, 2, 0; "resume disabled")]
+#[test_case(RangeResponse::Interrupted, 2, 4, 2; "resume retry limit")]
+#[test_case(RangeResponse::LimitedThenInterrupted, 1, 3, 2; "successful resume does not reset retries")]
+fn direct_url_range_resume_timeout(
     range_response: RangeResponse,
     retries: usize,
     full_requests: usize,
@@ -1420,23 +1414,17 @@ fn assert_wheel_download_timeout(
     let (server, _guard, requests, _) = wheel_server(&context, range_response, retries);
 
     let wheel_url = format!("{server}/build_tag-1.0.0-1-py2.py3-none-any.whl");
-    allow_duplicates! {
-        uv_snapshot!(context.filters(), context
+    let snapshot = capture_uv_snapshot!(
+        context.filters(),
+        context
             .pip_install()
             .arg(format!("build-tag @ {wheel_url}"))
             .env(EnvVars::UV_HTTP_RETRIES, retries.to_string())
             .env(EnvVars::UV_HTTP_TIMEOUT, "1")
             .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
-            .env(EnvVars::RUST_LOG, "warn"), @"
-        exit_code: 2 (failure)
-        ----- stderr -----
-        Resolved 1 package in [TIME]
-        WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
-        error: Failed to download `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`
-          cause: Failed to write to the distribution cache
-          cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
-        ");
-    }
+            .env(EnvVars::RUST_LOG, "warn")
+    );
+    assert_snapshot!("direct_url_range_resume_timeout", snapshot);
     assert_eq!(requests.full.load(Ordering::Relaxed), full_requests);
     assert_eq!(requests.resumed.load(Ordering::Relaxed), resumed_requests);
 }
@@ -1502,48 +1490,6 @@ fn direct_url_content_length_mismatch() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn direct_url_range_resume() -> Result<()> {
-    assert_wheel_download(RangeResponse::Supported, 1, 3, 1)
-}
-
-#[test]
-fn direct_url_partial_range_resume() -> Result<()> {
-    assert_wheel_download(RangeResponse::Limited { known_length: true }, 1, 3, 2)
-}
-
-#[test]
-fn direct_url_partial_range_resume_unknown_length() -> Result<()> {
-    assert_wheel_download(
-        RangeResponse::Limited {
-            known_length: false,
-        },
-        1,
-        3,
-        2,
-    )
-}
-
-#[test]
-fn direct_url_ignored_range_resume() -> Result<()> {
-    assert_wheel_download(RangeResponse::Ignored, 1, 3, 1)
-}
-
-#[test]
-fn direct_url_no_range_resume() -> Result<()> {
-    assert_wheel_download(RangeResponse::NotAdvertised, 1, 4, 0)
-}
-
-#[test]
-fn direct_url_unsatisfiable_range_retries_in_full() -> Result<()> {
-    assert_wheel_download(RangeResponse::Unsatisfiable, 2, 5, 1)
-}
-
-#[test]
-fn direct_url_unsatisfiable_range_does_not_bypass_retry() {
-    assert_wheel_download_timeout(RangeResponse::Unsatisfiable, 1, 3, 1);
-}
-
 /// An invalid continuation response does not bypass regular retry handling.
 #[test]
 fn direct_url_invalid_range_does_not_bypass_retry() {
@@ -1596,19 +1542,4 @@ fn direct_url_range_size_mismatch() {
     ");
     // Two streaming attempts precede the download fallback; the range mismatch ends the attempt.
     assert_eq!(requests.full.load(Ordering::Relaxed), 3);
-}
-
-#[test]
-fn direct_url_range_resume_disabled() {
-    assert_wheel_download_timeout(RangeResponse::Supported, 0, 2, 0);
-}
-
-#[test]
-fn direct_url_range_resume_retry_limit() {
-    assert_wheel_download_timeout(RangeResponse::Interrupted, 2, 4, 2);
-}
-
-#[test]
-fn direct_url_range_resume_success_does_not_reset_retries() {
-    assert_wheel_download_timeout(RangeResponse::LimitedThenInterrupted, 1, 3, 2);
 }

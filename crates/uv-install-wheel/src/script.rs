@@ -112,31 +112,25 @@ impl EntryPoints {
 
 #[cfg(test)]
 mod test {
+    use test_case::test_case;
+
     use crate::Error;
     use crate::script::{EntryPoints, Script};
 
-    #[test]
-    fn test_valid_script_names() {
-        for case in [
-            "foomod:main",
-            "foomod:main_bar [bar,baz]",
-            "pylutron_caseta.cli:lap_pair[cli]",
-        ] {
-            assert!(Script::from_value("script", case).is_ok());
-        }
+    #[test_case("foomod:main"; "no extras")]
+    #[test_case("foomod:main_bar [bar,baz]"; "multiple extras")]
+    #[test_case("pylutron_caseta.cli:lap_pair[cli]"; "dotted module")]
+    fn test_valid_script_names(value: &str) {
+        assert!(Script::from_value("script", value).is_ok());
     }
 
-    #[test]
-    fn test_invalid_script_names() {
-        for case in [
-            "",                     // Empty
-            ":weh",                 // invalid module
-            "foomod:main_bar [bar", // extras malformed
-            "pylutron_caseta",      // missing function part
-            "weh:",                 // invalid function
-        ] {
-            assert!(Script::from_value("script", case).is_err(), "case: {case}");
-        }
+    #[test_case(""; "empty")]
+    #[test_case(":weh"; "missing module")]
+    #[test_case("foomod:main_bar [bar"; "malformed extras")]
+    #[test_case("pylutron_caseta"; "missing function part")]
+    #[test_case("weh:"; "empty function")]
+    fn test_invalid_script_names(value: &str) {
+        assert!(Script::from_value("script", value).is_err());
     }
 
     #[test]

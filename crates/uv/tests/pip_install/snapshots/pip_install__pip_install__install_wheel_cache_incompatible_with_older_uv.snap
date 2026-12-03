@@ -1,0 +1,14 @@
+---
+source: crates/uv/tests/pip_install/pip_install.rs
+expression: snapshot
+---
+exit_code: 0 (success)
+----- stderr -----
+Resolved 1 package in [TIME]
+Prepared 1 package in [TIME]
+Installed 1 package in [TIME]
+ + uv==[VERSION]
+Resolved 1 package in [TIME]
+Prepared 1 package in [TIME]
+Installed 1 package in [TIME]
+ + large-wheel==1.0.0 (from file://[TEMP_DIR]/large_wheel-1.0.0-py3-none-any.whl)

@@ -14,6 +14,8 @@ use serde_json::json;
 #[cfg(feature = "test-universal")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "test-universal")]
+use test_case::test_case;
+#[cfg(feature = "test-universal")]
 use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
 use wiremock::{
@@ -38,9 +40,9 @@ use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use uv_test::{READ_ONLY_GITHUB_TOKEN, decode_token};
-use uv_test::{diff_snapshot, uv_snapshot};
 #[cfg(feature = "test-universal")]
-use uv_test::{download_to_disk, venv_bin_path};
+use uv_test::{TestContext, capture_uv_snapshot, download_to_disk, venv_bin_path};
+use uv_test::{diff_snapshot, uv_snapshot};
 
 /// Lock validation warnings should explain why a local dependency's metadata could not be read.
 #[cfg(feature = "test-universal")]
@@ -2615,16 +2617,16 @@ fn lock_wheel_path_relock_hash_mismatch() -> Result<()> {
     Ok(())
 }
 
-/// Unrelated project changes retain direct archive hashes until an explicit upgrade releases them.
 #[cfg(feature = "test-universal")]
-#[tokio::test]
-async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
+const RELOCK_SDIST_FILENAME: &str = "demo_pkg-1.0.0.tar.gz";
+
+#[cfg(feature = "test-universal")]
+async fn lock_sdist_url_relock_fixture() -> Result<(TestContext, PackageServer, Vec<u8>, String)> {
     let context = uv_test::test_context!("3.12").with_filtered_http_retries();
-    let filename = "demo_pkg-1.0.0.tar.gz";
     let sentinel = context.temp_dir.child("backend-executed");
     let name = "demo-pkg".parse()?;
     let server = PackageServer::new(&name).await;
-    let archive_url = server.file_url(filename);
+    let archive_url = server.file_url(RELOCK_SDIST_FILENAME);
     let version = "1.0.0".parse()?;
     let trusted = generate_source_archive(&name, &version, "", None)?;
     let replacement = generate_source_archive(&name, &version, "", Some(sentinel.path()))?;
@@ -2633,7 +2635,7 @@ async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
     let context = context
         .with_filter((trusted_digest, "[TRUSTED_HASH]"))
         .with_filter((replacement_digest, "[REPLACEMENT_HASH]"));
-    server.serve(filename, &trusted, None).await;
+    server.serve(RELOCK_SDIST_FILENAME, &trusted, None).await;
     let pyproject = context.temp_dir.child("pyproject.toml");
     pyproject.write_str(&formatdoc! {r#"
         [project]
@@ -2646,15 +2648,23 @@ async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
         dev = ["demo-pkg"]
         empty = []
     "#})?;
-    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 2 packages in [TIME]
-    ");
+    let snapshot = capture_uv_snapshot!(context.filters(), context.lock().arg("--no-cache"));
+    assert_snapshot!("lock_sdist_url_relock_initial_lock", snapshot);
     let locked = context.read("uv.lock");
+    pyproject.write_str(&context.read("pyproject.toml").replace(">=3.12", ">=3.12.1"))?;
+    Ok((context, server, replacement, locked))
+}
+
+/// Unrelated project changes retain direct archive hashes, while a new URL is a new identity.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
+    let (context, server, replacement, locked) = lock_sdist_url_relock_fixture().await?;
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let archive_url = server.file_url(RELOCK_SDIST_FILENAME);
 
     // The same bytes remain usable when a Python requirement change forces fresh resolution.
-    pyproject.write_str(&context.read("pyproject.toml").replace(">=3.12", ">=3.12.1"))?;
     uv_snapshot!(context.filters(), context.sync().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -2670,7 +2680,9 @@ async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
     );
     context.temp_dir.child("uv.lock").write_str(&locked)?;
 
-    server.serve(filename, &replacement, None).await;
+    server
+        .serve(RELOCK_SDIST_FILENAME, &replacement, None)
+        .await;
 
     // Installing an already-present package must still validate the archive used for resolution.
     uv_snapshot!(context.filters(), context.sync().arg("--no-cache"), @"
@@ -2691,66 +2703,70 @@ async fn lock_sdist_url_relock_hash_mismatch() -> Result<()> {
     );
     assert_eq!(context.read("uv.lock"), locked);
 
-    insta::allow_duplicates! {
-        for args in [
-            vec![],
-            vec!["--refresh"],
-            vec!["--upgrade-package", "project"],
-            vec!["--upgrade-group", "empty"],
-            vec!["--locked", "--upgrade-package", "demo-pkg"],
-            vec!["--locked", "--upgrade-group", "dev"],
-        ] {
-            uv_snapshot!(context.filters(), context.lock().args(args).arg("--no-cache"), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-            error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz`
-              cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz`
-
-                     Expected:
-                       sha256:[TRUSTED_HASH]
-
-                     Computed:
-                       sha256:[REPLACEMENT_HASH]
-            ");
-            assert!(!sentinel.exists(), "relocking executed the replacement");
-            assert_eq!(context.read("uv.lock"), locked);
-        }
-    }
-
-    // Each explicit upgrade mode releases the selected package's recorded hash.
-    insta::allow_duplicates! {
-        for args in [
-            vec!["--upgrade-package", "demo-pkg"],
-            vec!["--upgrade-group", "dev"],
-            vec!["--upgrade"],
-        ] {
-            uv_snapshot!(context.filters(), context.lock().args(args).arg("--no-cache"), @"
-            exit_code: 0 (success)
-            ----- stderr -----
-            Resolved 2 packages in [TIME]
-            ");
-            assert!(sentinel.exists());
-            assert_ne!(context.read("uv.lock"), locked);
-            context.temp_dir.child("uv.lock").write_str(&locked)?;
-            fs_err::remove_file(&sentinel)?;
-        }
-        Ok::<(), anyhow::Error>(())
-    }?;
-
     // A new direct URL is a new identity and does not require an upgrade flag.
-    let replacement_server = PackageServer::new(&name).await;
-    replacement_server.serve(filename, &replacement, None).await;
-    pyproject.write_str(
-        &context
-            .read("pyproject.toml")
-            .replace(&archive_url, &replacement_server.file_url(filename)),
-    )?;
+    let replacement_server = PackageServer::new(&"demo-pkg".parse()?).await;
+    replacement_server
+        .serve(RELOCK_SDIST_FILENAME, &replacement, None)
+        .await;
+    pyproject.write_str(&context.read("pyproject.toml").replace(
+        &archive_url,
+        &replacement_server.file_url(RELOCK_SDIST_FILENAME),
+    ))?;
     uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     assert!(sentinel.exists());
+    Ok(())
+}
+
+/// Relocking without upgrading the source must enforce its recorded hash.
+#[cfg(feature = "test-universal")]
+#[test_case(&[]; "ordinary relock")]
+#[test_case(&["--refresh"]; "refresh")]
+#[test_case(&["--upgrade-package", "project"]; "unrelated package upgrade")]
+#[test_case(&["--upgrade-group", "empty"]; "unrelated group upgrade")]
+#[test_case(&["--locked", "--upgrade-package", "demo-pkg"]; "locked package upgrade")]
+#[test_case(&["--locked", "--upgrade-group", "dev"]; "locked group upgrade")]
+#[tokio::test]
+async fn lock_sdist_url_relock_retains_hash(args: &[&str]) -> Result<()> {
+    let (context, server, replacement, locked) = lock_sdist_url_relock_fixture().await?;
+    let sentinel = context.temp_dir.child("backend-executed");
+    server
+        .serve(RELOCK_SDIST_FILENAME, &replacement, None)
+        .await;
+
+    let snapshot = capture_uv_snapshot!(
+        context.filters(),
+        context.lock().args(args).arg("--no-cache")
+    );
+    assert_snapshot!("lock_sdist_url_relock_retains_hash", snapshot);
+    assert!(!sentinel.exists(), "relocking executed the replacement");
+    assert_eq!(context.read("uv.lock"), locked);
+    Ok(())
+}
+
+/// Explicitly upgrading the source releases its recorded hash.
+#[cfg(feature = "test-universal")]
+#[test_case(&["--upgrade-package", "demo-pkg"]; "package upgrade")]
+#[test_case(&["--upgrade-group", "dev"]; "group upgrade")]
+#[test_case(&["--upgrade"]; "full upgrade")]
+#[tokio::test]
+async fn lock_sdist_url_relock_releases_hash(args: &[&str]) -> Result<()> {
+    let (context, server, replacement, locked) = lock_sdist_url_relock_fixture().await?;
+    let sentinel = context.temp_dir.child("backend-executed");
+    server
+        .serve(RELOCK_SDIST_FILENAME, &replacement, None)
+        .await;
+
+    let snapshot = capture_uv_snapshot!(
+        context.filters(),
+        context.lock().args(args).arg("--no-cache")
+    );
+    assert_snapshot!("lock_sdist_url_relock_releases_hash", snapshot);
+    assert!(sentinel.exists());
+    assert_ne!(context.read("uv.lock"), locked);
     Ok(())
 }
 

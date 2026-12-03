@@ -2009,6 +2009,7 @@ mod test {
 
     use insta::assert_snapshot;
     use itertools::Itertools;
+    use test_case::test_case;
 
     use uv_normalize::ExtraName;
     use uv_pep440::Version;
@@ -2024,15 +2025,11 @@ mod test {
         s.parse().unwrap()
     }
 
-    #[test]
-    fn format_quoted_marker_values() {
-        for literal in [
-            r#"platform_version == "vendor's""#,
-            r#""vendor's" in platform_version"#,
-            r#""vendor's" in dependency_groups"#,
-        ] {
-            assert_simplifies(literal, literal);
-        }
+    #[test_case(r#"platform_version == "vendor's""#; "string_comparison")]
+    #[test_case(r#""vendor's" in platform_version"#; "string_containment")]
+    #[test_case(r#""vendor's" in dependency_groups"#; "dependency_group_containment")]
+    fn format_quoted_marker_values(literal: &str) {
+        assert_simplifies(literal, literal);
     }
 
     /// A product of disjunctions should write each alternative once. The
@@ -2340,37 +2337,16 @@ mod test {
     }
 
     /// Copied from <https://github.com/pypa/packaging/blob/85ff971a250dc01db188ef9775499c15553a8c95/tests/test_markers.py#L175-L221>
-    #[test]
-    fn test_marker_equivalence() {
-        let values = [
-            (r"python_version == '2.7'", r#"python_version == "2.7""#),
-            (r#"python_version == "2.7""#, r#"python_version == "2.7""#),
-            (
-                r#"python_version == "2.7" and os_name == "posix""#,
-                r#"python_version == "2.7" and os_name == "posix""#,
-            ),
-            (
-                r#"python_version == "2.7" or os_name == "posix""#,
-                r#"python_version == "2.7" or os_name == "posix""#,
-            ),
-            (
-                r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#,
-                r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#,
-            ),
-            (r#"(python_version == "2.7")"#, r#"python_version == "2.7""#),
-            (
-                r#"(python_version == "2.7" and sys_platform == "win32")"#,
-                r#"python_version == "2.7" and sys_platform == "win32""#,
-            ),
-            (
-                r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#,
-                r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#,
-            ),
-        ];
-
-        for (a, b) in values {
-            assert_eq!(m(a), m(b), "{a} {b}");
-        }
+    #[test_case(r"python_version == '2.7'", r#"python_version == "2.7""#; "quote_style")]
+    #[test_case(r#"python_version == "2.7""#, r#"python_version == "2.7""#; "comparison")]
+    #[test_case(r#"python_version == "2.7" and os_name == "posix""#, r#"python_version == "2.7" and os_name == "posix""#; "conjunction")]
+    #[test_case(r#"python_version == "2.7" or os_name == "posix""#, r#"python_version == "2.7" or os_name == "posix""#; "disjunction")]
+    #[test_case(r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#, r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#; "mixed_operators")]
+    #[test_case(r#"(python_version == "2.7")"#, r#"python_version == "2.7""#; "parenthesized_comparison")]
+    #[test_case(r#"(python_version == "2.7" and sys_platform == "win32")"#, r#"python_version == "2.7" and sys_platform == "win32""#; "parenthesized_conjunction")]
+    #[test_case(r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#, r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#; "grouped_disjunction")]
+    fn test_marker_equivalence(a: &str, b: &str) {
+        assert_eq!(m(a), m(b), "{a} {b}");
     }
 
     #[test]
@@ -2518,32 +2494,19 @@ mod test {
 
     /// Replacing an extra can move a platform condition ahead of string, version-string,
     /// and containment decisions. Complemented decisions must retain their branch values.
-    #[test]
-    fn resolve_extras_reorders_decisions() {
+    #[test_case("implementation_name == 'cpython' and extra == 'a'", "sys_platform == 'darwin' and implementation_name == 'cpython'"; "string_comparison")]
+    #[test_case("platform_release >= '24' and extra == 'a'", "sys_platform == 'darwin' and platform_release >= '24'"; "version_string_comparison")]
+    #[test_case("'python' in implementation_name and extra == 'a'", "sys_platform == 'darwin' and 'python' in implementation_name"; "containment")]
+    fn resolve_extras_reorders_decisions(marker: &str, expected: &str) {
         let known = [(
             "a".parse().expect("valid extra name"),
             m("sys_platform == 'darwin'"),
         )];
-        for (marker, expected) in [
-            (
-                "implementation_name == 'cpython' and extra == 'a'",
-                "sys_platform == 'darwin' and implementation_name == 'cpython'",
-            ),
-            (
-                "platform_release >= '24' and extra == 'a'",
-                "sys_platform == 'darwin' and platform_release >= '24'",
-            ),
-            (
-                "'python' in implementation_name and extra == 'a'",
-                "sys_platform == 'darwin' and 'python' in implementation_name",
-            ),
-        ] {
-            assert_eq!(m(marker).resolve_extras(known.clone()), m(expected));
-            assert_eq!(
-                m(marker).negate().resolve_extras(known.clone()),
-                m(expected).negate(),
-            );
-        }
+        assert_eq!(m(marker).resolve_extras(known.clone()), m(expected));
+        assert_eq!(
+            m(marker).negate().resolve_extras(known),
+            m(expected).negate(),
+        );
     }
 
     /// This diagram has only two decisions per pair but more than 16 million DNF paths.
@@ -4191,14 +4154,18 @@ mod test {
         Ok(())
     }
 
+    #[test_case("0"; "major")]
+    #[test_case("0.0"; "major_minor")]
+    #[test_case("0.0.0"; "major_minor_patch")]
+    fn python_version_zero_comparisons(version: &str) {
+        assert_false(&format!("python_version < '{version}'"));
+        assert_false(&format!("'{version}' > python_version"));
+        assert_true(&format!("python_version >= '{version}'"));
+        assert_true(&format!("'{version}' <= python_version"));
+    }
+
     #[test]
     fn python_version_minimum() {
-        for version in ["0", "0.0", "0.0.0"] {
-            assert_false(&format!("python_version < '{version}'"));
-            assert_false(&format!("'{version}' > python_version"));
-            assert_true(&format!("python_version >= '{version}'"));
-            assert_true(&format!("'{version}' <= python_version"));
-        }
         assert_eq!(
             m("python_version < '0' or sys_platform == 'win32'"),
             m("sys_platform == 'win32'"),

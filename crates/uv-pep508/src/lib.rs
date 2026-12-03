@@ -1093,6 +1093,7 @@ mod tests {
     use std::str::FromStr;
 
     use insta::assert_snapshot;
+    use test_case::test_case;
     #[cfg(feature = "unsafe-url")]
     #[expect(clippy::disallowed_types, reason = "Exercises the opt-in raw URL API")]
     use url::Url;
@@ -1258,14 +1259,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_version_specifier_commas() {
-        for input in ["numpy>=1.19,,", "numpy(>=1.19,,)", "numpy(,)"] {
-            assert!(
-                Requirement::<VerbatimUrl>::from_str(input).is_err(),
-                "{input}"
-            );
-        }
+    #[test_case("numpy>=1.19,,"; "double_trailing_comma")]
+    #[test_case("numpy(>=1.19,,)"; "parenthesized_double_trailing_comma")]
+    #[test_case("numpy(,)"; "comma_without_specifier")]
+    fn invalid_version_specifier_commas(input: &str) {
+        assert!(
+            Requirement::<VerbatimUrl>::from_str(input).is_err(),
+            "{input}"
+        );
     }
 
     #[test]
@@ -1931,26 +1932,20 @@ mod tests {
     }
 
     /// Check that the relative path support feature toggle works.
-    #[test]
     #[cfg(feature = "non-pep508-extensions")]
-    fn non_pep508_paths() {
-        let requirements = &[
-            "foo @ file://./foo",
-            "foo @ file://foo-3.0.0-py3-none-any.whl",
-            "foo @ file:foo-3.0.0-py3-none-any.whl",
-            "foo @ ./foo-3.0.0-py3-none-any.whl",
-        ];
+    #[test_case("foo @ file://./foo"; "relative_directory_url")]
+    #[test_case("foo @ file://foo-3.0.0-py3-none-any.whl"; "relative_wheel_with_authority")]
+    #[test_case("foo @ file:foo-3.0.0-py3-none-any.whl"; "relative_wheel_url")]
+    #[test_case("foo @ ./foo-3.0.0-py3-none-any.whl"; "relative_wheel_path")]
+    fn non_pep508_paths(requirement: &str) {
         let cwd = std::env::current_dir().unwrap();
-
-        for requirement in requirements {
-            assert_eq!(
-                Requirement::<VerbatimUrl>::parse(requirement, &cwd).is_ok(),
-                cfg!(feature = "non-pep508-extensions"),
-                "{}: {:?}",
-                requirement,
-                Requirement::<VerbatimUrl>::parse(requirement, &cwd)
-            );
-        }
+        assert_eq!(
+            Requirement::<VerbatimUrl>::parse(requirement, &cwd).is_ok(),
+            cfg!(feature = "non-pep508-extensions"),
+            "{}: {:?}",
+            requirement,
+            Requirement::<VerbatimUrl>::parse(requirement, &cwd)
+        );
     }
 
     #[test]
@@ -1970,38 +1965,33 @@ mod tests {
         );
     }
 
-    #[test]
     #[cfg(feature = "non-pep508-extensions")]
-    fn path_with_fragment() {
-        let requirements = if cfg!(windows) {
-            &[
-                "wheel @ file:///C:/Users/ferris/wheel-0.42.0.whl#hash=somehash",
-                "wheel @ C:/Users/ferris/wheel-0.42.0.whl#hash=somehash",
-            ]
+    #[test_case("file://"; "file_url")]
+    #[test_case(""; "absolute_path")]
+    fn path_with_fragment(scheme: &str) {
+        let prefix = if cfg!(windows) {
+            if scheme.is_empty() { "C:" } else { "/C:" }
         } else {
-            &[
-                "wheel @ file:///Users/ferris/wheel-0.42.0.whl#hash=somehash",
-                "wheel @ /Users/ferris/wheel-0.42.0.whl#hash=somehash",
-            ]
+            ""
+        };
+        let requirement =
+            format!("wheel @ {scheme}{prefix}/Users/ferris/wheel-0.42.0.whl#hash=somehash");
+
+        // Extract the URL.
+        let Some(VersionOrUrl::Url(url)) = Requirement::<VerbatimUrl>::from_str(&requirement)
+            .unwrap()
+            .version_or_url
+        else {
+            unreachable!("Expected a URL")
         };
 
-        for requirement in requirements {
-            // Extract the URL.
-            let Some(VersionOrUrl::Url(url)) = Requirement::<VerbatimUrl>::from_str(requirement)
-                .unwrap()
-                .version_or_url
-            else {
-                unreachable!("Expected a URL")
-            };
-
-            // Assert that the fragment and path have been separated correctly.
-            assert_eq!(url.fragment(), Some("hash=somehash"));
-            assert!(
-                url.path().ends_with("/Users/ferris/wheel-0.42.0.whl"),
-                "Expected the path to end with `/Users/ferris/wheel-0.42.0.whl`, found `{}`",
-                url.path()
-            );
-        }
+        // Assert that the fragment and path have been separated correctly.
+        assert_eq!(url.fragment(), Some("hash=somehash"));
+        assert!(
+            url.path().ends_with("/Users/ferris/wheel-0.42.0.whl"),
+            "Expected the path to end with `/Users/ferris/wheel-0.42.0.whl`, found `{}`",
+            url.path()
+        );
     }
 
     #[test]

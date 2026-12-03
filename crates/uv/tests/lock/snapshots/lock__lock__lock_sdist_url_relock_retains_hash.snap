@@ -1,0 +1,14 @@
+---
+source: crates/uv/tests/lock/lock.rs
+expression: snapshot
+---
+exit_code: 1 (failure)
+----- stderr -----
+error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz`
+  cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz`
+
+         Expected:
+           sha256:[TRUSTED_HASH]
+
+         Computed:
+           sha256:[REPLACEMENT_HASH]

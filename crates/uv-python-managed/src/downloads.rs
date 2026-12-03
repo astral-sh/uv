@@ -1188,6 +1188,9 @@ mod tests {
 
     use std::collections::HashSet;
 
+    #[cfg(target_arch = "aarch64")]
+    use test_case::test_case;
+
     use uv_platform::{Arch, Libc, Os, Platform};
     use uv_python_types::{LenientImplementationName, PythonInstallationKey};
 
@@ -1304,9 +1307,16 @@ mod tests {
         assert_eq!(downloads.len(), 0);
     }
 
-    #[test]
     #[cfg(target_arch = "aarch64")]
-    fn windows_aarch64_download_selection() {
+    // Python 3.10 has no managed Windows ARM64 build.
+    #[test_case("3.10", false; "python_3_10_falls_back_to_x86_64")]
+    // The native preference applies to versions released before Python 3.15.
+    #[test_case("3.11", true; "python_3_11")]
+    #[test_case("3.12", true; "python_3_12")]
+    #[test_case("3.13", true; "python_3_13")]
+    #[test_case("3.14", true; "python_3_14")]
+    #[test_case("3.15", true; "python_3_15")]
+    fn windows_aarch64_download_selection(version: &str, has_native_build: bool) {
         let downloads =
             ManagedPythonDownloadList::new_only_embedded().expect("valid embedded downloads");
         let native_arch = Arch::from_str("aarch64").expect("valid architecture");
@@ -1316,23 +1326,18 @@ mod tests {
         request.libc = Some(Libc::None);
         request.arch = Some(ArchRequest::Environment(native_arch));
 
-        // The native preference also applies to versions released before Python 3.15.
-        for version in ["3.11", "3.12", "3.13", "3.14", "3.15"] {
-            let request = request
-                .clone()
-                .with_version(VersionRequest::from_str(version).expect("valid version"));
-            let download = downloads.find(&request).expect("native download available");
-            assert_eq!(*download.key.arch(), native_arch);
-
-            let request = request.with_arch(x86_64_arch);
-            let download = downloads.find(&request).expect("x86_64 download available");
-            assert_eq!(*download.key.arch(), x86_64_arch);
-        }
-
-        // Python 3.10 has no managed Windows ARM64 build.
         let request =
-            request.with_version(VersionRequest::from_str("3.10").expect("valid version"));
-        let download = downloads.find(&request).expect("x86_64 fallback available");
+            request.with_version(VersionRequest::from_str(version).expect("valid version"));
+        let download = downloads.find(&request).expect("download available");
+        let expected_arch = if has_native_build {
+            native_arch
+        } else {
+            x86_64_arch
+        };
+        assert_eq!(*download.key.arch(), expected_arch);
+
+        let request = request.with_arch(x86_64_arch);
+        let download = downloads.find(&request).expect("x86_64 download available");
         assert_eq!(*download.key.arch(), x86_64_arch);
     }
 

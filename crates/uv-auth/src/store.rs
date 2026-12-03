@@ -453,6 +453,7 @@ mod tests {
     use std::str::FromStr;
 
     use tempfile::NamedTempFile;
+    use test_case::test_case;
 
     use super::*;
 
@@ -562,85 +563,45 @@ password = "pass2"
         assert!(content.contains("testuser"));
     }
 
-    #[test]
-    fn test_prefix_matching() {
+    #[test_case("https://example.com/api", true; "exact path")]
+    #[test_case("https://example.com/api/v1", true; "child path")]
+    #[test_case("https://example.com/api/v1/users", true; "descendant path")]
+    #[test_case("https://example.com/different", false; "different path")]
+    #[test_case("https://example.com/ap", false; "shorter partial segment")]
+    #[test_case("https://example.com/apiary", false; "extended segment")]
+    #[test_case("https://example.com/api-v2", false; "hyphenated segment")]
+    #[test_case("https://example.com", false; "root URL")]
+    fn test_prefix_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
+        let service = Service::from_str("https://example.com/api").expect("valid service URL");
+        store.insert(service, credentials);
 
-        // Store credentials for a specific path prefix
-        let service = Service::from_str("https://example.com/api").unwrap();
-        store.insert(service.clone(), credentials.clone());
-
-        // Should match URLs that are prefixes of the stored service
-        let matching_urls = [
-            "https://example.com/api",
-            "https://example.com/api/v1",
-            "https://example.com/api/v1/users",
-        ];
-
-        for url_str in matching_urls {
-            let url = SafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(cred.is_some(), "Failed to match URL with prefix: {url_str}");
-        }
-
-        // Should NOT match URLs that are not prefixes
-        let non_matching_urls = [
-            "https://example.com/different",
-            "https://example.com/ap", // Not a complete path segment match
-            "https://example.com/apiary", // Not a complete path segment match
-            "https://example.com/api-v2", // Not a complete path segment match
-            "https://example.com",    // Shorter than the stored prefix
-        ];
-
-        for url_str in non_matching_urls {
-            let url = SafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(cred.is_none(), "Should not match non-prefix URL: {url_str}");
-        }
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        let credentials = store
+            .get_credentials(&url, None)
+            .expect("credential lookup");
+        assert_eq!(credentials.is_some(), is_match);
     }
 
-    #[test]
-    fn test_realm_based_matching() {
+    #[test_case("https://example.com", true; "exact realm")]
+    #[test_case("https://example.com/path", true; "child path")]
+    #[test_case("https://example.com/different/path", true; "descendant path")]
+    #[test_case("https://example.com:443/path", true; "default port")]
+    #[test_case("http://example.com", false; "different scheme")]
+    #[test_case("https://different.com", false; "different host")]
+    #[test_case("https://example.com:8080", false; "different port")]
+    fn test_realm_based_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
+        let service = Service::from_str("https://example.com").expect("valid service URL");
+        store.insert(service, credentials);
 
-        // Store by full URL (realm)
-        let service = Service::from_str("https://example.com").unwrap();
-        store.insert(service.clone(), credentials.clone());
-
-        // Should match URLs in the same realm
-        let matching_urls = [
-            "https://example.com",
-            "https://example.com/path",
-            "https://example.com/different/path",
-            "https://example.com:443/path", // Default HTTPS port
-        ];
-
-        for url_str in matching_urls {
-            let url = SafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(
-                cred.is_some(),
-                "Failed to match URL in same realm: {url_str}"
-            );
-        }
-
-        // Should NOT match URLs in different realms
-        let non_matching_urls = [
-            "http://example.com",       // Different scheme
-            "https://different.com",    // Different host
-            "https://example.com:8080", // Different port
-        ];
-
-        for url_str in non_matching_urls {
-            let url = SafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(
-                cred.is_none(),
-                "Should not match URL in different realm: {url_str}"
-            );
-        }
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        let credentials = store
+            .get_credentials(&url, None)
+            .expect("credential lookup");
+        assert_eq!(credentials.is_some(), is_match);
     }
 
     #[test]

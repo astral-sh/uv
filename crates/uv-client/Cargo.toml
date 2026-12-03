@@ -96,6 +96,7 @@ rcgen = { workspace = true }
 regex = { workspace = true, features = ["perf", "unicode"] }
 temp-env = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing-test = { workspace = true }

@@ -32,3 +32,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
+test-case = { workspace = true }

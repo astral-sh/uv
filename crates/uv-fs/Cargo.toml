@@ -57,3 +57,6 @@ windows = { workspace = true }
 default = []
 clap = ["dep:clap"]
 tokio = ["dep:tokio", "fs-err/tokio"]
+
+[dev-dependencies]
+test-case = { workspace = true }

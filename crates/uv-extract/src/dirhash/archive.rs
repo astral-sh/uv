@@ -182,6 +182,8 @@ fn encode_digest(digest: &blake3::Hash) -> String {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use crate::Error;
     use crate::archive_path::SanitizedArchivePath;
 
@@ -217,17 +219,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn extracted_file_executable_status() -> Result<(), Error> {
-        for (name, executable, expected) in [
-            ("tool", true, true),
-            ("data", false, false),
-            ("tool.EXE", false, cfg!(windows)),
-        ] {
-            let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
-            let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
-            assert_eq!(file.is_executable(), expected);
-        }
+    #[test_case("tool", true, true; "executable_mode")]
+    #[test_case("data", false, false; "non_executable_mode")]
+    #[test_case("tool.EXE", false, cfg!(windows); "exe_extension")]
+    fn extracted_file_executable_status(
+        name: &str,
+        executable: bool,
+        expected: bool,
+    ) -> Result<(), Error> {
+        let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
+        let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
+        assert_eq!(file.is_executable(), expected);
         Ok(())
     }
 

@@ -99,6 +99,8 @@ impl<Reader: Read> ValidatedReader<Reader> {
 mod tests {
     use std::io::{self, Cursor, Read};
 
+    use test_case::test_case;
+
     use super::ValidatedReader;
 
     struct ErrorReader;
@@ -132,18 +134,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn stops_at_binary_content() -> io::Result<()> {
-        for marker in [0, 0xff] {
-            let reader = Cursor::new([b'#', b'!', marker]).chain(ErrorReader);
-            assert!(
-                ValidatedReader::new(reader)
-                    .require_prefix("#!")
-                    .require_utf8()
-                    .read()?
-                    .is_none()
-            );
-        }
+    #[test_case(0; "nul")]
+    #[test_case(0xff; "invalid_utf8")]
+    fn stops_at_binary_content(marker: u8) -> io::Result<()> {
+        let reader = Cursor::new([b'#', b'!', marker]).chain(ErrorReader);
+        assert!(
+            ValidatedReader::new(reader)
+                .require_prefix("#!")
+                .require_utf8()
+                .read()?
+                .is_none()
+        );
         Ok(())
     }
 

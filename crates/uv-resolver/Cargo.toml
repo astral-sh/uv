@@ -69,6 +69,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+test-case = { workspace = true }
 
 [features]
 clap = ["uv-configuration/clap"]

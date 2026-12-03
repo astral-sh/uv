@@ -54,6 +54,7 @@ version-ranges = { workspace = true }
 anyhow = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
+test-case = { workspace = true }
 toml = { workspace = true }
 
 [features]

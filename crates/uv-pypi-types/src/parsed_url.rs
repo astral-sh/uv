@@ -692,6 +692,7 @@ impl From<ParsedGitDirectoryUrl> for SafeUrl {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use test_case::test_case;
 
     use crate::{DirectUrl, ParsedGitDirectoryUrl, parsed_url::ParsedUrl};
     use uv_git_types::{GitLfs, GitReference, GitUrl};
@@ -852,19 +853,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn direct_url_preserves_git_repository_url() -> Result<()> {
-        for expected in [
-            "git+ssh://git@github.com/pallets/flask.git",
-            "git+ssh://git@github.com/pallets/flask.git#path=dist/flask-1.0-py3-none-any.whl",
-            "git+ssh://git@github.com/pallets/flask.git@v2.0#subdirectory=src",
-            "git+ssh://git@github.com/pallets/flask.git@v2.0#path=dist/flask-1.0-py3-none-any.whl",
-        ] {
-            let expected = SafeUrl::parse(expected)?;
-            let parsed_url = ParsedUrl::try_from(expected.clone())?;
-            let actual = SafeUrl::from(&DirectUrl::from(&parsed_url));
-            assert_eq!(expected, actual);
-        }
+    #[test_case("git+ssh://git@github.com/pallets/flask.git"; "ssh")]
+    #[test_case("git+ssh://git@github.com/pallets/flask.git#path=dist/flask-1.0-py3-none-any.whl"; "ssh_with_path")]
+    #[test_case("git+ssh://git@github.com/pallets/flask.git@v2.0#subdirectory=src"; "ssh_with_revision_and_subdirectory")]
+    #[test_case("git+ssh://git@github.com/pallets/flask.git@v2.0#path=dist/flask-1.0-py3-none-any.whl"; "ssh_with_revision_and_path")]
+    fn direct_url_preserves_git_repository_url(expected: &str) -> Result<()> {
+        let expected = SafeUrl::parse(expected)?;
+        let parsed_url = ParsedUrl::try_from(expected.clone())?;
+        let actual = SafeUrl::from(&DirectUrl::from(&parsed_url));
+        assert_eq!(expected, actual);
 
         Ok(())
     }

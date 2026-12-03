@@ -4,38 +4,33 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::{fixture::PathChild, prelude::FileWriteStr};
-use insta::allow_duplicates;
+use insta::assert_snapshot;
+use test_case::test_case;
 use uv_static::EnvVars;
 
-use uv_test::uv_snapshot;
+use uv_test::{capture_uv_snapshot, uv_snapshot};
 
+#[test_case(EnvVars::UV_S3_ENDPOINT_URL; "s3")]
+#[test_case(EnvVars::UV_GCS_ENDPOINT_URL; "gcs")]
+#[test_case(EnvVars::UV_AZURE_ENDPOINT_URL; "azure")]
 #[tokio::test]
-async fn invalid_cloud_endpoint_urls() {
+async fn invalid_cloud_endpoint_urls(env_var: &str) {
     let context = uv_test::test_context!("3.12").with_filtered_http_retries();
     let proxy = crate::pypi_proxy::start().await;
     let mut filters = context.filters();
     filters.push((r"UV_(S3|GCS|AZURE)_ENDPOINT_URL", "UV_[CLOUD]_ENDPOINT_URL"));
 
-    allow_duplicates! {
-        for env_var in [
-            EnvVars::UV_S3_ENDPOINT_URL,
-            EnvVars::UV_GCS_ENDPOINT_URL,
-            EnvVars::UV_AZURE_ENDPOINT_URL,
-        ] {
-            uv_snapshot!(filters, context.pip_install()
-                .arg("--dry-run")
-                .arg("--default-index")
-                .arg(proxy.url("/basic-auth/simple"))
-                .arg("iniconfig")
-                .env(env_var, "not-a-url"), @"
-            exit_code: 2 (failure)
-            ----- stderr -----
-            error: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/iniconfig/
-              cause: Invalid `UV_[CLOUD]_ENDPOINT_URL`
-              cause: relative URL without a base
-            ");
-        }
-    }
+    let snapshot = capture_uv_snapshot!(
+        filters,
+        context
+            .pip_install()
+            .arg("--dry-run")
+            .arg("--default-index")
+            .arg(proxy.url("/basic-auth/simple"))
+            .arg("iniconfig")
+            .env(env_var, "not-a-url")
+    );
+    assert_snapshot!("invalid_cloud_endpoint_urls", snapshot);
 }
 
 #[tokio::test]

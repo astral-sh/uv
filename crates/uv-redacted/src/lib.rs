@@ -726,6 +726,7 @@ fn display_with_redacted_credentials(
 mod tests {
     use indoc::{formatdoc, indoc};
     use insta::assert_debug_snapshot;
+    use test_case::test_case;
 
     use super::*;
 
@@ -1066,43 +1067,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_url_ambiguous() {
-        for url in &[
-            "https://user/name:password@domain/a/b/c",
-            "https://user\\name:password@domain/a/b/c",
-            "https://user#name:password@domain/a/b/c",
-            "https://user.com/name:password@domain/a/b/c",
-        ] {
-            let err = SafeUrl::parse(url).unwrap_err();
-            match err {
-                SafeUrlError::AmbiguousAuthority(redacted) => {
-                    assert!(redacted.starts_with("https:***@domain/a/b/c"));
-                }
-                SafeUrlError::Url(_) => panic!("expected AmbiguousAuthority error"),
+    #[test_case("https://user/name:password@domain/a/b/c"; "slash")]
+    #[test_case("https://user\\name:password@domain/a/b/c"; "backslash")]
+    #[test_case("https://user#name:password@domain/a/b/c"; "fragment")]
+    #[test_case("https://user.com/name:password@domain/a/b/c"; "host_like_username")]
+    fn parse_url_ambiguous(url: &str) {
+        let err = SafeUrl::parse(url).unwrap_err();
+        match err {
+            SafeUrlError::AmbiguousAuthority(redacted) => {
+                assert!(redacted.starts_with("https:***@domain/a/b/c"));
             }
+            SafeUrlError::Url(_) => panic!("expected AmbiguousAuthority error"),
         }
     }
 
-    #[test]
-    fn parse_url_not_ambiguous() {
-        for url in &[
-            // https://github.com/astral-sh/uv/issues/16756
-            "file:///C:/jenkins/ython_Environment_Manager_PR-251@2/venv%201/workspace",
-            // https://github.com/astral-sh/uv/issues/17214
-            // Git proxy URLs with nested schemes should not trigger the ambiguity check
-            "git+https://githubproxy.cc/https://github.com/user/repo.git@branch",
-            "git+https://proxy.example.com/https://github.com/org/project@v1.0.0",
-            "git+https://proxy.example.com/https://github.com/org/project@refs/heads/main",
-            // https://github.com/astral-sh/uv/issues/19887
-            // Windows `git+file://` URLs pair a drive-letter `:` with an `@` revision, but use a
-            // file transport and so carry no credentials.
-            "git+file:///C:/Users/ferris/repo.git@v1.0",
-            "git+file:///C:/Users/ferris/repo.git@10c049896212932ad5f7b19456d90bc604eeca53",
-            "hg+file:///C:/Users/ferris/repo@default",
-        ] {
-            SafeUrl::parse(url).unwrap();
-        }
+    // https://github.com/astral-sh/uv/issues/16756
+    #[test_case("file:///C:/jenkins/python_Environment_Manager_PR-251@2/venv%201/workspace"; "file_path_with_at_sign")]
+    // https://github.com/astral-sh/uv/issues/17214
+    #[test_case("git+https://githubproxy.cc/https://github.com/user/repo.git@branch"; "git_proxy_branch")]
+    #[test_case("git+https://proxy.example.com/https://github.com/org/project@v1.0.0"; "git_proxy_tag")]
+    #[test_case("git+https://proxy.example.com/https://github.com/org/project@refs/heads/main"; "git_proxy_ref")]
+    // https://github.com/astral-sh/uv/issues/19887
+    #[test_case("git+file:///C:/Users/ferris/repo.git@v1.0"; "git_file_tag")]
+    #[test_case("git+file:///C:/Users/ferris/repo.git@10c049896212932ad5f7b19456d90bc604eeca53"; "git_file_commit")]
+    #[test_case("hg+file:///C:/Users/ferris/repo@default"; "mercurial_file_branch")]
+    fn parse_url_not_ambiguous(url: &str) -> Result<(), SafeUrlError> {
+        SafeUrl::parse(url)?;
+        Ok(())
     }
 
     #[test]

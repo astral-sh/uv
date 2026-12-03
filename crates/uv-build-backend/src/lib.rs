@@ -499,7 +499,7 @@ mod tests {
     use fs_err::File;
     use futures_lite::future::block_on;
     use indoc::indoc;
-    use insta::{allow_duplicates, assert_snapshot};
+    use insta::assert_snapshot;
     use itertools::Itertools;
     use regex::regex;
     use sha2::Digest;
@@ -507,6 +507,7 @@ mod tests {
     use std::iter;
     use tar_codec::{Archive as _, TarArchive, extract::ExtractPolicy};
     use tempfile::TempDir;
+    use test_case::test_case;
     use uv_distribution_filename::{SourceDistFilename, WheelFilename};
     use uv_errors::{ErrorWithHints, Hinted};
     use uv_fs::{copy_dir_all, relative_to};
@@ -729,62 +730,42 @@ mod tests {
             .join("\n")
     }
 
-    /// Tests that builds are stable and include the right files and.
-    ///
-    /// Tests that both source tree -> source dist -> wheel and source tree -> wheel include the
-    /// right files. Also checks that the resulting archives are byte-by-byte identical
-    /// independent of the build path or platform, with the caveat that we cannot serialize an
-    /// executable bit on Window. This ensures reproducible builds and best-effort
-    /// platform-independent deterministic builds.
-    #[test]
-    fn built_by_uv_building() {
-        allow_duplicates! {
-            built_by_uv_building_with_backend(
-                TarBackend::default(),
-                "bc037b4272cc90e8b24cebcc8ba6ee7000409a1a22fb45bb40b60c6deeea1de5",
-            );
-        }
-    }
-
-    #[test]
-    fn editable_wheel_compression() -> Result<(), Error> {
+    #[test_case(build_wheel, Compression::Deflate; "wheel")]
+    #[test_case(build_editable, Compression::Stored; "editable")]
+    fn editable_wheel_compression(
+        build: impl FnOnce(&Path, &Path, Option<&Path>, &str, bool) -> Result<WheelFilename, Error>,
+        compression: Compression,
+    ) -> Result<(), Error> {
         let _preview = uv_preview::test::with_features(&[]);
         let source = Path::new("../../test/packages/built-by-uv");
         let dist = TempDir::new()?;
 
-        let filename = build_wheel(source, dist.path(), None, MOCK_UV_VERSION, false)?;
-        let wheel = block_on(read_wheel(&dist.path().join(filename.to_string())));
-        let filename = build_editable(source, dist.path(), None, MOCK_UV_VERSION, false)?;
-        let editable = block_on(read_wheel(&dist.path().join(filename.to_string())));
+        let filename = build(source, dist.path(), None, MOCK_UV_VERSION, false)?;
+        let archive = block_on(read_wheel(&dist.path().join(filename.to_string())));
 
-        for (archive, compression) in [
-            (wheel, Compression::Deflate),
-            (editable, Compression::Stored),
-        ] {
-            assert!(!archive.file().entries().is_empty());
-            for entry in archive.file().entries() {
-                let expected = if entry.dir()? {
-                    Compression::Stored
-                } else {
-                    compression
-                };
-                assert_eq!(entry.compression(), expected);
-            }
+        assert!(!archive.file().entries().is_empty());
+        for entry in archive.file().entries() {
+            let expected = if entry.dir()? {
+                Compression::Stored
+            } else {
+                compression
+            };
+            assert_eq!(entry.compression(), expected);
         }
         Ok(())
     }
 
-    #[test]
-    fn built_by_uv_building_tokio_tar() {
-        allow_duplicates! {
-            built_by_uv_building_with_backend(
-                TarBackend::TokioTar,
-                "d76a8185d573e03d565a4a8e1ded98cb51df7ea35e3fc3481632a9ae518d75f8",
-            );
-        }
-    }
-
-    fn built_by_uv_building_with_backend(tar_backend: TarBackend, expected_source_dist_hash: &str) {
+    /// Check that direct and sdist-based builds include the right files and produce identical
+    /// archives on all platforms after clearing executable bits that Windows cannot serialize.
+    #[test_case(
+        TarBackend::default(),
+        "bc037b4272cc90e8b24cebcc8ba6ee7000409a1a22fb45bb40b60c6deeea1de5"; "default_tar"
+    )]
+    #[test_case(
+        TarBackend::TokioTar,
+        "d76a8185d573e03d565a4a8e1ded98cb51df7ea35e3fc3481632a9ae518d75f8"; "tokio_tar"
+    )]
+    fn built_by_uv_building(tar_backend: TarBackend, expected_source_dist_hash: &str) {
         let _preview = uv_preview::test::with_features(&[]);
         let built_by_uv = Path::new("../../test/packages/built-by-uv");
         let src = TempDir::new().unwrap();
@@ -862,50 +843,14 @@ mod tests {
             expected_source_dist_hash
         );
         // Check both the files we report and the actual files
-        assert_snapshot!(format_file_list(build.source_dist_list_files, src.path()), @"
-        built_by_uv-0.1.0/PKG-INFO (generated)
-        built_by_uv-0.1.0/pyproject.toml (generated)
-        built_by_uv-0.1.0/pyproject.toml.orig (pyproject.toml)
-        built_by_uv-0.1.0/LICENSE-APACHE (LICENSE-APACHE)
-        built_by_uv-0.1.0/LICENSE-MIT (LICENSE-MIT)
-        built_by_uv-0.1.0/README.md (README.md)
-        built_by_uv-0.1.0/assets/data.csv (assets/data.csv)
-        built_by_uv-0.1.0/header/built_by_uv.h (header/built_by_uv.h)
-        built_by_uv-0.1.0/scripts/whoami.sh (scripts/whoami.sh)
-        built_by_uv-0.1.0/src/built_by_uv/__init__.py (src/built_by_uv/__init__.py)
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/__init__.py (src/built_by_uv/arithmetic/__init__.py)
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/circle.py (src/built_by_uv/arithmetic/circle.py)
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/pi.txt (src/built_by_uv/arithmetic/pi.txt)
-        built_by_uv-0.1.0/src/built_by_uv/build-only.h (src/built_by_uv/build-only.h)
-        built_by_uv-0.1.0/src/built_by_uv/cli.py (src/built_by_uv/cli.py)
-        built_by_uv-0.1.0/third-party-licenses/PEP-401.txt (third-party-licenses/PEP-401.txt)
-        ");
-        assert_snapshot!(build.source_dist_contents.iter().join("\n"), @"
-        built_by_uv-0.1.0/
-        built_by_uv-0.1.0/LICENSE-APACHE
-        built_by_uv-0.1.0/LICENSE-MIT
-        built_by_uv-0.1.0/PKG-INFO
-        built_by_uv-0.1.0/README.md
-        built_by_uv-0.1.0/assets
-        built_by_uv-0.1.0/assets/data.csv
-        built_by_uv-0.1.0/header
-        built_by_uv-0.1.0/header/built_by_uv.h
-        built_by_uv-0.1.0/pyproject.toml
-        built_by_uv-0.1.0/pyproject.toml.orig
-        built_by_uv-0.1.0/scripts
-        built_by_uv-0.1.0/scripts/whoami.sh
-        built_by_uv-0.1.0/src
-        built_by_uv-0.1.0/src/built_by_uv
-        built_by_uv-0.1.0/src/built_by_uv/__init__.py
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/__init__.py
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/circle.py
-        built_by_uv-0.1.0/src/built_by_uv/arithmetic/pi.txt
-        built_by_uv-0.1.0/src/built_by_uv/build-only.h
-        built_by_uv-0.1.0/src/built_by_uv/cli.py
-        built_by_uv-0.1.0/third-party-licenses
-        built_by_uv-0.1.0/third-party-licenses/PEP-401.txt
-        ");
+        assert_snapshot!(
+            "built_by_uv_source_dist_file_list",
+            format_file_list(build.source_dist_list_files, src.path())
+        );
+        assert_snapshot!(
+            "built_by_uv_source_dist_contents",
+            build.source_dist_contents.iter().join("\n")
+        );
 
         let wheel_path = dist.path().join(build.wheel_filename.to_string());
         assert_eq!(
@@ -914,69 +859,20 @@ mod tests {
         );
         // Check that the wheel is reproducible across platforms.
         assert_snapshot!(
-            hex::encode(sha2::Sha256::digest(fs_err::read(&wheel_path).unwrap())),
-            @"bc078876a822eeb12f7bf3f339dc1cb39c64c49cc15f56b1709876960101e96f"
+            "built_by_uv_wheel_sha256",
+            hex::encode(sha2::Sha256::digest(fs_err::read(&wheel_path).unwrap()))
         );
-        assert_snapshot!(build.wheel_contents.join("\n"), @"
-        built_by_uv-0.1.0.data/data/
-        built_by_uv-0.1.0.data/data/data.csv
-        built_by_uv-0.1.0.data/headers/
-        built_by_uv-0.1.0.data/headers/built_by_uv.h
-        built_by_uv-0.1.0.data/scripts/
-        built_by_uv-0.1.0.data/scripts/whoami.sh
-        built_by_uv-0.1.0.dist-info/
-        built_by_uv-0.1.0.dist-info/METADATA
-        built_by_uv-0.1.0.dist-info/RECORD
-        built_by_uv-0.1.0.dist-info/WHEEL
-        built_by_uv-0.1.0.dist-info/entry_points.txt
-        built_by_uv-0.1.0.dist-info/licenses/
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-APACHE
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT
-        built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/
-        built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/PEP-401.txt
-        built_by_uv/
-        built_by_uv/__init__.py
-        built_by_uv/arithmetic/
-        built_by_uv/arithmetic/__init__.py
-        built_by_uv/arithmetic/circle.py
-        built_by_uv/arithmetic/pi.txt
-        built_by_uv/cli.py
-        ");
-        assert_snapshot!(format_file_list(build.wheel_list_files, src.path()), @"
-        built_by_uv/__init__.py (src/built_by_uv/__init__.py)
-        built_by_uv/arithmetic/__init__.py (src/built_by_uv/arithmetic/__init__.py)
-        built_by_uv/arithmetic/circle.py (src/built_by_uv/arithmetic/circle.py)
-        built_by_uv/arithmetic/pi.txt (src/built_by_uv/arithmetic/pi.txt)
-        built_by_uv/cli.py (src/built_by_uv/cli.py)
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-APACHE (LICENSE-APACHE)
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT (LICENSE-MIT)
-        built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/PEP-401.txt (third-party-licenses/PEP-401.txt)
-        built_by_uv-0.1.0.data/headers/built_by_uv.h (header/built_by_uv.h)
-        built_by_uv-0.1.0.data/scripts/whoami.sh (scripts/whoami.sh)
-        built_by_uv-0.1.0.data/data/data.csv (assets/data.csv)
-        built_by_uv-0.1.0.dist-info/WHEEL (generated)
-        built_by_uv-0.1.0.dist-info/entry_points.txt (generated)
-        built_by_uv-0.1.0.dist-info/METADATA (generated)
-        ");
+        assert_snapshot!(
+            "built_by_uv_wheel_contents",
+            build.wheel_contents.join("\n")
+        );
+        assert_snapshot!(
+            "built_by_uv_wheel_file_list",
+            format_file_list(build.wheel_list_files, src.path())
+        );
 
         let record = wheel_entry(&wheel_path, "built_by_uv-0.1.0.dist-info/RECORD");
-        assert_snapshot!(record, @"
-        built_by_uv/__init__.py,sha256=AJ7XpTNWxYktP97ydb81UpnNqoebH7K4sHRakAMQKG4,44
-        built_by_uv/arithmetic/__init__.py,sha256=x2agwFbJAafc9Z6TdJ0K6b6bLMApQdvRSQjP4iy7IEI,67
-        built_by_uv/arithmetic/circle.py,sha256=FYZkv6KwrF9nJcwGOKigjke1dm1Fkie7qW1lWJoh3AE,287
-        built_by_uv/arithmetic/pi.txt,sha256=-4HqoLoIrSKGf0JdTrM8BTTiIz8rq-MSCDL6LeF0iuU,8
-        built_by_uv/cli.py,sha256=Jcm3PxSb8wTAN3dGm5vKEDQwCgoUXkoeggZeF34QyKM,44
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-APACHE,sha256=QwcOLU5TJoTeUhuIXzhdCEEDDvorGiC6-3YTOl4TecE,11356
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT,sha256=HMRfDZkGYkyS2DT3iQx18fb8blIWdDqKJssIndDKcrM,1108
-        built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/PEP-401.txt,sha256=KN-KAx829G2saLjVmByc08RFFtIDWvHulqPyD0qEBZI,270
-        built_by_uv-0.1.0.data/headers/built_by_uv.h,sha256=p5-HBunJ1dY-xd4dMn03PnRClmGyRosScIp8rT46kg4,144
-        built_by_uv-0.1.0.data/scripts/whoami.sh,sha256=T2cmhuDFuX-dTkiSkuAmNyIzvv8AKopjnuTCcr9o-eE,20
-        built_by_uv-0.1.0.data/data/data.csv,sha256=7z7u-wXu7Qr2eBZFVpBILlNUiGSngv_1vYqZHVWOU94,265
-        built_by_uv-0.1.0.dist-info/WHEEL,sha256=JBpLtoa_WBz5WPGpRsAUTD4Dz6H0KkkdiKWCkfMSS1U,84
-        built_by_uv-0.1.0.dist-info/entry_points.txt,sha256=-IO6yaq6x6HSl-zWH96rZmgYvfyHlH00L5WQoCpz-YI,50
-        built_by_uv-0.1.0.dist-info/METADATA,sha256=m6EkVvKrGmqx43b_VR45LHD37IZxPYC0NI6Qx9_UXLE,474
-        built_by_uv-0.1.0.dist-info/RECORD,,
-        ");
+        assert_snapshot!("built_by_uv_wheel_record", record);
     }
 
     /// Test that `license = { file = "LICENSE" }` is supported.

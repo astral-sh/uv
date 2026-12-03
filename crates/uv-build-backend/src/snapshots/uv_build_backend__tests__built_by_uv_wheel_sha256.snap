@@ -1,0 +1,5 @@
+---
+source: crates/uv-build-backend/src/lib.rs
+expression: hex::encode(sha2::Sha256::digest(fs_err::read(&wheel_path).unwrap()))
+---
+bc078876a822eeb12f7bf3f339dc1cb39c64c49cc15f56b1709876960101e96f

@@ -1,0 +1,11 @@
+---
+source: crates/uv/tests/tool/tool_install.rs
+expression: snapshot
+---
+exit_code: 0 (success)
+----- stderr -----
+Resolved 1 package in [TIME]
+Prepared 1 package in [TIME]
+Installed 1 package in [TIME]
+ + hash-tool==1.0.0 (from file://[TEMP_DIR]/project)
+Installed 1 executable: hash-tool

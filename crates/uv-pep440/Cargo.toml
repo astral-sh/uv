@@ -25,6 +25,7 @@ version-ranges = { workspace = true, optional = true }
 
 [dev-dependencies]
 indoc = { workspace = true }
+test-case = { workspace = true }
 tracing = { workspace = true }
 
 [features]

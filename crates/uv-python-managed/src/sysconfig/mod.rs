@@ -254,6 +254,7 @@ pub enum Error {
 mod tests {
     use super::*;
     use indoc::indoc;
+    use test_case::test_case;
 
     #[test]
     fn update_real_prefix() -> Result<(), Error> {
@@ -348,70 +349,30 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn historical_compiler_paths() -> Result<(), Error> {
-        for (cc, cxx) in [
-            (
-                "/usr/bin/arm-linux-gnueabi-gcc",
-                "/usr/bin/arm-linux-gnueabi-g++",
-            ),
-            (
-                "/usr/bin/arm-linux-gnueabihf-gcc",
-                "/usr/bin/arm-linux-gnueabihf-g++",
-            ),
-            (
-                "/usr/bin/loongarch64-linux-gnu-gcc",
-                "/usr/bin/loongarch64-linux-gnu-g++",
-            ),
-            ("/usr/bin/mips-linux-gnu-gcc", "/usr/bin/mips-linux-gnu-g++"),
-            (
-                "/usr/bin/mipsel-linux-gnu-gcc",
-                "/usr/bin/mipsel-linux-gnu-g++",
-            ),
-            (
-                "/usr/bin/powerpc64le-linux-gnu-gcc",
-                "/usr/bin/powerpc64le-linux-gnu-g++",
-            ),
-            (
-                "/usr/bin/s390x-linux-gnu-gcc",
-                "/usr/bin/s390x-linux-gnu-g++",
-            ),
-            (
-                "/usr/bin/x86_64-linux-gnu-gcc",
-                "/usr/bin/x86_64-linux-gnu-g++",
-            ),
-        ] {
-            let sysconfigdata = [
-                ("BLDSHARED", cc),
-                ("CC", cc),
-                ("CXX", cxx),
-                ("LDCXXSHARED", cxx),
-                ("LDSHARED", cc),
-                ("LINKCC", cc),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), Value::String(format!("{value} -pthread"))))
-            .collect::<SysconfigData>();
+    #[test_case("/usr/bin/arm-linux-gnueabi-gcc", "/usr/bin/arm-linux-gnueabi-g++"; "arm_gnueabi")]
+    #[test_case("/usr/bin/arm-linux-gnueabihf-gcc", "/usr/bin/arm-linux-gnueabihf-g++"; "arm_gnueabihf")]
+    #[test_case("/usr/bin/loongarch64-linux-gnu-gcc", "/usr/bin/loongarch64-linux-gnu-g++"; "loongarch64")]
+    #[test_case("/usr/bin/mips-linux-gnu-gcc", "/usr/bin/mips-linux-gnu-g++"; "mips")]
+    #[test_case("/usr/bin/mipsel-linux-gnu-gcc", "/usr/bin/mipsel-linux-gnu-g++"; "mipsel")]
+    #[test_case("/usr/bin/powerpc64le-linux-gnu-gcc", "/usr/bin/powerpc64le-linux-gnu-g++"; "powerpc64le")]
+    #[test_case("/usr/bin/s390x-linux-gnu-gcc", "/usr/bin/s390x-linux-gnu-g++"; "s390x")]
+    #[test_case("/usr/bin/x86_64-linux-gnu-gcc", "/usr/bin/x86_64-linux-gnu-g++"; "x86_64")]
+    fn historical_compiler_paths(cc: &str, cxx: &str) -> Result<(), Error> {
+        let sysconfigdata = [
+            ("BLDSHARED", cc),
+            ("CC", cc),
+            ("CXX", cxx),
+            ("LDCXXSHARED", cxx),
+            ("LDSHARED", cc),
+            ("LINKCC", cc),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), Value::String(format!("{value} -pthread"))))
+        .collect::<SysconfigData>();
 
-            let real_prefix = Path::new("/real/prefix");
-            let data = patch_sysconfigdata(sysconfigdata, real_prefix);
-            let patched = data.to_string_pretty()?;
-
-            insta::allow_duplicates! {
-                insta::assert_snapshot!(patched, @r#"
-            # system configuration generated and used by the sysconfig module
-            build_time_vars = {
-                "BLDSHARED": "cc -pthread",
-                "CC": "cc -pthread",
-                "CXX": "c++ -pthread",
-                "LDCXXSHARED": "c++ -pthread",
-                "LDSHARED": "cc -pthread",
-                "LINKCC": "cc -pthread",
-                "PYTHON_BUILD_STANDALONE": 1
-            }
-                "#);
-            }
-        }
+        let real_prefix = Path::new("/real/prefix");
+        let data = patch_sysconfigdata(sysconfigdata, real_prefix);
+        insta::assert_snapshot!("historical_compiler_paths", data.to_string_pretty()?);
 
         Ok(())
     }

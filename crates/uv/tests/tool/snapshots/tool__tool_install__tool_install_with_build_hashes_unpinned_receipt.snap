@@ -1,0 +1,15 @@
+---
+source: crates/uv/tests/tool/tool_install.rs
+expression: 'context.read("tools/hash-tool/uv-receipt.toml")'
+---
+[tool]
+requirements = [{ name = "hash-tool", directory = "[TEMP_DIR]/project" }]
+build-constraint-dependencies = [{ name = "build-dependency", specifier = ">=1.0.0", hashes = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"] }]
+entrypoints = [
+    { name = "hash-tool", install-path = "[TEMP_DIR]/bin/hash-tool", from = "hash-tool" },
+]
+
+[tool.options]
+no-index = true
+find-links = ["file://[TEMP_DIR]/wheels"]
+exclude-newer = "2024-03-25T00:00:00Z"

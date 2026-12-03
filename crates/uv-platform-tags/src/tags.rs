@@ -1186,6 +1186,7 @@ mod tests {
     use std::slice;
 
     use insta::{assert_debug_snapshot, assert_snapshot};
+    use test_case::test_case;
 
     use super::*;
 
@@ -3077,39 +3078,38 @@ mod tests {
         assert!(debug_compatibility > non_debug_compatibility);
     }
 
-    #[test]
-    fn test_compatibility_tag() {
+    #[test_case(false; "with_gil")]
+    #[test_case(true; "free_threaded")]
+    fn test_compatibility_tag(gil_disabled: bool) {
         let python_tag = LanguageTag::from_str("cp314").unwrap();
         let abi_tag = AbiTag::from_str("cp314").unwrap();
         let platform_tag = PlatformTag::from_str("manylinux_2_28_x86_64").unwrap();
 
-        for gil_disabled in [false, true] {
-            let tags = Tags::from_env(
-                Platform::new(
-                    Os::Manylinux {
-                        major: 2,
-                        minor: 28,
-                    },
-                    Arch::X86_64,
-                ),
-                (3, 14),
-                "cpython",
-                (3, 14),
-                TagsOptions {
-                    gil_disabled,
-                    ..TagsOptions::default()
+        let tags = Tags::from_env(
+            Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 28,
                 },
-            )
-            .unwrap();
+                Arch::X86_64,
+            ),
+            (3, 14),
+            "cpython",
+            (3, 14),
+            TagsOptions {
+                gil_disabled,
+                ..TagsOptions::default()
+            },
+        )
+        .unwrap();
 
-            assert_eq!(
-                tags.compatibility_tag(&python_tag, &abi_tag, &platform_tag),
-                tags.compatibility(CompressedTags {
-                    python_tags: &[python_tag],
-                    abi_tags: &[abi_tag],
-                    platform_tags: slice::from_ref(&platform_tag),
-                })
-            );
-        }
+        assert_eq!(
+            tags.compatibility_tag(&python_tag, &abi_tag, &platform_tag),
+            tags.compatibility(CompressedTags {
+                python_tags: &[python_tag],
+                abi_tags: &[abi_tag],
+                platform_tags: slice::from_ref(&platform_tag),
+            })
+        );
     }
 }

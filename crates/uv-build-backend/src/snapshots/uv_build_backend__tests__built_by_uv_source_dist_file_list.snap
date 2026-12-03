@@ -1,0 +1,20 @@
+---
+source: crates/uv-build-backend/src/lib.rs
+expression: format_file_list(build.source_dist_list_files, src.path())
+---
+built_by_uv-0.1.0/PKG-INFO (generated)
+built_by_uv-0.1.0/pyproject.toml (generated)
+built_by_uv-0.1.0/pyproject.toml.orig (pyproject.toml)
+built_by_uv-0.1.0/LICENSE-APACHE (LICENSE-APACHE)
+built_by_uv-0.1.0/LICENSE-MIT (LICENSE-MIT)
+built_by_uv-0.1.0/README.md (README.md)
+built_by_uv-0.1.0/assets/data.csv (assets/data.csv)
+built_by_uv-0.1.0/header/built_by_uv.h (header/built_by_uv.h)
+built_by_uv-0.1.0/scripts/whoami.sh (scripts/whoami.sh)
+built_by_uv-0.1.0/src/built_by_uv/__init__.py (src/built_by_uv/__init__.py)
+built_by_uv-0.1.0/src/built_by_uv/arithmetic/__init__.py (src/built_by_uv/arithmetic/__init__.py)
+built_by_uv-0.1.0/src/built_by_uv/arithmetic/circle.py (src/built_by_uv/arithmetic/circle.py)
+built_by_uv-0.1.0/src/built_by_uv/arithmetic/pi.txt (src/built_by_uv/arithmetic/pi.txt)
+built_by_uv-0.1.0/src/built_by_uv/build-only.h (src/built_by_uv/build-only.h)
+built_by_uv-0.1.0/src/built_by_uv/cli.py (src/built_by_uv/cli.py)
+built_by_uv-0.1.0/third-party-licenses/PEP-401.txt (third-party-licenses/PEP-401.txt)

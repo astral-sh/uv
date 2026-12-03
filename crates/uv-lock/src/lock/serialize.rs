@@ -819,24 +819,22 @@ impl LockWriter {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::{LockWriter, Value};
 
-    #[test]
-    fn string_encoding_matches_toml_edit() {
-        for value in [
-            "",
-            "https://example.com/packages/example-1.0.0-py3-none-any.whl",
-            "it's valid",
-            "unicode-λ",
-            "contains\"quote",
-            r"contains\backslash",
-            "contains\ttab",
-            "contains\nnewline",
-            "contains\u{7f}delete",
-        ] {
-            let mut writer = LockWriter::default();
-            writer.value(value).expect("writing to a string succeeds");
-            assert_eq!(writer.output, Value::from(value).to_string());
-        }
+    #[test_case(""; "empty")]
+    #[test_case("https://example.com/packages/example-1.0.0-py3-none-any.whl"; "url")]
+    #[test_case("it's valid"; "apostrophe")]
+    #[test_case("unicode-λ"; "unicode")]
+    #[test_case("contains\"quote"; "double quote")]
+    #[test_case(r"contains\backslash"; "backslash")]
+    #[test_case("contains\ttab"; "tab")]
+    #[test_case("contains\nnewline"; "newline")]
+    #[test_case("contains\u{7f}delete"; "delete")]
+    fn string_encoding_matches_toml_edit(value: &str) {
+        let mut writer = LockWriter::default();
+        writer.value(value).expect("writing to a string succeeds");
+        assert_eq!(writer.output, Value::from(value).to_string());
     }
 }

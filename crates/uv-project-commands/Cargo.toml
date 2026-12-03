@@ -85,5 +85,8 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+test-case = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 uv-unix = { workspace = true }

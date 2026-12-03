@@ -23,6 +23,7 @@ walkdir = { workspace = true }
 anstream = { workspace = true }
 fs-err = { workspace = true }
 insta = { workspace = true }
+test-case = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

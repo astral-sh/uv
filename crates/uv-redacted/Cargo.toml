@@ -23,6 +23,7 @@ url = { workspace = true }
 indoc = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
+test-case = { workspace = true }
 
 [features]
 schemars = ["dep:schemars"]

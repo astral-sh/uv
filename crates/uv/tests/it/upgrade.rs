@@ -2,13 +2,14 @@ use anyhow::{Result, anyhow};
 use assert_fs::prelude::*;
 #[cfg(feature = "test-pypi")]
 use indoc::indoc;
-use insta::allow_duplicates;
+use insta::assert_snapshot;
+use test_case::test_case;
 
 #[cfg(feature = "test-pypi")]
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_test::packse::PackseServer;
-use uv_test::{TestContext, uv_snapshot};
+use uv_test::{TestContext, capture_uv_snapshot, uv_snapshot};
 
 fn assert_project_unchanged(context: &TestContext, expected: &str) {
     assert_eq!(context.read("pyproject.toml"), expected);
@@ -1592,49 +1593,33 @@ fn upgrade_rejects_git_revision() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn upgrade_rejects_non_registry_sources() -> Result<()> {
+#[test_case(r#"{ git = "https://github.com/psf/requests" }"#; "git")]
+#[test_case(r#"{ url = "https://example.com/requests-2.32.0-py3-none-any.whl" }"#; "url")]
+#[test_case(r#"{ path = "vendor/requests" }"#; "path")]
+#[test_case("{ workspace = true }"; "workspace")]
+fn upgrade_rejects_non_registry_sources(source: &str) -> Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
 
-    allow_duplicates! {
-        for source in [
-            r#"{ git = "https://github.com/psf/requests" }"#,
-            r#"{ url = "https://example.com/requests-2.32.0-py3-none-any.whl" }"#,
-            r#"{ path = "vendor/requests" }"#,
-            r"{ workspace = true }",
-        ] {
-            let pyproject_toml = format!(
-                r#"
-                [project]
-                name = "example"
-                version = "0.1.0"
-                dependencies = ["requests>=2"]
+    let pyproject_toml = format!(
+        r#"
+        [project]
+        name = "example"
+        version = "0.1.0"
+        dependencies = ["requests>=2"]
 
-                [tool.uv.sources]
-                requests = {source}
-                "#
-            );
-            context
-                .temp_dir
-                .child("pyproject.toml")
-                .write_str(&pyproject_toml)?;
+        [tool.uv.sources]
+        requests = {source}
+        "#
+    );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&pyproject_toml)?;
 
-            uv_snapshot!(
-                context.filters(),
-                context.upgrade().arg("requests"),
-                @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Dependency `requests` uses a non-registry source in `tool.uv.sources` and cannot be upgraded
-    "
-            );
+    let snapshot = capture_uv_snapshot!(context.filters(), context.upgrade().arg("requests"));
+    assert_snapshot!("upgrade_rejects_non_registry_sources", snapshot);
 
-            assert_project_unchanged(&context, &pyproject_toml);
-        }
-
-        Ok::<(), anyhow::Error>(())
-    }?;
-
+    assert_project_unchanged(&context, &pyproject_toml);
     Ok(())
 }
 

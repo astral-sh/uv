@@ -40,3 +40,4 @@ windows-version = { workspace = true }
 insta = { workspace = true }
 indoc = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }

@@ -1,0 +1,8 @@
+---
+source: crates/uv/tests/sync/sync.rs
+expression: snapshot
+---
+exit_code: 0 (success)
+----- stderr -----
+warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+Checked 1 package in [TIME]

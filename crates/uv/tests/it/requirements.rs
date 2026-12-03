@@ -2,6 +2,7 @@ use anyhow::Result;
 use assert_fs::prelude::*;
 use indoc::indoc;
 use std::path::Path;
+use test_case::test_case;
 
 use uv_client::BaseClientBuilder;
 use uv_configuration::RequirementsInput;
@@ -22,16 +23,6 @@ fn parse_requirements_input() -> Result<()> {
         RequirementsInput::Local(relative_path.into())
     );
 
-    for windows_path in [
-        r"C:\Users\ferris\requirements.txt",
-        "C:/Users/ferris/requirements.txt",
-    ] {
-        assert_eq!(
-            windows_path.parse::<RequirementsInput>()?,
-            RequirementsInput::Local(windows_path.into())
-        );
-    }
-
     let absolute_path = std::env::current_dir()?.join("requirements.txt");
     let file_url = SafeUrl::from_file_path(&absolute_path)
         .expect("an absolute path should convert to a file URL");
@@ -39,16 +30,6 @@ fn parse_requirements_input() -> Result<()> {
         file_url.as_str().parse::<RequirementsInput>()?,
         RequirementsInput::Local(absolute_path.clone())
     );
-
-    for remote in [
-        "https://example.com/requirements.txt",
-        "ftp://example.com/requirements.txt",
-    ] {
-        assert_eq!(
-            remote.parse::<RequirementsInput>()?,
-            RequirementsInput::Remote(SafeUrl::parse(remote)?)
-        );
-    }
 
     let remote = "https://example.com/nested/requirements.txt".parse::<RequirementsInput>()?;
     assert_eq!(
@@ -82,6 +63,26 @@ fn parse_requirements_input() -> Result<()> {
         None
     );
 
+    Ok(())
+}
+
+#[test_case(r"C:\Users\ferris\requirements.txt"; "backslashes")]
+#[test_case("C:/Users/ferris/requirements.txt"; "forward slashes")]
+fn parse_requirements_input_windows_path(windows_path: &str) -> Result<()> {
+    assert_eq!(
+        windows_path.parse::<RequirementsInput>()?,
+        RequirementsInput::Local(windows_path.into())
+    );
+    Ok(())
+}
+
+#[test_case("https://example.com/requirements.txt"; "https")]
+#[test_case("ftp://example.com/requirements.txt"; "ftp")]
+fn parse_requirements_input_remote(remote: &str) -> Result<()> {
+    assert_eq!(
+        remote.parse::<RequirementsInput>()?,
+        RequirementsInput::Remote(SafeUrl::parse(remote)?)
+    );
     Ok(())
 }
 

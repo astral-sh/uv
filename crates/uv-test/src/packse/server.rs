@@ -517,6 +517,7 @@ mod tests {
     use anyhow::Result;
     use reqwest::StatusCode;
     use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, RANGE};
+    use test_case::test_case;
     use wiremock::MockServer;
 
     use crate::vendor::vendor_artifacts;
@@ -525,33 +526,29 @@ mod tests {
         PackseServer, Scenario, ServerIndex, extract_package_name, mount_mismatched_distribution,
     };
 
-    #[test]
-    fn extract_package_name_accepts_with_or_without_trailing_slash() {
-        assert_eq!(extract_package_name("/simple/foo/"), Some("foo"));
-        assert_eq!(extract_package_name("/simple/foo"), Some("foo"));
+    #[test_case("/simple/foo/", Some("foo"); "with trailing slash")]
+    #[test_case("/simple/foo", Some("foo"); "without trailing slash")]
+    #[test_case("/simple/", None; "root with trailing slash")]
+    #[test_case("/simple", None; "root without trailing slash")]
+    #[test_case("/simple/foo/bar", None; "nested path")]
+    fn extracts_package_name_from_index_path(path: &str, expected: Option<&str>) {
+        assert_eq!(extract_package_name(path), expected);
     }
 
-    #[test]
-    fn extract_package_name_rejects_invalid_paths() {
-        assert_eq!(extract_package_name("/simple/"), None);
-        assert_eq!(extract_package_name("/simple"), None);
-        assert_eq!(extract_package_name("/simple/foo/bar"), None);
-    }
-
+    #[test_case("a/", "../.."; "with trailing slash")]
+    #[test_case("a", ".."; "without trailing slash")]
     #[tokio::test]
-    async fn relative_index_emits_relative_file_urls() -> Result<()> {
+    async fn relative_index_emits_relative_file_urls(package_path: &str, root: &str) -> Result<()> {
         let server = PackseServer::new("simple/single-package.toml");
-        for (package_path, root) in [("a/", "../.."), ("a", "..")] {
-            let page: serde_json::Value =
-                reqwest::get(format!("{}{package_path}", server.relative_index_url()))
-                    .await?
-                    .json()
-                    .await?;
-            assert_eq!(
-                page["files"][0]["url"],
-                format!("{root}/files/a-1.0.0-py3-none-any.whl")
-            );
-        }
+        let page: serde_json::Value =
+            reqwest::get(format!("{}{package_path}", server.relative_index_url()))
+                .await?
+                .json()
+                .await?;
+        assert_eq!(
+            page["files"][0]["url"],
+            format!("{root}/files/a-1.0.0-py3-none-any.whl")
+        );
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::env::current_dir;
 use std::path::Path;
 use std::process::Command;
+use test_case::test_case;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_test::package_server::PackageServer;
@@ -2897,7 +2898,7 @@ fn build_fast_path_verbose() -> Result<()> {
     Ok(())
 }
 
-/// Exact backend pins must match the running uv version; compatible ranges can use the fast path.
+/// Exact backend pins must match the running uv version to use the fast path.
 #[test]
 fn build_fast_path_exact_pin() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -2931,31 +2932,35 @@ fn build_fast_path_exact_pin() -> Result<()> {
     hint: Packages were unavailable because index lookups were disabled and no additional package locations were provided (try: `--find-links <uri>`)
     ");
 
-    for requirement in [
-        format!("uv_build=={}", uv_version::version()),
-        "uv_build>=0.11,<0.12".to_string(),
-        "uv_build==0.11.*".to_string(),
-        "uv_build==0.11.33 ; python_version < '0'".to_string(),
-    ] {
-        pyproject_toml.write_str(&formatdoc! {r#"
-            [project]
-            name = "project"
-            version = "0.1.0"
-            requires-python = ">=3.12"
+    Ok(())
+}
 
-            [build-system]
-            requires = ["{requirement}"]
-            build-backend = "uv_build"
-        "#})?;
+#[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
+#[test_case("uv_build>=0.11,<0.12"; "compatible range")]
+#[test_case("uv_build==0.11.*"; "wildcard")]
+#[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
+fn build_fast_path_compatible_backend_requirement(requirement: &str) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
 
-        context
-            .build()
-            .arg("project")
-            .arg("--wheel")
-            .arg("--no-index")
-            .assert()
-            .success();
-    }
+        [build-system]
+        requires = ["{requirement}"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    context
+        .build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index")
+        .assert()
+        .success();
 
     Ok(())
 }
@@ -3029,25 +3034,43 @@ fn build_fast_path_constraint_exact_pin() -> Result<()> {
       cause: Can only use `--list` with a compatible uv build backend, but `project` is not compatible because `uv_build==0.11.33` does not match the running uv version
     ");
 
-    for constraint in [
-        format!("uv_build=={}", uv_version::version()),
-        "uv_build==0.11.33 ; python_version < '0'".to_string(),
-        "uv_build==0.11.*".to_string(),
-        "other-package==0.11.33".to_string(),
-        "uv_build>=0.11,<0.12".to_string(),
-    ] {
-        constraints.write_str(&constraint)?;
+    Ok(())
+}
 
-        context
-            .build()
-            .arg("project")
-            .arg("--wheel")
-            .arg("--no-index")
-            .arg("--build-constraint")
-            .arg("constraints.txt")
-            .assert()
-            .success();
-    }
+#[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
+#[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
+#[test_case("uv_build==0.11.*"; "wildcard")]
+#[test_case("other-package==0.11.33"; "unrelated package")]
+#[test_case("uv_build>=0.11,<0.12"; "compatible range")]
+fn build_fast_path_compatible_build_constraint(constraint: &str) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["uv_build>=0.11,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str(constraint)?;
+
+    context
+        .build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index")
+        .arg("--build-constraint")
+        .arg("constraints.txt")
+        .assert()
+        .success();
 
     Ok(())
 }

@@ -1069,6 +1069,7 @@ mod tests {
     use std::{cmp::Ordering, error::Error, str::FromStr};
 
     use indoc::indoc;
+    use test_case::test_case;
 
     use crate::{LocalSegment, version};
 
@@ -1099,22 +1100,18 @@ mod tests {
     /// Test the `<V.postN` cases corrected by `packaging` 26.1.
     ///
     /// See: <https://github.com/pypa/packaging/pull/1140>
-    #[test]
-    fn test_less_than_post_release() {
-        for (specifier, candidate, expected) in [
-            ("<1.0.post1", "1.0a1", true),
-            ("<1.0.post1", "1.0.post0.dev0", true),
-            ("<1.0.post1", "1.0.post1.dev0", false),
-            ("<1!1.0.post1", "1!1.0a1", true),
-        ] {
-            assert_eq!(
-                VersionSpecifier::from_str(specifier)
-                    .unwrap()
-                    .contains(&Version::from_str(candidate).unwrap()),
-                expected,
-                "expected `{specifier}` to contain `{candidate}`: {expected}"
-            );
-        }
+    #[test_case("<1.0.post1", "1.0a1", true; "base_prerelease")]
+    #[test_case("<1.0.post1", "1.0.post0.dev0", true; "earlier_post_release_dev")]
+    #[test_case("<1.0.post1", "1.0.post1.dev0", false; "bound_post_release_dev")]
+    #[test_case("<1!1.0.post1", "1!1.0a1", true; "epoch")]
+    fn test_less_than_post_release(specifier: &str, candidate: &str, expected: bool) {
+        assert_eq!(
+            VersionSpecifier::from_str(specifier)
+                .unwrap()
+                .contains(&Version::from_str(candidate).unwrap()),
+            expected,
+            "expected `{specifier}` to contain `{candidate}`: {expected}"
+        );
     }
 
     #[test]

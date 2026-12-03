@@ -1,0 +1,9 @@
+---
+source: crates/uv/tests/it/network.rs
+expression: wheel
+---
+Wheel-Version: 1.0
+Generator: hatchling 1.26.3
+Root-Is-Purelib: true
+Tag: py2-none-any
+Tag: py3-none-any

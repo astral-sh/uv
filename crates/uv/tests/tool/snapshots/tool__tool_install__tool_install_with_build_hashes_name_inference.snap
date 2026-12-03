@@ -1,0 +1,15 @@
+---
+source: crates/uv/tests/tool/tool_install.rs
+expression: snapshot
+---
+exit_code: 2 (failure)
+----- stderr -----
+error: Failed to install requirements from `build-system.requires`
+  cause: Failed to download `build-dependency==1.0.0`
+  cause: Hash mismatch for `build-dependency==1.0.0`
+
+         Expected:
+           sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+         Computed:
+           sha256:[BUILD_HASH]
