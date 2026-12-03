@@ -1053,9 +1053,10 @@ fn proxy_index_publish_without_check_rejects_unknown_upstream() {
     ");
 }
 
-/// `uv publish` checks for existing files through the proxy and keeps the upstream's publish URL.
+/// A proxy can hide a newly published file.
+/// Check the upstream with its own credentials, even during a dry run.
 #[tokio::test]
-async fn proxy_index_from_env_checks_existing_uploads() -> Result<()> {
+async fn proxy_index_publish_checks_upstream() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let upstream = MockServer::start().await;
     let proxy = MockServer::start().await;
@@ -1067,13 +1068,14 @@ async fn proxy_index_from_env_checks_existing_uploads() -> Result<()> {
         name = "private"
         url = "{origin}/simple/"
         publish-url = "{origin}/upload"
+        artifact-base-url = "{origin}/files/"
     "#, origin = upstream.uri()})?;
     mount_simple(
-        &proxy,
+        &upstream,
         "basic-package",
         vec![advertised_file(
             WHEEL_FILENAME,
-            &format!("{}/files/{WHEEL_FILENAME}", proxy.uri()),
+            &format!("{}/files/{WHEEL_FILENAME}", upstream.uri()),
             Some(WHEEL_HASH),
         )],
         1,
@@ -1083,18 +1085,88 @@ async fn proxy_index_from_env_checks_existing_uploads() -> Result<()> {
     uv_snapshot!(context.filters(), context.publish()
         .args(["--dry-run", "--index", "private", "--token", "upload-secret"])
         .arg(context.workspace_root.join("test/links").join(WHEEL_FILENAME))
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::index_username("PRIVATE"), "reader")
+        .env(EnvVars::index_password("PRIVATE"), "read-secret")
         .env(EnvVars::UV_PROXY_INDEX, format!("mirror=http://user:secret@{}/simple/", proxy.address()))
         .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
-        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri()))
-        .env(EnvVars::index_artifact_base_url("PRIVATE"), format!("{}/packages/", upstream.uri())), @"
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @"
     exit_code: 0 (success)
     ----- stderr -----
     Checking 1 file against http://[LOCALHOST]/upload
     File basic_package-0.1.0-py3-none-any.whl already exists, skipping
     ");
-    assert_authenticated_requests(&proxy, "user", "secret").await?;
-    assert_no_requests(&upstream, "upstream").await?;
+    assert_authenticated_requests(&upstream, "reader", "read-secret").await?;
+    assert_no_requests(&proxy, "proxy").await?;
+    Ok(())
+}
+
+/// A concurrent upload can reach the upstream before the proxy lists the file.
+/// Both checks must use the explicit check URL, including the check after the conflict.
+#[tokio::test]
+async fn proxy_index_publish_rechecks_upstream_after_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let upstream = MockServer::start().await;
+    let upload = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&formatdoc! {r#"
+        [[index]]
+        name = "private"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/files/"
+
+        [[proxy-index]]
+        proxy-for = "private"
+        url = "{proxy}/simple/"
+        artifact-base-url = "{proxy}/files/"
+    "#, origin = upstream.uri(), proxy = proxy.uri()})?;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/basic-package/"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/upload"))
+        .and(basic_auth("__token__", "upload-secret"))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&upload)
+        .await;
+    mount_simple(
+        &upstream,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", upstream.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--publish-url")
+        .arg(format!("{}/upload", upload.uri()))
+        .arg("--check-url")
+        .arg(format!("{}/simple/", upstream.uri()))
+        .args(["--token", "upload-secret"])
+        .arg(context.workspace_root.join("test/links").join(WHEEL_FILENAME))
+        .env(EnvVars::index_username("PRIVATE"), "reader")
+        .env(EnvVars::index_password("PRIVATE"), "read-secret"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Publishing 1 file to http://[LOCALHOST]/upload
+    Hashing basic_package-0.1.0-py3-none-any.whl ([SIZE]KiB)
+    Uploading basic_package-0.1.0-py3-none-any.whl ([SIZE]KiB)
+    File already exists, skipping
+    ");
+    assert_authenticated_requests(&upstream, "reader", "read-secret").await?;
+    assert_no_requests(&proxy, "proxy").await?;
     Ok(())
 }
 

@@ -363,6 +363,14 @@ impl IndexLocations {
         &self.proxy_indexes
     }
 
+    /// Remove proxy declarations and routes, keeping the resolved upstream indexes.
+    #[must_use]
+    pub fn without_proxies(mut self) -> Self {
+        self.proxy_indexes.clear();
+        self.routes.clear();
+        self
+    }
+
     /// Return configured package indexes in declaration order, excluding proxy indexes.
     ///
     /// When ordinary index names repeat, the first definition wins.
