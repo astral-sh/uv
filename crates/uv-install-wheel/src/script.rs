@@ -143,72 +143,68 @@ mod test {
     use crate::Error;
     use crate::script::{EntryPoints, Script};
 
-    #[test]
-    fn warehouse_script_names() -> Result<(), Error> {
-        for name in [
-            "Tool_2", ".tool", "tool.", "café", "cmd²", "\u{088f}", "a-b",
-        ] {
-            let points = EntryPoints::parse(
-                &format!("[console_scripts]\n{name} = pkg:main\n[gui_scripts]\n{name} = pkg:main"),
-                12,
-            )?;
-            assert_eq!(points.console_scripts[0].name, name);
-            assert_eq!(points.gui_scripts[0].name, name);
-        }
-        for section in ["console_scripts", "gui_scripts"] {
-            for name in [
-                ".",
-                "..",
-                "foo+bar",
-                "two words",
-                "tool[extra]",
-                "subdir/tool",
-                r"subdir\tool",
-                "cafe\u{301}",
-                "a\u{203f}b",
-                "[example",
-                "pip3.+1",
-                "a\rb",
-                "a\tb",
-            ] {
-                let result = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12);
-                assert!(
-                    matches!(result, Err(Error::InvalidWheel(message)) if message == format!("Invalid entry point name in [{section}]: {name:?}")),
-                    "{name:?}"
-                );
-            }
-        }
+    #[test_case("Tool_2"; "mixed case with underscore and digit")]
+    #[test_case(".tool"; "leading dot")]
+    #[test_case("tool."; "trailing dot")]
+    #[test_case("a-b"; "hyphen")]
+    #[test_case("café"; "precomposed accent")]
+    #[test_case("cmd²"; "superscript number")]
+    #[test_case("\u{088f}"; "Unicode 17 letter")]
+    fn accepts_script_name(name: &str) -> Result<(), Error> {
+        let points = EntryPoints::parse(
+            &format!("[console_scripts]\n{name} = pkg:main\n[gui_scripts]\n{name} = pkg:main"),
+            12,
+        )?;
+        assert_eq!(points.console_scripts[0].name, name);
+        assert_eq!(points.gui_scripts[0].name, name);
         Ok(())
     }
 
-    #[test]
-    fn warehouse_ini_boundaries() -> Result<(), Error> {
-        for section in ["custom", "Console_scripts", "DEFAULT"] {
-            EntryPoints::parse(&format!("[{section}]\nsubdir/tool = pkg:main"), 12)?;
-        }
+    #[test_case("."; "dot")]
+    #[test_case(".."; "double dot")]
+    #[test_case("foo+bar"; "plus")]
+    #[test_case("two words"; "space")]
+    #[test_case("tool[extra]"; "brackets")]
+    #[test_case("subdir/tool"; "slash")]
+    #[test_case(r"subdir\tool"; "backslash")]
+    #[test_case("cafe\u{301}"; "decomposed accent")]
+    #[test_case("a\u{203f}b"; "undertie")]
+    #[test_case("[example"; "unclosed section header")]
+    #[test_case("pip3.+1"; "invalid pip launcher before rewriting")]
+    #[test_case("a\rb"; "carriage return")]
+    #[test_case("a\tb"; "tab")]
+    fn rejects_script_name(name: &str) {
         for section in ["console_scripts", "gui_scripts"] {
+            let result = EntryPoints::parse(&format!("[{section}]\n{name} = pkg:main"), 12);
+            let expected = format!("Invalid entry point name in [{section}]: {name:?}");
             assert!(
-                EntryPoints::parse(
-                    &format!("[DEFAULT]\nsubdir/tool = pkg:main\n[{section}]"),
-                    12
-                )
-                .is_err()
+                matches!(result, Err(Error::InvalidWheel(message)) if message == expected),
+                "{expected}"
             );
         }
-        let points = EntryPoints::parse(
-            "[console_scripts]\n[example] = pkg:main\nbad+key = value",
-            12,
-        )?;
+    }
+
+    #[test_case("[custom]\nsubdir/tool = pkg:main"; "custom group")]
+    #[test_case("[Console_scripts]\nsubdir/tool = pkg:main"; "case-sensitive group")]
+    #[test_case("[DEFAULT]\nsubdir/tool = pkg:main"; "defaults without script groups")]
+    #[test_case("[console_scripts]\n[example] = pkg:main\nbad+key = value"; "section header")]
+    #[test_case("[console_scripts]\rbad+key = pkg:main"; "bare CR")]
+    fn ignores_non_script_keys(ini: &str) -> Result<(), Error> {
+        let points = EntryPoints::parse(ini, 12)?;
         assert!(points.console_scripts.is_empty());
-        for newline in ["\n", "\r\n"] {
-            assert!(
-                EntryPoints::parse(&format!("[console_scripts]{newline}bad+key = pkg:main"), 12)
-                    .is_err()
-            );
-        }
-        let points = EntryPoints::parse("[console_scripts]\rbad+key = pkg:main", 12)?;
-        assert!(points.console_scripts.is_empty());
+        assert!(points.gui_scripts.is_empty());
         Ok(())
+    }
+
+    #[test_case("[DEFAULT]\nsubdir/tool = pkg:main\n[console_scripts]"; "inherited console script")]
+    #[test_case("[DEFAULT]\nsubdir/tool = pkg:main\n[gui_scripts]"; "inherited GUI script")]
+    #[test_case("[console_scripts]\nbad+key = pkg:main"; "LF")]
+    #[test_case("[console_scripts]\r\nbad+key = pkg:main"; "CRLF")]
+    fn rejects_invalid_script_keys(ini: &str) {
+        assert!(matches!(
+            EntryPoints::parse(ini, 12),
+            Err(Error::InvalidWheel(_))
+        ));
     }
 
     #[test_case("foomod:main"; "no extras")]
