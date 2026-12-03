@@ -6108,6 +6108,42 @@ fn generate_hashes_git() -> Result<()> {
     Ok(())
 }
 
+/// Universal discovery skips archives outside the requested Python range while retaining
+/// archives that apply to a later Python version than the current interpreter.
+#[cfg(feature = "test-universal")]
+#[test]
+fn universal_excluded_unnamed_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let source = generate_source_archive(&"probe".parse()?, &"1.0.0".parse()?, "", None)?;
+    context
+        .temp_dir
+        .child("release.tar.gz")
+        .write_binary(&source)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        ./missing.tar.gz ; python_version < '3.12'
+        ./release.tar.gz ; python_version >= '3.13'
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--universal")
+        .arg("--python-version").arg("3.12")
+        .arg("--no-index")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./release.tar.gz ; python_full_version >= '3.13'
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
 /// Given an unnamed URL, include hashes for the URL and its dependencies.
 #[test]
 fn generate_hashes_unnamed_url() -> Result<()> {

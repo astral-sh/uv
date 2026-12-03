@@ -16,7 +16,8 @@ use uv_dispatch::BuildDispatch;
 use uv_distribution::{DistributionDatabase, SourcedDependencyGroups};
 use uv_distribution_types::{
     Diagnostic, NameRequirementSpecification, Requirement, RequirementScope, RequirementSource,
-    ResolutionDiagnostic, ResolutionRecorder, UnresolvedRequirementSpecification,
+    ResolutionDiagnostic, ResolutionRecorder, UnresolvedRequirement,
+    UnresolvedRequirementSpecification,
 };
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
@@ -92,7 +93,7 @@ pub async fn read_constraints(
 
 /// Resolve a set of requirements, similar to running `pip compile`.
 pub async fn resolve(
-    requirements: Vec<UnresolvedRequirementSpecification>,
+    mut requirements: Vec<UnresolvedRequirementSpecification>,
     constraints: Vec<NameRequirementSpecification>,
     overrides: Vec<UnresolvedRequirementSpecification>,
     lowered_overrides: Vec<Override<Requirement>>,
@@ -129,6 +130,16 @@ pub async fn resolve(
         concurrency.downloads_semaphore.clone(),
     )
     .with_recorder(recorder.clone());
+
+    // An override can replace a requirement's marker once its name is known.
+    if overrides.is_empty() && lowered_overrides.is_empty() {
+        requirements.retain(|spec| match &spec.requirement {
+            UnresolvedRequirement::Named(_) => true,
+            UnresolvedRequirement::Unnamed(requirement) => {
+                resolver_env.includes_root(requirement.marker, &python_requirement)
+            }
+        });
+    }
 
     // Resolve the requirements from the provided sources.
     let requirements = {

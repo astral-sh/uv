@@ -175,6 +175,25 @@ impl ResolverEnvironment {
         }
     }
 
+    /// Whether a root requirement can apply in any initial resolution environment.
+    pub fn includes_root(&self, marker: MarkerTree, python: &PythonRequirement) -> bool {
+        match &self.kind {
+            Kind::Specific { marker_env } => marker.evaluate(marker_env.markers(), &[]),
+            Kind::Universal { initial_forks, .. } => {
+                let marker = marker.and(python.to_marker_tree());
+                if initial_forks.is_empty() {
+                    return marker.evaluate_optional_environment(None, &[]);
+                }
+                initial_forks.iter().any(|&fork| {
+                    let environment = UniversalMarker::from_combined(fork).pep508();
+                    marker
+                        .and(environment)
+                        .evaluate_optional_environment(None, &[])
+                })
+            }
+        }
+    }
+
     /// Returns `false` only when this environment is a fork and it is disjoint
     /// with the given marker.
     pub(crate) fn included_by_marker(&self, marker: MarkerTree) -> bool {
