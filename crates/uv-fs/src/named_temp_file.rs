@@ -62,6 +62,17 @@ impl NamedTempFile {
                 file: Self(error.file),
             })
     }
+
+    /// Persist the temporary file if the destination is still absent.
+    pub fn persist_noclobber(self, path: impl AsRef<Path>) -> Result<(), PersistError> {
+        self.0
+            .persist_noclobber(verbatim_path(path.as_ref()))
+            .map(drop)
+            .map_err(|error| PersistError {
+                error: error.error,
+                file: Self(error.file),
+            })
+    }
 }
 
 impl AsRef<Path> for NamedTempFile {

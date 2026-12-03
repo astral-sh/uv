@@ -9,13 +9,20 @@ use async_zip::{Compression, ZipEntryBuilder};
 use reqwest::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, HeaderName, LOCATION, RANGE,
 };
-use wiremock::matchers::{basic_auth, header_exists, header_regex, method, path};
+use serde_json::json;
+use wiremock::matchers::{basic_auth, header, header_exists, header_regex, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
-use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, MetadataRangeRequest, RegistryClientBuilder};
+use uv_cache::{Cache, CacheBucket, Refresh, WheelCache};
+use uv_cache_key::cache_digest;
+use uv_client::{
+    BaseClientBuilder, Connectivity, ErrorKind, MetadataRangeRequest, RegistryClientBuilder,
+};
 use uv_distribution_filename::WheelFilename;
-use uv_distribution_types::{BuiltDist, DirectUrlBuiltDist, IndexCapabilities};
+use uv_distribution_types::{
+    BuiltDist, DirectUrlBuiltDist, IndexCapabilities, IndexLocations, IndexUrl, RegistryBuiltDist,
+    RegistryBuiltWheel, VerbatimFile,
+};
 use uv_git::GitResolver;
 use uv_pep508::VerbatimUrl;
 use uv_redacted::SafeUrl;
@@ -55,6 +62,363 @@ async fn remote_metadata_with_and_without_cache() -> Result<()> {
     }
 
     Ok(())
+}
+
+const EXAMPLE_SHA256: &str = "d7e80efb1f8ac03853ceeae46ac39510a7e8f53d885a576d41f37f9ac878bb70";
+const EXAMPLE_METADATA: &str = "Metadata-Version: 2.1\nName: example\nVersion: 1.0\n\n";
+
+/// A wheel filename can remain the same when an index moves its artifact URL.
+#[tokio::test]
+async fn stale_wheel_metadata_revalidates_each_url() -> Result<()> {
+    let server = MockServer::start().await;
+    let filename = "example-1.0-py3-none-any.whl";
+    for (path_prefix, etag) in [("a", "\"a\""), ("b", "\"b\"")] {
+        let metadata_path = format!("/{path_prefix}/{filename}.metadata");
+        Mock::given(method("GET"))
+            .and(path(metadata_path.clone()))
+            .and(header("if-none-match", etag))
+            .respond_with(
+                ResponseTemplate::new(304)
+                    .insert_header("cache-control", "max-age=0")
+                    .insert_header("etag", etag),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(metadata_path))
+            .and(|request: &Request| !request.headers.contains_key("if-none-match"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "max-age=0")
+                    .insert_header("etag", etag)
+                    .set_body_string(EXAMPLE_METADATA),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+    let first = registry_wheel_at(
+        &server,
+        filename,
+        &format!("a/{filename}"),
+        Some(EXAMPLE_SHA256),
+    )?;
+    let second = registry_wheel_at(
+        &server,
+        filename,
+        &format!("b/{filename}"),
+        Some(EXAMPLE_SHA256),
+    )?;
+
+    client
+        .wheel_metadata(&first, &git, &capabilities, None)
+        .await?;
+    client
+        .wheel_metadata(&second, &git, &capabilities, None)
+        .await?;
+    client
+        .wheel_metadata(&first, &git, &capabilities, None)
+        .await?;
+    client
+        .wheel_metadata(&second, &git, &capabilities, None)
+        .await?;
+
+    server.verify().await;
+
+    Ok(())
+}
+
+/// Refreshing reused metadata fetches it from the selected wheel's URL.
+#[tokio::test]
+async fn refresh_does_not_use_cached_peer() -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/example-1.0-py3-none-manylinux_2_17_x86_64.whl.metadata",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=3600, immutable")
+                .insert_header("etag", "\"linux\"")
+                .set_body_string(EXAMPLE_METADATA),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/example-1.0-py3-none-win_amd64.whl.metadata"))
+        .respond_with(|request: &Request| {
+            assert!(!request.headers.contains_key("if-none-match"));
+            ResponseTemplate::new(200).set_body_string(EXAMPLE_METADATA)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache.clone()).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+
+    let linux = registry_wheel(
+        &server,
+        "example-1.0-py3-none-manylinux_2_17_x86_64.whl",
+        Some(EXAMPLE_SHA256),
+    )?;
+    client
+        .wheel_metadata(&linux, &git, &capabilities, None)
+        .await?;
+
+    let windows = registry_wheel(
+        &server,
+        "example-1.0-py3-none-win_amd64.whl",
+        Some(EXAMPLE_SHA256),
+    )?;
+    client
+        .wheel_metadata(&windows, &git, &capabilities, None)
+        .await?;
+
+    let client = RegistryClientBuilder::new(
+        BaseClientBuilder::default(),
+        cache.with_refresh(Refresh::from_args(Some(true), Vec::new())),
+    )
+    .build()?;
+    let metadata = client
+        .wheel_metadata(&windows, &git, &capabilities, None)
+        .await?;
+
+    assert_eq!(metadata.version.to_string(), "1.0");
+    server.verify().await;
+    Ok(())
+}
+
+/// Wheels with the same metadata hash need only one download, including on a later offline run.
+#[tokio::test]
+async fn reuse_cached_wheel_metadata() -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=3600")
+                .set_body_string(EXAMPLE_METADATA),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache.clone()).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+    let linux_filename = "example-1.0-py3-none-manylinux_2_17_x86_64.whl";
+    let linux = registry_wheel(&server, linux_filename, Some(EXAMPLE_SHA256))?;
+    let windows = registry_wheel(
+        &server,
+        "example-1.0-py3-none-win_amd64.whl",
+        Some(EXAMPLE_SHA256),
+    )?;
+
+    client
+        .wheel_metadata(&linux, &git, &capabilities, None)
+        .await?;
+    let metadata = client
+        .wheel_metadata(&windows, &git, &capabilities, None)
+        .await?;
+    assert_eq!(metadata.version.to_string(), "1.0");
+
+    // The reused entry remains usable after removing the wheel that supplied it.
+    let index = IndexUrl::from_str(&format!("{}/", server.uri()))?;
+    let url = SafeUrl::parse(&format!("{}/{linux_filename}.metadata", server.uri()))?;
+    let linux_entry = cache.entry(
+        CacheBucket::Wheels,
+        WheelCache::Index(&index)
+            .wheel_dir("example")
+            .join(format!("metadata-sha256-{EXAMPLE_SHA256}")),
+        format!("{}.msgpack", cache_digest(&url)),
+    );
+    fs_err::remove_file(linux_entry.path())?;
+
+    let offline = RegistryClientBuilder::new(
+        BaseClientBuilder::default().connectivity(Connectivity::Offline),
+        cache,
+    )
+    .build()?;
+    let metadata = offline
+        .wheel_metadata(&windows, &git, &capabilities, None)
+        .await?;
+    assert_eq!(metadata.version.to_string(), "1.0");
+    server.verify().await;
+    Ok(())
+}
+
+/// Offline runs can still use a filename-keyed sidecar cached by an older uv.
+#[tokio::test]
+async fn offline_reuses_filename_keyed_wheel_metadata() -> Result<()> {
+    let server = MockServer::start().await;
+    let filename = "example-1.0-py3-none-any.whl";
+    Mock::given(method("GET"))
+        .and(path("/example-1.0-py3-none-any.whl.metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EXAMPLE_METADATA))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache.clone()).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+
+    // Without a hash, uv writes the same cache entry as older versions.
+    let wheel = registry_wheel(&server, filename, None)?;
+    client
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await?;
+
+    let offline = RegistryClientBuilder::new(
+        BaseClientBuilder::default().connectivity(Connectivity::Offline),
+        cache,
+    )
+    .build()?;
+    let wheel = registry_wheel(&server, filename, Some(EXAMPLE_SHA256))?;
+    let metadata = offline
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await?;
+
+    assert_eq!(metadata.version.to_string(), "1.0");
+    server.verify().await;
+    Ok(())
+}
+
+/// The same URL must be fetched and verified again if the index advertises a new digest.
+#[tokio::test]
+async fn changed_wheel_metadata_digest_misses_the_cache() -> Result<()> {
+    let server = MockServer::start().await;
+    let filename = "example-1.0-py3-none-any.whl";
+    Mock::given(method("GET"))
+        .and(path("/example-1.0-py3-none-any.whl.metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=3600")
+                .set_body_string(EXAMPLE_METADATA),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+
+    let wheel = registry_wheel(&server, filename, Some(EXAMPLE_SHA256))?;
+    client
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await?;
+
+    let wheel = registry_wheel(
+        &server,
+        filename,
+        Some("2f2a4dd66fb9bfe5fb6a2f2e366ae85a730c75c5bfe5325167d0b86f820d8d00"),
+    )?;
+    let error = client
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await
+        .expect_err("the server still serves the previous metadata");
+
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::MetadataHashMismatch { .. }
+    ));
+    server.verify().await;
+    Ok(())
+}
+
+/// An offline client can be configured differently from the client that populated its cache.
+#[tokio::test]
+async fn offline_reuses_digest_entry_after_cache_override() -> Result<()> {
+    let server = MockServer::start().await;
+    let filename = "example-1.0-py3-none-any.whl";
+    Mock::given(method("GET"))
+        .and(path("/example-1.0-py3-none-any.whl.metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=3600")
+                .set_body_string(EXAMPLE_METADATA),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cache = Cache::temp()?.init().await?;
+    let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache.clone()).build()?;
+    let git = GitResolver::default();
+    let capabilities = IndexCapabilities::default();
+    let wheel = registry_wheel(&server, filename, Some(EXAMPLE_SHA256))?;
+    client
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await?;
+
+    let index = serde_json::from_value(json!({
+        "url": format!("{}/", server.uri()),
+        "cache-control": {"files": "max-age=0"},
+    }))?;
+    let locations = IndexLocations::new(vec![index], Vec::new(), Vec::new(), false)?;
+    let offline = RegistryClientBuilder::new(
+        BaseClientBuilder::default().connectivity(Connectivity::Offline),
+        cache,
+    )
+    .index_locations(locations)
+    .build()?;
+    let metadata = offline
+        .wheel_metadata(&wheel, &git, &capabilities, None)
+        .await?;
+
+    assert_eq!(metadata.version.to_string(), "1.0");
+    server.verify().await;
+
+    Ok(())
+}
+
+fn registry_wheel(
+    server: &MockServer,
+    filename: &str,
+    metadata_sha256: Option<&str>,
+) -> Result<BuiltDist> {
+    registry_wheel_at(server, filename, filename, metadata_sha256)
+}
+
+fn registry_wheel_at(
+    server: &MockServer,
+    filename: &str,
+    location: &str,
+    metadata_sha256: Option<&str>,
+) -> Result<BuiltDist> {
+    let base = format!("{}/", server.uri());
+    let core_metadata = match metadata_sha256 {
+        Some(sha256) => json!({"sha256": sha256}),
+        None => json!(true),
+    };
+    let file = serde_json::from_value(json!({
+        "filename": filename,
+        "url": location,
+        "hashes": {},
+        "core-metadata": core_metadata,
+    }))?;
+    let wheel = RegistryBuiltWheel {
+        filename: WheelFilename::from_str(filename)?,
+        index: IndexUrl::from_str(&base)?,
+        file: Box::new(VerbatimFile::try_from_pypi(file, &base.into())?.assume_canonical()),
+        size_is_authoritative: false,
+    };
+    Ok(BuiltDist::Registry(RegistryBuiltDist {
+        wheels: vec![wheel],
+        best_wheel_index: 0,
+        sdist: None,
+    }))
 }
 
 #[tokio::test]

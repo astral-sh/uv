@@ -197,6 +197,14 @@ impl From<Freshness> for CacheControl {
     }
 }
 
+/// The identity represented by a cache file.
+#[derive(Clone, Copy)]
+pub(crate) enum CacheKey<'a> {
+    Url(&'a CacheEntry),
+    /// The caller groups entries by a digest and verifies the response before caching it.
+    Content(&'a CacheEntry),
+}
+
 /// Custom caching layer over [`reqwest::Client`].
 ///
 /// The implementation takes inspiration from the `http-cache` crate, but adds support for running
@@ -249,15 +257,19 @@ impl CachedClient {
     >(
         &self,
         req: Request,
-        cache_entry: &CacheEntry,
+        cache_key: CacheKey<'_>,
         cache_control: CacheControl,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let start = Instant::now();
+        let (cache_entry, content_addressed) = match cache_key {
+            CacheKey::Url(entry) => (entry, false),
+            CacheKey::Content(entry) => (entry, true),
+        };
 
         if matches!(cache_control, CacheControl::AllowStale) {
             let (req, cached) = self
-                .read_and_decode_stale_cache::<Payload>(req, cache_entry)
+                .read_and_decode_stale_cache::<Payload>(req, cache_entry, content_addressed)
                 .await;
             match cached {
                 Ok(Some(payload)) => return Ok(payload),
@@ -294,7 +306,7 @@ impl CachedClient {
 
         let fresh_req = req.try_clone().expect("HTTP request must be cloneable");
         let (req, cached) = self
-            .read_cache::<Payload>(req, cache_entry, cache_control.clone())
+            .read_cache::<Payload>(req, cache_entry, cache_control.clone(), content_addressed)
             .await;
         let cached_response = match cached {
             Some(CachedEntry::Fresh(payload)) => {
@@ -509,24 +521,38 @@ impl CachedClient {
         mut req: Request,
         cache_entry: &CacheEntry,
         cache_control: CacheControl,
+        content_addressed: bool,
     ) -> (Request, Option<CachedEntry<Payload::Target>>) {
         let path = cache_entry.path().to_path_buf();
         let span = Span::current();
+        let must_revalidate = matches!(cache_control, CacheControl::MustRevalidate);
+
         let (req, cached) = self
             .0
             .cache_read_runtime()
             .spawn_blocking(move || {
                 span.in_scope(|| {
-                    let cached = DataWithCachePolicy::from_path_sync(&path).map(|cached| {
+                    let cached = DataWithCachePolicy::from_path_sync(&path);
+                    if content_addressed
+                        && !must_revalidate
+                        && let Err(err) = &cached
+                        && err.is_file_not_exists()
+                        && let Some(payload) = read_peer::<Payload>(&path, &req, false)
+                    {
+                        return (req, Ok(Some(CachedEntry::Fresh(Ok(payload)))));
+                    }
+                    let cached = cached.map(|cached| {
                         // Apply the cache control header only when checking an existing entry.
-                        if let CacheControl::MustRevalidate = cache_control {
+                        if must_revalidate {
                             req.headers_mut().insert(
                                 http::header::CACHE_CONTROL,
                                 http::HeaderValue::from_static("no-cache"),
                             );
                         }
+
                         let url = SafeUrl::from_url(req.url().clone());
-                        match cached.cache_policy().before_request(&mut req) {
+                        let policy = cached.cache_policy();
+                        match policy.before_request(&mut req) {
                             BeforeRequest::Fresh => {
                                 debug!("Found fresh response for: {url}");
                                 Some(CachedEntry::Fresh(Payload::from_aligned_bytes(
@@ -539,6 +565,15 @@ impl CachedClient {
                                     cached,
                                     new_cache_policy_builder: Box::new(new_cache_policy_builder),
                                 })
+                            }
+                            BeforeRequest::NoMatch
+                                if content_addressed
+                                    && !must_revalidate
+                                    && policy.matches_content_request(&req, false) =>
+                            {
+                                Some(CachedEntry::Fresh(Payload::from_aligned_bytes(
+                                    cached.into_data(),
+                                )))
                             }
                             BeforeRequest::NoMatch => {
                                 warn!("Cached response doesn't match current request for: {url}");
@@ -583,13 +618,25 @@ impl CachedClient {
         &self,
         req: Request,
         cache_entry: &CacheEntry,
+        content_addressed: bool,
     ) -> (Request, Result<Option<Payload::Target>, Error>) {
         let path = cache_entry.path().to_path_buf();
         self.0
             .cache_read_runtime()
             .spawn_blocking(move || {
-                let cached = DataWithCachePolicy::from_path_sync(&path).and_then(|cached| {
-                    if cached.cache_policy().matches_stale_request(&req) {
+                let cached = DataWithCachePolicy::from_path_sync(&path);
+                if content_addressed
+                    && let Err(err) = &cached
+                    && err.is_file_not_exists()
+                    && let Some(payload) = read_peer::<Payload>(&path, &req, true)
+                {
+                    return (req, Ok(Some(payload)));
+                }
+                let cached = cached.and_then(|cached| {
+                    let policy = cached.cache_policy();
+                    if policy.matches_stale_request(&req)
+                        || (content_addressed && policy.matches_content_request(&req, true))
+                    {
                         Payload::from_aligned_bytes(cached.into_data()).map(Some)
                     } else {
                         Ok(None)
@@ -736,18 +783,30 @@ impl CachedClient {
         cache_control: CacheControl,
         response_callback: Callback,
     ) -> Result<Payload, CachedClientError<CallBackError>> {
-        let payload = self
-            .get_cacheable_with_retry(
-                req,
-                cache_entry,
-                cache_control,
-                async |resp, retry_state| {
-                    let payload = response_callback(resp, retry_state).await?;
-                    Ok(SerdeCacheable { inner: payload })
-                },
-            )
-            .await?;
-        Ok(payload)
+        self.get_serde_with_retry_for_key(
+            &req,
+            CacheKey::Url(cache_entry),
+            cache_control,
+            response_callback,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_serde_with_retry_for_key<
+        Payload: Serialize + DeserializeOwned + Send + 'static,
+        CallBackError: std::error::Error + 'static,
+    >(
+        &self,
+        req: &Request,
+        cache_key: CacheKey<'_>,
+        cache_control: CacheControl,
+        response_callback: impl AsyncFn(Response, &mut RetryState) -> Result<Payload, CallBackError>,
+    ) -> Result<Payload, CachedClientError<CallBackError>> {
+        self.get_cacheable_with_retry(req, cache_key, cache_control, async |resp, retry_state| {
+            let payload = response_callback(resp, retry_state).await?;
+            Ok(SerdeCacheable { inner: payload })
+        })
+        .await
     }
 
     /// Perform a [`CachedClient::get_cacheable`] request with a default retry strategy.
@@ -760,8 +819,8 @@ impl CachedClient {
         Callback: AsyncFn(Response, &mut RetryState) -> Result<Payload, CallBackError>,
     >(
         &self,
-        req: Request,
-        cache_entry: &CacheEntry,
+        req: &Request,
+        cache_key: CacheKey<'_>,
         cache_control: CacheControl,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
@@ -771,7 +830,7 @@ impl CachedClient {
             let result = self
                 .get_cacheable(
                     fresh_req,
-                    cache_entry,
+                    cache_key,
                     cache_control.clone(),
                     async |response| {
                         retry_state
@@ -836,6 +895,46 @@ impl CachedClient {
             }
         }
     }
+}
+
+/// Try one response in the digest directory, keeping stale peers off the revalidation path.
+fn read_peer<Payload: Cacheable + 'static>(
+    path: &Path,
+    request: &Request,
+    allow_stale: bool,
+) -> Option<Payload::Target> {
+    let directory = path.parent()?;
+    let extension = path.extension()?;
+    let peer = fs_err::read_dir(directory)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|candidate| candidate != path && candidate.extension() == Some(extension))?;
+    let cached = DataWithCachePolicy::from_path_sync(&peer).ok()?;
+    if !cached
+        .cache_policy()
+        .matches_content_request(request, allow_stale)
+    {
+        return None;
+    }
+
+    // Stage the verified cache file so later lookups can open the wheel's own path.
+    let staged = if allow_stale {
+        None
+    } else {
+        uv_fs::tempfile_in(directory)
+            .and_then(|mut file| {
+                file.write_all(&cached.bytes)?;
+                Ok(file)
+            })
+            .ok()
+    };
+    let payload = Payload::from_aligned_bytes(cached.into_data()).ok()?;
+    if let Some(file) = staged {
+        // A concurrent download may already have published this URL's own validators.
+        let _ = file.persist_noclobber(path);
+    }
+    Some(payload)
 }
 
 /// A cache entry checked against the current request.
@@ -966,7 +1065,7 @@ impl DataWithCachePolicy {
     }
 
     /// Validate the policy within its aligned portion of the shared buffer.
-    fn from_aligned_bytes(mut bytes: AlignedVec) -> Result<Self, Error> {
+    fn from_aligned_bytes(bytes: AlignedVec) -> Result<Self, Error> {
         let (contents, footer) = CachePolicyFooter::ref_from_suffix(&bytes).map_err(|_| {
             ErrorKind::ArchiveRead("HTTP cache entry is shorter than its trailer".to_owned())
         })?;
@@ -997,8 +1096,6 @@ impl DataWithCachePolicy {
             .map_err(|err| ErrorKind::ArchiveRead(err.to_string()))?;
         let entry_id = *entry_id;
         let policy_start = contents.len() - policy_bytes.len();
-        let contents_len = contents.len();
-        bytes.resize(contents_len, 0);
         Ok(Self {
             bytes,
             data_len,
@@ -1065,8 +1162,12 @@ impl DataWithCachePolicy {
         // `into_data` consumes `self`, so the archive remains valid for the returned lifetime.
         #[expect(unsafe_code)]
         unsafe {
-            rkyv::access_unchecked::<ArchivedCachePolicy>(&self.bytes[self.policy_start..])
+            rkyv::access_unchecked::<ArchivedCachePolicy>(self.policy_bytes())
         }
+    }
+
+    fn policy_bytes(&self) -> &[u8] {
+        &self.bytes[self.policy_start..self.bytes.len() - size_of::<CachePolicyFooter>()]
     }
 
     /// Return the zero padding needed to align the entry ID and policy to the buffer.
@@ -1149,7 +1250,7 @@ mod tests {
 
             assert_eq!(cached.policy_start % AlignedVec::<16>::ALIGNMENT, 0);
             assert_eq!(
-                &cached.bytes[cached.policy_start..],
+                cached.policy_bytes(),
                 OwnedArchive::as_bytes(&policy.to_archived()),
             );
             let data = cached.into_data();
@@ -1204,7 +1305,7 @@ mod tests {
         assert_eq!(&grown.bytes[..grown.data_len], payload);
         assert_eq!(grown.entry_id, cached.entry_id);
         assert_eq!(
-            &grown.bytes[grown.policy_start..],
+            grown.policy_bytes(),
             OwnedArchive::as_bytes(&large.to_archived()),
         );
 
@@ -1232,7 +1333,7 @@ mod tests {
                 interrupted[offset..offset + written].copy_from_slice(&tail[..written]);
                 if let Ok(read) = DataWithCachePolicy::from_reader(interrupted.as_slice()) {
                     assert_eq!(&read.bytes[..read.data_len], b"payload");
-                    let policy = &read.bytes[read.policy_start..];
+                    let policy = read.policy_bytes();
                     assert!(
                         policy == OwnedArchive::as_bytes(&before)
                             || policy == OwnedArchive::as_bytes(&after)

@@ -278,6 +278,19 @@ impl CachePolicy {
 }
 
 impl ArchivedCachePolicy {
+    /// Check a verified response from another URL without borrowing its validators.
+    pub(crate) fn matches_content_request(
+        &self,
+        request: &reqwest::Request,
+        allow_stale: bool,
+    ) -> bool {
+        request.method() == http::Method::GET
+            && self.is_storable()
+            && self.vary.matches(request.headers())
+            && !self.response.headers.cc.no_cache()
+            && (allow_stale || self.is_fresh(SystemTime::now(), request))
+    }
+
     /// Returns whether this cached response matches a request that permits stale data.
     ///
     /// This applies only the conditions from [`Self::before_request`] that produce

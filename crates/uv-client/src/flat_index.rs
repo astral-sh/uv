@@ -11,7 +11,7 @@ use uv_pypi_types::HashDigests;
 use uv_redacted::SafeUrl;
 use uv_small_str::SmallString;
 
-use crate::cached_client::{CacheControl, CachedClientError};
+use crate::cached_client::{CacheControl, CacheKey, CachedClientError};
 use crate::html::SimpleDetailHTML;
 use crate::{CachedClient, Connectivity, Error, ErrorKind, OwnedArchive, RetryState};
 
@@ -244,8 +244,8 @@ impl<'a> FlatIndexClient<'a> {
         let response = self
             .client
             .get_cacheable_with_retry(
-                flat_index_request,
-                &cache_entry,
+                &flat_index_request,
+                CacheKey::Url(&cache_entry),
                 cache_control,
                 parse_simple_response,
             )

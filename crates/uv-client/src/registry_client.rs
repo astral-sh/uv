@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_http_range_reader::AsyncHttpRangeReader;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use itertools::Either;
 use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
@@ -45,7 +45,7 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::CacheControl;
+use crate::cached_client::{CacheControl, CacheKey};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
@@ -768,8 +768,8 @@ impl RegistryClient {
         let simple = self
             .cached_client()
             .get_cacheable_with_retry(
-                simple_request,
-                cache_entry,
+                &simple_request,
+                CacheKey::Url(cache_entry),
                 cache_control,
                 parse_simple_response,
             )
@@ -958,8 +958,8 @@ impl RegistryClient {
         let index = self
             .cached_client()
             .get_cacheable_with_retry(
-                simple_request,
-                &cache_entry,
+                &simple_request,
+                CacheKey::Url(&cache_entry),
                 cache_control,
                 parse_simple_response,
             )
@@ -1206,23 +1206,42 @@ impl RegistryClient {
             let path = format!("{}.metadata", url.path());
             url.set_path(&path);
 
+            // Use the original index's policy even when the cache is scoped to a proxy.
+            let override_header = self
+                .indexes
+                .request_policy(&wheel.index)
+                .artifact_cache_control();
+            let allow_shared_metadata = override_header.is_none();
+            // A sole SHA-256 identifies all advertised hashes. Offline, check verified
+            // entries for this URL even if the index now has a cache-control override.
+            let digest = match hashes.as_slice() {
+                [HashDigest::Sha256(digest)]
+                    if allow_shared_metadata || self.connectivity.is_offline() =>
+                {
+                    Some(digest)
+                }
+                _ => None,
+            };
+            let wheel_dir = WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref());
+            let (directory, entry_key) = match digest {
+                Some(digest) => (
+                    wheel_dir.join(format!("metadata-sha256-{}", digest.as_str())),
+                    cache_digest(&url),
+                ),
+                None => (wheel_dir.clone(), filename.cache_key()),
+            };
             let cache_entry = self.cache.entry(
                 CacheBucket::Wheels,
-                WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
-                format!("{}.msgpack", filename.cache_key()),
+                directory,
+                format!("{entry_key}.msgpack"),
             );
-            // Select the sidecar policy through the original index, even if another index shares
-            // the proxy's URL. The cache entry itself belongs to the effective endpoint.
-            let cache_control = self.wheel_metadata_cache_control(
-                &cache_entry,
-                &filename.name,
-                Some(&wheel.index),
-            )?;
+            let cache_control =
+                self.wheel_metadata_cache_control(&cache_entry, &filename.name, override_header)?;
 
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
             let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
+                let lock_entry = cache_entry.with_file(format!("{entry_key}.lock"));
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
@@ -1251,10 +1270,44 @@ impl RegistryClient {
                 .map_err(|err| {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
-            Ok(self
-                .cached_client()
-                .get_serde_with_retry(req, &cache_entry, cache_control, response_callback)
-                .await?)
+
+            let client = self.cached_client();
+            let cache_key = if digest.is_some()
+                && allow_shared_metadata
+                && (self.connectivity.is_offline()
+                    || !self.cache.must_revalidate_package(&filename.name))
+            {
+                CacheKey::Content(&cache_entry)
+            } else {
+                CacheKey::Url(&cache_entry)
+            };
+
+            let result = client
+                .get_serde_with_retry_for_key(&req, cache_key, cache_control, response_callback)
+                .await
+                .map_err(Error::from);
+
+            // Filename-keyed entries can still supply metadata for the same URL offline.
+            // These entries hold parsed metadata and the original HTTP policy.
+            if let Err(err) = &result
+                && matches!(err.kind(), ErrorKind::Offline(_))
+                && digest.is_some()
+            {
+                let legacy_entry = self.cache.entry(
+                    CacheBucket::Wheels,
+                    wheel_dir,
+                    format!("{}.msgpack", filename.cache_key()),
+                );
+                return Ok(client
+                    .get_serde_with_retry(
+                        req,
+                        &legacy_entry,
+                        CacheControl::AllowStale,
+                        response_callback,
+                    )
+                    .await?);
+            }
+            result
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.
             // If the server doesn't support range requests, fall back to streaming the wheel.
@@ -1353,8 +1406,10 @@ impl RegistryClient {
                 .map_err(|err| Error::from(ErrorKind::Metadata(url.to_string(), err)))
         };
 
+        let override_header = effective_index
+            .and_then(|index| self.indexes.request_policy(index).artifact_cache_control());
         let cache_control =
-            self.wheel_metadata_cache_control(&cache_entry, &filename.name, effective_index)?;
+            self.wheel_metadata_cache_control(&cache_entry, &filename.name, override_header)?;
 
         // Acquire an advisory lock, to guard against concurrent writes.
         #[cfg(windows)]
@@ -1496,14 +1551,10 @@ impl RegistryClient {
         &self,
         cache_entry: &CacheEntry,
         package_name: &PackageName,
-        policy_index: Option<&IndexUrl>,
+        override_header: Option<HeaderValue>,
     ) -> Result<CacheControl, Error> {
         Ok(match self.connectivity {
-            Connectivity::Online
-                if let Some(index) = policy_index
-                    && let Some(header) =
-                        self.indexes.request_policy(index).artifact_cache_control() =>
-            {
+            Connectivity::Online if let Some(header) = override_header => {
                 CacheControl::Override(header)
             }
             Connectivity::Online => CacheControl::from(
