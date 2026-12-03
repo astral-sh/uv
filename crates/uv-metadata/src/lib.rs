@@ -225,7 +225,7 @@ async fn codec_variant<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
 }
 
 /// Read just the metadata members from a seekable wheel, including HTTP range readers.
-pub async fn read_codec_metadata<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+async fn read_codec_metadata<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
     filename: &WheelFilename,
     reader: R,
 ) -> Result<WheelMetadata, Error> {
