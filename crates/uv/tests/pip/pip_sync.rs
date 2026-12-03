@@ -3254,7 +3254,8 @@ fn set_read_permissions() -> Result<()> {
 #[test_case("pip==24.0"; "pip_24_0")]
 #[test_case("pip==24.1b1"; "pip_24_1b1")]
 fn pip_entrypoints(pip_requirement: &str) -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    // Include the May 2024 prerelease in package resolution.
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-06-01T00:00:00Z");
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str(pip_requirement)?;
