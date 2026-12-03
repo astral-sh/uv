@@ -60,10 +60,12 @@ pub fn insecure_no_validate() -> bool {
 mod tests {
     use test_case::test_case;
 
+    // Valid cases.
     #[test_case("normal.txt", true; "plain_file")]
     #[test_case("__init__.py", true; "dunder_file")]
     #[test_case("fine i guess.py", true; "spaces")]
     #[test_case("🌈.py", true; "emoji")]
+    // Invalid cases.
     #[test_case("", false; "empty")]
     #[test_case("new\nline.py", false; "newline")]
     #[test_case("carriage\rreturn.py", false; "carriage_return")]

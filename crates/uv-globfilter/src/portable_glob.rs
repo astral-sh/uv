@@ -311,6 +311,7 @@ mod tests {
     #[test_case("*/**"; "recursive_star_after_star")]
     #[test_case("LICENSE..txt"; "dots")]
     #[test_case("LICENSE_file-1.txt"; "underscore_and_hyphen")]
+    // (google translate)
     #[test_case("licenses/라이센스*.txt"; "korean")]
     #[test_case("licenses/ライセンス*.txt"; "japanese")]
     #[test_case("licenses/执照*.txt"; "chinese")]

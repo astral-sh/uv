@@ -567,13 +567,17 @@ password = "pass2"
     #[test_case("https://example.com/api/v1", true; "child path")]
     #[test_case("https://example.com/api/v1/users", true; "descendant path")]
     #[test_case("https://example.com/different", false; "different path")]
+    // Not a complete path segment match
     #[test_case("https://example.com/ap", false; "shorter partial segment")]
     #[test_case("https://example.com/apiary", false; "extended segment")]
     #[test_case("https://example.com/api-v2", false; "hyphenated segment")]
+    // Shorter than the stored prefix
     #[test_case("https://example.com", false; "root URL")]
     fn test_prefix_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
+
+        // Store credentials for a specific path prefix
         let service = Service::from_str("https://example.com/api").expect("valid service URL");
         store.insert(service, credentials);
 
@@ -587,6 +591,7 @@ password = "pass2"
     #[test_case("https://example.com", true; "exact realm")]
     #[test_case("https://example.com/path", true; "child path")]
     #[test_case("https://example.com/different/path", true; "descendant path")]
+    // Default HTTPS port
     #[test_case("https://example.com:443/path", true; "default port")]
     #[test_case("http://example.com", false; "different scheme")]
     #[test_case("https://different.com", false; "different host")]
@@ -594,6 +599,8 @@ password = "pass2"
     fn test_realm_based_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
+
+        // Store by full URL (realm)
         let service = Service::from_str("https://example.com").expect("valid service URL");
         store.insert(service, credentials);
 

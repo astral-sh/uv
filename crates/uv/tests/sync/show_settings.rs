@@ -3512,7 +3512,7 @@ const EXPLICIT_DEFAULT_INDEX_CONFIG: &str = indoc::indoc! {r#"
     default = true
 "#};
 
-/// Named index arguments must resolve identically to their explicit CLI spellings.
+/// Selecting a name must match spelling out its URL with the same CLI role.
 #[cfg_attr(
     windows,
     ignore = "Configuration tests are not yet supported on Windows"

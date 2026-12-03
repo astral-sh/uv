@@ -2747,7 +2747,7 @@ async fn lock_sdist_url_relock_retains_hash(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Explicitly upgrading the source releases its recorded hash.
+/// Each explicit upgrade mode releases the selected package's recorded hash.
 #[cfg(feature = "test-universal")]
 #[test_case(&["--upgrade-package", "demo-pkg"]; "package upgrade")]
 #[test_case(&["--upgrade-group", "dev"]; "group upgrade")]

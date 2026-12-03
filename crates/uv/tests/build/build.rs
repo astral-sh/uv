@@ -2935,6 +2935,7 @@ fn build_fast_path_exact_pin() -> Result<()> {
     Ok(())
 }
 
+/// Compatible ranges can use the fast path.
 #[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
 #[test_case("uv_build>=0.11,<0.12"; "compatible range")]
 #[test_case("uv_build==0.11.*"; "wildcard")]

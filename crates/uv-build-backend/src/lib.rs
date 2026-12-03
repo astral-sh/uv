@@ -755,8 +755,11 @@ mod tests {
         Ok(())
     }
 
-    /// Check that direct and sdist-based builds include the right files and produce identical
-    /// archives on all platforms after clearing executable bits that Windows cannot serialize.
+    /// Tests that both source tree -> source dist -> wheel and source tree -> wheel include the
+    /// right files. Also checks that the resulting archives are byte-for-byte identical
+    /// independent of the build path or platform, with the caveat that we cannot serialize an
+    /// executable bit on Windows. This ensures reproducible builds and best-effort
+    /// platform-independent deterministic builds.
     #[test_case(
         TarBackend::default(),
         "bc037b4272cc90e8b24cebcc8ba6ee7000409a1a22fb45bb40b60c6deeea1de5"; "default_tar"

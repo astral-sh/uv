@@ -516,7 +516,6 @@ async fn torn_policy_is_refetched() -> Result<()> {
     Ok(())
 }
 
-/// Exercise the shared budget for one cache mode.
 async fn assert_retry_budget(
     middleware_failures: usize,
     retry_in_callback: bool,
@@ -572,6 +571,7 @@ async fn assert_retry_budget(
     Ok(())
 }
 
+/// Exercise the shared budget through both cached and forced-refresh requests.
 #[test_case(false; "cached")]
 #[test_case(true; "forced refresh")]
 #[tokio::test]

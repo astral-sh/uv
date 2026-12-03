@@ -1084,10 +1084,13 @@ mod tests {
     // https://github.com/astral-sh/uv/issues/16756
     #[test_case("file:///C:/jenkins/python_Environment_Manager_PR-251@2/venv%201/workspace"; "file_path_with_at_sign")]
     // https://github.com/astral-sh/uv/issues/17214
+    // Git proxy URLs with nested schemes should not trigger the ambiguity check
     #[test_case("git+https://githubproxy.cc/https://github.com/user/repo.git@branch"; "git_proxy_branch")]
     #[test_case("git+https://proxy.example.com/https://github.com/org/project@v1.0.0"; "git_proxy_tag")]
     #[test_case("git+https://proxy.example.com/https://github.com/org/project@refs/heads/main"; "git_proxy_ref")]
     // https://github.com/astral-sh/uv/issues/19887
+    // Windows `git+file://` URLs pair a drive-letter `:` with an `@` revision, but use a
+    // file transport and so carry no credentials.
     #[test_case("git+file:///C:/Users/ferris/repo.git@v1.0"; "git_file_tag")]
     #[test_case("git+file:///C:/Users/ferris/repo.git@10c049896212932ad5f7b19456d90bc604eeca53"; "git_file_commit")]
     #[test_case("hg+file:///C:/Users/ferris/repo@default"; "mercurial_file_branch")]

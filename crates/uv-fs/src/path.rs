@@ -783,16 +783,20 @@ mod tests {
     #[test_case("workspace-git-path-dep-test/packages/c/../../packages/d", "workspace-git-path-dep-test/packages/d"; "internal_parent_components")]
     #[test_case("./a/../../b", "../b"; "relative_parent")]
     #[test_case("/usr/../../foo", "/../foo"; "absolute_parent")]
+    // Interior `.` segments (stripped by `Path::components`).
     #[test_case("foo/./bar", "foo/bar"; "interior_dot")]
     #[test_case("/a/./b/./c", "/a/b/c"; "multiple_interior_dots")]
     #[test_case("./foo/bar", "foo/bar"; "leading_dot")]
     #[test_case(".", ""; "dot")]
     #[test_case("./.", ""; "repeated_dots")]
     #[test_case("foo/.", "foo"; "trailing_dot")]
+    // Repeated separators (also stripped by `Path::components`).
     #[test_case("foo//bar", "foo/bar"; "relative_repeated_separator")]
     #[test_case("/a///b//c", "/a/b/c"; "absolute_repeated_separators")]
+    // Mixed `.` and `..`.
     #[test_case("foo/./../bar", "bar"; "dot_with_parent")]
     #[test_case("foo/bar/./../baz", "foo/baz"; "directory_dot_with_parent")]
+    // Already-normalized paths.
     #[test_case("foo/bar", "foo/bar"; "normalized_relative")]
     #[test_case("/a/b/c", "/a/b/c"; "normalized_absolute")]
     #[test_case("", ""; "empty")]
@@ -804,7 +808,7 @@ mod tests {
         );
     }
 
-    /// Already-normalized inputs can be returned borrowed.
+    /// Verify the fast path: already-normalized inputs are returned borrowed.
     #[test_case("foo/bar"; "relative")]
     #[test_case("/a/b/c"; "absolute")]
     #[test_case("foo"; "single_component")]
@@ -867,18 +871,23 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // Non-Verbatim disk
     #[test_case(r"C:\path\to\logging.", r"\\?\C:\path\to\logging."; "absolute_disk")]
     #[test_case(r"C:\path\to\.\logging.", r"\\?\C:\path\to\logging."; "disk_with_dot")]
     #[test_case(r"C:\path\to\..\to\logging.", r"\\?\C:\path\to\logging."; "disk_with_parent")]
     #[test_case(r"C:/path/to/../to/./logging.", r"\\?\C:\path\to\logging."; "disk_with_forward_slashes")]
     // TODO(samypr100) We do not support expanding drive-relative paths.
     #[test_case(r"C:path\to\..\to\logging.", r"\\?\C:path\to\logging."; "drive_relative")]
+    // Non-Verbatim UNC
     #[test_case(r"\\127.0.0.1\c$\path\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc")]
     #[test_case(r"\\127.0.0.1\c$\path\to\.\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_dot")]
     #[test_case(r"\\127.0.0.1\c$\path\to\..\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_parent")]
     #[test_case(r"//127.0.0.1/c$/path/to/../to/./logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_forward_slashes")]
+    // Verbatim Disk
     #[test_case(r"\\?\C:\path\to\logging.", r"\\?\C:\path\to\logging."; "verbatim_disk")]
+    // Verbatim UNC
     #[test_case(r"\\?\UNC\127.0.0.1\c$\path\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "verbatim_unc")]
+    // Device Namespace
     #[test_case(r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"; "physical_drive")]
     #[test_case(r"\\.\NUL", r"\\.\NUL"; "null_device")]
     fn test_verbatim_path(input: &str, expected: &str) {

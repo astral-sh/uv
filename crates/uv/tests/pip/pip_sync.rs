@@ -3249,9 +3249,13 @@ fn set_read_permissions() -> Result<()> {
 
 /// Generate versioned pip launchers for the entry points declared by pip 24.0 and 24.1b1.
 ///
+/// <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/operations/install/wheel.py#L283>
 /// See <https://github.com/pypa/pip/pull/12536> for the change in 24.1b1 and
 /// <https://github.com/astral-sh/uv/issues/1593> for uv's launcher handling.
+// Test compatibility with launchers in 24.0
+// https://inspector.pypi.io/project/pip/24.0/packages/8a/6a/19e9fe04fca059ccf770861c7d5721ab4c2aebc539889e97c7977528a53b/pip-24.0-py3-none-any.whl/pip-24.0.dist-info/entry_points.txt
 #[test_case("pip==24.0"; "pip_24_0")]
+// See https://github.com/astral-sh/uv/pull/1982
 #[test_case("pip==24.1b1"; "pip_24_1b1")]
 fn pip_entrypoints(pip_requirement: &str) -> Result<()> {
     // Include the May 2024 prerelease in package resolution.

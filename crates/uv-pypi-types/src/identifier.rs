@@ -126,8 +126,10 @@ mod tests {
     #[test_case("snake_case"; "snake_case")]
     #[test_case("camelCase"; "camel_case")]
     #[test_case("PascalCase"; "pascal_case")]
+    // A single character is valid
     #[test_case("_"; "single_underscore")]
     #[test_case("a"; "single_letter")]
+    // Unicode
     #[test_case("α"; "greek")]
     #[test_case("férrîs"; "accented")]
     #[test_case("안녕하세요"; "korean")]

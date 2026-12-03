@@ -1310,7 +1310,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     // Python 3.10 has no managed Windows ARM64 build.
     #[test_case("3.10", false; "python_3_10_falls_back_to_x86_64")]
-    // The native preference applies to versions released before Python 3.15.
+    // The native preference also applies to versions released before Python 3.15.
     #[test_case("3.11", true; "python_3_11")]
     #[test_case("3.12", true; "python_3_12")]
     #[test_case("3.13", true; "python_3_13")]
