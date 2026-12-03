@@ -228,6 +228,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     &wheel.filename,
                     &wheel.archive,
                     tags.python_platform(),
+                    self.build_context.variants_target(),
                 )?;
                 Ok(wheel)
             }

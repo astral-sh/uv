@@ -439,6 +439,10 @@ impl EnvVars {
     #[attr_added_in("0.8.4")]
     pub const UV_PREVIEW_FEATURES: &'static str = "UV_PREVIEW_FEATURES";
 
+    /// Equivalent to the `--variants-target` argument.
+    #[attr_hidden]
+    pub const UV_VARIANTS_TARGET: &'static str = "UV_VARIANTS_TARGET";
+
     /// Equivalent to the `--token` argument for self update. A GitHub token for authentication.
     #[attr_added_in("0.4.10")]
     pub const UV_GITHUB_TOKEN: &'static str = "UV_GITHUB_TOKEN";

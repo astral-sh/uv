@@ -295,6 +295,7 @@ pub async fn tree(
                 prerelease: _,
                 fork_strategy: _,
                 dependency_metadata: _,
+                variants_target: _,
                 config_setting: _,
                 config_settings_package: _,
                 build_isolation: _,

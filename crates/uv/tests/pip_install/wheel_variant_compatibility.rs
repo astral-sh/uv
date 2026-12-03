@@ -494,6 +494,163 @@ fn select_variant_by_static_provider_order() -> Result<()> {
     Ok(())
 }
 
+/// The target ranks level ahead of AVX and v3 ahead of v2. Sorting either list would pick
+/// a different wheel. The package's static provider only supports AVX.
+#[test]
+fn variants_target_selects_registry_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_toml(indoc! {r#"
+        name = "variants-target"
+        root = {}
+        expected.satisfiable = true
+
+        [packages.ok.versions."1.0.0"]
+        wheel = false
+        sdist = false
+
+        [packages.ok.versions."1.0.0".variants]
+        namespaces = ["x86_64"]
+
+        [packages.ok.versions."1.0.0".variants.providers.x86_64]
+        static-properties.avx = ["on"]
+
+        [packages.ok.versions."1.0.0".variants.wheels]
+        avx.properties = ["x86_64 :: avx :: on"]
+        v2.properties = ["x86_64 :: level :: v2"]
+        v3.properties = ["x86_64 :: level :: v3"]
+    "#})?;
+    context.temp_dir.child("target.toml").write_str(indoc! {r#"
+        [x86_64]
+        level = ["v3", "v2"]
+        avx = ["on"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--preview-features", "wheel-variants", "--variants-target", "target.toml"])
+        .arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    let installed = context.read(
+        context
+            .site_packages()
+            .join("ok-1.0.0.dist-info/variant.json"),
+    );
+    assert_json_snapshot!(serde_json::from_str::<Value>(&installed)?["variants"], @r#"
+    {
+      "v3": {
+        "x86_64": {
+          "level": [
+            "v3"
+          ]
+        }
+      }
+    }
+    "#);
+    Ok(())
+}
+
+/// An empty target matches only the null variant, even when the provider supports v3.
+#[test]
+fn empty_variants_target_selects_null_variant() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_toml(indoc! {r#"
+        name = "empty-variants-target"
+        root = {}
+        expected.satisfiable = true
+
+        [packages.ok.versions."1.0.0"]
+        wheel = false
+        sdist = false
+
+        [packages.ok.versions."1.0.0".variants]
+        namespaces = ["x86_64"]
+
+        [packages.ok.versions."1.0.0".variants.providers.x86_64]
+        static-properties.level = ["v3"]
+
+        [packages.ok.versions."1.0.0".variants.wheels]
+        null.properties = []
+        v3.properties = ["x86_64 :: level :: v3"]
+    "#})?;
+    context.temp_dir.child("target.toml").touch()?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--preview-features", "wheel-variants", "--variants-target", "target.toml"])
+        .arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    let installed = context.read(
+        context
+            .site_packages()
+            .join("ok-1.0.0.dist-info/variant.json"),
+    );
+    assert_json_snapshot!(serde_json::from_str::<Value>(&installed)?["variants"], @r#"
+    {
+      "null": {}
+    }
+    "#);
+    Ok(())
+}
+
+/// A direct wheel requirement must also match the target, even if it matches the host.
+#[test]
+fn empty_variants_target_rejects_local_gpu_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"ok".parse()?, &"1.0.0".parse()?)
+        .variant(&"gpu".parse()?, &gpu_variant().to_string())
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    context.temp_dir.child("target.toml").touch()?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env(EnvVars::NV_VARIANT_PROVIDER_FORCE_CUDA_DRIVER_VERSION, "12")
+        .env(EnvVars::NV_VARIANT_PROVIDER_FORCE_SM_ARCH, "8.9")
+        .env(EnvVars::UV_VARIANTS_TARGET, "target.toml")
+        .args(["--preview-features", "wheel-variants"])
+        .arg(filename), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because only ok==1.0.0 is available and ok==1.0.0 has only unsupported wheel variants, we can conclude that all versions of ok cannot be used.
+             And because you require ok, we can conclude that your requirements are unsatisfiable.
+    ");
+    Ok(())
+}
+
+#[test]
+fn invalid_variants_target() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("target.toml").write_str(indoc! {r#"
+        [x86_64]
+        level = ["v3", "v3"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env(EnvVars::UV_VARIANTS_TARGET, "target.toml")
+        .args(["--preview-features", "wheel-variants"])
+        .arg("ok"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse variants target file `target.toml`
+      cause: Variant feature `x86_64 :: level` must not contain duplicate values: ["v3", "v3"]
+    "#);
+    Ok(())
+}
+
 /// Select the TPU wheel when TPU presence is forced on the host.
 #[test]
 fn select_tpu_variant() -> Result<()> {

@@ -805,6 +805,7 @@ pub async fn install(
                 &cache,
                 &environment,
                 &tags,
+                settings.resolver.variants_target.as_ref(),
             )?;
             if plan.is_empty()
                 && !settings.compile_bytecode

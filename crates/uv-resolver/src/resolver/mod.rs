@@ -28,8 +28,8 @@ use uv_distribution::{
 use uv_distribution_types::{
     BuiltDist, DerivationChain, Dist, DistErrorKind, Identifier, IndexCapabilities, IndexLocations,
     IndexMetadata, IndexUrl, InstalledDist, Name, RemoteSource, RequestedDist, Requirement,
-    RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist, VariantsJsonContent,
-    VersionOrUrlRef,
+    RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist, SupportedVariantProperties,
+    VariantsJsonContent, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -147,6 +147,7 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     // The environment of the current Python interpreter.
     current_environment: MarkerEnvironment,
     tags: Option<Tags>,
+    variants_target: Option<SupportedVariantProperties>,
     python_requirement: PythonRequirement,
     conflicts: Conflicts,
     workspace_members: BTreeSet<PackageName>,
@@ -230,6 +231,7 @@ impl<'a, Context: BuildContext, InstalledPackages: InstalledPackagesProvider>
             env,
             current_environment,
             tags.cloned(),
+            build_context.variants_target().cloned(),
             python_requirement,
             conflicts,
             index,
@@ -253,6 +255,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         env: ResolverEnvironment,
         current_environment: &MarkerEnvironment,
         tags: Option<Tags>,
+        variants_target: Option<SupportedVariantProperties>,
         python_requirement: &PythonRequirement,
         conflicts: Conflicts,
         index: &InMemoryIndex,
@@ -285,6 +288,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             env,
             current_environment: current_environment.clone(),
             tags,
+            variants_target,
             python_requirement: python_requirement.clone(),
             conflicts,
             installed_packages,
@@ -1344,7 +1348,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         {
             let unavailable = match variant {
                 Ok(variant) => {
-                    let supported = supported_variant_properties(&variant, tags.python_platform());
+                    let supported = supported_variant_properties(
+                        &variant,
+                        tags.python_platform(),
+                        self.variants_target.as_ref(),
+                    );
                     // TODO(konsti): Include the unsupported properties in the resolver error.
                     variant
                         .unsupported_variant_properties(&label, &supported)
@@ -1589,7 +1597,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             Either::Right(std::iter::once(prioritized))
         };
 
-        let target = tags.python_platform();
+        let platform = tags.python_platform();
         let mut selection = WheelVariantSelection::default();
         for dist in candidates {
             // Queue all metadata requests for this candidate before waiting for any of them.
@@ -1610,7 +1618,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             for (index, response) in &responses {
                 match response.as_ref() {
                     Ok(content) => {
-                        let supported = supported_variant_properties(content, target);
+                        let supported = supported_variant_properties(
+                            content,
+                            platform,
+                            self.variants_target.as_ref(),
+                        );
                         metadata.push((*index, content, supported));
                     }
                     Err(reason) => {

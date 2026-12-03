@@ -30,7 +30,7 @@ use uv_configuration::{
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
     IndexLocations, IndexUrl, MinimumLibcVersion, NameRequirementSpecification,
-    PackageConfigSettings, Requirement,
+    PackageConfigSettings, Requirement, SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_normalize::{ExtraName, PackageName, PipGroupName};
@@ -4467,6 +4467,9 @@ fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
+    options.variants_target = options
+        .variants_target
+        .or_else(|| environment.variants_target.clone());
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
@@ -4512,6 +4515,7 @@ pub struct PipSettings {
     pub resolution: ResolutionMode,
     pub prerelease: Prerelease,
     pub fork_strategy: ForkStrategy,
+    pub variants_target: Option<SupportedVariantProperties>,
     pub dependency_metadata: DependencyMetadata,
     pub output_file: Option<PathBuf>,
     pub no_strip_extras: bool,
@@ -4760,6 +4764,7 @@ impl PipSettings {
                 .fork_strategy
                 .combine(fork_strategy)
                 .unwrap_or_default(),
+            variants_target: environment.variants_target,
             dependency_metadata: DependencyMetadata::from_entries(
                 args.dependency_metadata
                     .combine(dependency_metadata)

@@ -315,6 +315,7 @@ fn pip_compile_baseline() {
                 ),
             },
             fork_strategy: RequiresPython,
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -714,6 +715,7 @@ fn pip_install_baseline() {
                 ),
             },
             fork_strategy: RequiresPython,
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -847,6 +849,7 @@ fn lock_baseline() {
             config_settings_package: PackageConfigSettings(
                 {},
             ),
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -985,6 +988,7 @@ fn version_baseline() {
                 config_settings_package: PackageConfigSettings(
                     {},
                 ),
+                variants_target: None,
                 dependency_metadata: DependencyMetadata(
                     {},
                 ),
@@ -1115,6 +1119,7 @@ fn tool_install_baseline() {
             ),
         ),
         options: ResolverInstallerOptions {
+            variants_target: None,
             indexes: IndexOptions {
                 index: None,
                 proxy_index: None,
@@ -1165,6 +1170,7 @@ fn tool_install_baseline() {
                 config_settings_package: PackageConfigSettings(
                     {},
                 ),
+                variants_target: None,
                 dependency_metadata: DependencyMetadata(
                     {},
                 ),
