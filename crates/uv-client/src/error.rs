@@ -302,107 +302,52 @@ impl Error {
         url: &SafeUrl,
         index: Option<&IndexUrl>,
     ) -> bool {
-        match &*self.kind {
-            // The server doesn't support range requests (as reported by the `HEAD` check).
-            ErrorKind::AsyncHttpRangeReader(
-                _,
-                AsyncHttpRangeReaderError::HttpRangeRequestUnsupported,
-            ) => {
-                return true;
-            }
+        // Some registries reject HEAD requests with 400, 403, or 404 instead of 405.
+        if let ErrorKind::WrappedReqwestError(_, err) = &*self.kind {
+            return matches!(
+                err.status(),
+                Some(
+                    reqwest::StatusCode::METHOD_NOT_ALLOWED
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::BAD_REQUEST
+                )
+            );
+        }
 
-            // The server doesn't support range requests (it doesn't return the necessary headers).
-            ErrorKind::AsyncHttpRangeReader(
-                _,
-                AsyncHttpRangeReaderError::ContentLengthMissing
+        // A server can advertise range support and fail on a later read inside the decoder.
+        let range_error = match &*self.kind {
+            ErrorKind::AsyncHttpRangeReader(_, err) => Some(err),
+            ErrorKind::Zip(_, ZipError::UpstreamReadError(err)) => {
+                err.get_ref().and_then(|inner| inner.downcast_ref())
+            }
+            ErrorKind::Metadata(_, uv_metadata::Error::ZipCodec(err)) => {
+                std::error::Error::source(err)
+                    .and_then(|source| source.downcast_ref::<std::io::Error>())
+                    .and_then(std::io::Error::get_ref)
+                    .and_then(|inner| inner.downcast_ref())
+            }
+            _ => None,
+        };
+        match range_error {
+            Some(
+                AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
+                | AsyncHttpRangeReaderError::ContentLengthMissing
                 | AsyncHttpRangeReaderError::ContentRangeMissing,
-            ) => {
-                return true;
-            }
-
-            // The server advertises range request support, but doesn't implement it correctly.
-            ErrorKind::AsyncHttpRangeReader(
-                _,
+            ) => true,
+            Some(
                 AsyncHttpRangeReaderError::RangeMismatch { .. }
                 | AsyncHttpRangeReaderError::ResponseTooShort { .. }
                 | AsyncHttpRangeReaderError::ResponseTooLong { .. },
             ) => {
-                let url = if let Some(index) = index {
-                    index.url()
-                } else {
-                    url
-                };
+                let url = index.map_or(url, IndexUrl::url);
                 warn!(
-                    "Invalid range request response from server that declares HTTP range request \
-                    support, falling back to streaming: {url}"
+                    "Invalid range request response from server that declares HTTP range request support, falling back to streaming: {url}"
                 );
-                return true;
+                true
             }
-
-            // The server returned a "Method Not Allowed" error, indicating it doesn't support
-            // HEAD requests, so we can't check for range requests.
-            ErrorKind::WrappedReqwestError(_, err) if let Some(status) = err.status() => {
-                // If the server doesn't support HEAD requests, we can't check for range
-                // requests.
-                if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-                    return true;
-                }
-
-                // In some cases, registries return a 404 for HEAD requests when they're not
-                // supported. In the worst case, we'll now just proceed to attempt to stream the
-                // entire file, so it's fine to be somewhat lenient here.
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    return true;
-                }
-
-                // In some cases, registries (like PyPICloud) return a 403 for HEAD requests
-                // when they're not supported. Again, it's better to be lenient here.
-                if status == reqwest::StatusCode::FORBIDDEN {
-                    return true;
-                }
-
-                // In some cases, registries (like Alibaba Cloud) return a 400 for HEAD requests
-                // when they're not supported. Again, it's better to be lenient here.
-                if status == reqwest::StatusCode::BAD_REQUEST {
-                    return true;
-                }
-            }
-
-            // The server doesn't support range requests, but we only discovered this while
-            // unzipping due to erroneous server behavior.
-            ErrorKind::Zip(_, ZipError::UpstreamReadError(err))
-                if let Some(inner) = err.get_ref()
-                    && let Some(range_reader_error) =
-                        inner.downcast_ref::<AsyncHttpRangeReaderError>() =>
-            {
-                match range_reader_error {
-                    AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
-                    | AsyncHttpRangeReaderError::ContentLengthMissing
-                    | AsyncHttpRangeReaderError::ContentRangeMissing => {
-                        return true;
-                    }
-                    AsyncHttpRangeReaderError::RangeMismatch { .. }
-                    | AsyncHttpRangeReaderError::ResponseTooShort { .. }
-                    | AsyncHttpRangeReaderError::ResponseTooLong { .. } => {
-                        let url = if let Some(index) = index {
-                            index.url()
-                        } else {
-                            url
-                        };
-                        warn!(
-                            "Invalid range request response from server that declares HTTP \
-                            range request support, falling back to streaming: {url}"
-                        );
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-
-            _ => {}
+            _ => false,
         }
-
-        false
     }
 
     /// Returns `true` if the error is due to the server not supporting HTTP streaming. Most

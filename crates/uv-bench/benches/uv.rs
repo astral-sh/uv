@@ -35,7 +35,7 @@ use uv_distribution_types::Requirement;
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
 use uv_install_wheel::{InstallState, Layout, LinkMode};
-use uv_preview::Preview;
+use uv_preview::{MaybePreviewFeature, Preview, PreviewFeature};
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
 use uv_resolver::Manifest;
@@ -272,10 +272,14 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
 
 fn wheel_archives(c: &mut Criterion<WallTime>) {
     if is_codspeed_simulation() {
+        uv_preview::finalize().expect("Failed to finalize preview features");
         return;
     }
 
     let archive = create_many_files_wheel();
+    let features = [MaybePreviewFeature::Known(PreviewFeature::ZipCodec)];
+    uv_preview::set(Preview::from_feature_names(&features))
+        .expect("Failed to enable zip-codec for wheel extraction benchmarks");
 
     c.bench_function("unzip_wheel_many_files", |b| {
         b.iter_batched(
@@ -314,6 +318,10 @@ fn wheel_archives(c: &mut Criterion<WallTime>) {
             BatchSize::SmallInput,
         );
     });
+
+    uv_preview::set(Preview::default())
+        .expect("Failed to restore default preview features after wheel extraction benchmarks");
+    uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
 fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
@@ -451,7 +459,6 @@ fn criterion_with_preview() -> Criterion<WallTime> {
     uv_preview::set(Preview::default())
         .expect("Global preview features should not have been initialized already");
 
-    uv_preview::finalize().expect("Failed to finalize preview features");
     Criterion::default()
 }
 

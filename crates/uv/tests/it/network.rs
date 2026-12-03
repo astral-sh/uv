@@ -1337,6 +1337,196 @@ fn wheel_response(
     ))
 }
 
+/// A stored payload separates the first module from the central directory.
+#[cfg(feature = "test-python")]
+fn large_wheel(generator: &str) -> Result<Bytes> {
+    use async_zip::base::write::ZipFileWriter;
+    use async_zip::{Compression, ZipEntryBuilder};
+    use futures::executor::block_on;
+
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let padding = vec![0; 1024 * 1024];
+    let metadata = format!(
+        "Wheel-Version: 1.0\nGenerator: {generator}\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    );
+    for (path, bytes) in [
+        ("build_tag/__init__.py", b"VALUE = 1\n".as_slice()),
+        ("build_tag-1.0.0.dist-info/METADATA", b"Metadata-Version: 2.3\nName: build-tag\nVersion: 1.0.0\n"),
+        ("build_tag/data", &padding),
+        ("build_tag-1.0.0.dist-info/WHEEL", metadata.as_bytes()),
+        ("build_tag-1.0.0.dist-info/RECORD", b"build_tag/__init__.py,,\nbuild_tag/data,,\nbuild_tag-1.0.0.dist-info/METADATA,,\nbuild_tag-1.0.0.dist-info/WHEEL,,\nbuild_tag-1.0.0.dist-info/RECORD,,\n"),
+    ] {
+        let entry = ZipEntryBuilder::new(path.to_owned().into(), Compression::Stored);
+        block_on(writer.write_entry_whole(entry, bytes))?;
+    }
+    Ok(Bytes::from(block_on(writer.close())?))
+}
+
+/// Withhold the rest of the hashed response until the worker extracts the first module.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_overlaps_download() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let cache = context.cache_dir.path().to_owned();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.headers().contains_key(RANGE) || request.method() == hyper::Method::HEAD {
+            return wheel_response(
+                &request,
+                &wheel,
+                RangeResponse::Supported,
+                0,
+                &DownloadRequests::default(),
+            );
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let cache = cache.clone();
+        let wheel = wheel.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Frame::data(wheel.slice(..65536)))).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if fs_err::read_dir(&cache).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        fs_err::read(entry.path().join("build_tag/__init__.py"))
+                            .is_ok_and(|bytes| bytes == b"VALUE = 1\n")
+                    })
+                }) {
+                    let _ = tx.send(Ok(Frame::data(wheel.slice(65536..)))).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        hyper::Response::builder()
+            .header(CONTENT_LENGTH, size)
+            .body(StreamBody::new(ReceiverStream::new(rx)).boxed())
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock,content-addressed-cache", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    Ok(())
+}
+
+/// A valid but stale suffix can pass every ZIP check and still disagree with the hashed body.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_stale_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let stale = large_wheel("expired")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.headers().contains_key(RANGE) {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return wheel_response(
+                &request,
+                &stale,
+                RangeResponse::Supported,
+                0,
+                &DownloadRequests::default(),
+            );
+        }
+        hyper::Response::builder()
+            .header(CONTENT_LENGTH, size)
+            .body(http_body_util::Full::new(wheel.clone()).boxed())
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert!(requests.load(Ordering::Relaxed) > 0);
+    assert_snapshot!(context.read(context.site_packages().join("build_tag-1.0.0.dist-info/WHEEL")), @"
+    Wheel-Version: 1.0
+    Generator: current
+    Root-Is-Purelib: true
+    Tag: py3-none-any
+    ");
+    Ok(())
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_ignored_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let (server, _guard) = streaming_server(move |_| {
+        hyper::Response::builder()
+            .header(CONTENT_LENGTH, size)
+            .body(http_body_util::Full::new(wheel.clone()).boxed())
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    Ok(())
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_metadata_ranges() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let (server, _guard) = streaming_server(move |request| {
+        if request.method() != hyper::Method::HEAD && !request.headers().contains_key(RANGE) {
+            return hyper::Response::builder()
+                .status(400)
+                .body(http_body_util::Empty::new().boxed());
+        }
+        let response = wheel_response(
+            &request,
+            &wheel,
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )?;
+        if request.method() != hyper::Method::HEAD {
+            assert!(
+                hyper::body::Body::size_hint(response.body())
+                    .upper()
+                    .is_some_and(|size| size < 128 * 1024)
+            );
+        }
+        Ok(response)
+    });
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!(
+            "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
+        ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
 fn wheel_server(
     context: &TestContext,
     range_response: RangeResponse,
