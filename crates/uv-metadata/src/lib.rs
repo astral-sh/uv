@@ -4,6 +4,7 @@
 //! specification](https://packaging.python.org/en/latest/specifications/core-metadata/).
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use async_zip::base::read::seek::ZipFileReader;
@@ -228,8 +229,21 @@ pub async fn read_codec_metadata<R: tokio::io::AsyncRead + tokio::io::AsyncSeek 
     filename: &WheelFilename,
     reader: R,
 ) -> Result<WheelMetadata, Error> {
+    read_codec_metadata_with_prefetch(filename, reader, async |_, _| {}).await
+}
+
+/// Allow a range reader to prefetch the metadata record after indexing the ZIP.
+pub async fn read_codec_metadata_with_prefetch<
+    R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+>(
+    filename: &WheelFilename,
+    reader: R,
+    prefetch: impl AsyncFnOnce(&mut R, Range<u64>),
+) -> Result<WheelMetadata, Error> {
     let mut archive = uv_extract::open_zip(reader).await?;
     let (index, stem) = codec_dist_info(filename, &archive)?;
+    let record = archive.entries()[index].record_range();
+    prefetch(archive.reader_mut().await?, record).await;
     let core = codec_file(&mut archive, index).await?;
     let variant = if let Some(label) = filename.variant() {
         Some(Box::new(codec_variant(&mut archive, &stem, label).await?))

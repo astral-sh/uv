@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use async_http_range_reader::AsyncHttpRangeReader;
+use async_http_range_reader::{AsyncHttpRangeReader, AsyncHttpRangeReaderError};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::{HeaderMap, StatusCode};
+use http_content_range::ContentRange;
 use itertools::Either;
 use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
@@ -28,6 +29,7 @@ use uv_distribution_types::{
     IndexFormat, IndexLocations, IndexMetadataRef, IndexStatusCodeDecision,
     IndexStatusCodeStrategy, IndexUrl, Name, RegistryBuiltWheel, VariantsJsonContent, VerbatimFile,
 };
+use uv_extract::ZIP_SUFFIX_SIZE;
 use uv_extract::hash::Hasher;
 use uv_git::{GIT_LFS, GitError, GitHttpSettings, GitResolver, Reporter};
 use uv_metadata::{WheelMetadata, read_archive_metadata, read_metadata_async_stream};
@@ -35,7 +37,7 @@ use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::MarkerEnvironment;
 use uv_platform_tags::Platform;
-use uv_preview::PreviewFeature;
+use uv_preview::{PreviewFeature, ZipBackend};
 use uv_pypi_types::{Digest, HashDigest, HashDigests, ProjectStatus, Yanked};
 use uv_pypi_types::{PypiSimpleDetail, PypiSimpleIndex, ResolutionMetadata};
 use uv_redacted::SafeUrl;
@@ -324,6 +326,23 @@ pub enum MetadataFormat {
     Simple(OwnedArchive<SimpleDetailMetadata>),
     /// The metadata consists of a list of distributions from a "flat" index.
     Flat(Vec<FlatIndexEntry>),
+}
+
+/// A suffix GET must identify the complete size and cover the requested end of the file.
+fn is_zip_suffix(response: &Response) -> bool {
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return false;
+    }
+    let Some(ContentRange::Bytes(range)) = response
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|header| header.to_str().ok())
+        .and_then(ContentRange::parse)
+    else {
+        return false;
+    };
+    range.first_byte == range.complete_length.saturating_sub(ZIP_SUFFIX_SIZE)
+        && range.last_byte.checked_add(1) == Some(range.complete_length)
 }
 
 impl RegistryClient {
@@ -1363,11 +1382,34 @@ impl RegistryClient {
             lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
         };
 
+        // Stream the file, searching for the METADATA.
+        let read_metadata_stream = |response: Response| {
+            async {
+                let reader = response
+                    .bytes_stream()
+                    .map_err(|err| self.handle_response_errors(err))
+                    .into_async_read();
+
+                let metadata = read_metadata_async_stream(filename, reader)
+                    .await
+                    .map_err(|err| ErrorKind::Metadata(url.to_string(), err))?;
+                prepare_metadata(metadata)
+            }
+            .instrument(info_span!("read_metadata_stream", wheel = %filename))
+        };
+
         // Attempt to fetch via a range request.
-        if effective_index.is_none_or(|index| capabilities.supports_range_requests(index)) {
-            let req = self
-                .uncached_client(url)
-                .head(url.clone())
+        let mut suffix = ZipBackend::current() == ZipBackend::ZipCodec;
+        while effective_index.is_none_or(|index| capabilities.supports_range_requests(index)) {
+            let client = self.uncached_client(url);
+            let request = if suffix {
+                client
+                    .get(url.clone())
+                    .header(http::header::RANGE, format!("bytes=-{ZIP_SUFFIX_SIZE}"))
+            } else {
+                client.head(url.clone())
+            };
+            let req = request
                 .header(
                     "accept-encoding",
                     http::HeaderValue::from_static("identity"),
@@ -1377,7 +1419,7 @@ impl RegistryClient {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
 
-            // Copy authorization headers from the HEAD request to subsequent requests
+            // Copy authorization headers from the initial request to subsequent requests
             let mut headers = HeaderMap::default();
             if let Some(authorization) = req.headers().get("authorization") {
                 headers.append("authorization", authorization.clone());
@@ -1398,13 +1440,36 @@ impl RegistryClient {
             // fetch the file from the remote zip.
             let read_metadata_range_request = |response: Response, _: &mut RetryState| {
                 async {
-                    let mut reader = AsyncHttpRangeReader::from_head_response(
-                        self.uncached_client(url).clone(),
-                        response,
-                        url.clone().into_unsafe_url(),
-                        headers.clone(),
-                    )
-                    .await
+                    let mut reader = if suffix {
+                        // Some servers ignore Range and return the complete wheel.
+                        if response.status() == StatusCode::OK
+                            && self.metadata_range_request != MetadataRangeRequest::Require
+                        {
+                            return read_metadata_stream(response).await;
+                        }
+                        if !is_zip_suffix(&response) {
+                            return Err(ErrorKind::AsyncHttpRangeReader(
+                                url.clone(),
+                                AsyncHttpRangeReaderError::HttpRangeRequestUnsupported,
+                            )
+                            .into());
+                        }
+                        AsyncHttpRangeReader::from_range_response(
+                            client.clone(),
+                            response,
+                            url.clone().into_unsafe_url(),
+                            headers.clone(),
+                        )
+                        .await
+                    } else {
+                        AsyncHttpRangeReader::from_head_response(
+                            client.clone(),
+                            response,
+                            url.clone().into_unsafe_url(),
+                            headers.clone(),
+                        )
+                        .await
+                    }
                     .map_err(|err| ErrorKind::AsyncHttpRangeReader(url.clone(), err))?;
                     trace!("Getting metadata for `{filename}` by range request");
                     let metadata =
@@ -1415,8 +1480,10 @@ impl RegistryClient {
                 .instrument(info_span!("read_metadata_range_request", wheel = %filename))
             };
 
-            let result = self
-                .cached_client()
+            let range_cache = suffix.then(|| self.cached_client().for_range_metadata());
+            let result = range_cache
+                .as_ref()
+                .unwrap_or(self.cached_client())
                 .get_serde_with_retry(
                     req,
                     &cache_entry,
@@ -1426,31 +1493,30 @@ impl RegistryClient {
                 .await
                 .map_err(crate::Error::from);
 
-            match result {
+            let err = match result {
                 Ok(metadata) => return Ok(metadata),
-                Err(err) => {
-                    if err.is_http_range_requests_unsupported(url, effective_index) {
-                        if self.metadata_range_request == MetadataRangeRequest::Require {
-                            return Err(ErrorKind::MetadataRangeRequestsRequired(
-                                url.clone(),
-                                Box::new(err),
-                            )
-                            .into());
-                        }
-
-                        // The range request version failed. Fall back to streaming the file to search
-                        // for the METADATA file.
-                        warn!("Range requests not supported for `{filename}`; streaming wheel");
-
-                        // Mark the index as not supporting range requests.
-                        if let Some(index) = effective_index {
-                            capabilities.set_no_range_requests(index.clone());
-                        }
-                    } else {
-                        return Err(err);
-                    }
-                }
+                Err(err) => err,
+            };
+            let suffix_rejected = suffix
+                && matches!(err.kind(), ErrorKind::WrappedReqwestError(_, error) if error.status() == Some(StatusCode::RANGE_NOT_SATISFIABLE));
+            if !suffix_rejected && !err.is_http_range_requests_unsupported(url, effective_index) {
+                return Err(err);
             }
+            if suffix {
+                // Some servers accept explicit ranges but reject suffix ranges.
+                suffix = false;
+                continue;
+            }
+            if self.metadata_range_request == MetadataRangeRequest::Require {
+                return Err(
+                    ErrorKind::MetadataRangeRequestsRequired(url.clone(), Box::new(err)).into(),
+                );
+            }
+            warn!("Range requests not supported for `{filename}`; streaming wheel");
+            if let Some(index) = effective_index {
+                capabilities.set_no_range_requests(index.clone());
+            }
+            break;
         }
 
         // Create a request to stream the file.
@@ -1469,24 +1535,13 @@ impl RegistryClient {
                 ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
             })?;
 
-        // Stream the file, searching for the METADATA.
-        let read_metadata_stream = |response: Response, _: &mut RetryState| {
-            async {
-                let reader = response
-                    .bytes_stream()
-                    .map_err(|err| self.handle_response_errors(err))
-                    .into_async_read();
-
-                let metadata = read_metadata_async_stream(filename, reader)
-                    .await
-                    .map_err(|err| ErrorKind::Metadata(url.to_string(), err))?;
-                prepare_metadata(metadata)
-            }
-            .instrument(info_span!("read_metadata_stream", wheel = %filename))
-        };
-
         self.cached_client()
-            .get_serde_with_retry(req, &cache_entry, cache_control, read_metadata_stream)
+            .get_serde_with_retry(
+                req,
+                &cache_entry,
+                cache_control,
+                |response, _: &mut RetryState| read_metadata_stream(response),
+            )
             .await
             .map_err(crate::Error::from)
     }
