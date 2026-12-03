@@ -32,6 +32,7 @@ use uv_distribution_types::{
 };
 use uv_extract::dirhash::{DirectoryDigest, HashedFile, UnzipOutput};
 use uv_extract::hash::Hasher;
+use uv_extract::stream::{ZipRange, ZipRanges};
 use uv_fs::{LockedFile, write_atomic};
 use uv_git::{Fetch, GIT_LFS, GitError};
 use uv_metadata::read_archive_wheel_variant;
@@ -868,9 +869,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let verifier = hashes.for_download(wheel_index_hashes(dist));
 
                 let ranges = if ZipBackend::current() == ZipBackend::ZipCodec {
-                    content_length(&response)
-                        .or(expected_size)
-                        .map(|size| self.zip_ranges(&url, size))
+                    Some(self.zip_ranges(&url, content_length(&response).or(expected_size)))
                 } else {
                     None
                 };
@@ -1391,7 +1390,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             resumed_response.error_for_status_ref()?;
 
             response_kind = if resumed_response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                let Some(range) = content_range(&resumed_response, offset, download_size) else {
+                let Some(range) = content_range(&resumed_response, download_size)
+                    .filter(|range| range.first_byte == offset)
+                else {
                     warn!(
                         "Invalid range request response from server that declares HTTP range \
                          request support, abandoning resumed download: {url}"
@@ -1671,29 +1672,39 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     }
 
     /// Fetch bounded ZIP index ranges using the same authentication and redirect policy.
-    fn zip_ranges(&self, url: &SafeUrl, length: u64) -> uv_extract::stream::ZipRanges {
+    fn zip_ranges(&self, url: &SafeUrl, length: Option<u64>) -> ZipRanges {
         let client = self.client.unmanaged.uncached_client(url).clone();
         let url = url.clone();
-        uv_extract::stream::ZipRanges {
+        ZipRanges {
             length,
             fetch: Box::new(move |range| {
                 let client = client.clone();
                 let url = url.clone();
                 Box::pin(async move {
+                    let header = match &range {
+                        ZipRange::Bytes(range) => {
+                            format!("bytes={}-{}", range.start, range.end - 1)
+                        }
+                        ZipRange::Suffix(size) => format!("bytes=-{size}"),
+                    };
                     let mut response = client
                         .get(url)
                         .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                        .header(
-                            reqwest::header::RANGE,
-                            format!("bytes={}-{}", range.start, range.end - 1),
-                        )
+                        .header(reqwest::header::RANGE, header)
                         .send()
                         .await
                         .ok()?;
-                    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                        || content_range(&response, range.start, Some(length))?.last_byte
-                            != range.end - 1
-                    {
+                    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return None;
+                    }
+                    let actual = content_range(&response, length)?;
+                    let range = match range {
+                        ZipRange::Bytes(range) => range,
+                        ZipRange::Suffix(size) => {
+                            actual.complete_length.checked_sub(size)?..actual.complete_length
+                        }
+                    };
+                    if actual.first_byte != range.start || actual.last_byte != range.end - 1 {
                         return None;
                     }
                     let size = usize::try_from(range.end - range.start).ok()?;
@@ -1704,7 +1715,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         }
                         bytes.extend_from_slice(&chunk);
                     }
-                    (bytes.len() == size).then_some(bytes)
+                    (bytes.len() == size).then_some((actual.complete_length, bytes))
                 })
             }),
         }
@@ -1900,10 +1911,9 @@ fn content_length(response: &reqwest::Response) -> Option<u64> {
         .and_then(|val| val.parse::<u64>().ok())
 }
 
-/// Return the bounds of a range response starting at `offset` with a known complete length.
+/// Return the bounds of a range response with a known complete length.
 fn content_range(
     response: &reqwest::Response,
-    offset: u64,
     download_size: Option<u64>,
 ) -> Option<ContentRangeBytes> {
     let range = response
@@ -1925,8 +1935,7 @@ fn content_range(
         ContentRange::Unsatisfied(_) => return None,
     };
 
-    if range.first_byte != offset
-        || range.last_byte >= range.complete_length
+    if range.last_byte >= range.complete_length
         || download_size.is_some_and(|size| size != range.complete_length)
     {
         return None;
