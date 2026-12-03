@@ -452,7 +452,10 @@ pub fn resolve_project_env(
             if let ProjectEnvironmentRoot::CacheReference { .. } = root {
                 return Ok(root);
             }
-            if err.kind() == io::ErrorKind::NotFound || path.is_dir() {
+            if err.kind() == io::ErrorKind::NotFound
+                || path.is_dir()
+                || !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles)
+            {
                 return Ok(root);
             }
             return Err(err.into());
@@ -465,6 +468,9 @@ pub fn resolve_project_env(
                 reference: path.to_path_buf(),
                 target: None,
             });
+        }
+        if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
+            return Ok(ProjectEnvironmentRoot::from_path(path.to_path_buf(), cache));
         }
         return Err(EnvironmentError::InvalidProjectEnvironmentDir(
             target,
