@@ -25,7 +25,7 @@ use crate::lock::{
     Dependency, DependencySelectionContext, HashedDist, LockErrorKind, Package, PackageIndex,
     SelectedDependency, TagPolicy,
 };
-use crate::{Lock, LockError};
+use crate::{Lock, LockError, VariantContext};
 
 /// Keep the package identity for tracing dependencies through an excluded node.
 fn excluded_node(package: &Package) -> Node {
@@ -144,6 +144,7 @@ pub trait Installable<'lock> {
         groups: &DependencyGroupsWithDefaults,
         build_options: &BuildOptions,
         install_options: &InstallOptions,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Resolution, LockError> {
         let resolve_root = |root_name: &PackageName| {
             self.lock()
@@ -175,6 +176,7 @@ pub trait Installable<'lock> {
             groups,
             build_options,
             install_options,
+            variants,
         )
         .await
     }
@@ -186,19 +188,21 @@ pub trait Installable<'lock> {
         tags: &Tags,
         marker_env: &ResolverMarkerEnvironment,
         build_options: &BuildOptions,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Node, LockError> {
-        let tag_policy = TagPolicy::Required(tags);
-        let HashedDist { dist, hashes } = package.to_dist(
-            self.install_path(),
-            tag_policy,
-            build_options,
-            marker_env,
-            if self.lock().is_workspace_member(package) {
-                FirstParty::Yes
-            } else {
-                FirstParty::No
-            },
-        )?;
+        let HashedDist { dist, hashes } = package
+            .to_dist(
+                self.install_path(),
+                TagPolicy::Required(tags, variants),
+                build_options,
+                marker_env,
+                if self.lock().is_workspace_member(package) {
+                    FirstParty::Yes
+                } else {
+                    FirstParty::No
+                },
+            )
+            .await?;
         let version = package.version().cloned();
         let dist = ResolvedDist::Installable {
             dist: Arc::new(dist),
@@ -215,13 +219,14 @@ pub trait Installable<'lock> {
         build_options: &BuildOptions,
         install_options: &InstallOptions,
         marker_env: &ResolverMarkerEnvironment,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Node, LockError> {
         if install_options.include_package(
             package.as_install_target(),
             self.project_name(),
             self.lock().members(),
         ) {
-            self.installable_node(package, tags, marker_env, build_options)
+            self.installable_node(package, tags, marker_env, build_options, variants)
                 .await
         } else {
             Ok(excluded_node(package))
@@ -247,6 +252,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         groups: &DependencyGroupsWithDefaults,
         build_options: &BuildOptions,
         install_options: &InstallOptions,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Resolution, LockError> {
         let size_guess = self.lock().packages.len();
         let mut petgraph = Graph::with_capacity(size_guess, size_guess);
@@ -329,8 +335,15 @@ trait InstallableExt<'lock>: Installable<'lock> {
             // Add the workspace package to the graph.
             let package_index = self.lock().by_id[&dist.id];
             let node = if root_kind == InstallableRootKind::Production && groups.prod() {
-                self.package_to_node(dist, tags, build_options, install_options, marker_env)
-                    .await?
+                self.package_to_node(
+                    dist,
+                    tags,
+                    build_options,
+                    install_options,
+                    marker_env,
+                    variants,
+                )
+                .await?
             } else {
                 excluded_node(dist)
             };
@@ -409,6 +422,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                                 build_options,
                                 install_options,
                                 marker_env,
+                                variants,
                             )
                             .await?;
                         if let Some(index) = existing {
@@ -487,8 +501,15 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     index
                 } else {
                     let node = if groups.prod() {
-                        self.package_to_node(dist, tags, build_options, install_options, marker_env)
-                            .await?
+                        self.package_to_node(
+                            dist,
+                            tags,
+                            build_options,
+                            install_options,
+                            marker_env,
+                            variants,
+                        )
+                        .await?
                     } else {
                         excluded_node(dist)
                     };
@@ -558,7 +579,14 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     Some(index) if groups.prod() => index,
                     existing => {
                         let node = self
-                            .package_to_node(dist, tags, build_options, install_options, marker_env)
+                            .package_to_node(
+                                dist,
+                                tags,
+                                build_options,
+                                install_options,
+                                marker_env,
+                                variants,
+                            )
                             .await?;
                         if let Some(index) = existing {
                             petgraph[index] = node;
@@ -749,6 +777,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                                 build_options,
                                 install_options,
                                 marker_env,
+                                variants,
                             )
                             .await?;
                         if let Some(index) = existing {
@@ -922,6 +951,8 @@ impl Lock {
             &groups,
             build_options,
             install_options,
+            // TODO(konsti): Select variants for the locked toolchain used by `uv check`.
+            None,
         )
         .await
     }
@@ -951,6 +982,7 @@ impl Lock {
         groups: &DependencyGroupsWithDefaults,
         build_options: &BuildOptions,
         install_options: &InstallOptions,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Resolution, LockError> {
         let mut seen = FxHashSet::default();
         let mut concrete_roots = Vec::new();
@@ -988,6 +1020,7 @@ impl Lock {
             groups,
             build_options,
             install_options,
+            variants,
         )
         .await
     }
@@ -1310,6 +1343,7 @@ provides-extras = ["cli"]
             &groups,
             &BuildOptions::default(),
             &InstallOptions::default(),
+            None,
         )
         .await
         .expect("valid resolution")
@@ -1333,6 +1367,7 @@ provides-extras = ["cli"]
             &groups,
             &BuildOptions::default(),
             &InstallOptions::default(),
+            None,
         )
         .await
     }
@@ -1420,6 +1455,7 @@ provides-extras = ["cli"]
             _build_options: &BuildOptions,
             _install_options: &InstallOptions,
             _marker_env: &ResolverMarkerEnvironment,
+            _variants: Option<&VariantContext<'_>>,
         ) -> impl Future<Output = Result<Node, LockError>> {
             self.package_to_node_calls
                 .set(self.package_to_node_calls.get() + 1);
@@ -1532,6 +1568,7 @@ provides-extras = ["cli"]
             &groups,
             &BuildOptions::default(),
             &InstallOptions::default(),
+            None,
         )
         .await
         .expect("valid resolution");
@@ -1746,6 +1783,7 @@ provides-extras = ["cli"]
                 &groups,
                 &BuildOptions::default(),
                 &InstallOptions::default(),
+                None,
             )
             .await
             .expect("valid resolution");

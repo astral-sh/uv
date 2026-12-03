@@ -2,9 +2,14 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use uv_distribution_types::{RequirementSource, ResolutionRecorder};
+use uv_distribution_filename::DistFilename;
+use uv_distribution_types::{
+    IndexEntryFilename, RequirementSource, ResolutionRecorder, VerbatimFile,
+};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
+use uv_preview::PreviewFeature;
+use uv_pypi_types::Yanked;
 
 use crate::{DependencyMode, Manifest, ResolverEnvironment};
 
@@ -55,6 +60,25 @@ impl AllowedYanks {
             versions: Arc::new(allowed_yanks),
             recorder: manifest.recorder.clone(),
         }
+    }
+
+    /// Whether a yanked variant must be omitted from a universal lock.
+    ///
+    /// With `--no-binary`, wheel compatibility can be decided before checking for yanks, but
+    /// the lock still records wheels. Filter out disallowed variants first because sync
+    /// cannot recover yank status from the lock.
+    pub(crate) fn excludes_variant(
+        &self,
+        filename: &IndexEntryFilename,
+        file: &VerbatimFile,
+    ) -> bool {
+        let IndexEntryFilename::DistFilename(DistFilename::WheelFilename(wheel)) = filename else {
+            return false;
+        };
+        wheel.variant().is_some()
+            && file.yanked.as_deref().is_some_and(Yanked::is_yanked)
+            && uv_preview::is_enabled(PreviewFeature::WheelVariants)
+            && !self.contains(&wheel.name, &wheel.version)
     }
 
     /// Returns `true` if the package-version is allowed, even if it's marked as yanked.

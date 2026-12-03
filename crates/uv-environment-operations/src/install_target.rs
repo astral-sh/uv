@@ -11,7 +11,7 @@ use uv_configuration::{
     ExtrasSpecificationWithDefaults, InstallOptions, InstallTarget as InstallOptionTarget,
 };
 use uv_distribution_types::{Index, RequiresPython, Resolution};
-use uv_lock::{Installable, InstallableRootKind, Lock, LockError, Package};
+use uv_lock::{Installable, InstallableRootKind, Lock, LockError, Package, VariantContext};
 use uv_normalize::{DEV_DEPENDENCIES, ExtraName, GroupName, PackageName};
 use uv_platform_tags::Tags;
 use uv_pypi_types::{
@@ -415,6 +415,7 @@ impl<'lock> InstallTarget<'lock> {
         groups: &DependencyGroupsWithDefaults,
         build_options: &BuildOptions,
         install_options: &InstallOptions,
+        variants: Option<&VariantContext<'_>>,
     ) -> Result<Resolution, LockError> {
         // Package-backed project and workspace targets without conflicts can use concrete roots.
         // Other targets need the generic path to include manifest dependencies or evaluate
@@ -446,6 +447,7 @@ impl<'lock> InstallTarget<'lock> {
                     groups,
                     build_options,
                     install_options,
+                    variants,
                 )
                 .await;
         }
@@ -458,6 +460,7 @@ impl<'lock> InstallTarget<'lock> {
             groups,
             build_options,
             install_options,
+            variants,
         )
         .await
     }

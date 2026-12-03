@@ -143,6 +143,9 @@ pub struct Variants {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VariantWheel {
+    /// Yank this variant even if the release is not yanked.
+    #[serde(default)]
+    pub yanked: bool,
     /// Variant properties, each written as `namespace :: feature :: value`.
     #[serde(default, deserialize_with = "deserialize_variant_properties")]
     pub properties: VariantProperties,

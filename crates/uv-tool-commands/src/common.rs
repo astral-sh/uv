@@ -612,6 +612,8 @@ impl ToolLock {
             &DependencyGroupsWithDefaults::none(),
             build_options,
             &InstallOptions::default(),
+            // TODO(konsti): Select registry wheel variants for locked tools.
+            None,
         )
         .await?)
     }

@@ -994,28 +994,26 @@ impl RegistryClient {
     pub async fn fetch_variants_json(
         &self,
         package_name: &PackageName,
-        file: &VerbatimFile,
+        url: &SafeUrl,
+        hashes: &HashDigests,
         index: &IndexUrl,
     ) -> Result<Vec<u8>, Error> {
-        let url = file.location.to_url().map_err(ErrorKind::InvalidUrl)?;
-
         if url.scheme() == "file" {
             let path = url
                 .to_file_path()
                 .map_err(|()| ErrorKind::NonFileUrl(url.clone()))?;
             let bytes = fs_err::tokio::read(path).await.map_err(ErrorKind::Io)?;
-            verify_metadata_hashes(&url, &bytes, &file.hashes)?;
+            verify_metadata_hashes(url, &bytes, hashes)?;
             return Ok(bytes);
         }
 
+        // TODO(konsti): Locking and offline sync can use different cache keys for the same
+        // metadata if the index omits hashes or provides more hashes than the lock.
         let cache_key = format!(
             "variants-json-{}",
             cache_digest(&(
                 url.as_str(),
-                file.hashes
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
+                hashes.iter().map(ToString::to_string).collect::<Vec<_>>()
             ))
         );
         let cache_entry = self.cache.entry(
@@ -1052,20 +1050,22 @@ impl RegistryClient {
             let bytes = response.bytes().await.map_err(|err| {
                 ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
             })?;
-            verify_metadata_hashes(&url, &bytes, &file.hashes)?;
+            verify_metadata_hashes(url, &bytes, hashes)?;
             Ok::<Vec<u8>, Error>(bytes.to_vec())
         };
         let request = self
-            .uncached_client(&url)
+            .uncached_client(url)
             .get(url.clone())
             .build()
             .map_err(|err| {
                 ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
             })?;
-        Ok(self
+        let bytes = self
             .cached_client()
             .get_serde_with_retry(request, &cache_entry, cache_control, response_callback)
-            .await?)
+            .await?;
+        verify_metadata_hashes(url, &bytes, hashes)?;
+        Ok(bytes)
     }
 
     /// Fetch the metadata for a remote wheel file.

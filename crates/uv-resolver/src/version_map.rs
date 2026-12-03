@@ -123,6 +123,7 @@ impl VersionMap {
     pub(crate) fn from_flat_metadata(
         flat_metadata: Vec<FlatIndexEntry>,
         tags: Option<&Tags>,
+        allowed_yanks: &AllowedYanks,
         hasher: &HashStrategy,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
@@ -130,6 +131,7 @@ impl VersionMap {
         FlatDistributions::from_entries(
             flat_metadata,
             tags,
+            allowed_yanks,
             hasher,
             build_options,
             minimum_libc_version,
@@ -679,6 +681,9 @@ impl VersionMapLazy {
             .expect("archived version files always deserializes");
             let mut priority_dist = init.cloned().unwrap_or_default();
             for (filename, file) in files.all_entries(&self.package_name) {
+                if self.tags.is_none() && self.allowed_yanks.excludes_variant(&filename, &file) {
+                    continue;
+                }
                 let filename = match filename {
                     IndexEntryFilename::DistFilename(filename) => filename,
                     IndexEntryFilename::VariantJson(filename) => {

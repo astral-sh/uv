@@ -24,6 +24,7 @@ use crate::prioritized_distribution::{
     HashComparison, IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
     SourceDistCompatibility, WheelCompatibility,
 };
+use crate::yanks::AllowedYanks;
 
 /// Unfiltered entries from `--find-links`, indexed by [`PackageName`].
 #[derive(Debug, Clone, Default)]
@@ -88,6 +89,7 @@ impl FlatDistributions {
     pub(crate) fn from_entries(
         entries: impl IntoIterator<Item = FlatIndexEntry>,
         tags: Option<&Tags>,
+        allowed_yanks: &AllowedYanks,
         hasher: &HashStrategy,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
@@ -95,6 +97,9 @@ impl FlatDistributions {
         let mut distributions = Self::default();
         for entry in entries {
             let (filename, file, index) = entry.into_parts();
+            if tags.is_none() && allowed_yanks.excludes_variant(&filename, &file) {
+                continue;
+            }
             match filename {
                 IndexEntryFilename::DistFilename(filename) => distributions.add_file(
                     file,

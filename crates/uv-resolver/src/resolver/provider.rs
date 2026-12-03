@@ -240,6 +240,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                 FlatDistributions::from_entries(
                     entries.iter().cloned(),
                     self.tags.as_ref(),
+                    &self.allowed_yanks,
                     self.hasher,
                     self.build_options,
                     self.minimum_libc_version,
@@ -276,6 +277,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                             MetadataFormat::Flat(metadata) => VersionMap::from_flat_metadata(
                                 metadata,
                                 self.tags.as_ref(),
+                                &self.allowed_yanks,
                                 self.hasher,
                                 self.build_options,
                                 self.minimum_libc_version,
@@ -388,10 +390,14 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         file: &'io VerbatimFile,
         index: &'io IndexUrl,
     ) -> Result<VariantsJsonResponse, uv_client::Error> {
+        let url = file
+            .location
+            .to_url()
+            .map_err(uv_client::ErrorKind::InvalidUrl)?;
         match self
             .fetcher
             .client()
-            .managed(|client| client.fetch_variants_json(package_name, file, index))
+            .managed(|client| client.fetch_variants_json(package_name, &url, &file.hashes, index))
             .await
         {
             Ok(contents) => Ok(VariantsJsonResponse::Found(contents)),

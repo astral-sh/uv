@@ -18,6 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, instrument, trace};
 
 use uv_cache_key::GitUpstreamUrl;
+use uv_client::RegistryClient;
 use uv_configuration::{
     BuildOptions, Constraints, DependencyGroupsWithDefaults, DependencyModifierScope,
     DependencyModifiers, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, Excludes,
@@ -28,10 +29,9 @@ use uv_configuration::{
 };
 use uv_distribution::{
     DistributionDatabase, FlatRequiresDist, Metadata as DistributionMetadata, RequiresDist,
+    supported_variant_properties,
 };
-use uv_distribution_filename::{
-    BuildTag, DistExtension, ExtensionError, SourceDistExtension, WheelFilename,
-};
+use uv_distribution_filename::{DistExtension, ExtensionError, SourceDistExtension, WheelFilename};
 use uv_distribution_types::{
     ArchiveHashOptions, BuiltDist, CanonicalFileLocation, DependencyMetadata, DirectUrlBuiltDist,
     DirectUrlSourceDist, DirectorySourceDist, Dist, ExcludeNewerOverride, ExcludeNewerSpan,
@@ -40,7 +40,8 @@ use uv_distribution_types::{
     MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
     PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
-    StaticMetadata, ToUrlError, UrlString, VariantsJsonFilename, VersionId,
+    StaticMetadata, SupportedVariantProperties, ToUrlError, UrlString, VariantsJsonContent,
+    VariantsJsonFilename, VariantsJsonParseError, VersionId,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -52,9 +53,7 @@ use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::{
     MarkerEnvironment, MarkerTree, Scheme, VerbatimUrl, VerbatimUrlError, split_scheme,
 };
-use uv_platform_tags::{
-    AbiTag, IncompatibleTag, LanguageTag, PlatformTag, TagCompatibility, TagPriority, Tags,
-};
+use uv_platform_tags::{AbiTag, IncompatibleTag, LanguageTag, PlatformTag, TagCompatibility, Tags};
 use uv_preview::PreviewFeature;
 use uv_pypi_types::{
     ConflictItem, ConflictKindRef, ConflictSet, Conflicts, HashAlgorithm, HashDigest, HashDigests,
@@ -3268,6 +3267,16 @@ impl Lock {
         self.options.minimum_libc_version
     }
 
+    /// Whether selecting wheels from this lock may require reading registry variant metadata.
+    pub fn has_variant_metadata(&self) -> bool {
+        self.requires_preview_features
+            .contains(&PreviewFeature::WheelVariants.to_string())
+            && self
+                .packages
+                .iter()
+                .any(|package| package.variant_metadata.is_some())
+    }
+
     /// Returns the exclude newer setting used to generate this lock.
     pub fn exclude_newer(&self) -> &ExcludeNewer {
         &self.options.exclude_newer
@@ -6145,13 +6154,15 @@ impl Lock {
             | Source::Git(..)
             | Source::Registry(_) => FirstParty::No,
         };
-        let HashedDist { dist, hashes } = package.to_dist(
-            root,
-            TagPolicy::Preferred(tags),
-            build_options,
-            markers,
-            first_party,
-        )?;
+        let HashedDist { dist, hashes } = package
+            .to_dist(
+                root,
+                TagPolicy::Preferred(tags),
+                build_options,
+                markers,
+                first_party,
+            )
+            .await?;
         let locked_hashes = match (&package.id.source, &dist) {
             (Source::Direct(..) | Source::Path(_), Dist::Source(_)) if !hashes.is_empty() => {
                 Some(ExpectedHashes::all(hashes.as_slice()))
@@ -6320,10 +6331,17 @@ impl<'lock> Auditable<'lock> {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+/// Inputs for selecting registry wheel variants from a lockfile.
+pub struct VariantContext<'a> {
+    pub client: RegistryClient,
+    /// Use local detection when the user has not supplied a target.
+    pub target: Option<&'a SupportedVariantProperties>,
+}
+
+#[derive(Copy, Clone)]
 enum TagPolicy<'tags> {
-    /// Exclusively consider wheels that match the specified platform tags.
-    Required(&'tags Tags),
+    /// Require matching tags. Without a [`VariantContext`], consider only ordinary wheels.
+    Required(&'tags Tags, Option<&'tags VariantContext<'tags>>),
     /// Prefer wheels that match the specified platform tags, but fall back to incompatible wheels
     /// if necessary.
     Preferred(&'tags Tags),
@@ -6333,7 +6351,7 @@ impl<'tags> TagPolicy<'tags> {
     /// Returns the platform tags to consider.
     fn tags(&self) -> &'tags Tags {
         match self {
-            Self::Required(tags) | Self::Preferred(tags) => tags,
+            Self::Required(tags, ..) | Self::Preferred(tags) => tags,
         }
     }
 }
@@ -7307,7 +7325,7 @@ impl Package {
     }
 
     /// Convert the [`Package`] to a [`Dist`] that can be used in installation, along with its hash.
-    fn to_dist(
+    async fn to_dist(
         &self,
         workspace_root: &Path,
         tag_policy: TagPolicy<'_>,
@@ -7319,7 +7337,8 @@ impl Package {
         let no_build = build_options.no_build_package(&self.id.name);
 
         if !no_binary {
-            if let Some(best_wheel_index) = self.find_best_wheel(tag_policy) {
+            if let Some(best_wheel_index) = self.find_best_wheel(workspace_root, tag_policy).await?
+            {
                 let hashes = {
                     let wheel = &self.wheels[best_wheel_index];
                     HashDigests::from(wheel.hash.iter().cloned().collect::<Vec<_>>())
@@ -7809,35 +7828,89 @@ impl Package {
         Ok(Some(sdist))
     }
 
-    fn find_best_wheel(&self, tag_policy: TagPolicy<'_>) -> Option<usize> {
-        type WheelPriority<'lock> = (TagPriority, Option<&'lock BuildTag>);
-
-        let mut best: Option<(WheelPriority, usize)> = None;
-        for (i, wheel) in self.wheels.iter().enumerate() {
-            let TagCompatibility::Compatible(tag_priority) =
-                wheel.filename.compatibility(tag_policy.tags())
-            else {
-                continue;
-            };
-            let build_tag = wheel.filename.build_tag();
-            let wheel_priority = (tag_priority, build_tag);
-            match best {
-                None => {
-                    best = Some((wheel_priority, i));
-                }
-                Some((best_priority, _)) => {
-                    if wheel_priority > best_priority {
-                        best = Some((wheel_priority, i));
-                    }
-                }
+    async fn read_variant_metadata(
+        &self,
+        root: &Path,
+        file: &VariantMetadata,
+        client: &RegistryClient,
+    ) -> Result<VariantsJsonContent, LockError> {
+        let invalid = || LockErrorKind::InvalidVariantSource(self.id.clone());
+        let index = self.index(root)?.ok_or_else(invalid)?;
+        let (url, hash) = match file {
+            VariantMetadata::Url { url, hash } => {
+                (url.to_url().map_err(LockErrorKind::InvalidUrl)?, hash)
             }
-        }
+            VariantMetadata::Path { path, hash } => {
+                let Source::Registry(RegistrySource::Path(base)) = &self.id.source else {
+                    return Err(invalid().into());
+                };
+                let path = root.join(base).join(path.as_ref());
+                let url =
+                    SafeUrl::from_file_path(&path).map_err(|()| LockErrorKind::PathToUrl {
+                        path: path.into_boxed_path(),
+                    })?;
+                (url, hash)
+            }
+        };
+        let bytes = Box::pin(client.fetch_variants_json(
+            self.name(),
+            &url,
+            &HashDigests::from(hash.clone()),
+            &index,
+        ))
+        .await
+        .map_err(|err| LockErrorKind::FetchVariantMetadata(url.clone(), err))?;
+        Ok(VariantsJsonContent::from_slice(&bytes)
+            .map_err(|err| LockErrorKind::ParseVariantMetadata(url, err))?)
+    }
 
-        let best = best.map(|(_, i)| i);
-        match tag_policy {
-            TagPolicy::Required(_) => best,
+    async fn find_best_wheel(
+        &self,
+        root: &Path,
+        tag_policy: TagPolicy<'_>,
+    ) -> Result<Option<usize>, LockError> {
+        let tags = tag_policy.tags();
+        let variants = if let TagPolicy::Required(_, Some(context)) = tag_policy
+            && let Some(file) = &self.variant_metadata
+            && self.wheels.iter().any(|wheel| {
+                wheel.filename.variant().is_some()
+                    && wheel.filename.tag_compatibility(tags).is_compatible()
+            }) {
+            let metadata = self
+                .read_variant_metadata(root, file, &context.client)
+                .await?;
+            let supported =
+                supported_variant_properties(&metadata, tags.python_platform(), context.target);
+            Some((metadata, supported))
+        } else {
+            None
+        };
+        // Rank compatible variants ahead of ordinary wheels, then compare platform and build tags.
+        // `max_by` returns the last equal item, so reverse the wheels to prefer the first in the lock.
+        let best = self
+            .wheels
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, wheel)| {
+                let TagCompatibility::Compatible(priority) = wheel.filename.tag_compatibility(tags)
+                else {
+                    return None;
+                };
+                let variant = if let Some(label) = wheel.filename.variant() {
+                    let (metadata, supported) = variants.as_ref()?;
+                    Some(metadata.score_variant(label, supported)?)
+                } else {
+                    None
+                };
+                Some(((variant, priority, wheel.filename.build_tag()), index))
+            })
+            .max_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, index)| index);
+        Ok(match tag_policy {
+            TagPolicy::Required(..) => best,
             TagPolicy::Preferred(_) => best.or_else(|| self.wheels.first().map(|_| 0)),
-        }
+        })
     }
 
     /// Returns the [`PackageName`] of the package.
@@ -10493,6 +10566,12 @@ impl std::fmt::Display for WheelTagHint {
 /// is with the caller somewhere in such cases.
 #[derive(DebugNoInline, thiserror::Error)]
 enum LockErrorKind {
+    #[error("Invalid source for wheel variant metadata for `{0}`")]
+    InvalidVariantSource(PackageId),
+    #[error("Failed to fetch wheel variant metadata from `{0}`")]
+    FetchVariantMetadata(SafeUrl, #[source] uv_client::Error),
+    #[error("Failed to parse wheel variant metadata from `{0}`")]
+    ParseVariantMetadata(SafeUrl, #[source] VariantsJsonParseError),
     #[error(
         "Scoping `{setting}` to `{name}=={version}` may select stale dependencies because \
          the local package's dynamic version is omitted from the lockfile"

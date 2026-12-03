@@ -50,6 +50,16 @@ struct DistributionMetadata {
     yanked: bool,
 }
 
+impl DistributionMetadata {
+    fn new(package: &PackageMetadata, artifact: &ArtifactMetadata) -> Self {
+        Self {
+            requires_python: package.requires_python.clone(),
+            upload_time: artifact.upload_time.clone(),
+            yanked: package.yanked,
+        }
+    }
+}
+
 enum FileData {
     Bytes(Arc<[u8]>),
     Vendor(&'static VendorArtifact),
@@ -174,7 +184,7 @@ impl ServerIndex {
                             meta.requires_python.as_ref(),
                             &meta.entry_points,
                         ),
-                        Some((meta, sdist_metadata)),
+                        Some(DistributionMetadata::new(meta, sdist_metadata)),
                     );
                 }
             }
@@ -222,7 +232,7 @@ impl ServerIndex {
                 self.register_generated(
                     package_name,
                     wheel.tag(tag).build(),
-                    Some((meta, wheel_metadata)),
+                    Some(DistributionMetadata::new(meta, wheel_metadata)),
                 );
             }
         }
@@ -244,7 +254,10 @@ impl ServerIndex {
                 self.register_generated(
                     package_name,
                     wheel.tag(tag).build(),
-                    Some((meta, artifact)),
+                    Some(DistributionMetadata {
+                        yanked: meta.yanked || variant.yanked,
+                        ..DistributionMetadata::new(meta, artifact)
+                    }),
                 );
             }
         }
@@ -261,14 +274,9 @@ impl ServerIndex {
         &mut self,
         package_name: &PackageName,
         (filename, bytes): (String, Vec<u8>),
-        distribution: Option<(&PackageMetadata, &ArtifactMetadata)>,
+        distribution: Option<DistributionMetadata>,
     ) {
         let sha256 = sha256_hex(&bytes);
-        let distribution = distribution.map(|(package, artifact)| DistributionMetadata {
-            requires_python: package.requires_python.clone(),
-            upload_time: artifact.upload_time.clone(),
-            yanked: package.yanked,
-        });
         self.register_file(
             package_name.clone(),
             IndexFile {
