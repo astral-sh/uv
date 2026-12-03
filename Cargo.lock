@@ -6922,6 +6922,7 @@ dependencies = [
  "smallvec",
  "test-case",
  "thiserror",
+ "tokio",
  "toml",
  "toml_edit",
  "toml_parser",

@@ -58,7 +58,7 @@ pub(super) fn find_locked_tool<'lock>(
 }
 
 /// Materialize the exact dependency subgraph for a locked tool selection.
-pub(super) fn resolution_from_lock(
+pub(super) async fn resolution_from_lock(
     project: &VirtualProject,
     lock: &Lock,
     tool: &LockedTool<'_>,
@@ -67,13 +67,15 @@ pub(super) fn resolution_from_lock(
 ) -> Result<Resolution> {
     let marker_environment = resolution_markers(None, None, interpreter);
     let tags = resolution_tags(None, None, interpreter)?;
-    Ok(lock.to_resolution_from_dependency(
-        project.workspace().install_path(),
-        tool.dependency(),
-        project.project_name(),
-        &marker_environment,
-        &tags,
-        build_options,
-        &InstallOptions::default(),
-    )?)
+    Ok(lock
+        .to_resolution_from_dependency(
+            project.workspace().install_path(),
+            tool.dependency(),
+            project.project_name(),
+            &marker_environment,
+            &tags,
+            build_options,
+            &InstallOptions::default(),
+        )
+        .await?)
 }

@@ -404,12 +404,14 @@ async fn upgrade_tool(
             &lock_manifest,
             &settings.resolver.index_locations,
         )?;
-        let resolution = tool_lock.to_resolution(
-            Some(name),
-            target_interpreter,
-            python_platform,
-            &settings.resolver.build_options,
-        )?;
+        let resolution = tool_lock
+            .to_resolution(
+                Some(name),
+                target_interpreter,
+                python_platform,
+                &settings.resolver.build_options,
+            )
+            .await?;
         let hash_strategy = HashStrategy::from_resolution(&resolution, HashCheckingMode::Verify)?;
 
         if requested_interpreter.is_some() {

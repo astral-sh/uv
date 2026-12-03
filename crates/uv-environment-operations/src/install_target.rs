@@ -407,7 +407,7 @@ impl<'lock> InstallTarget<'lock> {
     }
 
     /// Convert the target's locked packages to a [`Resolution`].
-    pub fn to_resolution(
+    pub async fn to_resolution(
         self,
         marker_env: &ResolverMarkerEnvironment,
         tags: &Tags,
@@ -434,17 +434,20 @@ impl<'lock> InstallTarget<'lock> {
                 .map(|root_name| self.lock().find_by_name(root_name).ok().flatten())
                 .collect::<Option<Vec<_>>>()
         {
-            return self.lock().to_resolution(
-                self.install_path(),
-                roots,
-                self.project_name(),
-                marker_env,
-                tags,
-                extras,
-                groups,
-                build_options,
-                install_options,
-            );
+            return self
+                .lock()
+                .to_resolution(
+                    self.install_path(),
+                    roots,
+                    self.project_name(),
+                    marker_env,
+                    tags,
+                    extras,
+                    groups,
+                    build_options,
+                    install_options,
+                )
+                .await;
         }
 
         Installable::to_resolution(
@@ -456,6 +459,7 @@ impl<'lock> InstallTarget<'lock> {
             build_options,
             install_options,
         )
+        .await
     }
 
     /// Return an iterator over the [`Index`] definitions in the target.

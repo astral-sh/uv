@@ -569,7 +569,7 @@ impl ToolLock {
     }
 
     /// Project the universal lock into a specific environment.
-    pub(super) fn to_resolution(
+    pub(super) async fn to_resolution(
         &self,
         project_name: Option<&PackageName>,
         interpreter: &Interpreter,
@@ -612,7 +612,8 @@ impl ToolLock {
             &DependencyGroupsWithDefaults::none(),
             build_options,
             &InstallOptions::default(),
-        )?)
+        )
+        .await?)
     }
 }
 

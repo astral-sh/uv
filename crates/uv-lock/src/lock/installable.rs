@@ -101,6 +101,10 @@ pub enum InstallableRootKind {
     DependencyGroups,
 }
 
+#[expect(
+    async_fn_in_trait,
+    reason = "Install targets do not need to be thread-safe"
+)]
 pub trait Installable<'lock> {
     /// Return the root install path.
     fn install_path(&self) -> &'lock Path;
@@ -132,7 +136,7 @@ pub trait Installable<'lock> {
     fn project_name(&self) -> Option<&PackageName>;
 
     /// Convert the [`Lock`] to a [`Resolution`] using the given marker environment, tags, and root.
-    fn to_resolution(
+    async fn to_resolution(
         &self,
         marker_env: &ResolverMarkerEnvironment,
         tags: &Tags,
@@ -172,10 +176,11 @@ pub trait Installable<'lock> {
             build_options,
             install_options,
         )
+        .await
     }
 
     /// Create an installable [`Node`] from a [`Package`].
-    fn installable_node(
+    async fn installable_node(
         &self,
         package: &Package,
         tags: &Tags,
@@ -203,7 +208,7 @@ pub trait Installable<'lock> {
     }
 
     /// Convert a lockfile entry to a graph [`Node`].
-    fn package_to_node(
+    async fn package_to_node(
         &self,
         package: &Package,
         tags: &Tags,
@@ -217,6 +222,7 @@ pub trait Installable<'lock> {
             self.lock().members(),
         ) {
             self.installable_node(package, tags, marker_env, build_options)
+                .await
         } else {
             Ok(excluded_node(package))
         }
@@ -229,7 +235,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
     ///
     /// `include_manifest` controls whether requirements attached directly to the lock target are
     /// included in addition to `roots`.
-    fn to_resolution_from_packages(
+    async fn to_resolution_from_packages(
         &self,
         roots: &[&Package],
         group_root: Option<&Package>,
@@ -322,13 +328,13 @@ trait InstallableExt<'lock>: Installable<'lock> {
         {
             // Add the workspace package to the graph.
             let package_index = self.lock().by_id[&dist.id];
-            let index = petgraph.add_node(
-                if root_kind == InstallableRootKind::Production && groups.prod() {
-                    self.package_to_node(dist, tags, build_options, install_options, marker_env)?
-                } else {
-                    excluded_node(dist)
-                },
-            );
+            let node = if root_kind == InstallableRootKind::Production && groups.prod() {
+                self.package_to_node(dist, tags, build_options, install_options, marker_env)
+                    .await?
+            } else {
+                excluded_node(dist)
+            };
+            let index = petgraph.add_node(node);
             inverse[package_index.0] = Some(index);
 
             // Add an edge from the root.
@@ -387,36 +393,32 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     continue;
                 }
 
-                let dep_dist = self.lock().package(dep.index);
-
-                // Add the package to the graph.
+                // Re-enable workspace members excluded as roots (e.g., by `--only-dev`)
+                // when a dependency group requires them.
                 let dep_index = match inverse[dep.index.0] {
-                    None => {
-                        let index = petgraph.add_node(self.package_to_node(
-                            dep_dist,
-                            tags,
-                            build_options,
-                            install_options,
-                            marker_env,
-                        )?);
-                        inverse[dep.index.0] = Some(index);
+                    Some(index)
+                        if groups.prod() && !matches!(&petgraph[index], Node::Excluded { .. }) =>
+                    {
                         index
                     }
-                    Some(index) => {
-                        // Critically, if the package is already in the graph, then it's a workspace
-                        // member. If it was omitted due to, e.g., `--only-dev`, but is itself
-                        // referenced as a development dependency, then we need to re-enable it.
-                        let node = &mut petgraph[index];
-                        if !groups.prod() || matches!(node, Node::Excluded { .. }) {
-                            *node = self.package_to_node(
-                                dep_dist,
+                    existing => {
+                        let node = self
+                            .package_to_node(
+                                self.lock().package(dep.index),
                                 tags,
                                 build_options,
                                 install_options,
                                 marker_env,
-                            )?;
+                            )
+                            .await?;
+                        if let Some(index) = existing {
+                            petgraph[index] = node;
+                            index
+                        } else {
+                            let index = petgraph.add_node(node);
+                            inverse[dep.index.0] = Some(index);
+                            index
                         }
-                        index
                     }
                 };
 
@@ -481,23 +483,18 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
                 // Add the package to the graph.
                 let package_index = self.lock().by_id[&dist.id];
-                let index = match inverse[package_index.0] {
-                    None => {
-                        let index = petgraph.add_node(if groups.prod() {
-                            self.package_to_node(
-                                dist,
-                                tags,
-                                build_options,
-                                install_options,
-                                marker_env,
-                            )?
-                        } else {
-                            excluded_node(dist)
-                        });
-                        inverse[package_index.0] = Some(index);
-                        index
-                    }
-                    Some(index) => index,
+                let index = if let Some(index) = inverse[package_index.0] {
+                    index
+                } else {
+                    let node = if groups.prod() {
+                        self.package_to_node(dist, tags, build_options, install_options, marker_env)
+                            .await?
+                    } else {
+                        excluded_node(dist)
+                    };
+                    let index = petgraph.add_node(node);
+                    inverse[package_index.0] = Some(index);
+                    index
                 };
 
                 // Add the edge.
@@ -554,35 +551,23 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         name: root_name.clone(),
                     })?;
 
-                // Add the package to the graph.
+                // With `--only-dev`, re-enable production dependencies required by
+                // a workspace root dependency group.
                 let package_index = self.lock().by_id[&dist.id];
                 let index = match inverse[package_index.0] {
-                    None => {
-                        let index = petgraph.add_node(self.package_to_node(
-                            dist,
-                            tags,
-                            build_options,
-                            install_options,
-                            marker_env,
-                        )?);
-                        inverse[package_index.0] = Some(index);
-                        index
-                    }
-                    Some(index) => {
-                        // Critically, if the package is already in the graph, then it's a workspace
-                        // member. If it was omitted due to, e.g., `--only-dev`, but is itself
-                        // referenced as a development dependency, then we need to re-enable it.
-                        let node = &mut petgraph[index];
-                        if !groups.prod() {
-                            *node = self.package_to_node(
-                                dist,
-                                tags,
-                                build_options,
-                                install_options,
-                                marker_env,
-                            )?;
+                    Some(index) if groups.prod() => index,
+                    existing => {
+                        let node = self
+                            .package_to_node(dist, tags, build_options, install_options, marker_env)
+                            .await?;
+                        if let Some(index) = existing {
+                            petgraph[index] = node;
+                            index
+                        } else {
+                            let index = petgraph.add_node(node);
+                            inverse[package_index.0] = Some(index);
+                            index
                         }
-                        index
                     }
                 };
 
@@ -753,32 +738,27 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     continue;
                 }
 
-                let dep_dist = self.lock().package(dep.index);
-
                 // Add the dependency to the graph.
                 let dep_index = match inverse[dep.index.0] {
-                    None => {
-                        let index = petgraph.add_node(self.package_to_node(
-                            dep_dist,
-                            tags,
-                            build_options,
-                            install_options,
-                            marker_env,
-                        )?);
-                        inverse[dep.index.0] = Some(index);
-                        index
-                    }
-                    Some(index) => {
-                        if matches!(&petgraph[index], Node::Excluded { .. }) {
-                            petgraph[index] = self.package_to_node(
-                                dep_dist,
+                    Some(index) if !matches!(&petgraph[index], Node::Excluded { .. }) => index,
+                    existing => {
+                        let node = self
+                            .package_to_node(
+                                self.lock().package(dep.index),
                                 tags,
                                 build_options,
                                 install_options,
                                 marker_env,
-                            )?;
+                            )
+                            .await?;
+                        if let Some(index) = existing {
+                            petgraph[index] = node;
+                            index
+                        } else {
+                            let index = petgraph.add_node(node);
+                            inverse[dep.index.0] = Some(index);
+                            index
                         }
-                        index
                     }
                 };
 
@@ -899,7 +879,7 @@ impl Lock {
     /// Like [`Self::to_resolution`], this materializes the selected dependency's subgraph. It also
     /// preserves the extras activated by the direct edge and the project production or group
     /// context used to select a conflict fork.
-    pub fn to_resolution_from_dependency<'lock>(
+    pub async fn to_resolution_from_dependency<'lock>(
         &'lock self,
         install_path: &'lock Path,
         dependency: &SelectedDependency<'lock>,
@@ -943,6 +923,7 @@ impl Lock {
             build_options,
             install_options,
         )
+        .await
     }
 
     /// Materialize the exact dependency subgraph reachable from concrete locked `roots`.
@@ -959,7 +940,7 @@ impl Lock {
     ///
     /// `project_name` identifies the project for project-specific [`InstallOptions`] filters, if
     /// applicable. Callers are responsible for selecting roots that apply to `marker_env`.
-    pub fn to_resolution<'lock>(
+    pub async fn to_resolution<'lock>(
         &'lock self,
         install_path: &'lock Path,
         roots: impl IntoIterator<Item = &'lock Package>,
@@ -1008,6 +989,7 @@ impl Lock {
             build_options,
             install_options,
         )
+        .await
     }
 }
 
@@ -1015,6 +997,7 @@ impl Lock {
 mod tests {
     use std::cell::Cell;
     use std::cmp::Ordering;
+    use std::future::ready;
     use std::str::FromStr;
     use std::sync::LazyLock;
 
@@ -1310,7 +1293,7 @@ provides-extras = ["cli"]
             .expect("locked package")
     }
 
-    fn materialize(
+    async fn materialize(
         lock: &Lock,
         roots: &[&Package],
         marker_env: &ResolverMarkerEnvironment,
@@ -1328,10 +1311,11 @@ provides-extras = ["cli"]
             &BuildOptions::default(),
             &InstallOptions::default(),
         )
+        .await
         .expect("valid resolution")
     }
 
-    fn materialize_with_extras(
+    async fn materialize_with_extras(
         lock: &Lock,
         roots: &[&Package],
         marker_env: &ResolverMarkerEnvironment,
@@ -1350,9 +1334,10 @@ provides-extras = ["cli"]
             &BuildOptions::default(),
             &InstallOptions::default(),
         )
+        .await
     }
 
-    fn materialize_selected_dependency(lock: &Lock, group: &str) -> Resolution {
+    async fn materialize_selected_dependency(lock: &Lock, group: &str) -> Resolution {
         let project_name = PackageName::from_str("project").expect("valid package name");
         let dependency_name = PackageName::from_str("tool").expect("valid package name");
         let group = GroupName::from_str(group).expect("valid group name");
@@ -1374,11 +1359,12 @@ provides-extras = ["cli"]
             &BuildOptions::default(),
             &InstallOptions::default(),
         )
+        .await
         .expect("valid resolution")
     }
 
-    #[test]
-    fn unrelated_packages_do_not_change_dependency_identity() {
+    #[tokio::test]
+    async fn unrelated_packages_do_not_change_dependency_identity() {
         let original = lock();
         let original_toml = original.to_toml().expect("valid lock TOML");
         let input = formatdoc! {r#"
@@ -1399,8 +1385,8 @@ provides-extras = ["cli"]
             Ordering::Equal,
         );
         assert_eq!(
-            graph_snapshot(&materialize(&original, &[original_root], &DARWIN_MARKERS)),
-            graph_snapshot(&materialize(&extended, &[extended_root], &DARWIN_MARKERS)),
+            graph_snapshot(&materialize(&original, &[original_root], &DARWIN_MARKERS).await),
+            graph_snapshot(&materialize(&extended, &[extended_root], &DARWIN_MARKERS).await),
         );
     }
 
@@ -1434,10 +1420,10 @@ provides-extras = ["cli"]
             _build_options: &BuildOptions,
             _install_options: &InstallOptions,
             _marker_env: &ResolverMarkerEnvironment,
-        ) -> Result<Node, LockError> {
+        ) -> impl Future<Output = Result<Node, LockError>> {
             self.package_to_node_calls
                 .set(self.package_to_node_calls.get() + 1);
-            Ok(Node::Root)
+            ready(Ok(Node::Root))
         }
     }
 
@@ -1481,8 +1467,8 @@ provides-extras = ["cli"]
         (nodes, edges)
     }
 
-    #[test]
-    fn materializes_multiple_concrete_roots_with_shared_dependencies() {
+    #[tokio::test]
+    async fn materializes_multiple_concrete_roots_with_shared_dependencies() {
         let lock = lock();
         let resolution = materialize(
             &lock,
@@ -1491,7 +1477,8 @@ provides-extras = ["cli"]
                 package(&lock, "root-b", "1.0.0"),
             ],
             &DARWIN_MARKERS,
-        );
+        )
+        .await;
 
         insta::with_settings!({
             filters => [(r"sha256:[0-9a-f]{64}", "sha256:[HASH]")],
@@ -1521,8 +1508,8 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn materializes_group_root_referenced_by_production_dependency() {
+    #[tokio::test]
+    async fn materializes_group_root_referenced_by_production_dependency() {
         let lock = lock();
         let project = package(&lock, "root-a", "1.0.0");
         let group_root = package(&lock, "shared", "1.0.0");
@@ -1546,6 +1533,7 @@ provides-extras = ["cli"]
             &BuildOptions::default(),
             &InstallOptions::default(),
         )
+        .await
         .expect("valid resolution");
 
         assert!(
@@ -1555,14 +1543,14 @@ provides-extras = ["cli"]
         );
     }
 
-    #[test]
-    fn materializes_the_selected_universal_lock_fork() {
+    #[tokio::test]
+    async fn materializes_the_selected_universal_lock_fork() {
         let lock = lock();
         let root = package(&lock, "root-a", "1.0.0");
-        let darwin = materialize(&lock, &[root], &DARWIN_MARKERS);
-        let linux = materialize(&lock, &[root], &LINUX_MARKERS);
+        let darwin = materialize(&lock, &[root], &DARWIN_MARKERS).await;
+        let linux = materialize(&lock, &[root], &LINUX_MARKERS).await;
         let concrete_fork =
-            materialize(&lock, &[package(&lock, "forked", "1.0.0")], &DARWIN_MARKERS);
+            materialize(&lock, &[package(&lock, "forked", "1.0.0")], &DARWIN_MARKERS).await;
 
         insta::with_settings!({
             filters => [(r"sha256:[0-9a-f]{64}", "sha256:[HASH]")],
@@ -1619,8 +1607,8 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn materializes_conflicting_extras_within_the_synthetic_root() {
+    #[tokio::test]
+    async fn materializes_conflicting_extras_within_the_synthetic_root() {
         let lock = conflict_lock();
         let extras =
             ExtrasSpecification::from_extra(vec!["cpu".parse().expect("valid extra name")]);
@@ -1630,6 +1618,7 @@ provides-extras = ["cli"]
             &DARWIN_MARKERS,
             &extras,
         )
+        .await
         .expect("conflict markers are resolved within the subgraph");
 
         insta::with_settings!({
@@ -1653,9 +1642,9 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn materializes_selected_dependency_extras() {
-        let resolution = materialize_selected_dependency(&dependency_selection_lock(), "dev");
+    #[tokio::test]
+    async fn materializes_selected_dependency_extras() {
+        let resolution = materialize_selected_dependency(&dependency_selection_lock(), "dev").await;
 
         insta::with_settings!({
             filters => [(r"sha256:[0-9a-f]{64}", "sha256:[HASH]")],
@@ -1678,9 +1667,10 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn materializes_selected_dependency_project_conflict_context() {
-        let resolution = materialize_selected_dependency(&dependency_selection_lock(), "other");
+    #[tokio::test]
+    async fn materializes_selected_dependency_project_conflict_context() {
+        let resolution =
+            materialize_selected_dependency(&dependency_selection_lock(), "other").await;
 
         insta::with_settings!({
             filters => [(r"sha256:[0-9a-f]{64}", "sha256:[HASH]")],
@@ -1701,19 +1691,21 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn rejects_conflicts_outside_the_synthetic_root() {
+    #[tokio::test]
+    async fn rejects_conflicts_outside_the_synthetic_root() {
         let lock = conflict_lock();
         let root = package(&lock, "contextual-tool", "1.0.0");
         let extras = ExtrasSpecification::default();
 
         let error = materialize_with_extras(&lock, &[root], &DARWIN_MARKERS, &extras)
+            .await
             .expect_err("Darwin dependency depends on the project extra");
         let error = error.to_string();
         let error = anstream::adapter::strip_str(&error);
         insta::assert_snapshot!(error, @"Cannot materialize dependency `contextual-dependency==1.0.0 @ registry+https://example.com/simple` of `contextual-tool==1.0.0 @ registry+https://example.com/simple` because its conflict marker depends on a package outside the selected subgraph");
 
         let linux = materialize_with_extras(&lock, &[root], &LINUX_MARKERS, &extras)
+            .await
             .expect("the dependency is unconditional on Linux");
         insta::with_settings!({
             filters => [(r"sha256:[0-9a-f]{64}", "sha256:[HASH]")],
@@ -1734,8 +1726,8 @@ provides-extras = ["cli"]
         });
     }
 
-    #[test]
-    fn installable_to_resolution_preserves_node_overrides() {
+    #[tokio::test]
+    async fn installable_to_resolution_preserves_node_overrides() {
         let mut lock = lock();
         lock.manifest.requirements.clear();
         let target = OverridingInstallable {
@@ -1755,6 +1747,7 @@ provides-extras = ["cli"]
                 &BuildOptions::default(),
                 &InstallOptions::default(),
             )
+            .await
             .expect("valid resolution");
 
         assert!(target.package_to_node_calls.get() > 0);
