@@ -143,7 +143,9 @@ mod tests {
 
     #[cfg(feature = "serde")]
     mod serde {
-        use super::*;
+        use test_case::test_case;
+
+        use crate::Id;
 
         #[test]
         fn round_trip() {

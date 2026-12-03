@@ -1043,7 +1043,8 @@ mod tests {
             .map(|name| (create_package("pkg"), create_extra(name)))
             .collect::<Vec<_>>();
         assert_eq!(
-            UniversalMarker::new(MarkerTree::TRUE, marker).evaluate_only_extras(&extras, &[]),
+            UniversalMarker::new(MarkerTree::TRUE, marker)
+                .evaluate_only_extras::<_, _, GroupName>(&extras, &[]),
             expected
         );
     }
