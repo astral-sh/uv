@@ -636,6 +636,48 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
+/// A migrated `index-url` must match the tool receipt even when the upstream has a name.
+#[test]
+fn tool_run_reuses_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        index-url = "https://mirror.example.com/simple/"
+
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple/"
+        default = true
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "pypi"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // With no cache or network, the command can only succeed by reusing the installed tool.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
 /// Concurrent runs of the same tool should build and use a single cached environment.
 #[tokio::test]
 async fn tool_run_concurrent_cache_miss() -> Result<()> {

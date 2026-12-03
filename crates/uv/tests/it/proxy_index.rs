@@ -1324,7 +1324,7 @@ fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
     Ok(())
 }
 
-/// Resolve pip's own default before validating the proxy.
+/// The default in `pip.index-url` takes precedence over the one in the requirements file.
 #[test]
 fn proxy_index_migrates_pip_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1341,7 +1341,7 @@ fn proxy_index_migrates_pip_default() -> Result<()> {
     context
         .temp_dir
         .child("requirements.in")
-        .write_str("--index-url https://mirror.example.com/simple/\n")?;
+        .write_str("--index-url https://other.example.com/simple/\n")?;
     uv_snapshot!(context.filters(), context.pip_compile()
         .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"]), @"
     exit_code: 0 (success)

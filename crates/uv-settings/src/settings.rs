@@ -2460,13 +2460,13 @@ impl ToolOptions {
                     .map(ProxyIndex::with_promoted_auth_policy)
                     .collect()
             }),
-            // The legacy default is the last declaration and may have resolved to an upstream.
+            // The legacy default is the last declaration. Keep only its resolved URL so
+            // the options compare equal to the receipt read back by `uv tool run`.
             index_url: value
                 .indexes
                 .index_url
                 .and(locations.index_declarations().last())
-                .cloned()
-                .map(PipIndex::from),
+                .map(|index| Index::from_index_url(index.url.clone()).into()),
             extra_index_url: value.indexes.extra_index_url,
             no_index: value.indexes.no_index,
             find_links: value.indexes.find_links,
