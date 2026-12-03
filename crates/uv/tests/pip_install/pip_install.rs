@@ -15,11 +15,10 @@ use fs_err::File;
 use fs_err::os::unix::fs::symlink;
 use futures::executor::block_on;
 use indoc::{formatdoc, indoc};
-use insta::assert_snapshot;
+use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use test_case::test_case;
 use walkdir::WalkDir;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -40,8 +39,8 @@ use uv_test::find_links::FindLinksServer;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{
-    DEFAULT_PYTHON_VERSION, TestContext, apply_filters, capture_uv_snapshot, copy_dir_ignore,
-    download_to_disk, get_bin, uv_snapshot, venv_bin_path,
+    DEFAULT_PYTHON_VERSION, TestContext, apply_filters, copy_dir_ignore, download_to_disk, get_bin,
+    uv_snapshot, venv_bin_path,
 };
 
 fn write_many_files_wheel(path: &Path, source_files: usize) -> Result<()> {
@@ -308,56 +307,71 @@ fn install_http_wheel_hashes_trailing_bytes() -> Result<()> {
     Ok(())
 }
 
-#[test_case("0.11.1"; "uv_0_11_1")]
-#[test_case("0.12.0"; "uv_0_12_0")]
-fn install_wheel_cache_incompatible_with_older_uv(version: &str) -> Result<()> {
-    let context = uv_test::test_context!("3.12")
-        .with_filter((r" \+ uv==0\.(?:11\.1|12\.0)", " + uv==[VERSION]"));
-    let wheel = context.temp_dir.join("large_wheel-1.0.0-py3-none-any.whl");
-    write_many_files_wheel(&wheel, 1)?;
+#[test]
+fn install_wheel_cache_incompatible_with_older_uv() -> Result<()> {
+    allow_duplicates! {
+        for version in ["0.11.1", "0.12.0"] {
+            let context = uv_test::test_context!("3.12")
+                .with_filter((r" \+ uv==0\.(?:11\.1|12\.0)", " + uv==[VERSION]"));
+            let wheel = context.temp_dir.join("large_wheel-1.0.0-py3-none-any.whl");
+            write_many_files_wheel(&wheel, 1)?;
 
-    context.pip_install().arg(&wheel).assert().success();
-    context.venv().arg("--clear").assert().success();
+            context.pip_install().arg(&wheel).assert().success();
+            context.venv().arg("--clear").assert().success();
 
-    // New cache entries should not make older uv versions fail; see astral-sh/uv#20949.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .tool_run()
-            .arg("--from")
-            .arg(format!("uv=={version}"))
-            .arg("uv")
-            .arg("pip")
-            .arg("install")
-            .arg("--python")
-            .arg(context.venv.path())
-            .arg(&wheel)
-            .arg("--cache-dir")
-            .arg(context.cache_dir.path())
-            .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-            .env_remove(EnvVars::UV_INTERNAL__TEST_AVAILABLE_VERSION_CUTOFF)
-    );
-    assert_snapshot!("install_wheel_cache_incompatible_with_older_uv", snapshot);
+            // New cache entries should not make older uv versions fail; see astral-sh/uv#20949.
+            uv_snapshot!(context.filters(), context.tool_run()
+                .arg("--from")
+                .arg(format!("uv=={version}"))
+                .arg("uv")
+                .arg("pip")
+                .arg("install")
+                .arg("--python")
+                .arg(context.venv.path())
+                .arg(&wheel)
+                .arg("--cache-dir")
+                .arg(context.cache_dir.path())
+                .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+                .env_remove(EnvVars::UV_INTERNAL__TEST_AVAILABLE_VERSION_CUTOFF), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Installed 1 package in [TIME]
+             + uv==[VERSION]
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Installed 1 package in [TIME]
+             + large-wheel==1.0.0 (from file://[TEMP_DIR]/large_wheel-1.0.0-py3-none-any.whl)
+            ");
+        }
+        Ok::<(), anyhow::Error>(())
+    }?;
 
     Ok(())
 }
 
-#[test_case("\u{a0}"; "non_breaking_space")]
-#[test_case("\u{2003}"; "em_space")]
-fn whitespace_only_requirement(whitespace: &str) {
+#[test]
+fn whitespace_only_requirement() {
     let context = uv_test::test_context_with_versions!(&[])
         .with_filter(("\u{a0}", "[WHITESPACE]"))
         .with_filter(("\u{2003}", "[WHITESPACE]"));
 
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .pip_install()
-            .arg(whitespace)
-            .arg("--system")
-            .arg("--dry-run")
-    );
-    assert_snapshot!("whitespace_only_requirement", snapshot);
+    allow_duplicates! {
+        for whitespace in ["\u{a0}", "\u{2003}"] {
+            uv_snapshot!(context.filters(), context.pip_install()
+                .arg(whitespace)
+                .arg("--system")
+                .arg("--dry-run"), @"
+            exit_code: 2 (failure)
+            ----- stderr -----
+            error: Failed to parse: `[WHITESPACE]`
+              cause: Empty field is not allowed for PEP508
+
+                     ^
+            ");
+        }
+    }
 }
 
 #[test]
@@ -4817,9 +4831,8 @@ fn install_executable_copy() {
 /// Use a small generated wheel for the two relevant path shapes. Force copy mode to exercise the
 /// affected installation path regardless of whether the cache and virtual environment can be linked.
 #[cfg(windows)]
-#[test_case(format!("long_paths/{}.txt", "a".repeat(220)); "long_filename")]
-#[test_case(format!("long_paths/{}/{}/{}/data.txt", "b".repeat(80), "c".repeat(80), "d".repeat(80)); "deep_directory")]
-fn install_copy_long_paths(file: String) -> Result<()> {
+#[test]
+fn install_copy_long_paths() -> Result<()> {
     let bin_dir = tempfile::tempdir()?;
     let uv_bin = bin_dir.path().join("uv.exe");
     let mut bytes = fs::read(get_bin!())?;
@@ -4844,27 +4857,37 @@ fn install_copy_long_paths(file: String) -> Result<()> {
     bytes[setting_start..setting_start + setting.len()].fill(b' ');
     fs::write(&uv_bin, bytes)?;
 
-    let context = TestContext::new_with_bin("3.10", uv_bin);
-    let destination = context.site_packages().join(&file);
-    assert!(destination.as_os_str().encode_wide().count() > 260);
-    let (filename, wheel) = WheelBuilder::new(&"long-paths".parse()?, &"1.0.0".parse()?)
-        .files(&[(&file, "data")])
-        .build();
-    fs::write(context.temp_dir.join(&filename), wheel)?;
+    allow_duplicates! {
+        for file in [
+            format!("long_paths/{}.txt", "a".repeat(220)),
+            format!("long_paths/{}/{}/{}/data.txt", "b".repeat(80), "c".repeat(80), "d".repeat(80)),
+        ] {
+            let context = TestContext::new_with_bin("3.10", uv_bin.clone());
+            let destination = context.site_packages().join(&file);
+            assert!(destination.as_os_str().encode_wide().count() > 260);
+            let (filename, wheel) = WheelBuilder::new(&"long-paths".parse()?, &"1.0.0".parse()?)
+                .files(&[(&file, "data")])
+                .build();
+            fs::write(context.temp_dir.join(&filename), wheel)?;
 
-    // Both the destination and the temporary-file path can exceed MAX_PATH. Neither
-    // should require the long-path opt-in; see astral-sh/uv#21611.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .pip_install()
-            .arg("--no-index")
-            .arg("--link-mode")
-            .arg("copy")
-            .arg(&filename)
-    );
-    assert_snapshot!("install_copy_long_paths", snapshot);
-    assert_eq!(context.read(&destination), "data");
+            // Both the destination and the temporary-file path can exceed MAX_PATH. Neither
+            // should require the long-path opt-in; see astral-sh/uv#21611.
+            uv_snapshot!(context.filters(), context.pip_install()
+                .arg("--no-index")
+                .arg("--link-mode")
+                .arg("copy")
+                .arg(&filename), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Installed 1 package in [TIME]
+             + long-paths==1.0.0 (from file://[TEMP_DIR]/long_paths-1.0.0-py3-none-any.whl)
+            ");
+            assert_eq!(context.read(&destination), "data");
+        }
+        Ok::<(), anyhow::Error>(())
+    }?;
 
     Ok(())
 }
@@ -10959,9 +10982,8 @@ fn verify_hashes_mismatch() -> Result<()> {
 }
 
 /// Verify hashes on arbitrary-equality pins in both checking modes.
-#[test_case("--verify-hashes"; "verify_hashes")]
-#[test_case("--require-hashes"; "require_hashes")]
-fn verify_hashes_exact_equal(hash_mode: &str) -> Result<()> {
+#[test]
+fn verify_hashes_exact_equal() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
@@ -10969,18 +10991,29 @@ fn verify_hashes_exact_equal(hash_mode: &str) -> Result<()> {
         "ok===1.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000",
     )?;
 
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .pip_install()
-            .arg("-r")
-            .arg("requirements.txt")
-            .arg("--no-index")
-            .arg("--find-links")
-            .arg(context.workspace_root.join("test/links/"))
-            .arg(hash_mode)
-    );
-    assert_snapshot!("verify_hashes_exact_equal", snapshot);
+    allow_duplicates! {
+        for hash_mode in ["--verify-hashes", "--require-hashes"] {
+            uv_snapshot!(context.filters(), context.pip_install()
+                .arg("-r")
+                .arg("requirements.txt")
+                .arg("--no-index")
+                .arg("--find-links")
+                .arg(context.workspace_root.join("test/links/"))
+                .arg(hash_mode), @"
+            exit_code: 1 (failure)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            error: Failed to download `ok==1.0.0`
+              cause: Hash mismatch for `ok==1.0.0`
+
+                     Expected:
+                       sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+                     Computed:
+                       sha256:79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+            ");
+        }
+    }
 
     Ok(())
 }
@@ -15428,38 +15461,45 @@ fn pep_751_install_path_sdist() -> Result<()> {
     Ok(())
 }
 
-#[test_case("[packages.archive]", "iniconfig-2.0.0.tar.gz"; "archive")]
-#[test_case("[packages.sdist]", "iniconfig-2.0.0.tar.gz"; "sdist")]
-#[test_case("[[packages.wheels]]", "iniconfig-2.0.0-py3-none-any.whl"; "wheel")]
-fn pep_751_empty_hashes(table: &str, filename: &str) -> Result<()> {
+#[test]
+fn pep_751_empty_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let pylock_toml = context.temp_dir.child("pylock.toml");
 
-    pylock_toml.write_str(&formatdoc! {r#"
-        lock-version = "1.0"
-        created-by = "uv"
+    allow_duplicates! {
+        for (table, filename) in [
+            ("[packages.archive]", "iniconfig-2.0.0.tar.gz"),
+            ("[packages.sdist]", "iniconfig-2.0.0.tar.gz"),
+            ("[[packages.wheels]]", "iniconfig-2.0.0-py3-none-any.whl"),
+        ] {
+            pylock_toml.write_str(&formatdoc! {r#"
+                lock-version = "1.0"
+                created-by = "uv"
 
-        [[packages]]
-        name = "iniconfig"
-        version = "2.0.0"
-        {table}
-        url = "https://example.com/{filename}"
-        hashes = {{}}
-    "#})?;
+                [[packages]]
+                name = "iniconfig"
+                version = "2.0.0"
+                {table}
+                url = "https://example.com/{filename}"
+                hashes = {{}}
+            "#})?;
 
-    // Requiring hashes should still reject artifacts with empty hash tables.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .pip_install()
-            .arg("--preview")
-            .arg("--offline")
-            .arg("--dry-run")
-            .arg("--require-hashes")
-            .arg("-r")
-            .arg("pylock.toml")
-    );
-    assert_snapshot!("pep_751_empty_hashes", snapshot);
+            // Requiring hashes should still reject artifacts with empty hash tables.
+            uv_snapshot!(context.filters(), context.pip_install()
+                .arg("--preview")
+                .arg("--offline")
+                .arg("--dry-run")
+                .arg("--require-hashes")
+                .arg("-r")
+                .arg("pylock.toml"), @"
+            exit_code: 2 (failure)
+            ----- stderr -----
+            warning: Empty hash tables in `pylock.toml` will be rejected in a future uv version. Rerun the original `uv export` or `uv pip compile` command to regenerate the file.
+            error: In `--require-hashes` mode, all requirements must have a hash, but none were provided for: iniconfig
+            ");
+        }
+        Ok::<(), anyhow::Error>(())
+    }?;
 
     Ok(())
 }
@@ -16617,80 +16657,85 @@ fn install_in_prefix_symlinked_wheel_data_directory() -> Result<()> {
     Ok(())
 }
 
-#[test_case("python", false; "scripts_bare")]
-#[test_case("python.py", false; "scripts_py")]
-#[test_case("Python.exe", false; "scripts_mixed_case_exe")]
-#[test_case("python.EXE", false; "scripts_uppercase_exe")]
-#[test_case("Python.PY", false; "scripts_uppercase_py")]
-#[test_case("python", true; "data_bare")]
-#[test_case("python.py", true; "data_py")]
-#[test_case("Python.exe", true; "data_mixed_case_exe")]
-#[test_case("python.EXE", true; "data_uppercase_exe")]
-#[test_case("Python.PY", true; "data_uppercase_py")]
-fn reject_reserved_wheel_data_script_name(executable: &str, in_data_scripts: bool) -> Result<()> {
+#[test]
+fn reject_reserved_wheel_data_script_name() -> Result<()> {
     let interpreter = if cfg!(windows) {
         "python.exe"
     } else {
         "python"
     };
-    let data_path = if in_data_scripts {
-        let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
-        format!("foo-0.1.0.data/data/{scripts}/{executable}")
-    } else {
-        format!("foo-0.1.0.data/scripts/{executable}")
-    };
+    let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
 
-    let context = uv_test::test_context!("3.12").with_filter((
-        r"got: `(?:Python\.(?:exe|PY)|python(?:\.EXE|\.py)?)`",
-        "got: `python`",
-    ));
-    let wheel = context.temp_dir.join("foo-0.1.0-py3-none-any.whl");
-    let record = formatdoc! {"
-        foo/__init__.py,,
-        foo-0.1.0.dist-info/METADATA,,
-        foo-0.1.0.dist-info/WHEEL,,
-        foo-0.1.0.dist-info/RECORD,,
-        foo-0.1.0.data/data/harmless.txt,,
-        {data_path},,
-    "};
-    let mut writer = ZipFileWriter::new(Vec::new());
-    for (name, contents) in [
-        ("foo/__init__.py", ""),
-        (
-            "foo-0.1.0.dist-info/METADATA",
-            indoc! {"
-                Metadata-Version: 2.1
-                Name: foo
-                Version: 0.1.0
-            "},
-        ),
-        (
-            "foo-0.1.0.dist-info/WHEEL",
-            indoc! {"
-                Wheel-Version: 1.0
-                Root-Is-Purelib: true
-                Tag: py3-none-any
-            "},
-        ),
-        ("foo-0.1.0.dist-info/RECORD", record.as_str()),
-        ("foo-0.1.0.data/data/harmless.txt", "this must not be moved"),
-        (data_path.as_str(), "this must not replace python"),
-    ] {
-        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-        block_on(writer.write_entry_whole(entry, contents.as_bytes()))?;
-    }
-    fs_err::write(&wheel, block_on(writer.close())?)?;
+    allow_duplicates! {
+        for data_path in ["python", "python.py", "Python.exe", "python.EXE", "Python.PY"]
+            .into_iter()
+            .flat_map(|executable| {
+                [
+                    format!("foo-0.1.0.data/scripts/{executable}"),
+                    format!("foo-0.1.0.data/data/{scripts}/{executable}"),
+                ]
+            })
+        {
+            let context = uv_test::test_context!("3.12").with_filter((
+                r"got: `(?:Python\.(?:exe|PY)|python(?:\.EXE|\.py)?)`",
+                "got: `python`",
+            ));
+            let wheel = context.temp_dir.join("foo-0.1.0-py3-none-any.whl");
+            let record = formatdoc! {"
+                foo/__init__.py,,
+                foo-0.1.0.dist-info/METADATA,,
+                foo-0.1.0.dist-info/WHEEL,,
+                foo-0.1.0.dist-info/RECORD,,
+                foo-0.1.0.data/data/harmless.txt,,
+                {data_path},,
+            "};
+            let mut writer = ZipFileWriter::new(Vec::new());
+            for (name, contents) in [
+                ("foo/__init__.py", ""),
+                (
+                    "foo-0.1.0.dist-info/METADATA",
+                    indoc! {"
+                        Metadata-Version: 2.1
+                        Name: foo
+                        Version: 0.1.0
+                    "},
+                ),
+                (
+                    "foo-0.1.0.dist-info/WHEEL",
+                    indoc! {"
+                        Wheel-Version: 1.0
+                        Root-Is-Purelib: true
+                        Tag: py3-none-any
+                    "},
+                ),
+                ("foo-0.1.0.dist-info/RECORD", record.as_str()),
+                ("foo-0.1.0.data/data/harmless.txt", "this must not be moved"),
+                (data_path.as_str(), "this must not replace python"),
+            ] {
+                let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+                block_on(writer.write_entry_whole(entry, contents.as_bytes()))?;
+            }
+            fs_err::write(&wheel, block_on(writer.close())?)?;
 
-    let snapshot = capture_uv_snapshot!(context.filters(), context.pip_install().arg(&wheel));
-    assert_snapshot!("reject_reserved_wheel_data_script_name", snapshot);
+            uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+        exit_code: 2 (failure)
+        ----- stderr -----
+        Resolved 1 package in [TIME]
+        Prepared 1 package in [TIME]
+        error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+          cause: Scripts must not use the reserved name `python`, got: `python`
+            ");
 
-    Command::new(venv_bin_path(&context.venv).join(interpreter))
-        .arg("--version")
-        .assert()
-        .success();
-    assert!(!context.site_packages().join("foo").exists());
-    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
-    assert!(!context.venv.join("harmless.txt").exists());
+            Command::new(venv_bin_path(&context.venv).join(interpreter))
+                .arg("--version")
+                .assert()
+                .success();
+            assert!(!context.site_packages().join("foo").exists());
+            assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+            assert!(!context.venv.join("harmless.txt").exists());
+        }
+        Ok::<(), anyhow::Error>(())
+    }?;
 
     Ok(())
 }

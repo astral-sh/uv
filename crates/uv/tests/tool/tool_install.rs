@@ -13,16 +13,15 @@ use assert_fs::{
     fixture::{FileTouch, FileWriteBin, FileWriteStr, PathChild, PathCreateDir},
 };
 use indoc::indoc;
-use insta::assert_snapshot;
+use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use sha2::{Digest, Sha256};
-use test_case::test_case;
 #[cfg(windows)]
 use uv_fs::Simplified;
 use uv_static::EnvVars;
 
 use uv_test::packse::{PackseServer, WheelBuilder};
-use uv_test::{TestContext, capture_uv_snapshot, copy_dir_ignore, uv_snapshot};
+use uv_test::{TestContext, copy_dir_ignore, uv_snapshot};
 
 #[cfg(feature = "test-git")]
 fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
@@ -6420,196 +6419,267 @@ fn tool_install_lock_reuses_equivalent_requirements() {
     });
 }
 
-#[test_case("--no-preview"; "without_tool_locks")]
-#[test_case("--preview-features=tool-install-locks"; "with_tool_locks")]
-fn tool_install_with_build_hashes(preview: &str) -> Result<()> {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_exe_suffix()
-        .with_tool_dirs();
-    let bin_dir = context.temp_dir.child("bin");
-    let (filename, wheel) =
-        WheelBuilder::new(&"build-dependency".parse()?, &"1.0.0".parse()?).build();
-    let hash = hex::encode(Sha256::digest(&wheel));
-    context
-        .temp_dir
-        .child("wheels")
-        .child(filename)
-        .write_binary(&wheel)?;
-    let (filename, wheel) = WheelBuilder::new(&"hash-tool".parse()?, &"1.0.0".parse()?)
-        .files(&[
-            (
-                "hash_tool/cli.py",
-                indoc! {"
-                    def main():
-                        print('tool-ok')
-                "},
-            ),
-            (
-                "hash_tool-1.0.0.dist-info/entry_points.txt",
-                indoc! {"
-                    [console_scripts]
-                    hash-tool = hash_tool.cli:main
-                "},
-            ),
-        ])
-        .build();
-    context
-        .temp_dir
-        .child("wheels")
-        .child(filename)
-        .write_binary(&wheel)?;
-    let context = context.with_filter((hash.clone(), "[BUILD_HASH]"));
-    let project = context.temp_dir.child("project");
-    project.child("pyproject.toml").write_str(indoc! {r#"
-        [build-system]
-        requires = ["build-dependency==1.0.0"]
-        build-backend = "backend"
-        backend-path = ["."]
-    "#})?;
-    project.child("backend.py").write_str(indoc! {r#"
-        import shutil
-        from pathlib import Path
+#[test]
+fn tool_install_with_build_hashes() -> Result<()> {
+    for preview in ["--no-preview", "--preview-features=tool-install-locks"] {
+        let context = uv_test::test_context!("3.12")
+            .with_filtered_exe_suffix()
+            .with_tool_dirs();
+        let bin_dir = context.temp_dir.child("bin");
+        let (filename, wheel) =
+            WheelBuilder::new(&"build-dependency".parse()?, &"1.0.0".parse()?).build();
+        let hash = hex::encode(Sha256::digest(&wheel));
+        context
+            .temp_dir
+            .child("wheels")
+            .child(filename)
+            .write_binary(&wheel)?;
+        let (filename, wheel) = WheelBuilder::new(&"hash-tool".parse()?, &"1.0.0".parse()?)
+            .files(&[
+                (
+                    "hash_tool/cli.py",
+                    indoc! {"
+                        def main():
+                            print('tool-ok')
+                    "},
+                ),
+                (
+                    "hash_tool-1.0.0.dist-info/entry_points.txt",
+                    indoc! {"
+                        [console_scripts]
+                        hash-tool = hash_tool.cli:main
+                    "},
+                ),
+            ])
+            .build();
+        context
+            .temp_dir
+            .child("wheels")
+            .child(filename)
+            .write_binary(&wheel)?;
+        let context = context.with_filter((hash.clone(), "[BUILD_HASH]"));
+        let project = context.temp_dir.child("project");
+        project.child("pyproject.toml").write_str(indoc! {r#"
+            [build-system]
+            requires = ["build-dependency==1.0.0"]
+            build-backend = "backend"
+            backend-path = ["."]
+        "#})?;
+        project.child("backend.py").write_str(indoc! {r#"
+            import shutil
+            from pathlib import Path
 
-        import build_dependency
+            import build_dependency
 
-        Path(__file__).with_name("backend-executed").touch()
+            Path(__file__).with_name("backend-executed").touch()
 
-        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-            wheel = Path(__file__).parent.parent / "wheels" / "hash_tool-1.0.0-py3-none-any.whl"
-            shutil.copyfile(wheel, Path(wheel_directory) / wheel.name)
-            return wheel.name
-    "#})?;
-    let constraints = context.temp_dir.child("constraints.txt");
-    constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
+            def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+                wheel = Path(__file__).parent.parent / "wheels" / "hash_tool-1.0.0-py3-none-any.whl"
+                shutil.copyfile(wheel, Path(wheel_directory) / wheel.name)
+                return wheel.name
+        "#})?;
+        let constraints = context.temp_dir.child("constraints.txt");
+        constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
 
-    let install = || {
-        let mut command = context.tool_install();
-        command
-            .arg("hash-tool @ ./project")
-            .args(["--no-index", "--find-links", "wheels"])
-            .args(["--build-constraint", "constraints.txt", "--no-cache"])
-            .arg(preview)
-            .env(EnvVars::PATH, bin_dir.as_os_str());
-        command
-    };
-    let snapshot = capture_uv_snapshot!(context.filters(), install());
-    assert_snapshot!("tool_install_with_build_hashes_install", snapshot);
-    insta::with_settings!({ filters => context.filters() }, {
-        assert_snapshot!("tool_install_with_build_hashes_receipt", context.read("tools/hash-tool/uv-receipt.toml"));
-    });
+        let install = || {
+            let mut command = context.tool_install();
+            command
+                .arg("hash-tool @ ./project")
+                .args(["--no-index", "--find-links", "wheels"])
+                .args(["--build-constraint", "constraints.txt", "--no-cache"])
+                .arg(preview)
+                .env(EnvVars::PATH, bin_dir.as_os_str());
+            command
+        };
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), install(), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Installed 1 package in [TIME]
+             + hash-tool==1.0.0 (from file://[TEMP_DIR]/project)
+            Installed 1 executable: hash-tool
+            ");
+        }
+        allow_duplicates! {
+            insta::with_settings!({ filters => context.filters() }, {
+                assert_snapshot!(context.read("tools/hash-tool/uv-receipt.toml"), @r#"
+                [tool]
+                requirements = [{ name = "hash-tool", directory = "[TEMP_DIR]/project" }]
+                build-constraint-dependencies = [{ name = "build-dependency", specifier = "==1.0.0", hashes = ["sha256:[BUILD_HASH]"] }]
+                entrypoints = [
+                    { name = "hash-tool", install-path = "[TEMP_DIR]/bin/hash-tool", from = "hash-tool" },
+                ]
 
-    if preview == "--no-preview" {
-        // Requiring hashes rejects an otherwise valid build constraint without one.
-        fs_err::remove_file(project.child("backend-executed"))?;
-        constraints.write_str("build-dependency==1.0.0\n")?;
-        uv_snapshot!(context.filters(), install().arg("--reinstall")
-            .env(EnvVars::UV_REQUIRE_BUILD_HASHES, "true"), @"
-        exit_code: 1 (failure)
-        ----- stderr -----
-        warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
-        error: Failed to build `hash-tool @ file://[TEMP_DIR]/project`
-          cause: Failed to resolve requirements from `build-system.requires`
-          cause: No solution found when resolving: `build-dependency==1.0.0`
-          cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
-        ");
+                [tool.options]
+                no-index = true
+                find-links = ["file://[TEMP_DIR]/wheels"]
+                exclude-newer = "2024-03-25T00:00:00Z"
+                "#);
+            });
+        }
+
+        if preview == "--no-preview" {
+            // Requiring hashes rejects an otherwise valid build constraint without one.
+            fs_err::remove_file(project.child("backend-executed"))?;
+            constraints.write_str("build-dependency==1.0.0\n")?;
+            uv_snapshot!(context.filters(), install().arg("--reinstall")
+                .env(EnvVars::UV_REQUIRE_BUILD_HASHES, "true"), @"
+            exit_code: 1 (failure)
+            ----- stderr -----
+            warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+            error: Failed to build `hash-tool @ file://[TEMP_DIR]/project`
+              cause: Failed to resolve requirements from `build-system.requires`
+              cause: No solution found when resolving: `build-dependency==1.0.0`
+              cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
+            ");
+            project
+                .child("backend-executed")
+                .assert(predicate::path::missing());
+            constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
+        }
+
+        // The supplied hash is checked even when it isn't required.
+        if preview != "--no-preview" {
+            fs_err::remove_file(project.child("backend-executed"))?;
+        }
+        constraints.write_str(&format!(
+            "build-dependency==1.0.0 --hash=sha256:{}\n",
+            "0".repeat(64)
+        ))?;
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), install().arg("--reinstall"), @"
+            exit_code: 1 (failure)
+            ----- stderr -----
+            error: Failed to build `hash-tool @ file://[TEMP_DIR]/project`
+              cause: Failed to install requirements from `build-system.requires`
+              cause: Failed to download `build-dependency==1.0.0`
+              cause: Hash mismatch for `build-dependency==1.0.0`
+
+                     Expected:
+                       sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+                     Computed:
+                       sha256:[BUILD_HASH]
+            ");
+        }
         project
             .child("backend-executed")
             .assert(predicate::path::missing());
-        constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
-    }
 
-    // The supplied hash is checked even when it isn't required.
-    if preview != "--no-preview" {
+        // Name inference must check hashes before importing the build backend.
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), context.tool_install()
+                .arg("./project")
+                .args(["--no-index", "--find-links", "wheels"])
+                .args(["--build-constraint", "constraints.txt", "--no-cache"])
+                .arg(preview)
+                .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+            exit_code: 2 (failure)
+            ----- stderr -----
+            error: Failed to install requirements from `build-system.requires`
+              cause: Failed to download `build-dependency==1.0.0`
+              cause: Hash mismatch for `build-dependency==1.0.0`
+
+                     Expected:
+                       sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+                     Computed:
+                       sha256:[BUILD_HASH]
+            ");
+        }
+        project
+            .child("backend-executed")
+            .assert(predicate::path::missing());
+
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), context.tool_run()
+                .args(["--from", "./project"])
+                .args(["--no-index", "--find-links", "wheels"])
+                .args(["--build-constraint", "constraints.txt", "--no-cache"])
+                .arg(preview)
+                .arg("hash-tool"), @"
+            exit_code: 1 (failure)
+            ----- stderr -----
+            error: Failed to resolve `--with` requirement
+              cause: Failed to install requirements from `build-system.requires`
+              cause: Failed to download `build-dependency==1.0.0`
+              cause: Hash mismatch for `build-dependency==1.0.0`
+
+                     Expected:
+                       sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+                     Computed:
+                       sha256:[BUILD_HASH]
+            ");
+        }
+        project
+            .child("backend-executed")
+            .assert(predicate::path::missing());
+
+        // Upgrades must retain the original hashes without re-reading the constraints file.
+        fs_err::remove_file(&constraints)?;
+        let mut upgrade = context.tool_upgrade();
+        upgrade
+            .args(["hash-tool", "--reinstall", "--no-cache"])
+            .arg(preview)
+            .env(EnvVars::PATH, bin_dir.as_os_str());
+        if preview == "--no-preview" {
+            uv_snapshot!(context.filters(), upgrade, @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Modified hash-tool environment
+             ~ hash-tool==1.0.0 (from file://[TEMP_DIR]/project)
+            Nothing to upgrade
+            ");
+        } else {
+            upgrade.assert().success();
+        }
+        project
+            .child("backend-executed")
+            .assert(predicate::path::exists());
+
+        // Unpinned hashes are ignored in verification mode, including when saved in a tool receipt.
         fs_err::remove_file(project.child("backend-executed"))?;
-    }
-    constraints.write_str(&format!(
-        "build-dependency==1.0.0 --hash=sha256:{}\n",
-        "0".repeat(64)
-    ))?;
-    let snapshot = capture_uv_snapshot!(context.filters(), install().arg("--reinstall"));
-    assert_snapshot!("tool_install_with_build_hashes_mismatch", snapshot);
-    project
-        .child("backend-executed")
-        .assert(predicate::path::missing());
+        constraints.write_str(&format!(
+            "build-dependency>=1.0.0 --hash=sha256:{}\n",
+            "0".repeat(64)
+        ))?;
+        install().arg("--reinstall").assert().success();
+        project
+            .child("backend-executed")
+            .assert(predicate::path::exists());
+        allow_duplicates! {
+            insta::with_settings!({ filters => context.filters() }, {
+                assert_snapshot!(context.read("tools/hash-tool/uv-receipt.toml"), @r#"
+                [tool]
+                requirements = [{ name = "hash-tool", directory = "[TEMP_DIR]/project" }]
+                build-constraint-dependencies = [{ name = "build-dependency", specifier = ">=1.0.0", hashes = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"] }]
+                entrypoints = [
+                    { name = "hash-tool", install-path = "[TEMP_DIR]/bin/hash-tool", from = "hash-tool" },
+                ]
 
-    // Name inference must check hashes before importing the build backend.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
+                [tool.options]
+                no-index = true
+                find-links = ["file://[TEMP_DIR]/wheels"]
+                exclude-newer = "2024-03-25T00:00:00Z"
+                "#);
+            });
+        }
+
+        fs_err::remove_file(project.child("backend-executed"))?;
+        fs_err::remove_file(constraints)?;
         context
-            .tool_install()
-            .arg("./project")
-            .args(["--no-index", "--find-links", "wheels"])
-            .args(["--build-constraint", "constraints.txt", "--no-cache"])
+            .tool_upgrade()
+            .args(["hash-tool", "--reinstall", "--no-cache"])
             .arg(preview)
             .env(EnvVars::PATH, bin_dir.as_os_str())
-    );
-    assert_snapshot!("tool_install_with_build_hashes_name_inference", snapshot);
-    project
-        .child("backend-executed")
-        .assert(predicate::path::missing());
-
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .tool_run()
-            .args(["--from", "./project"])
-            .args(["--no-index", "--find-links", "wheels"])
-            .args(["--build-constraint", "constraints.txt", "--no-cache"])
-            .arg(preview)
-            .arg("hash-tool")
-    );
-    assert_snapshot!("tool_install_with_build_hashes_tool_run", snapshot);
-    project
-        .child("backend-executed")
-        .assert(predicate::path::missing());
-
-    // Upgrades must retain the original hashes without re-reading the constraints file.
-    fs_err::remove_file(&constraints)?;
-    let mut upgrade = context.tool_upgrade();
-    upgrade
-        .args(["hash-tool", "--reinstall", "--no-cache"])
-        .arg(preview)
-        .env(EnvVars::PATH, bin_dir.as_os_str());
-    if preview == "--no-preview" {
-        uv_snapshot!(context.filters(), upgrade, @"
-        exit_code: 0 (success)
-        ----- stderr -----
-        Modified hash-tool environment
-         ~ hash-tool==1.0.0 (from file://[TEMP_DIR]/project)
-        Nothing to upgrade
-        ");
-    } else {
-        upgrade.assert().success();
+            .assert()
+            .success();
+        project
+            .child("backend-executed")
+            .assert(predicate::path::exists());
     }
-    project
-        .child("backend-executed")
-        .assert(predicate::path::exists());
-
-    // Unpinned hashes are ignored in verification mode, including when saved in a tool receipt.
-    fs_err::remove_file(project.child("backend-executed"))?;
-    constraints.write_str(&format!(
-        "build-dependency>=1.0.0 --hash=sha256:{}\n",
-        "0".repeat(64)
-    ))?;
-    install().arg("--reinstall").assert().success();
-    project
-        .child("backend-executed")
-        .assert(predicate::path::exists());
-    insta::with_settings!({ filters => context.filters() }, {
-        assert_snapshot!("tool_install_with_build_hashes_unpinned_receipt", context.read("tools/hash-tool/uv-receipt.toml"));
-    });
-
-    fs_err::remove_file(project.child("backend-executed"))?;
-    fs_err::remove_file(constraints)?;
-    context
-        .tool_upgrade()
-        .args(["hash-tool", "--reinstall", "--no-cache"])
-        .arg(preview)
-        .env(EnvVars::PATH, bin_dir.as_os_str())
-        .assert()
-        .success();
-    project
-        .child("backend-executed")
-        .assert(predicate::path::exists());
     Ok(())
 }

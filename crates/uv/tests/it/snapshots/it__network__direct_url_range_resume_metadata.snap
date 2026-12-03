@@ -1,7 +1,0 @@
----
-source: crates/uv/tests/it/network.rs
-expression: metadata
----
-Metadata-Version: 2.3
-Name: build-tag
-Version: 1.0.0

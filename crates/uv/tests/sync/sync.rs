@@ -1,15 +1,14 @@
-use std::process::Command;
-
 use anyhow::{Result, anyhow};
 use assert_cmd::prelude::*;
 use assert_fs::{fixture::ChildPath, prelude::*};
 use indoc::{formatdoc, indoc};
-use insta::assert_snapshot;
+use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "test-git")]
+use std::process::Command;
 use tempfile::tempdir_in;
-use test_case::test_case;
 use wiremock::matchers::{basic_auth, body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -20,7 +19,7 @@ use uv_static::EnvVars;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 
-use uv_test::{TestContext, capture_uv_snapshot, download_to_disk, uv_snapshot, venv_bin_path};
+use uv_test::{TestContext, download_to_disk, uv_snapshot, venv_bin_path};
 
 #[test]
 fn sync() -> Result<()> {
@@ -19248,71 +19247,104 @@ fn project_build_hashes_unpinned() -> Result<()> {
     Ok(())
 }
 
-/// `pip install` and `pip sync` construct separate build hash strategies.
-#[test_case(TestContext::pip_install, &["--requirement"]; "pip_install")]
-#[test_case(TestContext::pip_sync, &[]; "pip_sync")]
-fn project_build_hashes_pip(
-    new_command: fn(&TestContext) -> Command,
-    requirements_args: &[&str],
-) -> Result<()> {
-    let (context, hash) = build_hash_project()?;
-    context
-        .temp_dir
-        .child("requirements.txt")
-        .write_str("project @ ./\n")?;
-    let constraints = context.temp_dir.child("build-constraints.txt");
-    constraints.write_str(&format!(
-        "build-dependency==1.0.0 --hash=sha256:{}\n",
-        "0".repeat(64)
-    ))?;
-    let command = || {
-        let mut command = new_command(&context);
-        command
-            .args(requirements_args)
-            .arg("requirements.txt")
-            .args(["--no-index", "--find-links", "wheels", "--no-cache"]);
-        command
-    };
+#[test]
+fn project_build_hashes_pip() -> Result<()> {
+    // `pip install` and `pip sync` construct separate build hash strategies.
+    for command_name in ["install", "sync"] {
+        let (context, hash) = build_hash_project()?;
+        context
+            .temp_dir
+            .child("requirements.txt")
+            .write_str("project @ ./\n")?;
+        let constraints = context.temp_dir.child("build-constraints.txt");
+        constraints.write_str(&format!(
+            "build-dependency==1.0.0 --hash=sha256:{}\n",
+            "0".repeat(64)
+        ))?;
+        let command = || {
+            let mut command = if command_name == "install" {
+                let mut command = context.pip_install();
+                command.arg("--requirement");
+                command
+            } else {
+                context.pip_sync()
+            };
+            command.arg("requirements.txt").args([
+                "--no-index",
+                "--find-links",
+                "wheels",
+                "--no-cache",
+            ]);
+            command
+        };
 
-    // Provided build hashes are checked independently of runtime hash checking.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        command().arg("--build-constraint").arg(constraints.path())
-    );
-    assert_snapshot!("project_build_hashes_pip_mismatch", snapshot);
-    context
-        .temp_dir
-        .child("backend-executed")
-        .assert(predicate::path::missing());
+        // Provided build hashes are checked independently of runtime hash checking.
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), command()
+                .arg("--build-constraint")
+                .arg(constraints.path()), @"
+            exit_code: 1 (failure)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            error: Failed to build `project @ file://[TEMP_DIR]/`
+              cause: Failed to install requirements from `build-system.requires`
+              cause: Failed to download `build-dependency==1.0.0`
+              cause: Hash mismatch for `build-dependency==1.0.0`
 
-    constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        command().arg("--build-constraint").arg(constraints.path())
-    );
-    assert_snapshot!("project_build_hashes_pip_match", snapshot);
-    context
-        .temp_dir
-        .child("backend-executed")
-        .assert(predicate::path::exists());
-    fs_err::remove_file(context.temp_dir.child("backend-executed"))?;
-    constraints.write_str(&format!(
-        "build-dependency==1.0.0 --hash=sha256:{}\n",
-        "0".repeat(64)
-    ))?;
-    // The explicit opt-out permits the mismatched hash while still building the package.
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        command()
-            .arg("--build-constraint")
-            .arg(constraints.path())
-            .args(["--no-verify-hashes", "--reinstall"])
-    );
-    assert_snapshot!("project_build_hashes_pip_opt_out", snapshot);
-    context
-        .temp_dir
-        .child("backend-executed")
-        .assert(predicate::path::exists());
+                     Expected:
+                       sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+                     Computed:
+                       sha256:[BUILD_HASH]
+            ");
+        }
+        context
+            .temp_dir
+            .child("backend-executed")
+            .assert(predicate::path::missing());
+
+        constraints.write_str(&format!("build-dependency==1.0.0 --hash=sha256:{hash}\n"))?;
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), command()
+                .arg("--build-constraint")
+                .arg(constraints.path()), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Installed 1 package in [TIME]
+             + project==0.1.0 (from file://[TEMP_DIR]/)
+            ");
+        }
+        context
+            .temp_dir
+            .child("backend-executed")
+            .assert(predicate::path::exists());
+        fs_err::remove_file(context.temp_dir.child("backend-executed"))?;
+        constraints.write_str(&format!(
+            "build-dependency==1.0.0 --hash=sha256:{}\n",
+            "0".repeat(64)
+        ))?;
+        // The explicit opt-out permits the mismatched hash while still building the package.
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), command()
+                .arg("--build-constraint")
+                .arg(constraints.path())
+                .args(["--no-verify-hashes", "--reinstall"]), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Uninstalled 1 package in [TIME]
+            Installed 1 package in [TIME]
+             ~ project==0.1.0 (from file://[TEMP_DIR]/)
+            ");
+        }
+        context
+            .temp_dir
+            .child("backend-executed")
+            .assert(predicate::path::exists());
+    }
     Ok(())
 }
 
@@ -19635,39 +19667,42 @@ fn project_build_hashes_lock_dynamic_metadata() -> Result<()> {
     Ok(())
 }
 
-#[test_case(&["--no-build-isolation"]; "all_packages")]
-#[test_case(&["--no-build-isolation-package", "project"]; "one_package")]
-fn project_build_hashes_isolation(isolation_args: &[&str]) -> Result<()> {
-    let (context, _) = build_hash_project()?;
-    // Without isolation, preinstalled build dependencies do not need hashes.
-    context
-        .pip_install()
-        .arg("--no-index")
-        .arg("--find-links")
-        .arg("wheels")
-        .arg("build-dependency")
-        .assert()
-        .success();
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
+#[test]
+fn project_build_hashes_isolation() -> Result<()> {
+    for isolation in [
+        vec!["--no-build-isolation"],
+        vec!["--no-build-isolation-package", "project"],
+    ] {
+        let (context, _) = build_hash_project()?;
+        // Without isolation, preinstalled build dependencies do not need hashes.
         context
-            .sync()
-            .arg("--no-editable")
-            .args(isolation_args)
-            .arg("--no-cache")
-            .arg("--require-build-hashes")
-    );
-    assert_snapshot!("project_build_hashes_isolation_install", snapshot);
-    let snapshot = capture_uv_snapshot!(
-        context.filters(),
-        context
-            .sync()
-            .arg("--no-editable")
-            .args(isolation_args)
-            .arg("--frozen")
-            .arg("--require-build-hashes")
-    );
-    assert_snapshot!("project_build_hashes_isolation_frozen", snapshot);
+            .pip_install()
+            .arg("--no-index")
+            .arg("--find-links")
+            .arg("wheels")
+            .arg("build-dependency")
+            .assert()
+            .success();
+        allow_duplicates! {
+            uv_snapshot!(context.filters(), context.sync().arg("--no-editable").args(&isolation).arg("--no-cache").arg("--require-build-hashes"), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+            Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
+            Uninstalled 1 package in [TIME]
+            Installed 1 package in [TIME]
+             - build-dependency==1.0.0
+             + project==0.1.0 (from file://[TEMP_DIR]/)
+            ");
+            uv_snapshot!(context.filters(), context.sync().arg("--no-editable").args(&isolation).arg("--frozen").arg("--require-build-hashes"), @"
+            exit_code: 0 (success)
+            ----- stderr -----
+            warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+            Checked 1 package in [TIME]
+            ");
+        }
+    }
     Ok(())
 }
 

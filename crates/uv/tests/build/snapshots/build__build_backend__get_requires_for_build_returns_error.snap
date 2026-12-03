@@ -1,7 +1,0 @@
----
-source: crates/uv/tests/build/build_backend.rs
-expression: snapshot
----
-exit_code: 2 (failure)
------ stderr -----
-error: uv does not support extra requires

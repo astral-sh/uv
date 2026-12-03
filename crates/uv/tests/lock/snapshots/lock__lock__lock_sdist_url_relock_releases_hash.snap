@@ -1,7 +1,0 @@
----
-source: crates/uv/tests/lock/lock.rs
-expression: snapshot
----
-exit_code: 0 (success)
------ stderr -----
-Resolved 2 packages in [TIME]
