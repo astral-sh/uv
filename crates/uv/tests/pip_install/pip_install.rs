@@ -16852,9 +16852,9 @@ fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
 }
 
 #[test]
-fn reject_normalized_reserved_gui_wheel_entrypoint_name() -> Result<()> {
+fn reject_reserved_gui_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let wheel = wheel_with_entrypoint(&context, "gui_scripts", "nested/../python")?;
+    let wheel = wheel_with_entrypoint(&context, "gui_scripts", "python")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
     exit_code: 2 (failure)
@@ -16862,7 +16862,7 @@ fn reject_normalized_reserved_gui_wheel_entrypoint_name() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"nested/../python\"
+      cause: Scripts must not use the reserved name `python`, got: `python`
     "
     );
 
