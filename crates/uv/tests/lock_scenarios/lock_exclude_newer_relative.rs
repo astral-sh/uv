@@ -3,6 +3,7 @@ use assert_fs::fixture::{FileWriteStr, PathChild};
 use insta::assert_snapshot;
 use uv_static::EnvVars;
 
+use uv_test::packse::PackseServer;
 use uv_test::uv_snapshot;
 
 /// Lock with a relative exclude-newer value.
@@ -1394,6 +1395,106 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     Resolved 2 packages in [TIME]
     "#);
+
+    Ok(())
+}
+
+/// `iniconfig` sorts before `sniffio`, so comparing its unchanged relative cutoff must
+/// still allow the lock check to detect a tighter cutoff for `sniffio`.
+#[test]
+fn lock_check_tighter_cutoff_after_unchanged_relative_cutoff() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/dependency-groups.toml");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0", "sniffio==1.3.1"]
+
+        [tool.uv]
+        exclude-newer-package = { iniconfig = "1 hour" }
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer-package").arg("sniffio=2024-03-25T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // With the clock running, two timestamps computed from the same span can differ.
+    uv_snapshot!(context.filters(), context.lock()
+        .env_remove(EnvVars::UV_INTERNAL__TEST_CURRENT_TIMESTAMP)
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer-package").arg("sniffio=2024-03-23T00:00:00Z")
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer timestamp changed from `2024-03-25T00:00:00Z` to `2024-03-23T00:00:00Z` for package `sniffio`
+    error: No solution found when resolving dependencies
+      cause: Because sniffio==1.3.1 was published after the exclude newer time and your project depends on sniffio==1.3.1, we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
+/// Tightening `exclude-newer` while expanding the supported environments should lock dependencies
+/// needed by the new environments.
+#[test]
+fn lock_changed_relative_cutoff_with_expanded_environments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/single-package.toml");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+
+    // Lock for Linux only, where the marker for `a` is false.
+    pyproject.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+
+        [tool.uv]
+        environments = ["sys_platform == 'linux'"]
+        exclude-newer = "1 hour"
+        "#,
+    )?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Remove the Linux restriction and tighten `exclude-newer` from one hour to two hours.
+    // The new resolution should include `a` for Windows.
+    pyproject.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a; sys_platform == 'win32'"]
+
+        [tool.uv]
+        exclude-newer = "2 hours"
+        "#,
+    )?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer span changed from `PT1H` to `PT2H`
+    Resolved 2 packages in [TIME]
+    Added a v2.0.0
+    ");
 
     Ok(())
 }

@@ -35,7 +35,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: "Upload to R2"
-        uses: astral-sh/github-actions/upload-r2@46d9685eed35b39a3d83a8dde3a3b4e1bff97a8a # 2026.11.19.0
+        uses: astral-sh/github-actions/upload-r2@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.MIRROR_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_R2_SECRET_ACCESS_KEY }}
@@ -56,7 +56,7 @@ jobs:
           cache-control: public, max-age=31536000, immutable
       - name: "Upload latest installers to R2"
         if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
-        uses: astral-sh/github-actions/upload-r2@46d9685eed35b39a3d83a8dde3a3b4e1bff97a8a # 2026.11.19.0
+        uses: astral-sh/github-actions/upload-r2@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.MIRROR_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_R2_SECRET_ACCESS_KEY }}

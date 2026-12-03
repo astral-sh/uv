@@ -23,10 +23,12 @@ use uv_torch::AmdGpuArchitecture;
 use uv_warnings::warn_user;
 
 pub use crate::combine::*;
+pub use crate::index_environment::IndexSettingsError;
 pub use crate::resolved::*;
 pub use crate::settings::*;
 
 mod combine;
+mod index_environment;
 mod resolved;
 mod settings;
 
@@ -699,6 +701,9 @@ pub enum Error {
     #[error(transparent)]
     Index(#[from] uv_distribution_types::IndexUrlError),
 
+    #[error(transparent)]
+    IndexSettings(#[from] IndexSettingsError),
+
     #[error("Failed to parse: {}", _0.user_display())]
     PyprojectToml(PathBuf, #[source] Box<toml::de::Error>),
 
@@ -754,6 +759,7 @@ impl EnvFlag {
 /// the CLI level, however there are limited semantics in that context.
 #[derive(Debug, Clone)]
 pub struct EnvironmentOptions {
+    pub indexes: IndexOptions,
     pub ruff_path: Option<PathBuf>,
     pub ty_path: Option<PathBuf>,
     pub skip_wheel_filename_check: Option<bool>,
@@ -853,6 +859,10 @@ impl EnvironmentOptions {
         };
 
         Ok(Self {
+            indexes: IndexOptions {
+                proxy_index: index_environment::proxy_indexes_from_env()?,
+                ..IndexOptions::default()
+            },
             require_build_hashes: parse_boolish_environment_variable(
                 EnvVars::UV_REQUIRE_BUILD_HASHES,
             )?,

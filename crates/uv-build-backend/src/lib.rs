@@ -741,7 +741,7 @@ mod tests {
         allow_duplicates! {
             built_by_uv_building_with_backend(
                 TarBackend::default(),
-                "88540014e8884fff1d6479c0c7315fcf497ba2a46f6db5c9f6e04f64a8620dcc",
+                "bc037b4272cc90e8b24cebcc8ba6ee7000409a1a22fb45bb40b60c6deeea1de5",
             );
         }
     }
@@ -779,7 +779,7 @@ mod tests {
         allow_duplicates! {
             built_by_uv_building_with_backend(
                 TarBackend::TokioTar,
-                "1d9ce1ce63195fbee07314c0b595ba9e063670da8d10c252c351b21e94e3f508",
+                "d76a8185d573e03d565a4a8e1ded98cb51df7ea35e3fc3481632a9ae518d75f8",
             );
         }
     }
@@ -915,7 +915,7 @@ mod tests {
         // Check that the wheel is reproducible across platforms.
         assert_snapshot!(
             hex::encode(sha2::Sha256::digest(fs_err::read(&wheel_path).unwrap())),
-            @"9e8d80fef76be79a7fe73a2ccac3bdd0132b10fdcff7271ca8b868c99061b8ce"
+            @"bc078876a822eeb12f7bf3f339dc1cb39c64c49cc15f56b1709876960101e96f"
         );
         assert_snapshot!(build.wheel_contents.join("\n"), @"
         built_by_uv-0.1.0.data/data/
@@ -967,7 +967,7 @@ mod tests {
         built_by_uv/arithmetic/pi.txt,sha256=-4HqoLoIrSKGf0JdTrM8BTTiIz8rq-MSCDL6LeF0iuU,8
         built_by_uv/cli.py,sha256=Jcm3PxSb8wTAN3dGm5vKEDQwCgoUXkoeggZeF34QyKM,44
         built_by_uv-0.1.0.dist-info/licenses/LICENSE-APACHE,sha256=QwcOLU5TJoTeUhuIXzhdCEEDDvorGiC6-3YTOl4TecE,11356
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT,sha256=F5Z0Cpu8QWyblXwXhrSo0b9WmYXQxd1LwLjVLJZwbiI,1077
+        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT,sha256=HMRfDZkGYkyS2DT3iQx18fb8blIWdDqKJssIndDKcrM,1108
         built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/PEP-401.txt,sha256=KN-KAx829G2saLjVmByc08RFFtIDWvHulqPyD0qEBZI,270
         built_by_uv-0.1.0.data/headers/built_by_uv.h,sha256=p5-HBunJ1dY-xd4dMn03PnRClmGyRosScIp8rT46kg4,144
         built_by_uv-0.1.0.data/scripts/whoami.sh,sha256=T2cmhuDFuX-dTkiSkuAmNyIzvv8AKopjnuTCcr9o-eE,20

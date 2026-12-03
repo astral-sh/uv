@@ -12,12 +12,10 @@ use uv_redacted::SafeUrl;
 #[cfg(test)]
 use uv_redacted::policy::Stripped;
 
-#[cfg(test)]
-use crate::ProxyIndex;
 use crate::index_url::PYPI_ARTIFACT_BASE_URL;
 use crate::{
     CanonicalFileLocation, File, FileLocation, Index, IndexFormat, IndexLocations, IndexName,
-    IndexUrl, ToUrlError, VerbatimFile,
+    IndexUrl, ProxyIndex, ToUrlError, VerbatimFile,
 };
 
 /// A reference to an upstream package index by name or Simple API URL.
@@ -29,27 +27,13 @@ pub enum ProxyIndexUpstream {
 }
 
 impl ProxyIndexUpstream {
-    /// Compare names exactly. For URLs, `IndexUrl::is_same_index` checks that both
-    /// the authentication realm and the canonical URL match.
-    /// A name and a URL match if they resolve to the same index and artifact base.
-    pub fn is_same_index(&self, other: &Self, locations: &IndexLocations) -> bool {
-        match (self, other) {
-            (Self::Name(left), Self::Name(right)) => left == right,
-            (Self::Url(left), Self::Url(right)) => left.is_same_index(right),
-            (Self::Name(_), Self::Url(_)) | (Self::Url(_), Self::Name(_)) => {
-                let (Some(left), Some(right)) = (
-                    locations.resolve_proxy_target(self),
-                    locations.resolve_proxy_target(other),
-                ) else {
-                    return false;
-                };
-                left.url().is_same_index(right.url())
-                    && matches!(
-                        (artifact_base(left), artifact_base(right)),
-                        (Ok(left_base), Ok(right_base)) if left_base == right_base
-                    )
+    /// Whether this selector refers to the given Simple API index.
+    fn matches(&self, index: &Index) -> bool {
+        index.format == IndexFormat::Simple
+            && match self {
+                Self::Name(name) => index.name.as_ref() == Some(name),
+                Self::Url(url) => index.url().is_same_index(url),
             }
-        }
     }
 }
 
@@ -132,19 +116,6 @@ pub enum ProxyIndexConfigError {
         first_index: Box<SafeUrl>,
         /// The second upstream index URL.
         second_index: Box<SafeUrl>,
-    },
-
-    /// More than one proxy references the same canonical package index.
-    #[error(
-        "Each index can have only one proxy, but both `{first_proxy}` and `{second_proxy}` are proxies for `{index}`"
-    )]
-    DuplicateCanonicalIndex {
-        /// The canonical package index with multiple proxy declarations.
-        index: Box<SafeUrl>,
-        /// The first proxy index URL, with credentials redacted when displayed.
-        first_proxy: Box<SafeUrl>,
-        /// The conflicting proxy index URL, with credentials redacted when displayed.
-        second_proxy: Box<SafeUrl>,
     },
 
     /// A non-PyPI canonical index must explicitly identify its artifact host.
@@ -317,7 +288,7 @@ pub struct ProxyRoute {
     canonical: IndexUrlPrefix,
     url: IndexUrlPrefix,
     artifact_mapping: ArtifactUrlMapping,
-    index: Arc<Index>,
+    index: Index,
 }
 
 impl ProxyRoute {
@@ -325,7 +296,7 @@ impl ProxyRoute {
         canonical: IndexUrlPrefix,
         url: IndexUrlPrefix,
         artifact_mapping: ArtifactUrlMapping,
-        index: Arc<Index>,
+        index: Index,
     ) -> Self {
         Self {
             canonical,
@@ -401,23 +372,81 @@ impl IndexRoute {
 }
 
 impl IndexLocations {
+    pub(super) fn check_names<'a>(
+        &'a self,
+        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
+    ) -> Result<(), ProxyIndexConfigError> {
+        let mut indexes_by_name: FxHashMap<_, _> = self
+            .configured_indexes()
+            .filter_map(|index| index.name.as_ref().map(|name| (name, index.raw_url())))
+            .collect();
+        for proxy in proxies {
+            if let Some(name) = &proxy.name
+                && let Some(index) = indexes_by_name.insert(name, proxy.url.url())
+            {
+                return Err(ProxyIndexConfigError::DuplicateIndexName {
+                    name: name.clone(),
+                    proxy: Box::new(proxy.url.url().clone()),
+                    index: Box::new(index.clone()),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Select the first proxy for each upstream, falling back to saved tool proxies.
+    pub(super) fn select_proxies(
+        &self,
+        configured: Vec<ProxyIndex>,
+        saved: Option<Vec<ProxyIndex>>,
+    ) -> Result<Vec<(&Index, ProxyIndex)>, ProxyIndexConfigError> {
+        let mut selected: Vec<(&Index, ProxyIndex)> = Vec::new();
+        for proxy in configured {
+            let upstream = self.resolve_proxy_target(&proxy.proxy_for)?;
+            if !selected
+                .iter()
+                .any(|(index, _)| index.url().is_same_index(upstream.url()))
+            {
+                selected.push((upstream, proxy));
+            }
+        }
+        if let Some(saved) = saved {
+            for previous in saved {
+                let upstream = self.resolve_proxy_target(&previous.proxy_for)?;
+                if let Some((_, proxy)) = selected
+                    .iter_mut()
+                    .find(|(index, _)| index.url().is_same_index(upstream.url()))
+                {
+                    proxy.inherit_auth_policy(&previous);
+                } else {
+                    selected.push((upstream, previous));
+                }
+            }
+            self.check_names(selected.iter().map(|(_, proxy)| proxy))?;
+        }
+        Ok(selected)
+    }
+
     /// Resolve the upstream, including implicit PyPI if it is the active default.
-    fn resolve_proxy_target(&self, target: &ProxyIndexUpstream) -> Option<&Index> {
+    fn resolve_proxy_target(
+        &self,
+        target: &ProxyIndexUpstream,
+    ) -> Result<&Index, ProxyIndexConfigError> {
+        let matches = |index: &&Index| target.matches(index);
         match target {
-            ProxyIndexUpstream::Name(name) => self.configured_indexes().find(|index| {
-                index.format == IndexFormat::Simple && index.name.as_ref() == Some(name)
-            }),
-            ProxyIndexUpstream::Url(url) => {
+            ProxyIndexUpstream::Name(_) => self.configured_indexes().find(matches),
+            ProxyIndexUpstream::Url(_) => {
                 // Due to a bug, `configured_indexes()` can include overridden defaults.
                 // Use `default_index()` to select the active one.
                 self.configured_indexes()
                     .filter(|index| !index.default)
                     .chain(self.default_index())
-                    .find(|index| {
-                        index.format == IndexFormat::Simple && index.url().is_same_index(url)
-                    })
+                    .find(matches)
             }
         }
+        .ok_or_else(|| ProxyIndexConfigError::MissingCanonicalIndex {
+            target: target.clone(),
+        })
     }
 
     /// Borrow the configured [`ProxyRoute`] for a canonical index, if any.
@@ -456,45 +485,20 @@ impl IndexLocations {
     }
 }
 
-pub(crate) fn build_routes(
+pub(super) fn build_routes(
     locations: &IndexLocations,
+    selected: &[(&Index, ProxyIndex)],
 ) -> Result<Vec<Arc<ProxyRoute>>, ProxyIndexConfigError> {
-    let mut indexes_by_name: FxHashMap<_, _> = locations
-        .configured_indexes()
-        .filter_map(|index| index.name.as_ref().map(|name| (name, index.raw_url())))
-        .collect();
     let mut routes: Vec<Arc<ProxyRoute>> = Vec::new();
 
-    for configured in locations.proxy_definitions() {
-        let proxy = configured.index.as_ref();
-        let canonical = locations
-            .resolve_proxy_target(&configured.proxy_for)
-            .ok_or_else(|| ProxyIndexConfigError::MissingCanonicalIndex {
-                target: configured.proxy_for.clone(),
-            })?;
-
-        if let Some(route) = routes.iter().find(|route| {
-            route
-                .canonical
-                .as_index_url()
-                .is_same_index(canonical.url())
-        }) {
-            return Err(ProxyIndexConfigError::DuplicateCanonicalIndex {
-                index: Box::new(canonical.url.url().clone()),
-                first_proxy: Box::new(route.effective_url().url().clone()),
-                second_proxy: Box::new(proxy.url.url().clone()),
-            });
-        }
-
-        if let Some(name) = proxy.name.as_ref()
-            && let Some(index) = indexes_by_name.insert(name, proxy.raw_url())
-        {
-            return Err(ProxyIndexConfigError::DuplicateIndexName {
-                name: name.clone(),
-                proxy: Box::new(proxy.raw_url().clone()),
-                index: Box::new(index.clone()),
-            });
-        }
+    for (canonical, configured) in selected {
+        let proxy = Index {
+            name: configured.name.clone(),
+            authenticate: configured.authenticate,
+            ignore_error_codes: configured.ignore_error_codes.clone(),
+            cache_control: configured.cache_control.clone(),
+            ..Index::from_extra_index_url(configured.url.clone())
+        };
 
         if let Some(route) = routes
             .iter()
@@ -528,7 +532,7 @@ pub(crate) fn build_routes(
             canonical_url,
             proxy_url,
             artifact_mapping,
-            Arc::clone(&configured.index),
+            proxy,
         )));
     }
 
@@ -885,7 +889,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn proxy_index_rejects_missing_upstream_artifact_base_and_duplicate_targets() -> TestResult {
+    fn proxy_index_rejects_missing_upstream_artifact_base() -> TestResult {
         let canonical = named_index("upstream", "https://upstream.example.com/simple/", None)?;
         let proxy = named_proxy(
             "mirror",
@@ -894,24 +898,36 @@ pub(crate) mod tests {
             "upstream",
         )?;
         assert!(matches!(
-            IndexLocations::new(vec![canonical.clone()], vec![proxy], Vec::new(), false),
+            IndexLocations::new(vec![canonical], vec![proxy], Vec::new(), false),
             Err(ProxyIndexConfigError::MissingCanonicalArtifactBase { .. })
         ));
 
-        for name in ["other-proxy", "socket"] {
-            let first = pypi_proxy()?;
-            let second = named_proxy(
-                name,
-                "https://other-proxy.example.com/simple/",
-                "https://other-proxy.example.com/files/",
-                "pypi",
-            )?;
-            assert!(matches!(
-                IndexLocations::new(vec![pypi_index()?], vec![first, second], Vec::new(), false),
-                Err(ProxyIndexConfigError::DuplicateCanonicalIndex { .. })
-            ));
-        }
+        Ok(())
+    }
 
+    #[test]
+    fn proxy_index_exposes_only_the_first_proxy_for_an_upstream() -> TestResult {
+        let first = pypi_proxy()?;
+        let second = named_proxy(
+            "other-proxy",
+            "https://other-proxy.example.com/simple/",
+            "https://other-proxy.example.com/files/",
+            "pypi",
+        )?;
+        let locations = IndexLocations::new(
+            vec![pypi_index()?],
+            vec![first.clone(), second],
+            Vec::new(),
+            false,
+        )?;
+        assert_eq!(
+            locations
+                .proxy_indexes()
+                .map(Index::url)
+                .collect::<Vec<_>>(),
+            [&first.url]
+        );
+        assert!(locations.proxy_target(&"other-proxy".parse()?).is_none());
         Ok(())
     }
 
@@ -945,6 +961,53 @@ pub(crate) mod tests {
                     && index.as_str() == "https://proxy.example.com/simple/"
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_rejects_a_saved_name_for_another_upstream() -> TestResult {
+        let private = named_index("private", "https://private.example.com/simple/", None)?;
+        let saved = named_proxy(
+            "socket",
+            "https://other-proxy.example.com/simple/",
+            "https://other-proxy.example.com/files/",
+            "private",
+        )?;
+        assert!(matches!(
+            IndexLocations::new_with_saved_proxies(
+                vec![pypi_index()?, private],
+                vec![pypi_proxy()?],
+                Vec::new(),
+                false,
+                Some(vec![saved]),
+            ),
+            Err(ProxyIndexConfigError::DuplicateIndexName { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_checks_names_even_when_indexes_are_disabled() -> TestResult {
+        assert!(matches!(
+            IndexLocations::new(
+                Vec::new(),
+                vec![pypi_proxy()?, pypi_proxy()?],
+                Vec::new(),
+                true
+            ),
+            Err(ProxyIndexConfigError::DuplicateIndexName { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_index_checks_names_when_adding_indexes() -> TestResult {
+        let locations = pypi_locations(pypi_proxy()?)?;
+        let ordinary = named_index("socket", "https://ordinary.example.com/simple/", None)?;
+        assert!(matches!(
+            locations.combine(vec![ordinary], Vec::new(), false),
+            Err(ProxyIndexConfigError::DuplicateIndexName { .. })
+        ));
         Ok(())
     }
 
@@ -1026,35 +1089,6 @@ pub(crate) mod tests {
             url("https://proxy.example.com/files/package.whl")?
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn proxy_index_targets_with_different_artifact_bases_are_distinct() -> TestResult {
-        let alternate = named_index(
-            "alternate",
-            "https://pypi.org/simple/",
-            Some("https://artifacts.example.com/packages/"),
-        )?;
-        let locations = IndexLocations::new(
-            vec![pypi_index()?, alternate],
-            Vec::new(),
-            Vec::new(),
-            false,
-        )?;
-        let name: ProxyIndexUpstream = "pypi".parse()?;
-        let url = "https://pypi.org/simple/".parse()?;
-        assert!(!name.is_same_index(&url, &locations));
-        Ok(())
-    }
-
-    #[test]
-    fn proxy_index_targets_without_an_artifact_base_do_not_match() -> TestResult {
-        let upstream = named_index("upstream", "https://upstream.example.com/simple/", None)?;
-        let locations = IndexLocations::new(vec![upstream], Vec::new(), Vec::new(), false)?;
-        let name: ProxyIndexUpstream = "upstream".parse()?;
-        let url = "https://upstream.example.com/simple/".parse()?;
-        assert!(!name.is_same_index(&url, &locations));
         Ok(())
     }
 
