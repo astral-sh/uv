@@ -5,7 +5,6 @@ use uv_configuration::{
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations, PackageConfigSettings,
-    ProxyIndexConfigError,
 };
 use uv_install_wheel::LinkMode;
 use uv_pep440::Version;
@@ -14,7 +13,7 @@ use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
-use crate::ResolverInstallerOptions;
+use crate::{IndexSettingsError, ResolverInstallerOptions};
 
 /// The CLI flag that requested a lock check.
 #[derive(Debug, Clone, Copy)]
@@ -206,7 +205,7 @@ pub struct ResolverInstallerSettings {
 }
 
 impl TryFrom<ResolverInstallerOptions> for ResolverInstallerSettings {
-    type Error = ProxyIndexConfigError;
+    type Error = IndexSettingsError;
 
     fn try_from(value: ResolverInstallerOptions) -> Result<Self, Self::Error> {
         let index_locations = value.indexes.try_into()?;

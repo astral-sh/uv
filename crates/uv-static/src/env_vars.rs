@@ -41,6 +41,36 @@ impl EnvVars {
     #[attr_added_in("0.4.23")]
     pub const UV_INDEX: &'static str = "UV_INDEX";
 
+    /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
+    /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
+    /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
+    #[attr_added_in("next release")]
+    pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
+
+    /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
+    #[attr_added_in("next release")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
+    pub fn proxy_index_proxy_for(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
+    }
+
+    /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
+    #[attr_added_in("next release")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn proxy_index_artifact_base_url(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    #[attr_added_in("next release")]
+    #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn index_artifact_base_url(name: &str) -> String {
+        format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
     /// Equivalent to the `--index-url` command-line argument. If set, uv will use this
     /// URL as the default index when searching for packages.
     /// (Deprecated: use `UV_DEFAULT_INDEX` instead.)

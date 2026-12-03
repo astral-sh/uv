@@ -386,6 +386,17 @@ impl ProxyIndex {
         }
     }
 
+    /// Keep a saved authentication requirement when reusing the same endpoint.
+    /// An anonymous request can get a 404 and fall through to the next index.
+    pub(crate) fn inherit_auth_policy(&mut self, saved: &Self) {
+        if saved.authenticate == AuthPolicy::Always
+            && self.authenticate == AuthPolicy::Auto
+            && self.url.is_same_index(&saved.url)
+        {
+            self.authenticate = AuthPolicy::Always;
+        }
+    }
+
     /// Promote automatic authentication when configured credentials will be stripped on persistence.
     #[must_use]
     pub fn with_promoted_auth_policy(mut self) -> Self {

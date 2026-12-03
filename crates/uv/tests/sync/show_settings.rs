@@ -1117,6 +1117,7 @@ fn tool_install_baseline() {
             indexes: IndexOptions {
                 index: None,
                 proxy_index: None,
+                saved_proxy_index: None,
                 index_url: None,
                 extra_index_url: None,
                 no_index: None,
