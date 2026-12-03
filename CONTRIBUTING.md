@@ -268,6 +268,22 @@ uv run resolver \
     ../test/requirements/trio.in
 ```
 
+### Exporting resolver traces for PubGrub
+
+Build uv with the `pubgrub-trace` feature and set `UV_INTERNAL__PUBGRUB_TRACE_DIR` to an existing
+directory:
+
+```console
+mkdir -p target/pubgrub-traces
+UV_INTERNAL__PUBGRUB_TRACE_DIR="$PWD/target/pubgrub-traces" \
+  cargo run --locked --bin uv --features pubgrub-trace -- \
+  --config-file test/uv.toml pip compile test/requirements/jupyter.in
+```
+
+Each successful resolver invocation writes a `solve-*.json` file, including resolutions invoked to
+build source distributions. The trace records PubGrub operations, including each universal fork's
+parent checkpoint and expected solution. The format is internal to the replay benchmark.
+
 ### CI benchmarks
 
 In `astral-sh/uv-dev`, add `test:benchmarks` to a pull request to enable the simulated and walltime
