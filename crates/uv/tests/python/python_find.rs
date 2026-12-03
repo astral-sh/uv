@@ -1772,12 +1772,12 @@ fn python_find_search_path() {
     [PYTHON-3.11]
     ");
 
-    // We can use `UV_PYTHON_SEARCH_PATH` to control which Python versions are visible
-    let python_path_3_12_only = std::env::join_paths(
-        std::env::split_paths(&context.python_path())
-            .filter(|p| p.to_string_lossy().contains("3.12")),
-    )
-    .unwrap();
+    // Expose only the second fixture (Python 3.12). Parent directories may also contain `3.12`.
+    let python_3_12_dir = std::env::split_paths(&context.python_path())
+        .nth(1)
+        .expect("Python 3.12 should be the second fixture");
+    let python_path_3_12_only =
+        std::env::join_paths([python_3_12_dir]).expect("Expected a valid Python search path");
     uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PYTHON_SEARCH_PATH, python_path_3_12_only.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
