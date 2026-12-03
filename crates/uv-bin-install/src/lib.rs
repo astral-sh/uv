@@ -46,7 +46,7 @@ impl Binary {
     /// Get the default version constraints for this binary.
     ///
     /// Returns a version range constraint (e.g., `>=0.15,<0.16`) rather than a pinned version,
-    /// allowing patch version updates without requiring a uv release.
+    /// allowing compatible updates without requiring a uv release.
     pub fn default_constraints(&self) -> VersionSpecifiers {
         match self {
             // TODO(zanieb): Figure out a nice way to automate updating this
@@ -57,8 +57,8 @@ impl Binary {
             .into_iter()
             .collect(),
             Self::Ty => [
-                VersionSpecifier::greater_than_equal_version(Version::new([0, 0])),
-                VersionSpecifier::less_than_version(Version::new([0, 1])),
+                VersionSpecifier::greater_than_equal_version(Version::new([0])),
+                VersionSpecifier::less_than_version(Version::new([2])),
             ]
             .into_iter()
             .collect(),

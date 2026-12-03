@@ -31,7 +31,7 @@ use uv_fs::replace_symlink;
 use uv_fs::{CWD, Simplified};
 use uv_git::GitResolver;
 use uv_installer::SitePackages;
-use uv_lock::{Installable, Lock, ResolverManifest};
+use uv_lock::{Installable, Lock, LockParseError, LockPreviewError, ResolverManifest};
 use uv_normalize::{DefaultExtras, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifier, VersionSpecifiers};
 use uv_preview::Preview;
@@ -47,7 +47,7 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{FlatIndex, OptionsBuilder, Preference, ResolverOutput};
-use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
+use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
 use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -55,35 +55,6 @@ use uv_warnings::warn_user_once;
 use uv_workspace::WorkspaceCache;
 
 use uv_resolve_operations::{Error as ResolveError, resolution_markers, resolution_tags};
-
-/// Merge saved tool options with current configuration.
-///
-/// When both name the same proxy route, use the current proxy settings in the receipt's position.
-pub(crate) fn combine_tool_options(
-    mut receipt: ResolverInstallerOptions,
-    mut filesystem: ResolverInstallerOptions,
-) -> ResolverInstallerOptions {
-    if let (Some(saved_proxies), Some(configured_proxies)) = (
-        &mut receipt.indexes.proxy_index,
-        &mut filesystem.indexes.proxy_index,
-    ) {
-        for saved in saved_proxies.iter_mut() {
-            if let Some(position) = configured_proxies.iter().position(|configured| {
-                saved.proxy_for == configured.proxy_for
-                    && saved.name == configured.name
-                    && saved.url.without_credentials() == configured.url.without_credentials()
-                    && saved.artifact_base_url.without_credentials()
-                        == configured.artifact_base_url.without_credentials()
-            }) {
-                // Use the configured proxy, which may have credentials omitted from the receipt.
-                // Keep its position among the saved proxies. Any additional live declaration
-                // remains in the list and fails duplicate validation.
-                *saved = configured_proxies.remove(position);
-            }
-        }
-    }
-    receipt.combine(filesystem)
-}
 
 /// An error raised when a tool package provides no executables.
 #[derive(Debug, Error)]
@@ -347,7 +318,7 @@ impl ToolLock {
     pub(super) fn manifest(
         requirements: &[Requirement],
         constraints: &[Requirement],
-        overrides: &[Requirement],
+        overrides: impl IntoIterator<Item = Override<Requirement>>,
         excludes: &[ExcludeDependency],
         build_constraints: &[NameRequirementSpecification],
         dependency_metadata: &DependencyMetadata,
@@ -356,7 +327,7 @@ impl ToolLock {
             std::iter::empty::<PackageName>(),
             requirements.iter().cloned(),
             constraints.iter().cloned(),
-            overrides.iter().cloned().map(Override::Requirement),
+            overrides,
             excludes.iter().cloned(),
             build_constraints.iter().cloned(),
             std::iter::empty::<(GroupName, Vec<Requirement>)>(),
@@ -387,14 +358,15 @@ impl ToolLock {
     }
 
     /// Read the lock for a tool, if one has been generated.
-    pub(super) fn read(directory: &Path) -> Option<Self> {
+    pub(super) fn read(directory: &Path) -> Result<Option<Self>, LockPreviewError> {
         let path = directory.join("uv.lock");
-        match fs_err::read_to_string(&path) {
+        Ok(match fs_err::read_to_string(&path) {
             Ok(contents) => match Lock::from_toml(&contents) {
                 Ok(lock) => Some(Self {
                     root: directory.to_path_buf(),
                     lock,
                 }),
+                Err(LockParseError::Preview(err)) => return Err(err),
                 Err(err) => {
                     debug!(
                         "Ignoring invalid tool lock at `{}`: {err}",
@@ -411,7 +383,7 @@ impl ToolLock {
                 );
                 None
             }
-        }
+        })
     }
 
     /// Write or remove the lock for a tool.
@@ -435,7 +407,7 @@ impl ToolLock {
         self,
         requirements: &[Requirement],
         constraints: &[Requirement],
-        overrides: &[Requirement],
+        overrides: &[Override<Requirement>],
         excludes: &[ExcludeDependency],
         build_constraints: &Constraints,
         refresh: &Refresh,
@@ -549,11 +521,6 @@ impl ToolLock {
 
         let requires_python =
             RequiresPython::greater_than_equal_version(&interpreter.python_minor_version());
-        let overrides = overrides
-            .iter()
-            .cloned()
-            .map(Override::Requirement)
-            .collect::<Vec<_>>();
         let Self { root, lock } = self;
         let validated = ValidatedLock::validate(
             lock,
@@ -566,7 +533,7 @@ impl ToolLock {
             &BTreeMap::new(),
             None,
             constraints,
-            &overrides,
+            overrides,
             excludes,
             build_constraints,
             &Conflicts::empty(),

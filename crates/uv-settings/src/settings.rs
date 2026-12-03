@@ -14,8 +14,7 @@ use uv_configuration::{
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
     Index, IndexLocations, IndexUrl, IndexUrlError, MinimumLibcVersion, Origin,
-    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex,
-    ProxyIndexConfigError, StaticMetadata,
+    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex, StaticMetadata,
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
@@ -30,7 +29,8 @@ use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
-use crate::{EnvironmentOptions, FilesystemOptions};
+use crate::index_environment::apply_artifact_base_urls;
+use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -586,6 +586,9 @@ pub struct InstallerOptions {
 pub struct IndexOptions {
     pub index: Option<Vec<Index>>,
     pub proxy_index: Option<Vec<ProxyIndex>>,
+    /// Saved proxies, such as those in tool receipts. These serve as fallbacks when
+    /// no proxy is configured for the upstream.
+    pub saved_proxy_index: Option<Vec<ProxyIndex>>,
     pub index_url: Option<PipIndex>,
     pub extra_index_url: Option<Vec<PipExtraIndex>>,
     pub no_index: Option<bool>,
@@ -608,29 +611,35 @@ impl IndexOptions {
 }
 
 impl TryFrom<IndexOptions> for IndexLocations {
-    type Error = ProxyIndexConfigError;
+    type Error = IndexSettingsError;
 
-    fn try_from(value: IndexOptions) -> Result<Self, Self::Error> {
+    fn try_from(options: IndexOptions) -> Result<Self, Self::Error> {
         let IndexOptions {
             index,
             proxy_index,
+            saved_proxy_index,
             index_url,
             extra_index_url,
             no_index,
             find_links,
-        } = value;
-
-        Self::new(
-            index
-                .into_iter()
-                .flatten()
-                .chain(extra_index_url.into_iter().flatten().map(Index::from))
-                .chain(index_url.into_iter().map(Index::from))
-                .collect(),
-            proxy_index.into_iter().flatten().collect(),
+        } = options;
+        let no_index = no_index.unwrap_or_default();
+        let mut indexes: Vec<_> = index
+            .into_iter()
+            .flatten()
+            .chain(extra_index_url.into_iter().flatten().map(Index::from))
+            .chain(index_url.into_iter().map(Index::from))
+            .collect();
+        if !no_index {
+            apply_artifact_base_urls(&mut indexes)?;
+        }
+        Ok(Self::new_with_saved_proxies(
+            indexes,
+            proxy_index.unwrap_or_default(),
             find_links.into_iter().flatten().map(Index::from).collect(),
-            no_index.unwrap_or_default(),
-        )
+            no_index,
+            saved_proxy_index,
+        )?)
     }
 }
 
@@ -639,6 +648,7 @@ impl From<IndexOptions> for PipOptions {
         let IndexOptions {
             index,
             proxy_index,
+            saved_proxy_index: _,
             index_url,
             extra_index_url,
             no_index,
@@ -657,46 +667,7 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
-/// Settings relevant to all resolver operations.
-#[derive(Debug, Clone, Default, CombineOptions)]
-pub struct ResolverOptions {
-    pub indexes: IndexOptions,
-    pub index_strategy: Option<IndexStrategy>,
-    pub keyring_provider: Option<KeyringProviderType>,
-    pub resolution: Option<ResolutionMode>,
-    pub prerelease: Option<PrereleaseMode>,
-    pub prerelease_package: Option<PrereleasePackage>,
-    pub fork_strategy: Option<ForkStrategy>,
-    pub dependency_metadata: Option<Vec<StaticMetadata>>,
-    pub config_settings: Option<ConfigSettings>,
-    pub config_settings_package: Option<PackageConfigSettings>,
-    pub exclude_newer: Option<ExcludeNewerOverride>,
-    pub exclude_newer_package: Option<ExcludeNewerPackage>,
-    pub link_mode: Option<LinkMode>,
-    pub torch_backend: Option<TorchMode>,
-    pub upgrade: Option<Upgrade>,
-    pub require_build_hashes: Option<bool>,
-    pub build_isolation: Option<BuildIsolation>,
-    pub no_build: Option<bool>,
-    pub no_build_package: Option<Vec<PackageName>>,
-    pub no_binary: Option<bool>,
-    pub no_binary_package: Option<Vec<PackageName>>,
-    pub extra_build_dependencies: Option<ExtraBuildDependencies>,
-    pub extra_build_variables: Option<ExtraBuildVariables>,
-    pub no_sources: Option<bool>,
-    pub no_sources_package: Option<Vec<PackageName>>,
-}
-
-impl ResolverOptions {
-    /// Resolve the [`ResolverOptions`] relative to the given root directory.
-    pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        self.indexes = self.indexes.relative_to(root_dir)?;
-        Ok(self)
-    }
-}
-
-/// Shared settings, relevant to all operations that must resolve and install dependencies. The
-/// union of [`InstallerOptions`] and [`ResolverOptions`].
+/// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
     pub indexes: IndexOptions,
@@ -779,6 +750,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             indexes: IndexOptions {
                 index,
                 proxy_index,
+                saved_proxy_index: None,
                 index_url,
                 extra_index_url,
                 no_index,
@@ -796,7 +768,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             require_build_hashes,
             build_isolation: BuildIsolation::from_args(
                 no_build_isolation,
-                no_build_isolation_package.into_iter().flatten().collect(),
+                no_build_isolation_package.unwrap_or_default(),
             ),
             extra_build_dependencies,
             extra_build_variables,
@@ -884,9 +856,11 @@ pub struct ResolverInstallerSchema {
     pub index: Option<Vec<Index>>,
     /// The proxy indexes to use when resolving and downloading packages.
     ///
-    /// `proxy-for` names a configured upstream index, `url` sets the proxy's Simple API URL, and
-    /// `artifact-base-url` sets its package download URL prefix. uv records upstream URLs in
-    /// lockfiles.
+    /// `proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages
+    /// at the proxy's `url` and downloads files under the proxy's `artifact-base-url`.
+    ///
+    /// In lockfiles, uv records the upstream index URL. For package file URLs, uv replaces
+    /// the proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.
     #[option(
         default = "\"[]\"",
         value_type = "dict",
@@ -2329,57 +2303,6 @@ impl PipOptions {
     }
 }
 
-impl From<ResolverInstallerSchema> for ResolverOptions {
-    fn from(value: ResolverInstallerSchema) -> Self {
-        Self {
-            indexes: IndexOptions {
-                index: value.index,
-                proxy_index: value.proxy_index,
-                index_url: value.index_url,
-                extra_index_url: value.extra_index_url,
-                no_index: value.no_index,
-                find_links: value.find_links,
-            },
-            index_strategy: value.index_strategy,
-            keyring_provider: value.keyring_provider,
-            resolution: value.resolution,
-            prerelease: value.prerelease,
-            prerelease_package: value.prerelease_package,
-            fork_strategy: value.fork_strategy,
-            dependency_metadata: value.dependency_metadata,
-            config_settings: value.config_settings,
-            config_settings_package: value.config_settings_package,
-            require_build_hashes: value.require_build_hashes,
-            exclude_newer: value.exclude_newer,
-            exclude_newer_package: value.exclude_newer_package,
-            link_mode: value.link_mode,
-            upgrade: Upgrade::from_args(
-                value.upgrade,
-                value
-                    .upgrade_package
-                    .into_iter()
-                    .flatten()
-                    .map(Into::into)
-                    .collect(),
-                Vec::new(),
-            ),
-            no_build: value.no_build,
-            no_build_package: value.no_build_package,
-            no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
-            build_isolation: BuildIsolation::from_args(
-                value.no_build_isolation,
-                value.no_build_isolation_package.unwrap_or_default(),
-            ),
-            extra_build_dependencies: value.extra_build_dependencies,
-            extra_build_variables: value.extra_build_variables,
-            no_sources: value.no_sources,
-            no_sources_package: value.no_sources_package,
-            torch_backend: value.torch_backend,
-        }
-    }
-}
-
 impl From<ResolverInstallerSchema> for InstallerOptions {
     fn from(value: ResolverInstallerSchema) -> Self {
         Self {
@@ -2493,18 +2416,27 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
-impl From<ResolverInstallerOptions> for ToolOptions {
-    fn from(value: ResolverInstallerOptions) -> Self {
+impl ToolOptions {
+    /// Record the selected proxies and upstream artifact URLs used to resolve the tool.
+    pub fn from_options(value: ResolverInstallerOptions, locations: &IndexLocations) -> Self {
+        let proxies = locations.proxy_declarations();
         Self {
+            // Legacy index URLs follow the ordinary indexes and have their own receipt fields.
             index: value.indexes.index.map(|indexes| {
-                indexes
-                    .into_iter()
+                locations
+                    .index_declarations()
+                    .iter()
+                    .take(indexes.len())
+                    .cloned()
                     .map(Index::with_promoted_auth_policy)
                     .collect()
             }),
-            proxy_index: value.indexes.proxy_index.map(|proxies| {
+            proxy_index: (value.indexes.proxy_index.is_some()
+                || value.indexes.saved_proxy_index.is_some())
+            .then(|| {
                 proxies
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(ProxyIndex::with_promoted_auth_policy)
                     .collect()
             }),
@@ -2650,7 +2582,8 @@ impl From<ToolOptions> for ResolverInstallerOptions {
         Self {
             indexes: IndexOptions {
                 index: value.index,
-                proxy_index: value.proxy_index,
+                proxy_index: None,
+                saved_proxy_index: value.proxy_index,
                 index_url: value.index_url,
                 extra_index_url: value.extra_index_url,
                 no_index: value.no_index,

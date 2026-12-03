@@ -3964,7 +3964,7 @@ pub struct AddArgs {
     pub constraints: Vec<Maybe<RequirementsInput>>,
 
     /// Apply this marker to all added packages.
-    #[arg(long, short, value_parser = MarkerTree::from_str, value_hint = ValueHint::Other)]
+    #[arg(long, short, value_parser = MarkerTree::parse_environment, value_hint = ValueHint::Other)]
     pub marker: Option<MarkerTree>,
 
     /// Add the requirements to the development dependency group [env: UV_DEV=]
@@ -4968,9 +4968,9 @@ pub struct CheckArgs {
     /// Accepts either a version (e.g., `0.0.1`) which will be treated as an exact pin,
     /// a version specifier (e.g., `>=0.0.1`), or `latest` to use the latest available version.
     ///
-    /// By default, the exact version resolved in `uv.lock` will be used when `ty` is a project
-    /// dependency or a dependency in the project's `dev` group. Otherwise, a constrained version
-    /// range of ty will be used (e.g., `>=0.0,<0.1`).
+    /// By default, uv uses the exact version resolved in `uv.lock` when `ty` is a project
+    /// dependency or a dependency in the project's `dev` group. Otherwise, uv uses the latest
+    /// available version of ty that satisfies `>=0,<2`.
     #[arg(long, value_hint = ValueHint::Other)]
     pub ty_version: Option<String>,
 
@@ -7078,7 +7078,7 @@ pub struct PackageBuildIsolationArgs {
     no_build_isolation_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct ReinstallArgs {
     /// Reinstall all packages, regardless of whether they're already installed. Implies
@@ -7105,7 +7105,7 @@ pub struct ReinstallArgs {
     reinstall_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
     /// Compile Python files to bytecode after installation.

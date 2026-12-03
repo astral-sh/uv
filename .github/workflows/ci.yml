@@ -26,12 +26,10 @@ jobs:
   check-cargo-vet:
     name: "check | crates"
     needs: plan
-    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
     with:
       runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
       workspaces: ${{ needs.plan.outputs.cargo-vet-workspaces }}
-      # renovate: datasource=github-release-attachments depName=astral-sh/uv
-      uv-version: "0.13.9"
     secrets: inherit
     permissions:
       contents: read
@@ -48,13 +46,10 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.review-security == 'true' }}
     # N.B. despite setting this, Depot jobs allow cache writes directly through the API
     cache-mode: read
-    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@6c1398e34f646a0470c5bf2a7c3476d19e435bd7
+    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
     with:
       runner: depot-ubuntu-24.04-16
       helper-runner: github-ubuntu-24.04-x86_64-4
-      # renovate: datasource=github-release-attachments depName=astral-sh/uv
-      uv-version: "0.13.9"
-      uv-checksum: "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
       # Install Rust tools such as cargo-nextest so the reviewer can test PR code.
       # Keep the environment outside the checkout when switching to the PR head.
       setup-command: |
@@ -147,7 +142,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/github-actions/cargo-cooldowns@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: astral-sh/github-actions/cargo-cooldowns@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           policy: .github/cargo-cooldowns.toml
 
@@ -258,6 +253,10 @@ jobs:
     uses: $/.github/workflows/build-release-binaries.yml
     secrets: inherit
 
+  test-release-artifacts:
+    needs: build-release-artifacts
+    uses: $/.github/workflows/test-release-artifacts.yml
+
   build-docker:
     needs: plan
     if: ${{ needs.plan.outputs.build-docker == 'true' }}
@@ -320,7 +319,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "${{ env.PYTHON_VERSION }}"
 
@@ -427,6 +426,7 @@ jobs:
       - test-system
       - build-dev-binaries
       - build-release-artifacts
+      - test-release-artifacts
       - build-docker
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     steps:
@@ -454,6 +454,7 @@ jobs:
           CONDITIONAL_JOBS: >-
             {
               "build-release-artifacts": ${{ contains(github.event.pull_request.labels.*.name, 'build:release') }},
+              "test-release-artifacts": ${{ contains(github.event.pull_request.labels.*.name, 'build:release') }},
               "check-release": ${{ needs.plan.outputs.require-check-release == 'true' }},
               "test-integration": ${{ contains(github.event.pull_request.labels.*.name, 'test:integration') }},
               "test-system": ${{ contains(github.event.pull_request.labels.*.name, 'test:system') }}

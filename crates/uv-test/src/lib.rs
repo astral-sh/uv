@@ -280,6 +280,15 @@ impl TestContext {
         self
     }
 
+    /// Omit the list of valid configuration keys from unknown field errors.
+    #[must_use]
+    pub fn with_filtered_config_keys(self) -> Self {
+        self.with_filter((
+            r"(unknown field `[^`]+`, expected one of) `[\w-]+`(, `[\w-]+`)+",
+            "$1 [...]",
+        ))
+    }
+
     /// Add extra standard filtering for messages like "Resolved 10 packages" which
     /// can differ between platforms.
     ///

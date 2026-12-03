@@ -11,7 +11,7 @@ use uv_cache::Cache;
 use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
-    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, TargetTriple,
+    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, Override, TargetTriple,
 };
 use uv_dispatch::PlatformState;
 use uv_distribution::LoweredExtraBuildDependencies;
@@ -32,7 +32,7 @@ use uv_tool::{InstalledTools, Tool};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
-use crate::common::{ToolLock, combine_tool_options, remove_entrypoints, tool_environment_spec};
+use crate::common::{ToolLock, remove_entrypoints, tool_environment_spec};
 use uv_command_support::{ExitStatus, Printer, conjunction};
 use uv_environment_operations::{
     EnvironmentResolution, EnvironmentUpdate, resolve_environment, sync_environment,
@@ -347,11 +347,7 @@ async fn upgrade_tool(
         }
     }
 
-    // Prefer CLI options, then receipt options, then configuration. A configured proxy
-    // takes the place of its saved copy.
-    let options = args
-        .clone()
-        .combine(combine_tool_options(receipt, filesystem.clone()));
+    let options = args.clone().combine(receipt.combine(filesystem.clone()));
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
@@ -366,7 +362,10 @@ async fn upgrade_tool(
     let lock_manifest = ToolLock::manifest(
         existing_tool_receipt.requirements(),
         &manifest_constraints,
-        &manifest_overrides,
+        manifest_overrides
+            .iter()
+            .cloned()
+            .map(Override::Requirement),
         &manifest_excludes,
         &build_constraints,
         &settings.resolver.dependency_metadata,
@@ -598,6 +597,7 @@ async fn upgrade_tool(
         (environment, outcome, None)
     };
 
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
@@ -618,7 +618,7 @@ async fn upgrade_tool(
             name,
             &entrypoints,
             installed_tools,
-            &ToolOptions::from(options),
+            &options,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -633,12 +633,8 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools.add_tool_receipt(
-            name,
-            existing_tool_receipt
-                .clone()
-                .with_options(ToolOptions::from(options)),
-        )?;
+        installed_tools
+            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
     }
 
     let constraint = match &outcome {

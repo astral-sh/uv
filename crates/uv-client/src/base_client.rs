@@ -38,7 +38,7 @@ use uv_version::version;
 use uv_warnings::warn_user_once_with_chain;
 
 use crate::linehaul::LineHaul;
-use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware};
+use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware, StatusCodeMiddleware};
 use crate::tls::{Certificates, read_identity};
 use crate::{Connectivity, MetadataRangeRequest, RetriableError, RetryState, UvRetryMiddleware};
 
@@ -752,7 +752,8 @@ impl<'a> BaseClientBuilder<'a> {
                     }
                 }
 
-                client.build()
+                // Check responses before the auth middleware caches credentials.
+                client.with(StatusCodeMiddleware).build()
             }
             Connectivity::Offline => reqwest_middleware::ClientBuilder::new(client)
                 .with(OfflineMiddleware)

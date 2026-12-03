@@ -1745,7 +1745,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             command: ToolCommand::List(args),
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::ToolListSettings::resolve(args, filesystem)?;
+            let args = settings::ToolListSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             // Initialize the cache.
@@ -1770,7 +1770,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         Commands::Tool(ToolNamespace {
             command: ToolCommand::Audit(args),
         }) => {
-            let args = settings::ToolAuditSettings::resolve(args, filesystem);
+            let args = settings::ToolAuditSettings::resolve(args, filesystem, &environment);
             show_settings!(args);
 
             let cache = cache.init().await?;
@@ -2055,7 +2055,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = PublishSettings::resolve(args, filesystem)?;
+            let args = PublishSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             let PublishSettings {
@@ -2412,6 +2412,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let allow_preview_downgrade = matches!(args.refresh, Refresh::All(_));
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2430,6 +2431,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.dry_run,
+                allow_preview_downgrade,
                 args.active,
                 args.all_packages,
                 args.package,

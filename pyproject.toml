@@ -4,9 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "uv"
-version = "0.13.9"
+version = "0.13.12"
 description = "An extremely fast Python package and project manager, written in Rust."
-authors = [{ name = "Astral Software Inc.", email = "hey@astral.sh" }]
+authors = [
+  { name = "Astral Software Inc." },
+  { name = "OpenAI" },
+  { email = "hey@astral.sh" },
+]
 requires-python = ">=3.8"
 keywords = [
   "uv", "requirements", "packaging"
@@ -75,7 +79,6 @@ version_files = [
   "docs/getting-started/installation.md",
   "docs/guides/integration/docker.md",
   "docs/guides/integration/pre-commit.md",
-  "docs/guides/integration/github.md",
   "docs/guides/integration/gitlab.md",
   "docs/guides/integration/aws-lambda.md",
   "docs/guides/projects.md",
@@ -117,7 +120,7 @@ docker = [
   "cargo-zigbuild>=0.23.0",
 ]
 release = [
-  "rooster==0.1.1",
+  "rooster==0.2.0",
 ]
 jaq = [
     "astral-dev-toolchain-jaq>=3.1.1",
@@ -187,12 +190,13 @@ astral-dev-toolchain-cargo-shear = "2026-08-27T04:00:00Z"
 astral-dev-toolchain-cargo-dist = "2026-08-28T04:00:00Z"
 astral-dev-toolchain-cargo-xwin = "2026-08-27T04:00:00Z"
 certifi = "2026-10-20T02:24:17Z"
+rooster = "2026-12-01T19:01:14Z"
 ty = "2026-11-18T12:30:00Z"
 
 [tool.uv.dependency-groups]
 docs = { requires-python = ">=3.12" }
 docker = { requires-python = ">=3.12" }
-release = { requires-python = ">=3.12" }
+release = { requires-python = ">=3.14" }
 
 [tool.ty.src]
 exclude = [

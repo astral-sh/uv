@@ -474,7 +474,7 @@
       ]
     },
     "proxy-index": {
-      "description": "The proxy indexes to use when resolving and downloading packages.\n\n`proxy-for` names a configured upstream index, `url` sets the proxy's Simple API URL, and\n`artifact-base-url` sets its package download URL prefix. uv records upstream URLs in\nlockfiles.",
+      "description": "The proxy indexes to use when resolving and downloading packages.\n\n`proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages\nat the proxy's `url` and downloads files under the proxy's `artifact-base-url`.\n\nIn lockfiles, uv records the upstream index URL. For package file URLs, uv replaces\nthe proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.",
       "type": ["array", "null"],
       "items": {
         "$ref": "#/definitions/ProxyIndex"
@@ -1915,6 +1915,7 @@
             "lockfile-format-check",
             "lockfile-normalization",
             "lock-without-metadata",
+            "reject-dynamic-version-exact",
             "index-by-name",
             "artifact-hash-filtering",
             "content-addressed-cache",
@@ -2001,12 +2002,8 @@
           ]
         },
         "proxy-for": {
-          "description": "The upstream index's name.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/IndexName"
-            }
-          ]
+          "description": "The upstream index's name or Simple API URL.",
+          "type": "string"
         },
         "url": {
           "description": "The proxy's Simple API endpoint.",
@@ -2844,6 +2841,11 @@
           "description": "A wasm32 target using the Pyodide 2025 platform. Meant for use with Python 3.13.\nSee <https://pyodide.org/en/stable/development/abi/313.html>",
           "type": "string",
           "const": "wasm32-pyodide2025"
+        },
+        {
+          "description": "A wasm32 target using the `pyemscripten_2026_0` platform. Meant for use with Python 3.14.\nSee <https://pyodide.org/en/stable/development/abi/314.html>",
+          "type": "string",
+          "const": "wasm32-pyemscripten_2026_0"
         },
         {
           "description": "An ARM64 target for iOS device\n\nBy default, iOS 13.0 is used, but respects the `IPHONEOS_DEPLOYMENT_TARGET`\nenvironment variable if set.",

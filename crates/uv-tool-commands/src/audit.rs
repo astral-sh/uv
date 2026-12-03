@@ -14,17 +14,15 @@ use uv_lock::{Lock, LockParseError};
 use uv_normalize::{DefaultExtras, PackageName};
 use uv_preview::{Preview, PreviewFeature};
 use uv_redacted::SafeUrl;
-use uv_settings::ResolverInstallerOptions;
+use uv_settings::{Combine, ResolverInstallerOptions, ResolverInstallerSettings};
 use uv_tool::InstalledTools;
 use uv_warnings::warn_user;
 
-use crate::common::combine_tool_options;
 use uv_audit_operations::{
     AuditResults, artifact_uri, audit_lock, json, sarif, warn_unmatched_ignores,
 };
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
-use uv_settings::ResolverInstallerSettings;
 
 /// Audit selected installed tools, or every installed tool if no names are provided.
 pub async fn audit(
@@ -184,6 +182,9 @@ pub async fn audit(
                 );
                 continue;
             }
+            Err(LockParseError::Preview(error)) => {
+                bail!("Cannot audit tool `{name}`: {error}");
+            }
             Err(LockParseError::Toml(error)) => {
                 if explicit_tool {
                     bail!(
@@ -199,10 +200,8 @@ pub async fn audit(
             }
         };
 
-        let settings = ResolverInstallerSettings::try_from(combine_tool_options(
-            tool.options().clone().into(),
-            filesystem.clone(),
-        ))?;
+        let receipt = ResolverInstallerOptions::from(tool.options().clone());
+        let settings = ResolverInstallerSettings::try_from(receipt.combine(filesystem.clone()))?;
         let outcome = audit_lock(
             &lock,
             &root,

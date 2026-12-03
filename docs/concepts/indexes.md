@@ -68,28 +68,49 @@ published packages, while others use the upstream index directly. Configuring th
 between the proxy and upstream index lets both groups share a lockfile without changing its URLs.
 
 To configure a proxy index, add a `[[tool.uv.proxy-index]]` entry with `proxy-for` set to the
-upstream index's name. The proxy's `url` tells uv where to look up packages, and its
-`artifact-base-url` tells uv where to download them. In `uv.toml`, use `[[proxy-index]]` instead.
+upstream index's name or Simple API URL. The proxy's `url` tells uv where to look up packages, and
+its `artifact-base-url` tells uv where to download them. In `uv.toml`, use `[[proxy-index]]`
+instead.
 
-To use a PyPI proxy across projects, add both entries to your user-level
-[`uv.toml`](./configuration-files.md):
+A URL target selects an existing index, including PyPI when it is the implicit default. It must be
+an absolute HTTP(S) URL without credentials, a query, or a fragment. To proxy PyPI across projects
+that use it as the default, add this entry to your user-level [`uv.toml`](./configuration-files.md):
 
 ```toml title="uv.toml"
-[[index]]
-name = "pypi"
-url = "https://pypi.org/simple/"
-default = true
-
 [[proxy-index]]
-name = "pypi-proxy"
+name = "mirror"
 url = "https://proxy.example.com/simple/"
 artifact-base-url = "https://proxy.example.com/files/"
-proxy-for = "pypi"
+proxy-for = "https://pypi.org/simple/"
 ```
 
 !!! note
 
     PyPI's `artifact-base-url` defaults to `https://files.pythonhosted.org/packages/`.
+
+You can also configure proxy indexes using environment variables. The following settings are
+equivalent to the `uv.toml` entry above.
+
+```bash
+export UV_PROXY_INDEX=mirror=https://proxy.example.com/simple/
+export UV_PROXY_INDEX_MIRROR_PROXY_FOR=https://pypi.org/simple/
+export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
+```
+
+`UV_PROXY_INDEX` accepts one or more `name=URL` entries separated by whitespace. Each proxy requires
+both companion variables. As with [index credentials](#authentication), uppercase the proxy name and
+replace hyphens and periods with underscores in the variable names. Set
+`UV_PROXY_INDEX_{name}_PROXY_FOR` to the upstream's Simple API URL or its exact name.
+
+For each upstream, uv uses the first matching proxy declaration in full. uv reads proxies in
+declaration order within each source, starting with `UV_PROXY_INDEX`, followed by project, user, and
+system configuration.
+
+Proxy names must be unique across the environment and configuration files, even when one proxy
+overrides another.
+
+For a proxy named `mirror`, use `UV_INDEX_MIRROR_USERNAME` and `UV_INDEX_MIRROR_PASSWORD` for
+authentication.
 
 When downloading a file recorded in `uv.lock`, uv rewrites its URL to use the proxy without looking
 it up in the proxy's package listing. Hiding the file from the listing does not block the download:
@@ -100,7 +121,8 @@ upstream index for that package. Without this field, uv downloads directly from 
 artifact URL. `uv pip compile --format pylock.toml` records the upstream URL in `packages.index`
 when it selects a file from a proxied index.
 
-To proxy a different index, give the upstream index a `name` and an `artifact-base-url`:
+To proxy a different index, configure its `artifact-base-url`. Give the upstream a `name` if you
+want to select it by name:
 
 ```toml title="uv.toml"
 [[index]]
@@ -109,15 +131,27 @@ url = "https://packages.example.com/simple/"
 artifact-base-url = "https://downloads.example.com/packages/"
 
 [[proxy-index]]
-name = "private-proxy"
+name = "private-mirror"
 url = "https://proxy.example.com/simple/"
 artifact-base-url = "https://proxy.example.com/files/"
 proxy-for = "private"
 ```
 
-An index can have at most one proxy. Package files must have the same path after each index's
-`artifact-base-url`. For example, `https://downloads.example.com/packages/example/package.whl` maps
-to `https://proxy.example.com/files/example/package.whl`. Proxies that change package file paths are
+For a named upstream, use `UV_INDEX_{name}_ARTIFACT_BASE_URL` to set or override its
+`artifact-base-url`. For example, the following environment variables give `uv lock` the same
+configuration as the `uv.toml` above.
+
+```bash
+export UV_INDEX=private=https://packages.example.com/simple/
+export UV_INDEX_PRIVATE_ARTIFACT_BASE_URL=https://downloads.example.com/packages/
+export UV_PROXY_INDEX=private-mirror=https://proxy.example.com/simple/
+export UV_PROXY_INDEX_PRIVATE_MIRROR_PROXY_FOR=private
+export UV_PROXY_INDEX_PRIVATE_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
+```
+
+Package files must have the same path after each index's `artifact-base-url`. For example,
+`https://downloads.example.com/packages/example/package.whl` maps to
+`https://proxy.example.com/files/example/package.whl`. Proxies that change package file paths are
 not supported. uv does not check the upstream path when locking, so a proxy that changes it can
 produce a lockfile that works only through the proxy. To check, try a frozen install without the
 proxy in a fresh environment with an empty cache.

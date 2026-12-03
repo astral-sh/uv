@@ -1,8 +1,12 @@
 [project]
 name = "uv-build"
-version = "0.13.9"
+version = "0.13.12"
 description = "The uv build backend"
-authors = [{ name = "Astral Software Inc.", email = "hey@astral.sh" }]
+authors = [
+  { name = "Astral Software Inc." },
+  { name = "OpenAI" },
+  { email = "hey@astral.sh" },
+]
 requires-python = ">=3.8"
 keywords = [
   "uv", "requirements", "packaging"

@@ -11,7 +11,7 @@ use uv_cache::Cache;
 use uv_distribution_filename::DistExtension;
 use uv_distribution_types::{
     Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, Origin, ProxyIndex,
-    Requirement, RequirementScope, RequirementSource,
+    ProxyIndexUpstream, Requirement, RequirementScope, RequirementSource,
 };
 use uv_fs::{Simplified, normalize_absolute_path, normalize_path};
 use uv_git_types::{GitLfs, GitReference, GitUrl, GitUrlParseError};
@@ -39,6 +39,8 @@ enum RequirementOrigin {
     Project,
     /// The `tool.uv.sources` were read from the workspace root.
     Workspace,
+    /// The `tool.uv.sources` were read from inline script metadata.
+    Script,
 }
 
 impl LoweredRequirement {
@@ -261,6 +263,7 @@ impl LoweredRequirement {
                             let source = registry_source(
                                 requirement,
                                 index,
+                                origin,
                                 project_indexes.iter().chain(workspace.indexes()),
                                 project_proxies,
                                 locations,
@@ -414,7 +417,7 @@ impl LoweredRequirement {
                             let source = path_source(
                                 path,
                                 None,
-                                RequirementOrigin::Project,
+                                RequirementOrigin::Script,
                                 dir,
                                 dir,
                                 editable,
@@ -427,6 +430,7 @@ impl LoweredRequirement {
                             let source = registry_source(
                                 requirement,
                                 index,
+                                RequirementOrigin::Script,
                                 indexes.iter(),
                                 std::iter::empty(),
                                 locations,
@@ -446,7 +450,7 @@ impl LoweredRequirement {
                                 &workspace_ref,
                                 editable,
                                 true,
-                                RequirementOrigin::Project,
+                                RequirementOrigin::Script,
                                 dir,
                                 dir,
                                 None,
@@ -559,13 +563,11 @@ pub enum LoweringError {
         index: IndexName,
         hint: Option<String>,
     },
-    #[error(
-        "Package `{package}` references proxy index `{index}` in `tool.uv.sources`. Use its upstream index `{upstream}` instead"
-    )]
+    #[error("Package `{package}` references proxy index `{index}` in `tool.uv.sources`")]
     ProxyIndexSource {
         package: PackageName,
         index: IndexName,
-        upstream: IndexName,
+        upstream: ProxyIndexUpstream,
     },
     #[error("Workspace members are not allowed in non-workspace contexts")]
     WorkspaceMember,
@@ -613,6 +615,14 @@ impl uv_errors::Hinted for LoweringError {
             Self::MissingIndex {
                 hint: Some(hint), ..
             } => uv_errors::Hints::from(hint.clone()),
+            Self::ProxyIndexSource { upstream, .. } => uv_errors::Hints::from(match upstream {
+                ProxyIndexUpstream::Name(name) => {
+                    format!("Use its upstream index `{name}` instead")
+                }
+                ProxyIndexUpstream::Url(url) => format!(
+                    "To pin this package, name the upstream index `{url}` in `[[tool.uv.index]]` and use that name in `tool.uv.sources`"
+                ),
+            }),
             _ => uv_errors::Hints::none(),
         }
     }
@@ -637,9 +647,12 @@ impl std::fmt::Display for SourceKind {
     }
 }
 
-/// Generate a hint for a missing index if the index name is found in a configuration file
-/// (e.g., `uv.toml`) rather than in the project's `pyproject.toml`.
-fn missing_index_hint(locations: &IndexLocations, index: &IndexName) -> Option<String> {
+/// Generate a hint for a missing index if the index name is found in a configuration file.
+fn missing_index_hint(
+    locations: &IndexLocations,
+    index: &IndexName,
+    origin: RequirementOrigin,
+) -> Option<String> {
     let config_index = locations
         .simple_indexes()
         .filter(|idx| !matches!(idx.origin, Some(Origin::Cli)))
@@ -652,11 +665,17 @@ fn missing_index_hint(locations: &IndexLocations, index: &IndexName) -> Option<S
             Some(Origin::Project) => "a project-level `uv.toml`",
             Some(Origin::Cli | Origin::RequirementsTxt) | None => return None,
         };
-        Some(format!(
-            "Index `{index}` was found in {source}, but indexes \
-             referenced via `tool.uv.sources` must be defined in the project's \
-             `pyproject.toml`"
-        ))
+        Some(match origin {
+            RequirementOrigin::Project | RequirementOrigin::Workspace => format!(
+                "Index `{index}` was found in {source}, but indexes \
+                 referenced via `tool.uv.sources` must be defined in the project's \
+                 `pyproject.toml`"
+            ),
+            RequirementOrigin::Script => format!(
+                "Index `{index}` was found in {source}. To use it in `tool.uv.sources`, \
+                 add a `[[tool.uv.index]]` entry to the script's inline metadata"
+            ),
+        })
     })
 }
 
@@ -777,6 +796,7 @@ fn url_source(
 fn registry_source<'a>(
     requirement: &uv_pep508::Requirement<VerbatimParsedUrl>,
     name: IndexName,
+    origin: RequirementOrigin,
     declared_indexes: impl Iterator<Item = &'a Index>,
     declared_proxies: impl Iterator<Item = &'a ProxyIndex>,
     locations: &'a IndexLocations,
@@ -803,7 +823,7 @@ fn registry_source<'a>(
                 upstream: upstream.clone(),
             });
         }
-        let hint = missing_index_hint(locations, &name);
+        let hint = missing_index_hint(locations, &name, origin);
         return Err(LoweringError::MissingIndex {
             package: requirement.name.clone(),
             index: name,
@@ -851,7 +871,7 @@ async fn workspace_source(
     workspace_cache: &WorkspaceCache,
 ) -> Result<RequirementSource, LoweringError> {
     let base = match origin {
-        RequirementOrigin::Project => project_dir,
+        RequirementOrigin::Project | RequirementOrigin::Script => project_dir,
         RequirementOrigin::Workspace => workspace_root,
     };
 
@@ -946,7 +966,7 @@ fn path_source(
 ) -> Result<RequirementSource, LoweringError> {
     let path = path.as_ref();
     let base = match origin {
-        RequirementOrigin::Project => project_dir,
+        RequirementOrigin::Project | RequirementOrigin::Script => project_dir,
         RequirementOrigin::Workspace => workspace_root,
     };
     let url = VerbatimUrl::from_path(path, base)?;

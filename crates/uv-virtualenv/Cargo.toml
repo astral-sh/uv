@@ -1,6 +1,6 @@
 [package]
 name = "uv-virtualenv"
-version = "0.0.101"
+version = "0.0.104"
 description = "This is an internal component crate of uv"
 keywords = ["virtualenv", "venv", "python"]
 
@@ -34,5 +34,6 @@ fs-err = { workspace = true }
 itertools = { workspace = true }
 owo-colors = { workspace = true }
 pathdiff = { workspace = true }
+regex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

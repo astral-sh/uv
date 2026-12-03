@@ -16,7 +16,9 @@ use uv_small_str::SmallString;
 use crate::exclude_newer::ExcludeNewerOverride;
 use crate::index_name::{IndexName, IndexNameError};
 use crate::origin::Origin;
-use crate::{IndexStatusCodeStrategy, IndexUrl, IndexUrlError, SerializableStatusCode};
+use crate::{
+    IndexStatusCodeStrategy, IndexUrl, IndexUrlError, ProxyIndexUpstream, SerializableStatusCode,
+};
 
 /// HTTP status and cache policies borrowed from a package index.
 #[derive(Debug, Clone, Copy, Default)]
@@ -350,8 +352,9 @@ pub struct ProxyIndex {
     pub name: Option<IndexName>,
     /// The proxy's Simple API endpoint.
     pub url: IndexUrl,
-    /// The upstream index's name.
-    pub proxy_for: IndexName,
+    /// The upstream index's name or Simple API URL.
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub proxy_for: ProxyIndexUpstream,
     /// The URL prefix under which the proxy serves package files.
     pub artifact_base_url: SafeUrl<Stripped>,
     /// When to authenticate requests to the proxy's Simple API.
@@ -367,7 +370,11 @@ pub struct ProxyIndex {
 
 impl ProxyIndex {
     /// Create a proxy for an upstream index.
-    pub fn new(url: IndexUrl, proxy_for: IndexName, artifact_base_url: SafeUrl<Stripped>) -> Self {
+    pub fn new(
+        url: IndexUrl,
+        proxy_for: ProxyIndexUpstream,
+        artifact_base_url: SafeUrl<Stripped>,
+    ) -> Self {
         Self {
             name: None,
             url,
@@ -376,6 +383,17 @@ impl ProxyIndex {
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
             cache_control: None,
+        }
+    }
+
+    /// Keep a saved authentication requirement when reusing the same endpoint.
+    /// An anonymous request can get a 404 and fall through to the next index.
+    pub(crate) fn inherit_auth_policy(&mut self, saved: &Self) {
+        if saved.authenticate == AuthPolicy::Always
+            && self.authenticate == AuthPolicy::Auto
+            && self.url.is_same_index(&saved.url)
+        {
+            self.authenticate = AuthPolicy::Always;
         }
     }
 
@@ -941,7 +959,7 @@ mod tests {
         )?;
 
         assert_eq!(index.name.as_deref(), Some("socket"));
-        assert_eq!(index.proxy_for.as_ref(), "pypi");
+        assert_eq!(index.proxy_for, "pypi".parse()?);
         assert_eq!(index.url.url().username(), "simple-user");
         assert_eq!(index.url.url().password(), Some("simple-secret"));
         assert_eq!(index.artifact_base_url.as_url().username(), "artifact-user");
@@ -965,7 +983,7 @@ mod tests {
 
         let restored: ProxyIndex = toml::from_str(&serialized)?;
         assert_eq!(restored.name.as_deref(), Some("socket"));
-        assert_eq!(restored.proxy_for.as_ref(), "pypi");
+        assert_eq!(restored.proxy_for, "pypi".parse()?);
         assert!(restored.url.url().username().is_empty());
         assert!(restored.url.url().password().is_none());
         let artifact_base = restored.artifact_base_url;

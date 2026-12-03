@@ -98,7 +98,7 @@ jobs:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           codex-version: "0.169.0"
           codex-home: "${{ env.REVIEW_CONFIG }}/codex"
-          model: gpt-6.2-astra
+          model: gpt-6-astra
           effort: xhigh
           permission-profile: "pull-request-review"
           safety-strategy: drop-sudo
@@ -176,7 +176,7 @@ jobs:
 
       - name: "Get repository token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
