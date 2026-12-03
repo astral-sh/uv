@@ -1,10 +1,10 @@
 use astral_ini::{Delimiters, Options, Section};
-use icu_properties::CodePointMapData;
-use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use regex::regex;
 use serde::Serialize;
 use std::io;
 use std::path::Path;
+
+use uv_pypi_types::is_valid_script_name;
 
 use crate::Error;
 
@@ -47,17 +47,6 @@ impl Script {
     }
 }
 
-/// Warehouse uses Python's `[\w.-]+`. Python's Unicode word characters are
-/// letters, numbers and underscore, which differ from Rust regex's `\w`.
-fn valid_script_char(c: char) -> bool {
-    if c.is_ascii() {
-        return c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
-    }
-    let category = CodePointMapData::<GeneralCategory>::new().get(c);
-    GeneralCategoryGroup::Letter.contains(category)
-        || GeneralCategoryGroup::Number.contains(category)
-}
-
 /// Console and GUI scripts declared by an `entry_points.txt` metadata file.
 #[derive(Default)]
 pub(crate) struct EntryPoints {
@@ -94,7 +83,7 @@ impl EntryPoints {
         };
         for section in ["console_scripts", "gui_scripts"] {
             for (name, _) in scripts(section) {
-                if matches!(name, "" | "." | "..") || !name.chars().all(valid_script_char) {
+                if !is_valid_script_name(name) {
                     return Err(Error::InvalidWheel(format!(
                         "Invalid entry point name in [{section}]: {name:?}"
                     )));
@@ -146,6 +135,7 @@ mod test {
     #[test_case("Tool_2"; "mixed case with underscore and digit")]
     #[test_case(".tool"; "leading dot")]
     #[test_case("tool."; "trailing dot")]
+    #[test_case("..."; "three dots")]
     #[test_case("a-b"; "hyphen")]
     #[test_case("café"; "precomposed accent")]
     #[test_case("cmd²"; "superscript number")]
@@ -168,6 +158,7 @@ mod test {
     #[test_case("subdir/tool"; "slash")]
     #[test_case(r"subdir\tool"; "backslash")]
     #[test_case("cafe\u{301}"; "decomposed accent")]
+    #[test_case("a\u{0345}"; "alphabetic combining mark")]
     #[test_case("a\u{203f}b"; "undertie")]
     #[test_case("[example"; "unclosed section header")]
     #[test_case("pip3.+1"; "invalid pip launcher before rewriting")]

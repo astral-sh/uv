@@ -25,7 +25,7 @@ use uv_pep508::{
 };
 use uv_pypi_types::{
     BuildKind, Identifier, IdentifierParseError, Keywords, Metadata23, ProjectUrls,
-    VerbatimParsedUrl,
+    VerbatimParsedUrl, is_valid_script_name,
 };
 use uv_toml::deserialize_unique_map;
 
@@ -928,18 +928,15 @@ impl PyProjectToml {
 
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
-            let compliant_name = name.chars().all(|character| {
-                character.is_alphanumeric() || matches!(character, '.' | '-' | '_')
-            });
-            let dot_only_name = name.chars().all(|character| character == '.');
-
-            if matches!(group, "console_scripts" | "gui_scripts")
-                && (name.is_empty() || dot_only_name || !compliant_name)
+            if matches!(group, "console_scripts" | "gui_scripts") {
+                // The build backend also rejects names made entirely of dots.
+                if !is_valid_script_name(name) || name.chars().all(|c| c == '.') {
+                    return Err(ValidationError::InvalidScriptName(name.clone()));
+                }
+            } else if !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
             {
-                return Err(ValidationError::InvalidScriptName(name.clone()));
-            }
-
-            if !compliant_name {
                 warn!(
                     "Entrypoint names should consist of letters, numbers, dots, underscores and \
                     dashes; non-compliant name: {name}"
@@ -2147,6 +2144,22 @@ mod tests {
             .to_entry_points()
             .unwrap_err();
         format_err(err)
+    }
+
+    // Rust considers the combining mark U+0345 alphabetic. Python's word characters exclude it.
+    #[test_case("scripts", "a\u{0345}"; "console script with combining mark")]
+    #[test_case("gui-scripts", "a\u{0345}"; "GUI script with combining mark")]
+    #[test_case("scripts", "..."; "only dots")]
+    fn invalid_script_name(table: &str, name: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            [project.{table}]
+            "{name}" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(matches!(
+            pyproject.to_entry_points(),
+            Err(ValidationError::InvalidScriptName(invalid)) if invalid == name
+        ));
     }
 
     #[test]
