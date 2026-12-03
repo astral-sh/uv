@@ -213,20 +213,41 @@ impl From<Freshness> for CacheControl {
 /// Again unlike `http-cache`, the caller gets full control over the cache key with the assumption
 /// that it's a file.
 #[derive(Debug, Clone)]
-pub struct CachedClient(BaseClient);
+pub struct CachedClient {
+    client: BaseClient,
+    complete_range_payload: bool,
+}
 
 impl CachedClient {
     pub fn new(client: BaseClient) -> Self {
-        Self(client)
+        Self {
+            client,
+            complete_range_payload: false,
+        }
+    }
+
+    /// Cache parsed wheel metadata returned by a successful range callback.
+    pub(crate) fn for_range_metadata(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            complete_range_payload: true,
+        }
+    }
+
+    fn storable_policy(&self, mut policy: CachePolicy) -> Option<Box<CachePolicy>> {
+        if self.complete_range_payload {
+            policy.complete_range_payload();
+        }
+        policy.to_archived().is_storable().then(|| Box::new(policy))
     }
 
     /// The underlying [`BaseClient`] without caching.
     pub fn uncached(&self) -> &BaseClient {
-        &self.0
+        &self.client
     }
 
     pub(crate) fn certificate_source(&self) -> CertificateSource {
-        self.0.certificate_source()
+        self.client.certificate_source()
     }
 
     /// Make a cached request with a custom response transformation while using
@@ -513,7 +534,7 @@ impl CachedClient {
         let path = cache_entry.path().to_path_buf();
         let span = Span::current();
         let (req, cached) = self
-            .0
+            .client
             .cache_read_runtime()
             .spawn_blocking(move || {
                 span.in_scope(|| {
@@ -585,7 +606,7 @@ impl CachedClient {
         cache_entry: &CacheEntry,
     ) -> (Request, Result<Option<Payload::Target>, Error>) {
         let path = cache_entry.path().to_path_buf();
-        self.0
+        self.client
             .cache_read_runtime()
             .spawn_blocking(move || {
                 let cached = DataWithCachePolicy::from_path_sync(&path).and_then(|cached| {
@@ -612,7 +633,7 @@ impl CachedClient {
         debug!("Sending revalidation request for: {url}");
         let start = Instant::now();
         let mut response = self
-            .0
+            .client
             .execute(req)
             .instrument(info_span!("revalidation_request", url = %url))
             .await
@@ -662,10 +683,7 @@ impl CachedClient {
                 debug!("Found modified response for: {url}");
                 Ok(CachedResponse::ModifiedOrNew {
                     response,
-                    cache_policy: new_policy
-                        .to_archived()
-                        .is_storable()
-                        .then(|| Box::new(new_policy)),
+                    cache_policy: self.storable_policy(new_policy),
                 })
             }
         }
@@ -681,7 +699,7 @@ impl CachedClient {
         debug!("Sending fresh {} request for: {}", req.method(), url);
         let cache_policy_builder = CachePolicyBuilder::new(&req);
         let start = Instant::now();
-        let mut response = self.0.execute(req).await.map_err(|err| {
+        let mut response = self.client.execute(req).await.map_err(|err| {
             Error::from_reqwest_middleware(url.clone(), err, start, self.certificate_source())
         })?;
         trace!(
@@ -712,12 +730,7 @@ impl CachedClient {
         }
 
         let cache_policy = cache_policy_builder.build(&response);
-        let cache_policy = if cache_policy.to_archived().is_storable() {
-            Some(Box::new(cache_policy))
-        } else {
-            None
-        };
-        Ok((response, cache_policy))
+        Ok((response, self.storable_policy(cache_policy)))
     }
 
     /// Perform a [`CachedClient::get_serde`] request with a default retry strategy.

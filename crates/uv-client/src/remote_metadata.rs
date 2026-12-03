@@ -52,19 +52,26 @@ pub(crate) async fn wheel_metadata_from_remote_zip(
     debug_name: &SafeUrl,
     reader: &mut AsyncHttpRangeReader,
 ) -> Result<WheelMetadata, Error> {
-    // Make sure we have the back part of the stream.
-    // Best guess for the central directory size inside the zip
     const CENTRAL_DIRECTORY_SIZE: u64 = 16384;
-    // Because the zip index is at the back
+
+    if ZipBackend::current() == ZipBackend::ZipCodec {
+        return uv_metadata::read_codec_metadata_with_prefetch(
+            filename,
+            reader,
+            async |reader, record| {
+                // Local headers are still unverified. Bound speculative reads of oversized records.
+                let end = record.end.min(record.start.saturating_add(1024 * 1024));
+                reader.prefetch(record.start..end).await;
+            },
+        )
+        .await
+        .map_err(|err| ErrorKind::Metadata(debug_name.to_string(), err).into());
+    }
+
+    // Prefetch the typical central directory for the async-zip reader.
     reader
         .prefetch(reader.len().saturating_sub(CENTRAL_DIRECTORY_SIZE)..reader.len())
         .await;
-
-    if ZipBackend::current() == ZipBackend::ZipCodec {
-        return uv_metadata::read_codec_metadata(filename, tokio::io::BufReader::new(reader))
-            .await
-            .map_err(|err| ErrorKind::Metadata(debug_name.to_string(), err).into());
-    }
 
     // Construct a zip reader to uses the stream.
     let buf = BufReader::new(reader.compat());

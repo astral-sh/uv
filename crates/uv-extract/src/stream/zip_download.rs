@@ -10,11 +10,8 @@ use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use tokio::sync::oneshot;
 use tokio_util::io::SyncIoBridge;
 
-use crate::Error;
 use crate::dirhash::{UnzipOutput, unzip_codec, unzip_codec_stream};
-
-/// The decoder searches for the 22-byte end record before a possible ZIP comment.
-const INITIAL_SUFFIX: u64 = 22 + u16::MAX as u64;
+use crate::{Error, ZIP_SUFFIX_SIZE};
 
 /// Request a bounded interval or discover the archive length from its suffix.
 pub enum ZipRange {
@@ -102,14 +99,14 @@ impl Body {
         let cutoff = super::PIPE_BUFFER_SIZE as u64;
         let request = match ranges.length {
             Some(length) if length <= cutoff => return Ok(None),
-            Some(length) => ZipRange::Bytes(length - INITIAL_SUFFIX..length),
+            Some(length) => ZipRange::Bytes(length - ZIP_SUFFIX_SIZE..length),
             None => {
                 while self.downloaded <= cutoff {
                     if !tokio::runtime::Handle::current().block_on(self.stage())? {
                         return Ok(None);
                     }
                 }
-                ZipRange::Suffix(INITIAL_SUFFIX)
+                ZipRange::Suffix(ZIP_SUFFIX_SIZE)
             }
         };
         let response = self.fetch((ranges.fetch)(request))?;
@@ -117,7 +114,7 @@ impl Body {
             *length > self.downloaded
                 && *length > cutoff
                 && ranges.length.is_none_or(|expected| expected == *length)
-                && bytes.len() as u64 == INITIAL_SUFFIX
+                && bytes.len() as u64 == ZIP_SUFFIX_SIZE
         }))
     }
 
@@ -183,7 +180,7 @@ impl Download {
             return Ok(());
         }
         let length = needed
-            .max(INITIAL_SUFFIX)
+            .max(ZIP_SUFFIX_SIZE)
             .max(2 * self.suffix.len() as u64)
             .min(LIMIT);
         let start = self.length.saturating_sub(length);

@@ -1496,11 +1496,12 @@ fn zip_codec_ignored_range() -> Result<()> {
 fn zip_codec_metadata_ranges() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = large_wheel("current")?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let requests = count.clone();
     let (server, _guard) = streaming_server(move |request| {
-        if request.method() != hyper::Method::HEAD && !request.headers().contains_key(RANGE) {
-            return hyper::Response::builder()
-                .status(400)
-                .body(http_body_util::Empty::new().boxed());
+        assert_eq!(request.method(), hyper::Method::GET);
+        if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            assert_eq!(request.headers()[RANGE], "bytes=-65557");
         }
         let response = wheel_response(
             &request,
@@ -1509,13 +1510,11 @@ fn zip_codec_metadata_ranges() -> Result<()> {
             0,
             &DownloadRequests::default(),
         )?;
-        if request.method() != hyper::Method::HEAD {
-            assert!(
-                hyper::body::Body::size_hint(response.body())
-                    .upper()
-                    .is_some_and(|size| size < 128 * 1024)
-            );
-        }
+        assert!(
+            hyper::body::Body::size_hint(response.body())
+                .upper()
+                .is_some_and(|size| size < 128 * 1024)
+        );
         Ok(response)
     });
     context
@@ -1525,6 +1524,17 @@ fn zip_codec_metadata_ranges() -> Result<()> {
             "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
         ))?;
     uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    // One suffix and one remote METADATA record. The parsed result is complete
+    // and reusable offline even though the server responded with partial content.
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--offline", "--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
     exit_code: 0 (success)
     ----- stdout -----
     build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl

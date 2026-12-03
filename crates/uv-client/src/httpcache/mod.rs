@@ -260,6 +260,13 @@ pub(crate) struct CachePolicy {
 }
 
 impl CachePolicy {
+    /// The callback caches a complete representation derived from the requested ranges.
+    pub(crate) fn complete_range_payload(&mut self) {
+        if self.response.status == 206 {
+            self.response.status = 200;
+        }
+    }
+
     /// Convert this to an owned archive value.
     ///
     /// It's necessary to call this in order to make decisions with this cache
