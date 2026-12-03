@@ -31,7 +31,7 @@ use uv_distribution_filename::{
 use uv_distribution_types::{
     BuildableSource, ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
     IsBuildBackendError, NameRequirementSpecification, PackageConfigSettings, Requirement,
-    SourceDist,
+    SourceDist, SupportedVariantProperties,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{Simplified, normalize_path, relative_to};
@@ -297,6 +297,7 @@ pub async fn build_frontend(
         prerelease: _,
         fork_strategy: _,
         dependency_metadata,
+        variants_target,
         config_setting,
         config_settings_package,
         build_isolation,
@@ -523,6 +524,7 @@ pub async fn build_frontend(
             wheel,
             list,
             dependency_metadata,
+            variants_target.as_ref(),
             *link_mode,
             config_setting,
             config_settings_package,
@@ -590,6 +592,7 @@ async fn build_package(
     wheel: bool,
     list: bool,
     dependency_metadata: &DependencyMetadata,
+    variants_target: Option<&SupportedVariantProperties>,
     link_mode: LinkMode,
     config_setting: &ConfigSettings,
     config_settings_package: &PackageConfigSettings,
@@ -714,6 +717,7 @@ async fn build_package(
         cache,
         &build_constraints,
         &interpreter,
+        variants_target,
         index_locations,
         &flat_index,
         dependency_metadata,

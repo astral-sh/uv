@@ -724,6 +724,7 @@ pub(crate) fn resolver_installer_options(
         },
         prerelease_package: prerelease_package.map(PrereleasePackage::from_iter),
         fork_strategy,
+        variants_target: None,
         dependency_metadata: None,
         config_settings: config_setting
             .map(|config_settings| config_settings.into_iter().collect::<ConfigSettings>()),

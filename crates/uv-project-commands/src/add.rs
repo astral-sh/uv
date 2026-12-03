@@ -495,6 +495,7 @@ pub async fn add(
                 cache,
                 &build_constraints,
                 python_target.interpreter(),
+                settings.resolver.variants_target.as_ref(),
                 &settings.resolver.index_locations,
                 &flat_index,
                 &settings.resolver.dependency_metadata,
