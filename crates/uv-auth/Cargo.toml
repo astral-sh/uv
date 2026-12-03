@@ -48,6 +48,7 @@ url = { workspace = true }
 [dev-dependencies]
 insta = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }
 test-log = { workspace = true }
 tokio = { workspace = true }
 wiremock = { workspace = true }

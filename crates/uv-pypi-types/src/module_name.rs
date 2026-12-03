@@ -137,14 +137,17 @@ mod tests {
     use std::str::FromStr;
 
     use insta::assert_snapshot;
+    use test_case::test_case;
 
     use super::ModuleName;
 
-    #[test]
-    fn valid() {
-        for module_name in ["abc", "abc.def", "_abc", "férrîs", "package.안녕하세요"] {
-            assert!(ModuleName::from_str(module_name).is_ok(), "{module_name}");
-        }
+    #[test_case("abc"; "simple")]
+    #[test_case("abc.def"; "nested")]
+    #[test_case("_abc"; "leading_underscore")]
+    #[test_case("férrîs"; "accented")]
+    #[test_case("package.안녕하세요"; "nested_korean")]
+    fn valid(module_name: &str) {
+        assert!(ModuleName::from_str(module_name).is_ok(), "{module_name}");
     }
 
     #[test]

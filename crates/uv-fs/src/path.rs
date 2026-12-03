@@ -670,6 +670,8 @@ impl AsRef<Path> for PortablePathBuf {
 mod tests {
     use std::assert_matches;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -777,54 +779,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_normalize_relative() {
-        let cases = [
-            (
-                "../../workspace-git-path-dep-test/packages/c/../../packages/d",
-                "../../workspace-git-path-dep-test/packages/d",
-            ),
-            (
-                "workspace-git-path-dep-test/packages/c/../../packages/d",
-                "workspace-git-path-dep-test/packages/d",
-            ),
-            ("./a/../../b", "../b"),
-            ("/usr/../../foo", "/../foo"),
-            // Interior `.` segments (stripped by `Path::components`).
-            ("foo/./bar", "foo/bar"),
-            ("/a/./b/./c", "/a/b/c"),
-            ("./foo/bar", "foo/bar"),
-            (".", ""),
-            ("./.", ""),
-            ("foo/.", "foo"),
-            // Repeated separators (also stripped by `Path::components`).
-            ("foo//bar", "foo/bar"),
-            ("/a///b//c", "/a/b/c"),
-            // Mixed `.` and `..`.
-            ("foo/./../bar", "bar"),
-            ("foo/bar/./../baz", "foo/baz"),
-            // Already-normalized paths.
-            ("foo/bar", "foo/bar"),
-            ("/a/b/c", "/a/b/c"),
-            ("", ""),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                normalize_path(Path::new(input)),
-                Path::new(expected),
-                "input: {input:?}"
-            );
-        }
+    #[test_case("../../workspace-git-path-dep-test/packages/c/../../packages/d", "../../workspace-git-path-dep-test/packages/d"; "leading_parent_components")]
+    #[test_case("workspace-git-path-dep-test/packages/c/../../packages/d", "workspace-git-path-dep-test/packages/d"; "internal_parent_components")]
+    #[test_case("./a/../../b", "../b"; "relative_parent")]
+    #[test_case("/usr/../../foo", "/../foo"; "absolute_parent")]
+    // Interior `.` segments (stripped by `Path::components`).
+    #[test_case("foo/./bar", "foo/bar"; "interior_dot")]
+    #[test_case("/a/./b/./c", "/a/b/c"; "multiple_interior_dots")]
+    #[test_case("./foo/bar", "foo/bar"; "leading_dot")]
+    #[test_case(".", ""; "dot")]
+    #[test_case("./.", ""; "repeated_dots")]
+    #[test_case("foo/.", "foo"; "trailing_dot")]
+    // Repeated separators (also stripped by `Path::components`).
+    #[test_case("foo//bar", "foo/bar"; "relative_repeated_separator")]
+    #[test_case("/a///b//c", "/a/b/c"; "absolute_repeated_separators")]
+    // Mixed `.` and `..`.
+    #[test_case("foo/./../bar", "bar"; "dot_with_parent")]
+    #[test_case("foo/bar/./../baz", "foo/baz"; "directory_dot_with_parent")]
+    // Already-normalized paths.
+    #[test_case("foo/bar", "foo/bar"; "normalized_relative")]
+    #[test_case("/a/b/c", "/a/b/c"; "normalized_absolute")]
+    #[test_case("", ""; "empty")]
+    fn test_normalize_relative(input: &str, expected: &str) {
+        assert_eq!(
+            normalize_path(Path::new(input)),
+            Path::new(expected),
+            "input: {input:?}"
+        );
+    }
 
-        // Verify the fast path: already-normalized inputs are returned borrowed.
-        for already_normalized in ["foo/bar", "/a/b/c", "foo", "/", ""] {
-            let path = Path::new(already_normalized);
-            assert_matches!(
-                normalize_path(path),
-                Cow::Borrowed(_),
-                "expected borrowed for {already_normalized:?}"
-            );
-        }
+    /// Verify the fast path: already-normalized inputs are returned borrowed.
+    #[test_case("foo/bar"; "relative")]
+    #[test_case("/a/b/c"; "absolute")]
+    #[test_case("foo"; "single_component")]
+    #[test_case("/"; "root")]
+    #[test_case(""; "empty")]
+    fn test_normalize_borrows_normalized_path(input: &str) {
+        assert_matches!(normalize_path(Path::new(input)), Cow::Borrowed(_));
     }
 
     #[test]
@@ -853,139 +844,89 @@ mod tests {
         assert_eq!(normalize_path_under("scripts/script", ""), None);
     }
 
-    #[test]
-    fn test_normalize_trailing_path_separator() {
-        let cases = [
-            (
-                "/home/ferris/projects/python/",
-                "/home/ferris/projects/python",
-            ),
-            ("python/", "python"),
-            ("/", "/"),
-            ("foo/bar/", "foo/bar"),
-            ("foo//", "foo"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(normalize_path(Path::new(input)), Path::new(expected));
-        }
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn test_normalize_windows() {
-        let cases = [
-            (
-                r"C:\Users\Ferris\projects\python\",
-                r"C:\Users\Ferris\projects\python",
-            ),
-            (r"C:\foo\.\bar", r"C:\foo\bar"),
-            (r"C:\foo\\bar", r"C:\foo\bar"),
-            (r"C:\foo\bar\..\baz", r"C:\foo\baz"),
-            (r"foo\.\bar", r"foo\bar"),
-            (r"C:foo", r"C:foo"),
-            (r"C:\foo", r"C:\foo"),
-            (r"C:\\foo", r"C:\foo"),
-            (r"\\?\C:foo", r"\\?\C:foo"),
-            (r"\\?\C:\foo", r"\\?\C:\foo"),
-            (r"\\?\C:\\foo", r"\\?\C:\foo"),
-            (r"\\server\share\foo", r"\\server\share\foo"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(normalize_path(Path::new(input)), Path::new(expected));
-        }
+    #[test_case("/home/ferris/projects/python/", "/home/ferris/projects/python"; "absolute")]
+    #[test_case("python/", "python"; "simple")]
+    #[test_case("/", "/"; "root")]
+    #[test_case("foo/bar/", "foo/bar"; "nested")]
+    #[test_case("foo//", "foo"; "repeated_separator")]
+    fn test_normalize_trailing_path_separator(input: &str, expected: &str) {
+        assert_eq!(normalize_path(Path::new(input)), Path::new(expected));
     }
 
     #[cfg(windows)]
-    #[test]
-    fn test_verbatim_path() {
-        let relative_path = format!(r"\\?\{}\path\to\logging.", CWD.simplified_display());
-        let relative_root = format!(
-            r"\\?\{}\path\to\logging.",
-            CWD.components()
-                .next()
-                .expect("expected a drive letter prefix")
-                .simplified_display()
-        );
-        let cases = [
-            // Non-Verbatim disk
-            (r"C:\path\to\logging.", r"\\?\C:\path\to\logging."),
-            (r"C:\path\to\.\logging.", r"\\?\C:\path\to\logging."),
-            (r"C:\path\to\..\to\logging.", r"\\?\C:\path\to\logging."),
-            (r"C:/path/to/../to/./logging.", r"\\?\C:\path\to\logging."),
-            (r"C:path\to\..\to\logging.", r"\\?\C:path\to\logging."), // @TODO(samypr100) we do not support expanding drive-relative paths
-            (r".\path\to\.\logging.", relative_path.as_str()),
-            (r"path\to\..\to\logging.", relative_path.as_str()),
-            (r"./path/to/logging.", relative_path.as_str()),
-            (r"\path\to\logging.", relative_root.as_str()),
-            // Non-Verbatim UNC
-            (
-                r"\\127.0.0.1\c$\path\to\logging.",
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-            ),
-            (
-                r"\\127.0.0.1\c$\path\to\.\logging.",
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-            ),
-            (
-                r"\\127.0.0.1\c$\path\to\..\to\logging.",
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-            ),
-            (
-                r"//127.0.0.1/c$/path/to/../to/./logging.",
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-            ),
-            // Verbatim Disk
-            (r"\\?\C:\path\to\logging.", r"\\?\C:\path\to\logging."),
-            // Verbatim UNC
-            (
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-                r"\\?\UNC\127.0.0.1\c$\path\to\logging.",
-            ),
-            // Device Namespace
-            (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
-            (r"\\.\NUL", r"\\.\NUL"),
-        ];
-
-        for (input, expected) in cases {
-            assert_eq!(verbatim_path(Path::new(input)), Path::new(expected));
-        }
+    #[test_case(r"C:\Users\Ferris\projects\python\", r"C:\Users\Ferris\projects\python"; "trailing_separator")]
+    #[test_case(r"C:\foo\.\bar", r"C:\foo\bar"; "dot_component")]
+    #[test_case(r"C:\foo\\bar", r"C:\foo\bar"; "double_separator")]
+    #[test_case(r"C:\foo\bar\..\baz", r"C:\foo\baz"; "parent_directory")]
+    #[test_case(r"foo\.\bar", r"foo\bar"; "relative")]
+    #[test_case(r"C:foo", r"C:foo"; "drive_relative")]
+    #[test_case(r"C:\foo", r"C:\foo"; "absolute")]
+    #[test_case(r"C:\\foo", r"C:\foo"; "repeated_drive_separator")]
+    #[test_case(r"\\?\C:foo", r"\\?\C:foo"; "verbatim_drive_relative")]
+    #[test_case(r"\\?\C:\foo", r"\\?\C:\foo"; "verbatim_absolute")]
+    #[test_case(r"\\?\C:\\foo", r"\\?\C:\foo"; "verbatim_double_separator")]
+    #[test_case(r"\\server\share\foo", r"\\server\share\foo"; "unc")]
+    fn test_normalize_windows(input: &str, expected: &str) {
+        assert_eq!(normalize_path(Path::new(input)), Path::new(expected));
     }
 
-    #[test]
+    #[cfg(windows)]
+    // Non-Verbatim disk
+    #[test_case(r"C:\path\to\logging.", r"\\?\C:\path\to\logging."; "absolute_disk")]
+    #[test_case(r"C:\path\to\.\logging.", r"\\?\C:\path\to\logging."; "disk_with_dot")]
+    #[test_case(r"C:\path\to\..\to\logging.", r"\\?\C:\path\to\logging."; "disk_with_parent")]
+    #[test_case(r"C:/path/to/../to/./logging.", r"\\?\C:\path\to\logging."; "disk_with_forward_slashes")]
+    // TODO(samypr100) We do not support expanding drive-relative paths.
+    #[test_case(r"C:path\to\..\to\logging.", r"\\?\C:path\to\logging."; "drive_relative")]
+    // Non-Verbatim UNC
+    #[test_case(r"\\127.0.0.1\c$\path\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc")]
+    #[test_case(r"\\127.0.0.1\c$\path\to\.\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_dot")]
+    #[test_case(r"\\127.0.0.1\c$\path\to\..\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_parent")]
+    #[test_case(r"//127.0.0.1/c$/path/to/../to/./logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "unc_with_forward_slashes")]
+    // Verbatim Disk
+    #[test_case(r"\\?\C:\path\to\logging.", r"\\?\C:\path\to\logging."; "verbatim_disk")]
+    // Verbatim UNC
+    #[test_case(r"\\?\UNC\127.0.0.1\c$\path\to\logging.", r"\\?\UNC\127.0.0.1\c$\path\to\logging."; "verbatim_unc")]
+    // Device Namespace
+    #[test_case(r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"; "physical_drive")]
+    #[test_case(r"\\.\NUL", r"\\.\NUL"; "null_device")]
+    fn test_verbatim_path(input: &str, expected: &str) {
+        assert_eq!(verbatim_path(Path::new(input)), Path::new(expected));
+    }
+
+    #[cfg(windows)]
+    #[test_case(r".\path\to\.\logging.", CWD.as_path(); "relative_with_dot")]
+    #[test_case(r"path\to\..\to\logging.", CWD.as_path(); "relative_with_parent")]
+    #[test_case(r"./path/to/logging.", CWD.as_path(); "relative_with_forward_slashes")]
+    #[test_case(
+        r"\path\to\logging.",
+        Path::new(CWD.components().next().expect("expected a drive letter prefix").as_os_str());
+        "root_relative"
+    )]
+    fn test_verbatim_relative_path(input: &str, base: &Path) {
+        let expected = format!(r"\\?\{}\path\to\logging.", base.simplified_display());
+        assert_eq!(verbatim_path(Path::new(input)), Path::new(&expected));
+    }
+
     #[cfg(unix)]
-    fn test_path_escape_for_python() {
+    #[test_case(1..=0x5e, r##"__import__("os").fsdecode(b"/foo/\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^/bar")"##; "first_byte_range")]
+    #[test_case(0x5f..=0xa3, r#"__import__("os").fsdecode(b"/foo/_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3/bar")"#; "second_byte_range")]
+    #[test_case(0xa4..=0xd1, r#"__import__("os").fsdecode(b"/foo/\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1/bar")"#; "third_byte_range")]
+    #[test_case(0xd2..=u8::MAX, r#"__import__("os").fsdecode(b"/foo/\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff/bar")"#; "fourth_byte_range")]
+    fn test_path_escape_for_python(range: std::ops::RangeInclusive<u8>, expected: &str) {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         // A *nix path can contain any byte except NUL.
         // Each expected value is intentionally Python pastable for verification.
-        for (range, expected) in [
-            (
-                1..=0x5e,
-                r##"__import__("os").fsdecode(b"/foo/\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^/bar")"##,
-            ),
-            (
-                0x5f..=0xa3,
-                r#"__import__("os").fsdecode(b"/foo/_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3/bar")"#,
-            ),
-            (
-                0xa4..=0xd1,
-                r#"__import__("os").fsdecode(b"/foo/\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1/bar")"#,
-            ),
-            (
-                0xd2..=u8::MAX,
-                r#"__import__("os").fsdecode(b"/foo/\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff/bar")"#,
-            ),
-        ] {
-            let bytes = b"/foo/"
-                .iter()
-                .copied()
-                .chain(range)
-                .chain(b"/bar".iter().copied())
-                .collect::<Box<[_]>>();
-            let path = Path::new(OsStr::from_bytes(&bytes));
-            assert_eq!(path.escape_for_python(), expected);
-        }
+        let bytes = b"/foo/"
+            .iter()
+            .copied()
+            .chain(range)
+            .chain(b"/bar".iter().copied())
+            .collect::<Box<[_]>>();
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        assert_eq!(path.escape_for_python(), expected);
     }
 
     #[cfg(windows)]

@@ -871,6 +871,7 @@ fn redact_git_error(mut error: anyhow::Error, url: &SafeUrl) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
+    use test_case::test_case;
 
     use super::*;
 
@@ -938,24 +939,23 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn git_submodule_process_error_redacts_credentials() -> Result<()> {
+    #[test_case("--init"; "initial update")]
+    #[test_case("--recursive --init"; "recursive update")]
+    fn git_submodule_process_error_redacts_credentials(args: &str) -> Result<()> {
         let url = SafeUrl::parse("https://git:secret-token@example.com/org/repo.git")?;
 
-        for args in ["--init", "--recursive --init"] {
-            let error = anyhow!(
-                "process didn't exit successfully: `git -c 'url.https://git:secret-token@example.com/.insteadOf=https://example.com/' submodule update {args}` (exit status: 128)"
-            );
-            let redacted = redact_git_error(error, &url).to_string();
+        let error = anyhow!(
+            "process didn't exit successfully: `git -c 'url.https://git:secret-token@example.com/.insteadOf=https://example.com/' submodule update {args}` (exit status: 128)"
+        );
+        let redacted = redact_git_error(error, &url).to_string();
 
-            assert!(!redacted.contains("secret-token"));
-            assert_eq!(
-                redacted,
-                format!(
-                    "process didn't exit successfully: `git -c 'url.https://git:****@example.com/.insteadOf=https://example.com/' submodule update {args}` (exit status: 128)"
-                )
-            );
-        }
+        assert!(!redacted.contains("secret-token"));
+        assert_eq!(
+            redacted,
+            format!(
+                "process didn't exit successfully: `git -c 'url.https://git:****@example.com/.insteadOf=https://example.com/' submodule update {args}` (exit status: 128)"
+            )
+        );
 
         Ok(())
     }

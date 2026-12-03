@@ -40,4 +40,5 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+test-case = { workspace = true }
 wiremock = { workspace = true }

@@ -96,32 +96,26 @@ impl Id {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn test_reduce_kat() {
-        for (raw, expected) in [
-            ([0u8; 16], "________________"),
-            ([255u8; 16], "ZZZZZZZZZZZZZZZZ"),
-            (
-                [
-                    0x00, 0x41, 0x80, 0xc1, 0x00, 0x41, 0x80, 0xc1, 0x00, 0x41, 0x80, 0xc1, 0x00,
-                    0x41, 0x80, 0xc1,
-                ],
-                "_-_-_-_-_-_-_-_-",
-            ),
-            (
-                [
-                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-                    0x0d, 0x0e, 0x0f,
-                ],
-                "_-0123456789abcd",
-            ),
-        ] {
-            let bytes = Id::reduce(&raw);
-            let actual = std::str::from_utf8(&bytes).expect("reduce produces ASCII");
-            assert_eq!(actual, expected, "reduce({raw:?}) should be {expected}");
-        }
+    #[test_case([0; 16], "________________"; "all_zeros")]
+    #[test_case([255; 16], "ZZZZZZZZZZZZZZZZ"; "all_ones")]
+    #[test_case(
+        [0x00, 0x41, 0x80, 0xc1, 0x00, 0x41, 0x80, 0xc1, 0x00, 0x41, 0x80, 0xc1, 0x00, 0x41, 0x80, 0xc1],
+        "_-_-_-_-_-_-_-_-";
+        "upper_bits_ignored"
+    )]
+    #[test_case(
+        [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f],
+        "_-0123456789abcd";
+        "sequential_bytes"
+    )]
+    fn test_reduce_kat(raw: [u8; 16], expected: &str) {
+        let bytes = Id::reduce(&raw);
+        let actual = std::str::from_utf8(&bytes).expect("reduce produces ASCII");
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -131,21 +125,27 @@ mod tests {
         assert!(id.bytes().all(|byte| ALPHABET.contains(&byte)));
     }
 
-    #[test]
-    fn test_from_str() {
-        for tc in ["", "short", "0123456789abcdefg", "invalid!"] {
-            assert!(Id::from_str(tc).is_err(),);
-        }
+    #[test_case("________________"; "underscores")]
+    #[test_case("ZZZZZZZZZZZZZZZZ"; "uppercase_letters")]
+    #[test_case("_-0123456789abcd"; "mixed_alphabet")]
+    fn test_from_str(input: &str) {
+        let id = Id::from_str(input).expect("should parse valid ID");
+        assert_eq!(&*id, input);
+    }
 
-        for tc in ["________________", "ZZZZZZZZZZZZZZZZ", "_-0123456789abcd"] {
-            let id = Id::from_str(tc).expect("should parse valid ID");
-            assert_eq!(&*id, tc, "parsed ID should match input");
-        }
+    #[test_case(""; "empty")]
+    #[test_case("short"; "too_short")]
+    #[test_case("0123456789abcdefg"; "too_long")]
+    #[test_case("invalid!"; "invalid_character_and_length")]
+    fn test_from_str_rejects_invalid_id(input: &str) {
+        assert!(Id::from_str(input).is_err());
     }
 
     #[cfg(feature = "serde")]
     mod serde {
-        use super::*;
+        use test_case::test_case;
+
+        use crate::Id;
 
         #[test]
         fn round_trip() {
@@ -155,24 +155,17 @@ mod tests {
             assert_eq!(id, parsed);
         }
 
-        #[test]
-        fn rejects_wrong_length() {
-            for tc in ["\"\"", "\"short\"", "\"0123456789abcdefg\""] {
-                assert!(
-                    serde_json::from_str::<Id>(tc).is_err(),
-                    "should reject {tc}"
-                );
-            }
+        #[test_case("\"\""; "empty")]
+        #[test_case("\"short\""; "too_short")]
+        #[test_case("\"0123456789abcdefg\""; "too_long")]
+        fn rejects_wrong_length(input: &str) {
+            assert!(serde_json::from_str::<Id>(input).is_err());
         }
 
-        #[test]
-        fn rejects_wrong_alphabet() {
-            for tc in ["\"0123456789abcde!\"", "\"0123456789abcdeé\""] {
-                assert!(
-                    serde_json::from_str::<Id>(tc).is_err(),
-                    "should reject {tc}"
-                );
-            }
+        #[test_case("\"0123456789abcde!\""; "punctuation")]
+        #[test_case("\"0123456789abcdeé\""; "non_ascii")]
+        fn rejects_wrong_alphabet(input: &str) {
+            assert!(serde_json::from_str::<Id>(input).is_err());
         }
     }
 }

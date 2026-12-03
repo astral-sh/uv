@@ -1497,6 +1497,8 @@ mod tests {
     use std::assert_matches;
     use std::time::Duration;
 
+    use test_case::test_case;
+
     use super::*;
 
     fn http_request(method: http::Method, uri: &str) -> reqwest::Request {
@@ -1513,26 +1515,27 @@ mod tests {
             .to_archived()
     }
 
-    #[test]
-    fn archived_response_timing_preserves_optional_values() {
+    #[test_case(0; "no age")]
+    #[test_case(1; "no last modified")]
+    #[test_case(2; "no expires")]
+    #[test_case(3; "no date")]
+    fn archived_response_timing_preserves_optional_values(rotation: usize) {
         let mut values = [None, Some(0), Some(42), Some(u64::MAX)];
-        for _ in 0..values.len() {
-            let timing = ResponseTiming::new(values[0], values[1], values[2], values[3]);
-            let bytes =
-                rkyv::to_bytes::<rkyv::rancor::Error>(&timing).expect("archive response timing");
-            let archived =
-                OwnedArchive::<ResponseTiming>::new(bytes).expect("validate response timing");
-            assert_eq!(
-                [
-                    archived.age_seconds(),
-                    archived.date_unix_timestamp(),
-                    archived.expires_unix_timestamp(),
-                    archived.last_modified_unix_timestamp(),
-                ],
-                values,
-            );
-            values.rotate_left(1);
-        }
+        values.rotate_left(rotation);
+        let timing = ResponseTiming::new(values[0], values[1], values[2], values[3]);
+        let bytes =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&timing).expect("archive response timing");
+        let archived =
+            OwnedArchive::<ResponseTiming>::new(bytes).expect("validate response timing");
+        assert_eq!(
+            [
+                archived.age_seconds(),
+                archived.date_unix_timestamp(),
+                archived.expires_unix_timestamp(),
+                archived.last_modified_unix_timestamp(),
+            ],
+            values,
+        );
     }
 
     /// A server or proxy is free to send an arbitrarily large `Age` header, up

@@ -221,6 +221,8 @@ impl PortableGlobParser {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use insta::assert_snapshot;
     use uv_errors::{ErrorWithHints, Hinted};
@@ -300,34 +302,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_valid() {
-        let cases = [
-            r"licenses/*.txt",
-            r"licenses/**/*.txt",
-            r"LICEN[CS]E.txt",
-            r"LICEN?E.txt",
-            r"[a-z].txt",
-            r"[a-z._-].txt",
-            r"*/**",
-            r"LICENSE..txt",
-            r"LICENSE_file-1.txt",
-            // (google translate)
-            r"licenses/라이센스*.txt",
-            r"licenses/ライセンス*.txt",
-            r"licenses/执照*.txt",
-            r"src/**",
-        ];
-        let cases_uv = [
-            r"public-domain/Gulliver\’s\ Travels.txt",
-            // https://github.com/astral-sh/uv/issues/13280
-            r"**/\@test",
-        ];
-        for case in cases {
-            PortableGlobParser::Pep639.parse(case).unwrap();
-        }
-        for case in cases.iter().chain(cases_uv.iter()) {
-            PortableGlobParser::Uv.parse(case).unwrap();
-        }
+    #[test_case("licenses/*.txt"; "star")]
+    #[test_case("licenses/**/*.txt"; "recursive_star")]
+    #[test_case("LICEN[CS]E.txt"; "character_class")]
+    #[test_case("LICEN?E.txt"; "question_mark")]
+    #[test_case("[a-z].txt"; "range")]
+    #[test_case("[a-z._-].txt"; "range_with_literals")]
+    #[test_case("*/**"; "recursive_star_after_star")]
+    #[test_case("LICENSE..txt"; "dots")]
+    #[test_case("LICENSE_file-1.txt"; "underscore_and_hyphen")]
+    // (google translate)
+    #[test_case("licenses/라이센스*.txt"; "korean")]
+    #[test_case("licenses/ライセンス*.txt"; "japanese")]
+    #[test_case("licenses/执照*.txt"; "chinese")]
+    #[test_case("src/**"; "trailing_recursive_star")]
+    fn test_valid(glob: &str) -> Result<(), PortableGlobError> {
+        PortableGlobParser::Pep639.parse(glob)?;
+        PortableGlobParser::Uv.parse(glob)?;
+        Ok(())
+    }
+
+    #[test_case(r"public-domain/Gulliver\’s\ Travels.txt"; "escaped_unicode_and_space")]
+    // https://github.com/astral-sh/uv/issues/13280
+    #[test_case(r"**/\@test"; "escaped_at_sign")]
+    fn test_valid_uv(glob: &str) -> Result<(), PortableGlobError> {
+        PortableGlobParser::Uv.parse(glob)?;
+        Ok(())
     }
 }

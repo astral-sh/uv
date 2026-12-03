@@ -1456,6 +1456,7 @@ mod tests {
     use reqwest::StatusCode;
     use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
     use tempfile::NamedTempFile;
+    use test_case::test_case;
     use tokio::io::AsyncWriteExt as _;
     use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError};
     use uv_client::{AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy};
@@ -1474,8 +1475,6 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct DummyReporter;
-
-    const TAR_BACKENDS: [TarBackend; 2] = [TarBackend::TarCodec, TarBackend::TokioTar];
 
     impl Reporter for DummyReporter {
         fn on_progress(&self, _name: &str, _id: usize) {}
@@ -1513,8 +1512,10 @@ mod tests {
         file
     }
 
+    #[test_case(TarBackend::TarCodec; "tar codec")]
+    #[test_case(TarBackend::TokioTar; "tokio tar")]
     #[tokio::test]
-    async fn source_dist_pkg_info_reads_single_top_level_file() {
+    async fn source_dist_pkg_info_reads_single_top_level_file(backend: TarBackend) {
         let expected = b"Metadata-Version: 2.3\nName: example\nVersion: 1.0\n";
         let file = source_dist(&[
             ("example-1.0/nested/PKG-INFO", b"ignored"),
@@ -1523,43 +1524,41 @@ mod tests {
         ])
         .await;
 
-        for backend in TAR_BACKENDS {
-            assert_eq!(
-                source_dist_pkg_info(file.path(), backend)
-                    .await
-                    .expect("top-level PKG-INFO should be read"),
-                expected
-            );
-        }
+        assert_eq!(
+            source_dist_pkg_info(file.path(), backend)
+                .await
+                .expect("top-level PKG-INFO should be read"),
+            expected
+        );
     }
 
+    #[test_case(TarBackend::TarCodec; "tar codec")]
+    #[test_case(TarBackend::TokioTar; "tokio tar")]
     #[tokio::test]
-    async fn source_dist_pkg_info_requires_a_file() {
+    async fn source_dist_pkg_info_requires_a_file(backend: TarBackend) {
         let file = source_dist(&[("example-1.0/nested/PKG-INFO", b"ignored")]).await;
 
-        for backend in TAR_BACKENDS {
-            assert_matches!(
-                source_dist_pkg_info(file.path(), backend).await,
-                Err(PublishPrepareError::MissingPkgInfo)
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path(), backend).await,
+            Err(PublishPrepareError::MissingPkgInfo)
+        );
     }
 
+    #[test_case(TarBackend::TarCodec; "tar codec")]
+    #[test_case(TarBackend::TokioTar; "tokio tar")]
     #[tokio::test]
-    async fn source_dist_pkg_info_rejects_duplicates() {
+    async fn source_dist_pkg_info_rejects_duplicates(backend: TarBackend) {
         let file = source_dist(&[
             ("example-1.0/PKG-INFO", b"first"),
             ("other-1.0/PKG-INFO", b"second"),
         ])
         .await;
 
-        for backend in TAR_BACKENDS {
-            assert_matches!(
-                source_dist_pkg_info(file.path(), backend).await,
-                Err(PublishPrepareError::MultiplePkgInfo(paths))
-                    if paths == ["example-1.0/PKG-INFO", "other-1.0/PKG-INFO"]
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path(), backend).await,
+            Err(PublishPrepareError::MultiplePkgInfo(paths))
+                if paths == ["example-1.0/PKG-INFO", "other-1.0/PKG-INFO"]
+        );
     }
 
     fn test_session(registry: SafeUrl, client: &BaseClient) -> PublishSession<'_> {

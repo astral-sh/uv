@@ -932,6 +932,7 @@ mod tests {
 
     use serde_json::json;
     use std::io::Write;
+    use test_case::test_case;
     use uv_client::{BaseClientBuilder, fetch_with_url_fallback, retryable_on_request_failure};
     use uv_redacted::SafeUrl;
     use wiremock::matchers::{method, path};
@@ -1132,30 +1133,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_manifest_urls_custom_astral_mirror() {
-        for (binary, filename) in [
-            (Binary::Ruff, "ruff.ndjson"),
-            (Binary::Ty, "ty.ndjson"),
-            (Binary::Uv, "uv.ndjson"),
-        ] {
-            let urls = binary
-                .manifest_urls_with_astral_mirror(Some(
-                    "https://nexus.example.com/repository/releases.astral.sh/",
-                ))
-                .expect("manifest URLs should be valid");
+    #[test_case(Binary::Ruff, "ruff.ndjson"; "ruff")]
+    #[test_case(Binary::Ty, "ty.ndjson"; "ty")]
+    #[test_case(Binary::Uv, "uv.ndjson"; "uv")]
+    fn test_manifest_urls_custom_astral_mirror(binary: Binary, filename: &str) {
+        let urls = binary
+            .manifest_urls_with_astral_mirror(Some(
+                "https://nexus.example.com/repository/releases.astral.sh/",
+            ))
+            .expect("manifest URLs should be valid");
 
-            let urls = urls
-                .into_iter()
-                .map(|url| url.to_string())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                urls,
-                vec![format!(
-                    "https://nexus.example.com/repository/releases.astral.sh/github/versions/main/v1/{filename}"
-                )]
-            );
-        }
+        let urls = urls
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![format!(
+                "https://nexus.example.com/repository/releases.astral.sh/github/versions/main/v1/{filename}"
+            )]
+        );
     }
 
     #[test]
@@ -1236,17 +1233,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_manifest_urls_empty_astral_mirror_uses_default() {
-        for binary in [Binary::Ruff, Binary::Ty, Binary::Uv] {
-            let default_urls = binary
-                .manifest_urls_with_astral_mirror(None)
-                .expect("manifest URLs should be valid");
-            let empty_urls = binary
-                .manifest_urls_with_astral_mirror(Some(""))
-                .expect("manifest URLs should be valid");
-            assert_eq!(default_urls, empty_urls);
-        }
+    #[test_case(Binary::Ruff; "ruff")]
+    #[test_case(Binary::Ty; "ty")]
+    #[test_case(Binary::Uv; "uv")]
+    fn test_manifest_urls_empty_astral_mirror_uses_default(binary: Binary) {
+        let default_urls = binary
+            .manifest_urls_with_astral_mirror(None)
+            .expect("manifest URLs should be valid");
+        let empty_urls = binary
+            .manifest_urls_with_astral_mirror(Some(""))
+            .expect("manifest URLs should be valid");
+        assert_eq!(default_urls, empty_urls);
     }
 
     #[test]

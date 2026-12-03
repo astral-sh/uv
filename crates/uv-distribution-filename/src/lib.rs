@@ -166,6 +166,8 @@ mod tests {
     use std::assert_matches;
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use uv_normalize::PackageName;
 
     use crate::{DistFilename, DistFilenameError, WheelFilename};
@@ -242,16 +244,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn try_from_filename_accepts_normalized_wheel_name() {
+    #[test_case("My_Package-0.1.0-py3-none-any.whl"; "mixed_case_with_underscore")]
+    #[test_case("my.package-0.1.0-py3-none-any.whl"; "dot")]
+    #[test_case("my__package-0.1.0-py3-none-any.whl"; "double_underscore")]
+    fn try_from_filename_accepts_normalized_wheel_name(filename: &str) {
         let name = PackageName::from_str("my-package").unwrap();
-        for filename in [
-            "My_Package-0.1.0-py3-none-any.whl",
-            "my.package-0.1.0-py3-none-any.whl",
-            "my__package-0.1.0-py3-none-any.whl",
-        ] {
-            let parsed = DistFilename::try_from_filename_with_reason(filename, &name).unwrap();
-            assert_eq!(parsed.name(), &name);
-        }
+        let parsed = DistFilename::try_from_filename_with_reason(filename, &name).unwrap();
+        assert_eq!(parsed.name(), &name);
     }
 }

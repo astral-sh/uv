@@ -8,6 +8,7 @@ use std::{assert_matches, io};
 
 use anyhow::{Result, anyhow};
 use reqwest::Response;
+use test_case::test_case;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use wiremock::matchers::{any, header, method, path, query_param};
@@ -20,12 +21,11 @@ use uv_client::{
 };
 use uv_distribution_types::IndexUrl;
 
-#[test]
-fn reject_invalid_cache_lengths() {
-    for bytes in [&[u8::MAX; 8][..], &[u8::MAX; 32][..]] {
-        let error = DataWithCachePolicy::from_reader(bytes).unwrap_err();
-        assert_matches!(error.kind(), ErrorKind::ArchiveRead(_));
-    }
+#[test_case(&[u8::MAX; 8]; "eight bytes")]
+#[test_case(&[u8::MAX; 32]; "thirty two bytes")]
+fn reject_invalid_cache_lengths(bytes: &[u8]) {
+    let error = DataWithCachePolicy::from_reader(bytes).unwrap_err();
+    assert_matches!(error.kind(), ErrorKind::ArchiveRead(_));
 }
 
 /// Fetch a text payload through the persistent HTTP cache.
@@ -516,123 +516,128 @@ async fn torn_policy_is_refetched() -> Result<()> {
     Ok(())
 }
 
-/// Exercise the shared budget through both cached and forced-refresh requests.
 async fn assert_retry_budget(
     middleware_failures: usize,
     retry_in_callback: bool,
     expected_callback_retries: &[bool],
+    skip_cache: bool,
 ) -> Result<()> {
-    for skip_cache in [false, true] {
-        let server = MockServer::start().await;
-        let requests = AtomicUsize::new(0);
-        Mock::given(any())
-            .respond_with(move |_: &Request| {
-                if requests.fetch_add(1, Ordering::Relaxed) < middleware_failures {
-                    ResponseTemplate::new(503)
-                } else {
-                    ResponseTemplate::new(200).set_body_string("response")
-                }
-            })
-            .expect((middleware_failures + expected_callback_retries.len()) as u64)
-            .mount(&server)
-            .await;
+    let server = MockServer::start().await;
+    let requests = AtomicUsize::new(0);
+    Mock::given(any())
+        .respond_with(move |_: &Request| {
+            if requests.fetch_add(1, Ordering::Relaxed) < middleware_failures {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_string("response")
+            }
+        })
+        .expect((middleware_failures + expected_callback_retries.len()) as u64)
+        .mount(&server)
+        .await;
 
-        let cache = tempfile::tempdir()?;
-        let entry = CacheEntry::new(cache.path(), "response.msgpack");
-        let client = CachedClient::new(
-            BaseClientBuilder::default()
-                .retries(2)
-                .no_retry_delay(true)
-                .build()?,
-        );
-        let url = server.uri().parse()?;
-        let request = client.uncached().for_host(&url).get(url).build()?;
-        let callback_retries = RefCell::new(Vec::new());
-        let callback = async |response: Response, retry_state: &mut RetryState| {
-            response.bytes().await.map_err(io::Error::other)?;
-            let error = io::Error::new(io::ErrorKind::TimedOut, "interrupted response");
-            callback_retries
-                .borrow_mut()
-                .push(retry_in_callback && retry_state.should_retry(&error, 0).is_some());
-            Err::<String, _>(error)
-        };
-        let result = if skip_cache {
-            client
-                .skip_cache_with_retry(request, &entry, CacheControl::None, callback)
-                .await
-        } else {
-            client
-                .get_serde_with_retry(request, &entry, CacheControl::None, callback)
-                .await
-        };
+    let cache = tempfile::tempdir()?;
+    let entry = CacheEntry::new(cache.path(), "response.msgpack");
+    let client = CachedClient::new(
+        BaseClientBuilder::default()
+            .retries(2)
+            .no_retry_delay(true)
+            .build()?,
+    );
+    let url = server.uri().parse()?;
+    let request = client.uncached().for_host(&url).get(url).build()?;
+    let callback_retries = RefCell::new(Vec::new());
+    let callback = async |response: Response, retry_state: &mut RetryState| {
+        response.bytes().await.map_err(io::Error::other)?;
+        let error = io::Error::new(io::ErrorKind::TimedOut, "interrupted response");
+        callback_retries
+            .borrow_mut()
+            .push(retry_in_callback && retry_state.should_retry(&error, 0).is_some());
+        Err::<String, _>(error)
+    };
+    let result = if skip_cache {
+        client
+            .skip_cache_with_retry(request, &entry, CacheControl::None, callback)
+            .await
+    } else {
+        client
+            .get_serde_with_retry(request, &entry, CacheControl::None, callback)
+            .await
+    };
 
-        assert_matches!(result, Err(CachedClientError::Callback { retries: 2, .. }));
-        assert_eq!(callback_retries.into_inner(), expected_callback_retries);
-        server.verify().await;
-    }
+    assert_matches!(result, Err(CachedClientError::Callback { retries: 2, .. }));
+    assert_eq!(callback_retries.into_inner(), expected_callback_retries);
+    server.verify().await;
     Ok(())
 }
 
+/// Exercise the shared budget through both cached and forced-refresh requests.
+#[test_case(false; "cached")]
+#[test_case(true; "forced refresh")]
 #[tokio::test]
-async fn callback_and_outer_retries_share_budget() -> Result<()> {
+async fn callback_and_outer_retries_share_budget(skip_cache: bool) -> Result<()> {
     // One retry in the callback leaves one full restart, whose callback has no budget left.
-    assert_retry_budget(0, true, &[true, false]).await
+    assert_retry_budget(0, true, &[true, false], skip_cache).await
 }
 
+#[test_case(false; "cached")]
+#[test_case(true; "forced refresh")]
 #[tokio::test]
-async fn middleware_retries_are_counted_before_callback() -> Result<()> {
+async fn middleware_retries_are_counted_before_callback(skip_cache: bool) -> Result<()> {
     // The middleware exhausts the budget before delivering a response to the callback.
-    assert_retry_budget(2, true, &[false]).await
+    assert_retry_budget(2, true, &[false], skip_cache).await
 }
 
+#[test_case(false; "cached")]
+#[test_case(true; "forced refresh")]
 #[tokio::test]
-async fn middleware_retries_are_not_counted_twice() -> Result<()> {
+async fn middleware_retries_are_not_counted_twice(skip_cache: bool) -> Result<()> {
     // One middleware retry leaves one full restart after the callback fails.
-    assert_retry_budget(1, false, &[false, false]).await
+    assert_retry_budget(1, false, &[false, false], skip_cache).await
 }
 
+#[test_case(false; "http error")]
+#[test_case(true; "network error")]
 #[tokio::test]
-async fn send_counts_middleware_retries() -> Result<()> {
-    for network_error in [false, true] {
-        let server = MockServer::start().await;
-        let mock = if network_error {
-            Mock::given(any())
-                .respond_with_err(|_: &Request| {
-                    io::Error::new(io::ErrorKind::ConnectionReset, "connection reset")
-                })
-                .expect(3)
-        } else {
-            let requests = AtomicUsize::new(0);
-            Mock::given(any())
-                .respond_with(move |_: &Request| {
-                    if requests.fetch_add(1, Ordering::Relaxed) == 0 {
-                        ResponseTemplate::new(503)
-                    } else {
-                        ResponseTemplate::new(200)
-                    }
-                })
-                .expect(2)
-        };
-        mock.mount(&server).await;
+async fn send_counts_middleware_retries(network_error: bool) -> Result<()> {
+    let server = MockServer::start().await;
+    let mock = if network_error {
+        Mock::given(any())
+            .respond_with_err(|_: &Request| {
+                io::Error::new(io::ErrorKind::ConnectionReset, "connection reset")
+            })
+            .expect(3)
+    } else {
+        let requests = AtomicUsize::new(0);
+        Mock::given(any())
+            .respond_with(move |_: &Request| {
+                if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200)
+                }
+            })
+            .expect(2)
+    };
+    mock.mount(&server).await;
 
-        let client = BaseClientBuilder::default()
-            .retries(2)
-            .no_retry_delay(true)
-            .build()?;
-        let url = server.uri().parse()?;
-        let request = client.for_host(&url).get(url.clone());
-        let mut retry_state = RetryState::start(client.retry_policy(), url);
-        let result = retry_state.send(request).await;
-        assert_eq!(result.is_err(), network_error);
+    let client = BaseClientBuilder::default()
+        .retries(2)
+        .no_retry_delay(true)
+        .build()?;
+    let url = server.uri().parse()?;
+    let request = client.for_host(&url).get(url.clone());
+    let mut retry_state = RetryState::start(client.retry_policy(), url);
+    let result = retry_state.send(request).await;
+    assert_eq!(result.is_err(), network_error);
 
-        let error = io::Error::new(io::ErrorKind::TimedOut, "interrupted response");
-        if !network_error {
-            // The successful request used one retry, leaving one for a body failure.
-            assert!(retry_state.should_retry(&error, 0).is_some());
-        }
-        assert!(retry_state.should_retry(&error, 0).is_none());
-        server.verify().await;
+    let error = io::Error::new(io::ErrorKind::TimedOut, "interrupted response");
+    if !network_error {
+        // The successful request used one retry, leaving one for a body failure.
+        assert!(retry_state.should_retry(&error, 0).is_some());
     }
+    assert!(retry_state.should_retry(&error, 0).is_none());
+    server.verify().await;
     Ok(())
 }
 

@@ -117,29 +117,24 @@ impl schemars::JsonSchema for Identifier {
 mod tests {
     use super::*;
     use insta::assert_snapshot;
+    use test_case::test_case;
 
-    #[test]
-    fn valid() {
-        let valid_ids = vec![
-            "abc",
-            "_abc",
-            "a_bc",
-            "a123",
-            "snake_case",
-            "camelCase",
-            "PascalCase",
-            // A single character is valid
-            "_",
-            "a",
-            // Unicode
-            "α",
-            "férrîs",
-            "안녕하세요",
-        ];
-
-        for valid_id in valid_ids {
-            assert!(Identifier::from_str(valid_id).is_ok(), "{}", valid_id);
-        }
+    #[test_case("abc"; "simple")]
+    #[test_case("_abc"; "leading_underscore")]
+    #[test_case("a_bc"; "embedded_underscore")]
+    #[test_case("a123"; "digits")]
+    #[test_case("snake_case"; "snake_case")]
+    #[test_case("camelCase"; "camel_case")]
+    #[test_case("PascalCase"; "pascal_case")]
+    // A single character is valid
+    #[test_case("_"; "single_underscore")]
+    #[test_case("a"; "single_letter")]
+    // Unicode
+    #[test_case("α"; "greek")]
+    #[test_case("férrîs"; "accented")]
+    #[test_case("안녕하세요"; "korean")]
+    fn valid(valid_id: &str) {
+        assert!(Identifier::from_str(valid_id).is_ok(), "{}", valid_id);
     }
 
     #[test]

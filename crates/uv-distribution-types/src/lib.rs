@@ -1782,6 +1782,8 @@ impl Identifier for BuildableSource<'_> {
 
 #[cfg(test)]
 mod test {
+    use test_case::test_case;
+
     use crate::{BuiltDist, Dist, RemoteSource, SourceDist, UrlString};
     use uv_redacted::SafeUrl;
     use uv_redacted::policy::{Raw, Stripped};
@@ -1798,70 +1800,50 @@ mod test {
         );
     }
 
-    #[test]
-    fn remote_source() {
-        for url in [
-            "https://example.com/foo-0.1.0.tar.gz",
-            "https://example.com/foo%2D0.1.0.tar.gz",
-            "https://example.com/foo-0.1.0.tar.gz#fragment",
-            "https://example.com/foo-0.1.0.tar.gz?query",
-            "https://example.com/foo-0.1.0.tar.gz?query#fragment",
-            "https://example.com/foo-0.1.0.tar.gz#fragment?query",
-            "https://example.com/foo-0.1.0.tar.gz#fragment/3?query",
-            "https://example.com/foo%2D0.1.0.tar.gz#fragment/3?query",
-            "https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment",
-            "https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment/3",
-            "https://example.com/foo%2D0.1.0.tar.gz?query=1/2#fragment/3",
-        ] {
-            let url = SafeUrl::parse(url).unwrap();
-            assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
-            let url = UrlString::from(url.clone());
-            assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
-        }
+    #[test_case("https://example.com/foo-0.1.0.tar.gz"; "plain")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz"; "percent_encoded")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment"; "fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query"; "query")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query#fragment"; "query_and_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment?query"; "question_mark_in_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment/3?query"; "slash_in_fragment")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz#fragment/3?query"; "percent_encoded_with_slash_in_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment"; "slash_in_query")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment/3"; "slash_in_query_and_fragment")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz?query=1/2#fragment/3"; "percent_encoded_with_slash_in_query_and_fragment")]
+    fn remote_source(url: &str) {
+        let url = SafeUrl::parse(url).unwrap();
+        assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
+        let url = UrlString::from(url.clone());
+        assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
+    }
+
+    #[test_case("mailto:ferris@example.com?X-Amz-Signature=sentinel", "mailto:ferris@example.com?X-Amz-Signature=****"; "s3_signature")]
+    #[test_case("ssh://user:secret@example.com?sig=sentinel", "ssh://user:****@example.com?sig=****"; "ssh_credentials_and_signature")]
+    #[test_case("mailto:ferris@example.com?sig=one&X-Amz-Credential=two&X-Amz-Security-Token=three&X-Amz-Signature=four&token=kept#fragment", "mailto:ferris@example.com?sig=****&X-Amz-Credential=****&X-Amz-Security-Token=****&X-Amz-Signature=****&token=kept#fragment"; "multiple_aws_parameters")]
+    #[test_case("mailto:ferris@example.com?x-amz%2dsignature=sentinel&safe=value", "mailto:ferris@example.com?x-amz-signature=****&safe=value"; "encoded_parameter")]
+    #[test_case("mailto:ferris@example.com?token=kept#fragment", "mailto:ferris@example.com?token=kept#fragment"; "safe_parameter")]
+    fn remote_source_redacts_missing_path_segments(input: &str, expected: &str) {
+        let url = SafeUrl::parse(input).unwrap().with_policy(Raw);
+        let error = RemoteSource::filename(&url).unwrap_err();
+        let crate::Error::MissingPathSegments(payload) = &error else {
+            panic!("expected missing path segments");
+        };
+        assert_eq!(payload, expected);
+        assert_eq!(
+            error.to_string(),
+            format!("Could not extract path segments from URL: {expected}")
+        );
+        assert_eq!(
+            format!("{error:?}"),
+            format!("MissingPathSegments({expected:?})")
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(url.as_str(), input);
     }
 
     #[test]
-    fn remote_source_redacts_missing_path_segments() {
-        for (input, expected) in [
-            (
-                "mailto:ferris@example.com?X-Amz-Signature=sentinel",
-                "mailto:ferris@example.com?X-Amz-Signature=****",
-            ),
-            (
-                "ssh://user:secret@example.com?sig=sentinel",
-                "ssh://user:****@example.com?sig=****",
-            ),
-            (
-                "mailto:ferris@example.com?sig=one&X-Amz-Credential=two&X-Amz-Security-Token=three&X-Amz-Signature=four&token=kept#fragment",
-                "mailto:ferris@example.com?sig=****&X-Amz-Credential=****&X-Amz-Security-Token=****&X-Amz-Signature=****&token=kept#fragment",
-            ),
-            (
-                "mailto:ferris@example.com?x-amz%2dsignature=sentinel&safe=value",
-                "mailto:ferris@example.com?x-amz-signature=****&safe=value",
-            ),
-            (
-                "mailto:ferris@example.com?token=kept#fragment",
-                "mailto:ferris@example.com?token=kept#fragment",
-            ),
-        ] {
-            let url = SafeUrl::parse(input).unwrap().with_policy(Raw);
-            let error = RemoteSource::filename(&url).unwrap_err();
-            let crate::Error::MissingPathSegments(payload) = &error else {
-                panic!("expected missing path segments");
-            };
-            assert_eq!(payload, expected);
-            assert_eq!(
-                error.to_string(),
-                format!("Could not extract path segments from URL: {expected}")
-            );
-            assert_eq!(
-                format!("{error:?}"),
-                format!("MissingPathSegments({expected:?})")
-            );
-            assert!(std::error::Error::source(&error).is_none());
-            assert_eq!(url.as_str(), input);
-        }
-
+    fn remote_source_decodes_filename() {
         let input = "https://example.org/demo%20name.whl?sig=sentinel";
         let url = SafeUrl::parse(input).unwrap().with_policy(Stripped);
         assert_eq!(RemoteSource::filename(&url).unwrap(), "demo name.whl");

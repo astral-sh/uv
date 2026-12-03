@@ -1133,6 +1133,8 @@ mod tests {
     #[cfg(all(unix, feature = "tokio"))]
     use std::os::unix::net::UnixListener;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[cfg(all(unix, feature = "tokio"))]
@@ -1150,37 +1152,39 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn read_venv_redirect_file() -> io::Result<()> {
+    #[test_case("other environment"; "no_line_ending")]
+    #[test_case("other environment\n"; "lf")]
+    #[test_case("other environment\r\n"; "crlf")]
+    fn read_venv_redirect_file(contents: &str) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let path = tempdir.path().join(".venv");
-        for contents in [
-            "other environment",
-            "other environment\n",
-            "other environment\r\n",
-        ] {
-            fs_err::write(&path, contents)?;
-            assert_eq!(
-                read_venv_redirect(&path)?,
-                tempdir.path().join("other environment")
-            );
-        }
+        fs_err::write(&path, contents)?;
+        assert_eq!(
+            read_venv_redirect(&path)?,
+            tempdir.path().join("other environment")
+        );
+        Ok(())
+    }
 
+    #[test]
+    fn read_venv_redirect_absolute_path() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join(".venv");
         let target = tempdir.path().join("environments/default");
         fs_err::write(&path, format!("{}\n", target.display()))?;
         assert_eq!(read_venv_redirect(&path)?, target);
         Ok(())
     }
 
-    #[test]
-    fn read_venv_redirect_rejects_empty_path() -> io::Result<()> {
+    #[test_case(""; "empty")]
+    #[test_case("\n"; "lf")]
+    #[test_case("\r\n"; "crlf")]
+    fn read_venv_redirect_rejects_empty_path(contents: &str) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let path = tempdir.path().join(".venv");
-        for contents in ["", "\n", "\r\n"] {
-            fs_err::write(&path, contents)?;
-            let error = read_venv_redirect(&path).expect_err("A redirect must contain a path");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        }
+        fs_err::write(&path, contents)?;
+        let error = read_venv_redirect(&path).expect_err("A redirect must contain a path");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 

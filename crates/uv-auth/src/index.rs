@@ -128,6 +128,7 @@ impl Indexes {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
     use uv_redacted::SafeUrlError;
 
     use super::*;
@@ -163,44 +164,27 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_index_path_prefix_requires_segment_boundary() {
+    #[test_case("https://example.com/simple", true; "exact path")]
+    #[test_case("https://example.com/simple/", true; "trailing slash")]
+    #[test_case("https://example.com/simple/anyio", true; "child path")]
+    #[test_case("https://example.com/simpleevil", false; "extended segment")]
+    #[test_case("https://example.com/simple-evil", false; "hyphenated segment")]
+    #[test_case("https://example.com/simpl", false; "shorter partial segment")]
+    fn test_index_path_prefix_requires_segment_boundary(
+        url: &str,
+        is_match: bool,
+    ) -> Result<(), SafeUrlError> {
         let index = index("https://example.com/simple", AuthPolicy::Always);
 
-        for url in [
-            "https://example.com/simple",
-            "https://example.com/simple/",
-            "https://example.com/simple/anyio",
-        ] {
-            assert!(
-                index.is_prefix_for(&SafeUrl::parse(url).unwrap()),
-                "Failed to match URL with prefix: {url}"
-            );
-        }
-
-        for url in [
-            "https://example.com/simpleevil",
-            "https://example.com/simple-evil",
-            "https://example.com/simpl",
-        ] {
-            assert!(
-                !index.is_prefix_for(&SafeUrl::parse(url).unwrap()),
-                "Should not match URL with partial path segment: {url}"
-            );
-        }
+        assert_eq!(index.is_prefix_for(&SafeUrl::parse(url)?), is_match);
+        Ok(())
     }
 
-    #[test]
-    fn test_strip_path_prefix() {
-        assert_eq!(strip_path_prefix("/files", "/files"), Some(""));
-        assert_eq!(strip_path_prefix("/files/", "/files"), None);
-        assert_eq!(
-            strip_path_prefix("/files/", "/files//wheel.whl"),
-            Some("/wheel.whl")
-        );
-        assert_eq!(
-            strip_path_prefix("/files", "/files//wheel.whl"),
-            Some("/wheel.whl")
-        );
+    #[test_case("/files", "/files", Some(""); "exact path")]
+    #[test_case("/files/", "/files", None; "trailing slash in prefix")]
+    #[test_case("/files/", "/files//wheel.whl", Some("/wheel.whl"); "repeated slash and slash prefix")]
+    #[test_case("/files", "/files//wheel.whl", Some("/wheel.whl"); "repeated slash and plain prefix")]
+    fn test_strip_path_prefix(prefix: &str, path: &str, expected: Option<&str>) {
+        assert_eq!(strip_path_prefix(prefix, path), expected);
     }
 }

@@ -507,6 +507,7 @@ mod tests {
     use std::iter;
     use tar_codec::{Archive as _, TarArchive, extract::ExtractPolicy};
     use tempfile::TempDir;
+    use test_case::test_case;
     use uv_distribution_filename::{SourceDistFilename, WheelFilename};
     use uv_errors::{ErrorWithHints, Hinted};
     use uv_fs::{copy_dir_all, relative_to};
@@ -729,12 +730,10 @@ mod tests {
             .join("\n")
     }
 
-    /// Tests that builds are stable and include the right files and.
-    ///
     /// Tests that both source tree -> source dist -> wheel and source tree -> wheel include the
-    /// right files. Also checks that the resulting archives are byte-by-byte identical
+    /// right files. Also checks that the resulting archives are byte-for-byte identical
     /// independent of the build path or platform, with the caveat that we cannot serialize an
-    /// executable bit on Window. This ensures reproducible builds and best-effort
+    /// executable bit on Windows. This ensures reproducible builds and best-effort
     /// platform-independent deterministic builds.
     #[test]
     fn built_by_uv_building() {
@@ -746,30 +745,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn editable_wheel_compression() -> Result<(), Error> {
+    #[test_case(build_wheel, Compression::Deflate; "wheel")]
+    #[test_case(build_editable, Compression::Stored; "editable")]
+    fn editable_wheel_compression(
+        build: impl FnOnce(&Path, &Path, Option<&Path>, &str, bool) -> Result<WheelFilename, Error>,
+        compression: Compression,
+    ) -> Result<(), Error> {
         let _preview = uv_preview::test::with_features(&[]);
         let source = Path::new("../../test/packages/built-by-uv");
         let dist = TempDir::new()?;
 
-        let filename = build_wheel(source, dist.path(), None, MOCK_UV_VERSION, false)?;
-        let wheel = block_on(read_wheel(&dist.path().join(filename.to_string())));
-        let filename = build_editable(source, dist.path(), None, MOCK_UV_VERSION, false)?;
-        let editable = block_on(read_wheel(&dist.path().join(filename.to_string())));
+        let filename = build(source, dist.path(), None, MOCK_UV_VERSION, false)?;
+        let archive = block_on(read_wheel(&dist.path().join(filename.to_string())));
 
-        for (archive, compression) in [
-            (wheel, Compression::Deflate),
-            (editable, Compression::Stored),
-        ] {
-            assert!(!archive.file().entries().is_empty());
-            for entry in archive.file().entries() {
-                let expected = if entry.dir()? {
-                    Compression::Stored
-                } else {
-                    compression
-                };
-                assert_eq!(entry.compression(), expected);
-            }
+        assert!(!archive.file().entries().is_empty());
+        for entry in archive.file().entries() {
+            let expected = if entry.dir()? {
+                Compression::Stored
+            } else {
+                compression
+            };
+            assert_eq!(entry.compression(), expected);
         }
         Ok(())
     }

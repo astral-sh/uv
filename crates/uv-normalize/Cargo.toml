@@ -25,3 +25,6 @@ thiserror = { workspace = true }
 
 [features]
 schemars = ["dep:schemars", "uv-small-str/schemars"]
+
+[dev-dependencies]
+test-case = { workspace = true }

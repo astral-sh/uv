@@ -61,3 +61,4 @@ schemars = ["uv-fs/schemars"]
 anyhow = { workspace = true }
 assert_fs = { workspace = true }
 indoc = { workspace = true }
+test-case = { workspace = true }

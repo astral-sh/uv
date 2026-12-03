@@ -168,73 +168,55 @@ impl From<InvalidPipGroupPathError> for InvalidPipGroupError {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn normalize() {
-        let inputs = [
-            "friendly-bard",
-            "Friendly-Bard",
-            "FRIENDLY-BARD",
-            "friendly.bard",
-            "friendly_bard",
-            "friendly--bard",
-            "friendly-.bard",
-            "FrIeNdLy-._.-bArD",
-        ];
-        for input in inputs {
-            assert_eq!(
-                validate_and_normalize_ref(input).unwrap().as_ref(),
-                "friendly-bard"
-            );
-        }
+    #[test_case("friendly-bard"; "normalized")]
+    #[test_case("Friendly-Bard"; "title_case")]
+    #[test_case("FRIENDLY-BARD"; "uppercase")]
+    #[test_case("friendly.bard"; "dot_separator")]
+    #[test_case("friendly_bard"; "underscore_separator")]
+    #[test_case("friendly--bard"; "double_dash_separator")]
+    #[test_case("friendly-.bard"; "dash_dot_separator")]
+    #[test_case("FrIeNdLy-._.-bArD"; "mixed_case_and_separators")]
+    fn normalize(input: &str) {
+        assert_eq!(
+            validate_and_normalize_ref(input).unwrap().as_ref(),
+            "friendly-bard"
+        );
     }
 
-    #[test]
-    fn check() {
-        let inputs = ["friendly-bard", "friendlybard"];
-        for input in inputs {
-            assert!(is_normalized(input).unwrap(), "{input:?}");
-        }
-
-        let inputs = [
-            "friendly.bard",
-            "friendly.BARD",
-            "friendly_bard",
-            "friendly--bard",
-            "friendly-.bard",
-            "FrIeNdLy-._.-bArD",
-        ];
-        for input in inputs {
-            assert!(!is_normalized(input).unwrap(), "{input:?}");
-        }
+    #[test_case("friendly-bard", true; "normalized_with_dash")]
+    #[test_case("friendlybard", true; "normalized_without_dash")]
+    #[test_case("friendly.bard", false; "dot_separator")]
+    #[test_case("friendly.BARD", false; "dot_separator_and_uppercase")]
+    #[test_case("friendly_bard", false; "underscore_separator")]
+    #[test_case("friendly--bard", false; "double_dash_separator")]
+    #[test_case("friendly-.bard", false; "dash_dot_separator")]
+    #[test_case("FrIeNdLy-._.-bArD", false; "mixed_case_and_separators")]
+    fn check(input: &str, expected: bool) {
+        assert_eq!(is_normalized(input).unwrap(), expected, "{input:?}");
     }
 
-    #[test]
-    fn unchanged() {
-        // Unchanged
-        let unchanged = ["friendly-bard", "1okay", "okay2"];
-        for input in unchanged {
-            assert_eq!(validate_and_normalize_ref(input).unwrap().as_ref(), input);
-            assert!(is_normalized(input).unwrap());
-        }
+    #[test_case("friendly-bard")]
+    #[test_case("1okay")]
+    #[test_case("okay2")]
+    fn unchanged(input: &str) {
+        assert_eq!(validate_and_normalize_ref(input).unwrap().as_ref(), input);
+        assert!(is_normalized(input).unwrap());
     }
 
-    #[test]
-    fn failures() {
-        let failures = [
-            "",
-            " starts-with-space",
-            "-starts-with-dash",
-            "ends-with-dash-",
-            "ends-with-space ",
-            "includes!invalid-char",
-            "space in middle",
-            "alpha-α",
-        ];
-        for input in failures {
-            assert!(validate_and_normalize_ref(input).is_err());
-            assert!(is_normalized(input).is_err());
-        }
+    #[test_case(""; "empty")]
+    #[test_case(" starts-with-space"; "leading_space")]
+    #[test_case("-starts-with-dash"; "leading_dash")]
+    #[test_case("ends-with-dash-"; "trailing_dash")]
+    #[test_case("ends-with-space "; "trailing_space")]
+    #[test_case("includes!invalid-char"; "punctuation")]
+    #[test_case("space in middle"; "internal_space")]
+    #[test_case("alpha-α"; "non_ascii")]
+    fn failures(input: &str) {
+        assert!(validate_and_normalize_ref(input).is_err());
+        assert!(is_normalized(input).is_err());
     }
 }

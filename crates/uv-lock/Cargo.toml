@@ -70,4 +70,5 @@ uuid = { workspace = true, features = ["v4"] }
 [dev-dependencies]
 indoc = { workspace = true }
 insta = { workspace = true }
+test-case = { workspace = true }
 toml = { workspace = true }

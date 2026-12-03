@@ -55,6 +55,7 @@ anstream = { workspace = true }
 fastrand = { workspace = true }
 insta = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }
 wiremock = { workspace = true }
 
 [features]

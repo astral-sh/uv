@@ -712,6 +712,8 @@ impl Display for VersionRangesDisplay<'_> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     fn range(specifiers: &str) -> Ranges<Version> {
@@ -812,129 +814,113 @@ mod tests {
     /// See: <https://github.com/pypa/packaging/pull/1140>
     /// See: <https://github.com/astral-sh/uv/issues/20229>
     /// See: <https://github.com/astral-sh/uv/pull/19778>
-    #[test]
-    fn exclusive_post_release_ordering() {
-        for (specifier, candidate, expected) in [
-            // Pre-releases of the specified post-release are excluded.
-            ("<1.0.post1", "1.0.post1.dev0", false),
-            ("<1.0.post0", "1.0.post0.dev0", false),
-            // Pre-releases of the base release are included.
-            ("<1.0.post1", "1.0.dev0", true),
-            ("<1.0.post1", "1.0a1", true),
-            ("<1.0.post1", "1.0rc1", true),
-            ("<1.0.post0", "1.0.dev0", true),
-            ("<1.0.post0", "1.0a1", true),
-            ("<1.0.post0", "1.0b1", true),
-            ("<1.0.post0", "1.0rc2", true),
-            // Development releases of an earlier post-release are included.
-            ("<1.0.post1", "1.0.post0.dev0", true),
-            ("<1.0.post2", "1.0.post1.dev0", true),
-            ("<1.0.post10", "1.0.post9.dev0", true),
-            // Final, post, local, and earlier-base releases preserve their ordering.
-            ("<1.0.post1", "1.0", true),
-            ("<1.0.post1", "1.0.post0", true),
-            ("<1.0.post1", "0.9", true),
-            ("<1.0.post0", "1.0", true),
-            ("<1.0.post10", "1.0.post9", true),
-            ("<1.0.post1", "1.0+local", true),
-            ("<1.0.post1", "1.0.post0+local", true),
-            ("<1.0.post1", "0.9.dev0", true),
-            ("<1.0.post1", "1.0.post1", false),
-            ("<1.0.post1", "1.1", false),
-            // Epochs and pre-release post-releases preserve all components of the bound.
-            ("<1!1.0.post1", "1!1.0a1", true),
-            ("<1!1.0.post1", "1!1.0.post1.dev0", false),
-            ("<1.0a1.post1", "1.0a1.post1.dev0", true),
-            // A post-release lower bound admits every later public version, but not locals of
-            // the specified version.
-            (">1.0.post0", "1.0.post0+local", false),
-            (">1.0.post0", "1.0.post1.dev0", true),
-            (">1.0.post0", "1.0.post1.dev1", true),
-        ] {
-            let specifier = specifier.parse::<VersionSpecifier>().unwrap();
-            let candidate = version(candidate);
-            assert_eq!(
-                Ranges::<Version>::from(specifier.clone()).contains(&candidate),
-                expected,
-                "expected `{specifier}` to contain `{candidate}`: {expected}"
-            );
-        }
+    // Pre-releases of the specified post-release are excluded.
+    #[test_case("<1.0.post1", "1.0.post1.dev0", false)]
+    #[test_case("<1.0.post0", "1.0.post0.dev0", false)]
+    // Pre-releases of the base release are included.
+    #[test_case("<1.0.post1", "1.0.dev0", true)]
+    #[test_case("<1.0.post1", "1.0a1", true)]
+    #[test_case("<1.0.post1", "1.0rc1", true)]
+    #[test_case("<1.0.post0", "1.0.dev0", true)]
+    #[test_case("<1.0.post0", "1.0a1", true)]
+    #[test_case("<1.0.post0", "1.0b1", true)]
+    #[test_case("<1.0.post0", "1.0rc2", true)]
+    // Development releases of an earlier post-release are included.
+    #[test_case("<1.0.post1", "1.0.post0.dev0", true)]
+    #[test_case("<1.0.post2", "1.0.post1.dev0", true)]
+    #[test_case("<1.0.post10", "1.0.post9.dev0", true)]
+    // Final, post, local, and earlier-base releases preserve their ordering.
+    #[test_case("<1.0.post1", "1.0", true)]
+    #[test_case("<1.0.post1", "1.0.post0", true)]
+    #[test_case("<1.0.post1", "0.9", true)]
+    #[test_case("<1.0.post0", "1.0", true)]
+    #[test_case("<1.0.post10", "1.0.post9", true)]
+    #[test_case("<1.0.post1", "1.0+local", true)]
+    #[test_case("<1.0.post1", "1.0.post0+local", true)]
+    #[test_case("<1.0.post1", "0.9.dev0", true)]
+    #[test_case("<1.0.post1", "1.0.post1", false)]
+    #[test_case("<1.0.post1", "1.1", false)]
+    // Epochs and pre-release post-releases preserve all components of the bound.
+    #[test_case("<1!1.0.post1", "1!1.0a1", true)]
+    #[test_case("<1!1.0.post1", "1!1.0.post1.dev0", false)]
+    #[test_case("<1.0a1.post1", "1.0a1.post1.dev0", true)]
+    // A post-release lower bound admits every later public version, but not locals of
+    // the specified version.
+    #[test_case(">1.0.post0", "1.0.post0+local", false)]
+    #[test_case(">1.0.post0", "1.0.post1.dev0", true)]
+    #[test_case(">1.0.post0", "1.0.post1.dev1", true)]
+    fn exclusive_post_release_ordering(specifier: &str, candidate: &str, expected: bool) {
+        let specifier = specifier.parse::<VersionSpecifier>().unwrap();
+        let candidate = version(candidate);
+        assert_eq!(
+            Ranges::<Version>::from(specifier.clone()).contains(&candidate),
+            expected,
+            "expected `{specifier}` to contain `{candidate}`: {expected}"
+        );
     }
 
     /// Test that `>V` excludes only post-releases of the specified version.
     ///
     /// See: <https://github.com/pypa/packaging/pull/1141>
-    #[test]
-    fn greater_than_post_release_exclusion() {
-        for (specifier, candidate, expected) in [
-            // Development releases have no post-releases of their own.
-            (">1.0.dev0", "1.0.post0", true),
-            (">1.0.dev1", "1.0a1.post0", true),
-            (">1.0a1.dev1", "1.0a1.post0", true),
-            (">1.0.dev1", "1.0.dev0", false),
-            // A pre-release bound excludes only its own post-releases.
-            (">1.0a1", "1.0.post0", true),
-            (">1.0b1", "1.0.post0", true),
-            (">1.0rc1", "1.0.post0", true),
-            (">1.0a1", "1.0a2.post0", true),
-            (">1.0a1", "1.0a1.post0", false),
-            (">1.0a1", "1.0a1.post0.dev0", false),
-            (">1.0a1", "1.0.0a1.post0", false),
-            // Final and post-release bounds retain their usual exclusions and ordering.
-            (">1.0", "1.0.post0", false),
-            (">1.0", "1.1.post0", true),
-            (">1.0.post0", "1.0.post1", true),
-            // Epochs and local labels participate in the same comparisons.
-            (">1!1.0.dev0", "1!1.0.post0", true),
-            (">1!1.0", "2!1.0.post0", true),
-            (">1!1.0.dev0", "1.0.post0", false),
-            (">1.0.dev0", "1.0.post0+local", true),
-            (">1.0.dev0", "1.0.dev0+local", false),
-            (">1.0a1", "1.0a1.post0+local", false),
-        ] {
-            let specifier = specifier.parse::<VersionSpecifier>().unwrap();
-            let candidate = version(candidate);
-            assert_eq!(
-                specifier.contains(&candidate),
-                expected,
-                "expected `{specifier}` to contain `{candidate}`: {expected}"
-            );
-            assert_eq!(
-                Ranges::<Version>::from(specifier.clone()).contains(&candidate),
-                expected,
-                "expected range for `{specifier}` to contain `{candidate}`: {expected}"
-            );
-        }
+    // Development releases have no post-releases of their own.
+    #[test_case(">1.0.dev0", "1.0.post0", true)]
+    #[test_case(">1.0.dev1", "1.0a1.post0", true)]
+    #[test_case(">1.0a1.dev1", "1.0a1.post0", true)]
+    #[test_case(">1.0.dev1", "1.0.dev0", false)]
+    // A pre-release bound excludes only its own post-releases.
+    #[test_case(">1.0a1", "1.0.post0", true)]
+    #[test_case(">1.0b1", "1.0.post0", true)]
+    #[test_case(">1.0rc1", "1.0.post0", true)]
+    #[test_case(">1.0a1", "1.0a2.post0", true)]
+    #[test_case(">1.0a1", "1.0a1.post0", false)]
+    #[test_case(">1.0a1", "1.0a1.post0.dev0", false)]
+    #[test_case(">1.0a1", "1.0.0a1.post0", false)]
+    // Final and post-release bounds retain their usual exclusions and ordering.
+    #[test_case(">1.0", "1.0.post0", false)]
+    #[test_case(">1.0", "1.1.post0", true)]
+    #[test_case(">1.0.post0", "1.0.post1", true)]
+    // Epochs and local labels participate in the same comparisons.
+    #[test_case(">1!1.0.dev0", "1!1.0.post0", true)]
+    #[test_case(">1!1.0", "2!1.0.post0", true)]
+    #[test_case(">1!1.0.dev0", "1.0.post0", false)]
+    #[test_case(">1.0.dev0", "1.0.post0+local", true)]
+    #[test_case(">1.0.dev0", "1.0.dev0+local", false)]
+    #[test_case(">1.0a1", "1.0a1.post0+local", false)]
+    fn greater_than_post_release_exclusion(specifier: &str, candidate: &str, expected: bool) {
+        let specifier = specifier.parse::<VersionSpecifier>().unwrap();
+        let candidate = version(candidate);
+        assert_eq!(
+            specifier.contains(&candidate),
+            expected,
+            "expected `{specifier}` to contain `{candidate}`: {expected}"
+        );
+        assert_eq!(
+            Ranges::<Version>::from(specifier.clone()).contains(&candidate),
+            expected,
+            "expected range for `{specifier}` to contain `{candidate}`: {expected}"
+        );
     }
 
     /// Test the compound `<V.postN` cases covered by `packaging`.
     ///
     /// See: <https://github.com/pypa/packaging/pull/1140>
-    #[test]
-    fn less_than_post_release_intersections() {
-        for (specifiers, candidate, expected) in [
-            ("==1.0.dev0,<1.0.post1", "1.0.dev0", true),
-            ("==1.0a1,<1.0.post0", "1.0a1", true),
-            ("==1.0.post0.dev0,<1.0.post1", "1.0.post0.dev0", true),
-            (">=1.0,<1.0.post1", "1.0", true),
-            (">=1.0,<1.0.post1", "1.0.post0", true),
-            (">=1.0,<1.0.post1", "1.0.dev0", false),
-            (">=1.0.dev0,<1.0.post1", "1.0.dev0", true),
-            (">=1.0.dev0,<1.0.post1", "1.0a1", true),
-            (">=1.0.dev0,<1.0.post1", "1.0.post0.dev0", true),
-            (">=1.0.dev0,<1.0.post1,!=1.0,!=1.0.post0", "1.0.dev0", true),
-            (
-                ">=1.0.dev0,<1.0.post1,!=1.0,!=1.0.post0",
-                "1.0.post0.dev0",
-                true,
-            ),
-        ] {
-            assert_eq!(
-                range(specifiers).contains(&version(candidate)),
-                expected,
-                "expected `{specifiers}` to contain `{candidate}`: {expected}"
-            );
-        }
+    #[test_case("==1.0.dev0,<1.0.post1", "1.0.dev0", true; "exact_dev_release")]
+    #[test_case("==1.0a1,<1.0.post0", "1.0a1", true)]
+    #[test_case("==1.0.post0.dev0,<1.0.post1", "1.0.post0.dev0", true)]
+    #[test_case(">=1.0,<1.0.post1", "1.0", true)]
+    #[test_case(">=1.0,<1.0.post1", "1.0.post0", true)]
+    #[test_case(">=1.0,<1.0.post1", "1.0.dev0", false)]
+    #[test_case(">=1.0.dev0,<1.0.post1", "1.0.dev0", true; "inclusive_dev_release")]
+    #[test_case(">=1.0.dev0,<1.0.post1", "1.0a1", true)]
+    #[test_case(">=1.0.dev0,<1.0.post1", "1.0.post0.dev0", true)]
+    #[test_case(">=1.0.dev0,<1.0.post1,!=1.0,!=1.0.post0", "1.0.dev0", true)]
+    #[test_case(">=1.0.dev0,<1.0.post1,!=1.0,!=1.0.post0", "1.0.post0.dev0", true)]
+    fn less_than_post_release_intersections(specifiers: &str, candidate: &str, expected: bool) {
+        assert_eq!(
+            range(specifiers).contains(&version(candidate)),
+            expected,
+            "expected `{specifiers}` to contain `{candidate}`: {expected}"
+        );
     }
 
     /// Test the monotonicity properties covered by `packaging`'s property tests.

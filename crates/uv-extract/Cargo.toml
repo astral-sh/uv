@@ -47,6 +47,7 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+test-case = { workspace = true }
 
 [features]
 default = []

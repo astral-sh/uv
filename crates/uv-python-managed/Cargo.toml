@@ -65,6 +65,7 @@ uv-pep440 = { workspace = true }
 indoc = { workspace = true }
 insta = { workspace = true }
 temp-env = { workspace = true }
+test-case = { workspace = true }
 
 [build-dependencies]
 uv-static = { workspace = true }

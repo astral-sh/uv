@@ -1313,6 +1313,8 @@ fn implied_python_markers(filename: &WheelFilename) -> MarkerTree {
 mod tests {
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[track_caller]
@@ -1465,45 +1467,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_macos_platform_markers() {
-        for (tag, expected) in [
-            (
-                "macosx_10_5_x86_64",
-                "sys_platform == 'darwin' and platform_machine == 'x86_64' and platform_release >= '9.0.0'",
-            ),
-            (
-                "macosx_10_9_universal2",
-                "sys_platform == 'darwin' and ((platform_machine == 'x86_64' and platform_release >= '13.0.0') or (platform_machine == 'arm64' and platform_release >= '20.0.0'))",
-            ),
-            (
-                "macosx_10_16_universal2",
-                "sys_platform == 'darwin' and (platform_machine == 'arm64' or platform_machine == 'x86_64') and platform_release >= '20.0.0'",
-            ),
-            (
-                "macosx_15_0_arm64",
-                "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '24.0.0'",
-            ),
-            (
-                "macosx_26_0_arm64",
-                "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.0.0'",
-            ),
-            (
-                "macosx_27_0_arm64",
-                "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '27.0.0'",
-            ),
-            (
-                "macosx_26_0_arm64.macosx_15_0_x86_64",
-                "sys_platform == 'darwin' and ((platform_machine == 'arm64' and platform_release >= '25.0.0') or (platform_machine == 'x86_64' and platform_release >= '24.0.0'))",
-            ),
-        ] {
-            let filename =
-                WheelFilename::from_str(&format!("example-1.0-py3-none-{tag}.whl")).unwrap();
-            assert_eq!(
-                implied_platform_markers(filename.platform_tags()),
-                MarkerTree::from_str(expected).unwrap()
-            );
-        }
+    #[test_case(
+        "macosx_10_5_x86_64",
+        "sys_platform == 'darwin' and platform_machine == 'x86_64' and platform_release >= '9.0.0'";
+        "macos_10_5_x86_64"
+    )]
+    #[test_case(
+        "macosx_10_9_universal2",
+        "sys_platform == 'darwin' and ((platform_machine == 'x86_64' and platform_release >= '13.0.0') or (platform_machine == 'arm64' and platform_release >= '20.0.0'))";
+        "macos_10_9_universal2"
+    )]
+    #[test_case(
+        "macosx_10_16_universal2",
+        "sys_platform == 'darwin' and (platform_machine == 'arm64' or platform_machine == 'x86_64') and platform_release >= '20.0.0'";
+        "macos_10_16_universal2"
+    )]
+    #[test_case(
+        "macosx_15_0_arm64",
+        "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '24.0.0'";
+        "macos_15_0_arm64"
+    )]
+    #[test_case(
+        "macosx_26_0_arm64",
+        "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.0.0'";
+        "macos_26_0_arm64"
+    )]
+    #[test_case(
+        "macosx_27_0_arm64",
+        "sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '27.0.0'";
+        "macos_27_0_arm64"
+    )]
+    #[test_case(
+        "macosx_26_0_arm64.macosx_15_0_x86_64",
+        "sys_platform == 'darwin' and ((platform_machine == 'arm64' and platform_release >= '25.0.0') or (platform_machine == 'x86_64' and platform_release >= '24.0.0'))";
+        "mixed_macos_versions"
+    )]
+    fn test_macos_platform_markers(tag: &str, expected: &str) {
+        assert_platform_markers(&format!("example-1.0-py3-none-{tag}.whl"), expected);
     }
 
     #[test]

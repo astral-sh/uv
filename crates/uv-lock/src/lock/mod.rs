@@ -11149,6 +11149,7 @@ fn is_wheel_unreachable_for_marker(
 mod tests {
     use std::slice;
 
+    use test_case::test_case;
     use uv_distribution_types::HashCollection;
     use uv_pep440::VersionSpecifiers;
     use uv_pep508::MarkerEnvironmentBuilder;
@@ -11712,19 +11713,15 @@ source = { editable = "path/to/a" }
         insta::assert_debug_snapshot!(result);
     }
 
-    #[test]
-    fn wheel_sources_deserialize() {
-        for source in [
-            r#"url = "https://example.com/dependency-1.0.0-py3-none-any.whl""#,
-            r#"path = "dependency-1.0.0-py3-none-any.whl""#,
-            r#"filename = "dependency-1.0.0-py3-none-any.whl""#,
-        ] {
-            let wheel: Wheel = toml::from_str(source).expect("valid wheel source");
-            assert_eq!(
-                wheel.filename.to_string(),
-                "dependency-1.0.0-py3-none-any.whl"
-            );
-        }
+    #[test_case(r#"url = "https://example.com/dependency-1.0.0-py3-none-any.whl""#; "url")]
+    #[test_case(r#"path = "dependency-1.0.0-py3-none-any.whl""#; "path")]
+    #[test_case(r#"filename = "dependency-1.0.0-py3-none-any.whl""#; "filename")]
+    fn wheel_sources_deserialize(source: &str) {
+        let wheel: Wheel = toml::from_str(source).expect("valid wheel source");
+        assert_eq!(
+            wheel.filename.to_string(),
+            "dependency-1.0.0-py3-none-any.whl"
+        );
     }
 
     #[test]

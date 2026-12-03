@@ -475,6 +475,8 @@ pub enum WheelFilenameError {
 mod tests {
     use std::error::Error;
 
+    use test_case::test_case;
+
     use uv_platform_tags::{Arch, Os, Platform, TagsOptions};
 
     use super::*;
@@ -592,8 +594,12 @@ mod tests {
         "#);
     }
 
-    #[test]
-    fn netbsd_release_casing() -> Result<(), Box<dyn Error>> {
+    #[test_case("11_0_STABLE_amd64", true; "uppercase")]
+    #[test_case("11_0_stable_amd64", true; "lowercase")]
+    #[test_case("11_0_StAbLe_amd64", true; "mixed_case")]
+    #[test_case("10_0_stable_amd64", false; "older_release")]
+    #[test_case("11_0_stable_aarch64", false; "incompatible_architecture")]
+    fn netbsd_release_casing(suffix: &str, compatible: bool) -> Result<(), Box<dyn Error>> {
         let tags = Tags::from_env(
             Platform::new(
                 Os::NetBsd {
@@ -606,23 +612,14 @@ mod tests {
             (3, 14),
             TagsOptions::default(),
         )?;
-        for (suffix, compatible) in [
-            ("11_0_STABLE_amd64", true),
-            ("11_0_stable_amd64", true),
-            ("11_0_StAbLe_amd64", true),
-            ("10_0_stable_amd64", false),
-            ("11_0_stable_aarch64", false),
-        ] {
-            let wheel = WheelFilename::from_str(&format!(
-                "pyreqwest-0.13.0-cp314-cp314-netbsd_{suffix}.whl"
-            ))?;
-            assert_eq!(wheel.is_compatible(&tags), compatible, "{wheel}");
-            assert_eq!(
-                wheel.compatibility(&tags).is_compatible(),
-                compatible,
-                "{wheel}"
-            );
-        }
+        let wheel =
+            WheelFilename::from_str(&format!("pyreqwest-0.13.0-cp314-cp314-netbsd_{suffix}.whl"))?;
+        assert_eq!(wheel.is_compatible(&tags), compatible, "{wheel}");
+        assert_eq!(
+            wheel.compatibility(&tags).is_compatible(),
+            compatible,
+            "{wheel}"
+        );
         Ok(())
     }
 
@@ -716,27 +713,20 @@ mod tests {
         "#);
     }
 
-    #[test]
-    fn pep825_variant_filenames() -> Result<(), Box<dyn std::error::Error>> {
-        for (filename, label) in [
-            (
-                "numpy-2.3.2-cp313-cp313t-musllinux_1_2_x86_64-x86_64_v3_openblas.whl",
-                "x86_64_v3_openblas",
-            ),
-            (
-                "numpy-2.3.2-7-cp313-cp313t-musllinux_1_2_x86_64-x86_64_v3_openblas.whl",
-                "x86_64_v3_openblas",
-            ),
-            ("numpy-2.3.2-future99-none-any-null.whl", "null"),
-            ("numpy-2.3.2-cp312.cp313-none-any-cpu.v3.whl", "cpu.v3"),
-        ] {
-            let wheel = WheelFilename::from_str(filename)?;
-            assert_eq!(wheel.to_string(), filename);
-            assert_eq!(
-                wheel.variant().map(ToString::to_string).as_deref(),
-                Some(label)
-            );
-        }
+    #[test_case("numpy-2.3.2-cp313-cp313t-musllinux_1_2_x86_64-x86_64_v3_openblas.whl", "x86_64_v3_openblas"; "openblas")]
+    #[test_case("numpy-2.3.2-7-cp313-cp313t-musllinux_1_2_x86_64-x86_64_v3_openblas.whl", "x86_64_v3_openblas"; "openblas_with_build_tag")]
+    #[test_case("numpy-2.3.2-future99-none-any-null.whl", "null"; "null_variant")]
+    #[test_case("numpy-2.3.2-cp312.cp313-none-any-cpu.v3.whl", "cpu.v3"; "multiple_python_tags")]
+    fn pep825_variant_filenames(
+        filename: &str,
+        label: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let wheel = WheelFilename::from_str(filename)?;
+        assert_eq!(wheel.to_string(), filename);
+        assert_eq!(
+            wheel.variant().map(ToString::to_string).as_deref(),
+            Some(label)
+        );
         Ok(())
     }
 
@@ -775,20 +765,15 @@ mod tests {
         "#);
     }
 
-    #[test]
-    fn from_and_to_string() {
-        let wheel_names = &[
-            "django_allauth-0.51.0-py3-none-any.whl",
-            "osm2geojson-0.2.4-py3-none-any.whl",
-            "numpy-1.26.2-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-            "dummy_project-0.0.1-py3-none-any-36266d4d.whl",
-        ];
-        for wheel_name in wheel_names {
-            assert_eq!(
-                WheelFilename::from_str(wheel_name).unwrap().to_string(),
-                *wheel_name
-            );
-        }
+    #[test_case("django_allauth-0.51.0-py3-none-any.whl"; "pure_python")]
+    #[test_case("osm2geojson-0.2.4-py3-none-any.whl"; "numeric_name")]
+    #[test_case("numpy-1.26.2-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"; "multiple_platform_tags")]
+    #[test_case("dummy_project-0.0.1-py3-none-any-36266d4d.whl"; "variant")]
+    fn from_and_to_string(wheel_name: &str) {
+        assert_eq!(
+            WheelFilename::from_str(wheel_name).unwrap().to_string(),
+            wheel_name
+        );
     }
 
     #[test]

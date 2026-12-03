@@ -950,6 +950,7 @@ fn requirement_specifiers(requirement: &Requirement) -> Option<&uv_pep440::Versi
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
+    use test_case::test_case;
 
     use super::{
         TemplateKind, check_generated_file, compile_requirements, load_scenarios,
@@ -972,29 +973,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scenario_suites_require_pypi_feature() {
-        for (template, expected_gate) in [
-            (
-                TemplateKind::Install,
-                r#"#![cfg(all(feature = "test-python", feature = "test-pypi", unix))]"#,
-            ),
-            (
-                TemplateKind::Compile,
-                r#"#![cfg(all(feature = "test-python", feature = "test-pypi", unix))]"#,
-            ),
-            (
-                TemplateKind::Lock,
-                r#"#![cfg(all(feature = "test-python", feature = "test-pypi"))]"#,
-            ),
-        ] {
-            let output = render(template, &[]).expect("empty scenario suite should render");
-            let gate = output
-                .lines()
-                .find(|line| line.starts_with("#![cfg"))
-                .expect("scenario suite should contain a feature gate");
-            assert_eq!(gate, expected_gate);
-        }
+    #[test_case(TemplateKind::Install, r#"#![cfg(all(feature = "test-python", feature = "test-pypi", unix))]"#; "install")]
+    #[test_case(TemplateKind::Compile, r#"#![cfg(all(feature = "test-python", feature = "test-pypi", unix))]"#; "compile")]
+    #[test_case(TemplateKind::Lock, r#"#![cfg(all(feature = "test-python", feature = "test-pypi"))]"#; "lock")]
+    fn scenario_suites_require_pypi_feature(template: TemplateKind, expected_gate: &str) {
+        let output = render(template, &[]).expect("empty scenario suite should render");
+        let gate = output
+            .lines()
+            .find(|line| line.starts_with("#![cfg"))
+            .expect("scenario suite should contain a feature gate");
+        assert_eq!(gate, expected_gate);
     }
 
     #[test]
@@ -1034,8 +1022,10 @@ mod tests {
         assert!(!scenarios.is_empty());
     }
 
-    #[test]
-    fn scenario_can_skip_generated_tests() {
+    #[test_case(TemplateKind::Install; "install")]
+    #[test_case(TemplateKind::Compile; "compile")]
+    #[test_case(TemplateKind::Lock; "lock")]
+    fn scenario_can_skip_generated_tests(template: TemplateKind) {
         let temporary_directory =
             tempfile::tempdir().expect("temporary directory should be created");
         fs_err::write(
@@ -1059,13 +1049,7 @@ kind = "compile"
         let scenarios =
             load_scenarios_from(temporary_directory.path()).expect("scenario should parse");
         assert_eq!(scenarios.len(), 1);
-        for template in [
-            TemplateKind::Install,
-            TemplateKind::Compile,
-            TemplateKind::Lock,
-        ] {
-            assert!(scenarios_for_template(template, &scenarios).is_empty());
-        }
+        assert!(scenarios_for_template(template, &scenarios).is_empty());
     }
 
     #[test]

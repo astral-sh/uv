@@ -516,6 +516,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     #[cfg(unix)]
     use std::assert_matches;
 
@@ -523,36 +525,29 @@ mod tests {
     use std::cmp;
     use std::task::{Context, Poll};
 
-    #[test]
-    fn test_normalize() {
-        let success_cases = [
-            ("foo", Cow::Borrowed("foo")),
-            ("foo", Cow::Borrowed("foo")),
-            ("foo/", Cow::Borrowed("foo")),
-            ("./foo", Cow::Borrowed("foo")),
-            ("././foo/bar///", Cow::Borrowed("foo/bar")),
-            ("foo//bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/./bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/.///./bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/bar/..", Cow::Owned("foo".to_string())),
-            ("foo/bar/../../baz", Cow::Owned("baz".to_string())),
-        ];
-        for (path, expected) in success_cases {
-            let normalized = super::normalize_dirhash_path(path).unwrap();
-            assert_eq!(normalized, expected);
-        }
-        let error_cases = [
-            "",
-            "/",
-            "/foo",
-            "///foo",
-            "..",
-            "foo/..",
-            "foo/bar/../../../baz",
-        ];
-        for path in error_cases {
-            super::normalize_dirhash_path(path).unwrap_err();
-        }
+    #[test_case("foo", "foo"; "plain_path")]
+    #[test_case("foo/", "foo"; "trailing_slash")]
+    #[test_case("./foo", "foo"; "leading_dot")]
+    #[test_case("././foo/bar///", "foo/bar"; "leading_dots_and_trailing_slashes")]
+    #[test_case("foo//bar", "foo/bar"; "double_slash")]
+    #[test_case("foo/./bar", "foo/bar"; "dot")]
+    #[test_case("foo/.///./bar", "foo/bar"; "dots_and_extra_slashes")]
+    #[test_case("foo/bar/..", "foo"; "parent")]
+    #[test_case("foo/bar/../../baz", "baz"; "multiple_parents")]
+    fn test_normalize(path: &str, expected: &str) -> Result<(), DirhashError> {
+        assert_eq!(super::normalize_dirhash_path(path)?, expected);
+        Ok(())
+    }
+
+    #[test_case(""; "empty_path")]
+    #[test_case("/"; "root_directory")]
+    #[test_case("/foo"; "absolute_path")]
+    #[test_case("///foo"; "multiple_leading_slashes")]
+    #[test_case(".."; "parent")]
+    #[test_case("foo/.."; "empty_normalized_path")]
+    #[test_case("foo/bar/../../../baz"; "parents_escape_root")]
+    fn test_normalize_invalid_path(path: &str) {
+        assert!(super::normalize_dirhash_path(path).is_err());
     }
 
     #[test]

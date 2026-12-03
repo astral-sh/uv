@@ -1116,6 +1116,7 @@ impl DataWithCachePolicy {
 mod tests {
     use anyhow::Result;
     use rkyv::util::AlignedVec;
+    use test_case::test_case;
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -1213,31 +1214,34 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn interrupted_policy_writes_never_accept_a_mixed_policy() -> Result<()> {
+    #[test_case(true; "growing policy")]
+    #[test_case(false; "shrinking policy")]
+    fn interrupted_policy_writes_never_accept_a_mixed_policy(grow: bool) -> Result<()> {
         let small = policy("x-small")?;
         let large = policy(&format!("x-{}", "large".repeat(20)))?;
-        for (before, after) in [(&small, &large), (&large, &small)] {
-            let original = DataWithCachePolicy::serialize(before, b"payload")?;
-            let cached = DataWithCachePolicy::from_reader(original.as_slice())?;
-            let tail =
-                DataWithCachePolicy::serialize_policy(after, &cached.entry_id, cached.data_len)?;
-            let offset = cached.policy_start;
-            let before = before.to_archived();
-            let after = after.to_archived();
-            // Model every interruption point in write_all, before set_len truncates a shorter policy.
-            for written in 0..=tail.len() {
-                let mut interrupted = original.clone();
-                interrupted.resize(interrupted.len().max(offset + written), 0);
-                interrupted[offset..offset + written].copy_from_slice(&tail[..written]);
-                if let Ok(read) = DataWithCachePolicy::from_reader(interrupted.as_slice()) {
-                    assert_eq!(&read.bytes[..read.data_len], b"payload");
-                    let policy = &read.bytes[read.policy_start..];
-                    assert!(
-                        policy == OwnedArchive::as_bytes(&before)
-                            || policy == OwnedArchive::as_bytes(&after)
-                    );
-                }
+        let (before, after) = if grow {
+            (&small, &large)
+        } else {
+            (&large, &small)
+        };
+        let original = DataWithCachePolicy::serialize(before, b"payload")?;
+        let cached = DataWithCachePolicy::from_reader(original.as_slice())?;
+        let tail = DataWithCachePolicy::serialize_policy(after, &cached.entry_id, cached.data_len)?;
+        let offset = cached.policy_start;
+        let before = before.to_archived();
+        let after = after.to_archived();
+        // Model every interruption point in write_all, before set_len truncates a shorter policy.
+        for written in 0..=tail.len() {
+            let mut interrupted = original.clone();
+            interrupted.resize(interrupted.len().max(offset + written), 0);
+            interrupted[offset..offset + written].copy_from_slice(&tail[..written]);
+            if let Ok(read) = DataWithCachePolicy::from_reader(interrupted.as_slice()) {
+                assert_eq!(&read.bytes[..read.data_len], b"payload");
+                let policy = &read.bytes[read.policy_start..];
+                assert!(
+                    policy == OwnedArchive::as_bytes(&before)
+                        || policy == OwnedArchive::as_bytes(&after)
+                );
             }
         }
         Ok(())

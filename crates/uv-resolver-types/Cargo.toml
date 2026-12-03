@@ -32,3 +32,6 @@ petgraph = { workspace = true }
 reqwest = { workspace = true }
 rustc-hash = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

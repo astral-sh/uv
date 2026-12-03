@@ -28,3 +28,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+test-case = { workspace = true }
