@@ -40,6 +40,37 @@ enum VirtualPackages {
     Exclude,
 }
 
+/// Look up the unpruned root packages for an export.
+///
+/// When exporting a workspace member, the workspace root may contribute only dependency groups.
+fn export_roots<'lock>(
+    target: &impl Installable<'lock>,
+    prune: &[PackageName],
+    groups: &DependencyGroupsWithDefaults,
+) -> impl Iterator<Item = Result<(&'lock Package, InstallableRootKind), LockError>> {
+    target
+        .roots()
+        .map(|root| (root, InstallableRootKind::Production))
+        .chain(
+            target
+                .group_root(groups)
+                .map(|root| (root, InstallableRootKind::DependencyGroups)),
+        )
+        .filter(|(root_name, _)| !prune.contains(root_name))
+        .map(|(root_name, root_kind)| {
+            let package = target
+                .lock()
+                .find_by_name(root_name)
+                .map_err(|_| LockErrorKind::MultipleRootPackages {
+                    name: root_name.clone(),
+                })?
+                .ok_or_else(|| LockErrorKind::MissingRootPackage {
+                    name: root_name.clone(),
+                })?;
+            Ok((package, root_kind))
+        })
+}
+
 /// A flat requirement, with its associated marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExportableRequirement<'lock> {
@@ -91,28 +122,8 @@ impl<'lock> ExportableRequirements<'lock> {
         let root = graph.add_node(Node::Root);
 
         // Add the workspace packages and any additional dependency-group roots to the queue.
-        for (root_name, root_kind) in target
-            .roots()
-            .map(|root| (root, InstallableRootKind::Production))
-            .chain(
-                target
-                    .group_root(groups)
-                    .map(|root| (root, InstallableRootKind::DependencyGroups)),
-            )
-        {
-            if prune.contains(root_name) {
-                continue;
-            }
-
-            let dist = target
-                .lock()
-                .find_by_name(root_name)
-                .map_err(|_| LockErrorKind::MultipleRootPackages {
-                    name: root_name.clone(),
-                })?
-                .ok_or_else(|| LockErrorKind::MissingRootPackage {
-                    name: root_name.clone(),
-                })?;
+        for export_root in export_roots(target, prune, groups) {
+            let (dist, root_kind) = export_root?;
 
             if root_kind == InstallableRootKind::Production && groups.prod() {
                 let marker = MarkerTree::TRUE;
