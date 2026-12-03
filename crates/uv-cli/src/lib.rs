@@ -4489,6 +4489,13 @@ pub struct ExportArgs {
     #[arg(long, value_enum)]
     pub format: Option<ExportFormat>,
 
+    /// Export a single-use `pylock.toml` file.
+    ///
+    /// The selected extras and dependency groups are fixed at export time. This is
+    /// currently the default for `pylock.toml` exports.
+    #[arg(long)]
+    pub single_use: bool,
+
     /// Export the entire workspace.
     ///
     /// The dependencies for all workspace members will be included in the exported requirements

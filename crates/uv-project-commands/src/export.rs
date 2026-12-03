@@ -155,6 +155,7 @@ fn resolve_lockfile_groups(
 pub async fn export(
     project_dir: &Path,
     format: Option<ExportFormat>,
+    single_use: bool,
     all_packages: bool,
     package: Vec<PackageName>,
     prune: Vec<PackageName>,
@@ -198,6 +199,38 @@ pub async fn export(
     } else {
         None
     };
+
+    // Determine the output format.
+    let output_format = |output_file: Option<&Path>| {
+        format.unwrap_or_else(|| {
+            if output_file
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            {
+                ExportFormat::RequirementsTxt
+            } else if output_file
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .is_some_and(is_pylock_toml)
+            {
+                ExportFormat::PylockToml
+            } else {
+                ExportFormat::RequirementsTxt
+            }
+        })
+    };
+    if single_use {
+        let has_pylock = match &batch {
+            Some(batch) => batch
+                .export
+                .iter()
+                .any(|entry| output_format(Some(&entry.output_file)) == ExportFormat::PylockToml),
+            None => output_format(output_file.as_deref()) == ExportFormat::PylockToml,
+        };
+        if !has_pylock {
+            bail!("`--single-use` requires the `pylock.toml` export format");
+        }
+    }
 
     // Identify the target.
     let manifest_target;
@@ -416,7 +449,7 @@ pub async fn export(
                 render_export(
                     &source,
                     lock,
-                    format,
+                    output_format(Some(&entry.output_file)),
                     entry.all_packages,
                     &entry.package,
                     &prune,
@@ -468,7 +501,7 @@ pub async fn export(
     render_export(
         &source,
         lock,
-        format,
+        output_format(output_file.as_deref()),
         all_packages,
         &package,
         &prune,
@@ -501,7 +534,7 @@ pub async fn export(
 async fn render_export<'output>(
     source: &ExportSource<'_>,
     lock: &Lock,
-    format: Option<ExportFormat>,
+    format: ExportFormat,
     all_packages: bool,
     package: &[PackageName],
     prune: &[PackageName],
@@ -561,24 +594,6 @@ async fn render_export<'output>(
                 .join(", ")
         ));
     }
-
-    // Determine the output format.
-    let format = format.unwrap_or_else(|| {
-        if output_file
-            .and_then(Path::extension)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-        {
-            ExportFormat::RequirementsTxt
-        } else if output_file
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            .is_some_and(is_pylock_toml)
-        {
-            ExportFormat::PylockToml
-        } else {
-            ExportFormat::RequirementsTxt
-        }
-    });
 
     let style = match format {
         ExportFormat::RequirementsTxt | ExportFormat::PylockToml => OutputStyle::Styled,

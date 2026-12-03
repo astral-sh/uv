@@ -6604,6 +6604,76 @@ fn pep_751_sdist_url_subdirectory() -> Result<()> {
     Ok(())
 }
 
+/// With no explicit selections, a single-use pylock includes the default group
+/// and omits the optional extra.
+#[test]
+fn pep_751_single_use() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            pdf = ["renderer"]
+
+            [dependency-groups]
+            dev = ["test-runner"]
+
+            [tool.uv.sources]
+            renderer = { path = "renderer" }
+            test-runner = { path = "test-runner" }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("test-runner/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "test-runner"
+            version = "1.0"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--single-use", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+
+    [[packages]]
+    name = "test-runner"
+    directory = { path = "test-runner", editable = false }
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_single_use_requires_pylock() {
+    let context = uv_test::test_context!("3.12");
+    uv_snapshot!(context.filters(), context.export().arg("--single-use"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--single-use` requires the `pylock.toml` export format
+    ");
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn pep_751_infer_output_format() -> Result<()> {
