@@ -1378,21 +1378,21 @@ version = "1.0.0"
         assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    #[test_case(format!("\r{CANONICAL_LOCK}"); "leading")]
-    #[test_case(format!("{CANONICAL_LOCK}\r"); "trailing")]
-    #[test_case(CANONICAL_LOCK.replace("revision = 3\n", "revision = 3\n\r"); "before root key")]
-    #[test_case(CANONICAL_LOCK.replace("dependencies = [\n", "dependencies = [\r"); "inside array")]
-    #[test_case(format!("{CANONICAL_LOCK}[options]\r"); "after table header")]
-    fn bare_carriage_returns_preserve_toml_error(input: String) {
+    #[test_case(&format!("\r{CANONICAL_LOCK}"); "leading")]
+    #[test_case(&format!("{CANONICAL_LOCK}\r"); "trailing")]
+    #[test_case(&CANONICAL_LOCK.replace("revision = 3\n", "revision = 3\n\r"); "before root key")]
+    #[test_case(&CANONICAL_LOCK.replace("dependencies = [\n", "dependencies = [\r"); "inside array")]
+    #[test_case(&format!("{CANONICAL_LOCK}[options]\r"); "after table header")]
+    fn bare_carriage_returns_preserve_toml_error(input: &str) {
         let expected =
-            toml::from_str::<Lock>(&input).expect_err("TOML rejects standalone carriage returns");
+            toml::from_str::<Lock>(input).expect_err("TOML rejects standalone carriage returns");
 
         assert!(
-            from_str(&input).is_err(),
+            from_str(input).is_err(),
             "the direct parser must reject standalone carriage returns"
         );
 
-        let actual = Lock::from_toml(&input)
+        let actual = Lock::from_toml(input)
             .expect_err("the lock reader rejects standalone carriage returns");
 
         assert_eq!(actual.to_string(), expected.to_string());
@@ -1448,7 +1448,7 @@ version = "1.0.0"
     }
 
     #[test_case(
-        CANONICAL_LOCK.replace(
+        &CANONICAL_LOCK.replace(
             "requires-python = \">=3.12\"\n",
             indoc! {r#"
                 requires-python = ">=3.12"
@@ -1458,7 +1458,7 @@ version = "1.0.0"
         ); "unknown root keys"
     )]
     #[test_case(
-        CANONICAL_LOCK.replace(
+        &CANONICAL_LOCK.replace(
             "requires-python = \">=3.12\"\n",
             indoc! {r#"
                 requires-python = ">=3.12"
@@ -1466,13 +1466,13 @@ version = "1.0.0"
             "#},
         ); "unknown inline-table keys"
     )]
-    #[test_case(formatdoc! {"
+    #[test_case(&formatdoc! {"
         {CANONICAL_LOCK}
         [package.dev-dependencies]
         dev = []
         dev = []
     "}; "dependency-group keys")]
-    #[test_case(formatdoc! {"
+    #[test_case(&formatdoc! {"
         {CANONICAL_LOCK}
         [package.metadata]
         unknown = 1
@@ -1480,15 +1480,15 @@ version = "1.0.0"
         [package.metadata]
         unknown = 2
     "}; "section headers")]
-    fn duplicate_keys_preserve_toml_error(input: String) {
-        let expected = toml::from_str::<Lock>(&input).expect_err("TOML rejects duplicate keys");
+    fn duplicate_keys_preserve_toml_error(input: &str) {
+        let expected = toml::from_str::<Lock>(input).expect_err("TOML rejects duplicate keys");
 
         assert!(
-            from_str(&input).is_err(),
+            from_str(input).is_err(),
             "the direct parser must reject duplicate keys"
         );
 
-        let actual = Lock::from_toml(&input).expect_err("the lock reader rejects duplicate keys");
+        let actual = Lock::from_toml(input).expect_err("the lock reader rejects duplicate keys");
 
         assert_eq!(actual.to_string(), expected.to_string());
     }
@@ -1603,9 +1603,9 @@ version = "1.0.0"
         }
     }
 
-    #[test_case(format!("{}0{}", "[".repeat(81), "]".repeat(81)); "arrays")]
+    #[test_case(&format!("{}0{}", "[".repeat(81), "]".repeat(81)); "arrays")]
     #[test_case(
-        (0..81).fold(String::from("0"), |nested, index| {
+        &(0..81).fold(String::from("0"), |nested, index| {
             if index % 2 == 0 {
                 format!("[{nested}]")
             } else {
@@ -1613,7 +1613,7 @@ version = "1.0.0"
             }
         }); "alternating arrays and tables"
     )]
-    fn excessive_container_depth_preserves_toml_error(nested: String) {
+    fn excessive_container_depth_preserves_toml_error(nested: &str) {
         let input = CANONICAL_LOCK.replace(
             "requires-python = \">=3.12\"\n",
             &formatdoc! {r#"
