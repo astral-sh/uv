@@ -6735,6 +6735,7 @@ dependencies = [
  "linux-raw-sys",
  "path-slash",
  "percent-encoding",
+ "rayon-core",
  "reflink-copy",
  "rustc-hash",
  "rustix",
