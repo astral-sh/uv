@@ -110,7 +110,19 @@ Proxy names must be unique across the environment and configuration files, even 
 overrides another.
 
 For a proxy named `mirror`, use `UV_INDEX_MIRROR_USERNAME` and `UV_INDEX_MIRROR_PASSWORD` for
-authentication.
+authentication. To require credentials, declare the proxy in `uv.toml` with
+`authenticate = "always"`. A proxy declared in `UV_PROXY_INDEX` takes precedence over any proxy for
+the same upstream in `uv.toml` and uses `authenticate = "auto"`.
+
+With `auto`, uv can query the proxy anonymously if credentials are missing. If the proxy returns a
+404, uv can install a package of the same name from the next index.
+
+Tool receipts record the upstream index settings. `uv tool upgrade` uses the proxy and
+authentication policy from the current configuration, ignoring any proxy saved in an older receipt.
+If no proxy is configured for the upstream, uv queries it directly.
+
+By default, tool commands read only user- and system-level
+[configuration files](./configuration-files.md). To use a project's `uv.toml`, pass `--config-file`.
 
 When downloading a file recorded in `uv.lock`, uv rewrites its URL to use the proxy without looking
 it up in the proxy's package listing. Hiding the file from the listing does not block the download:
@@ -201,10 +213,6 @@ can also fail and `uv lock` can write the mirror URLs back.
 
 `uv add --default-index <mirror-url>` leaves the mirror out of `pyproject.toml`. Pass the option
 again on subsequent commands or keep `UV_DEFAULT_INDEX` set.
-
-If you switch back to using the mirror as an ordinary index, `uv tool upgrade` can conflict with the
-proxy saved in a tool's receipt. Reinstall the tool with `uv tool install --force` and its original
-arguments.
 
 ## Pinning a package to an index
 

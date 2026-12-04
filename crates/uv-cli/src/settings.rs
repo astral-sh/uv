@@ -4728,7 +4728,6 @@ impl PipSettings {
             extra_index_url,
             index_url,
             proxy_index: args.proxy_index.combine(proxy_index),
-            saved_proxy_index: None,
             find_links: args.find_links.combine(find_links),
             no_index: args.no_index.combine(no_index),
         };
@@ -5128,38 +5127,26 @@ fn parse_failure(name: &str, expected: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use uv_auth::AuthPolicy;
     use uv_distribution_types::ProxyIndex;
 
     use crate::{IndexArgs, RegistryClientArgs};
 
     use super::*;
 
-    fn proxy_index(
-        name: &str,
-        proxy_for: &str,
-        url: &str,
-        artifact_base_url: &str,
-    ) -> anyhow::Result<ProxyIndex> {
-        let mut index = ProxyIndex::new(
-            IndexUrl::parse(url, None)?,
-            proxy_for.parse()?,
-            SafeUrl::parse(artifact_base_url)?.with_policy(Stripped),
-        );
-        index.name = Some(name.parse()?);
-        Ok(index)
-    }
-
     #[test]
-    fn proxy_indexes_do_not_persist_physical_credentials_in_tool_receipts() -> anyhow::Result<()> {
+    fn tool_receipts_record_upstream_indexes_without_proxies() -> anyhow::Result<()> {
         let mut upstream = Index::from_index_url(IndexUrl::parse("https://pypi.org/simple", None)?);
         upstream.name = Some("pypi".parse()?);
-        let proxy = proxy_index(
-            "socket",
-            "pypi",
-            "https://proxy-user:proxy-secret@proxy.example.com/simple/",
-            "https://artifact-user:artifact-secret@proxy.example.com/files/",
-        )?;
+        let mut proxy = ProxyIndex::new(
+            IndexUrl::parse(
+                "https://proxy-user:proxy-secret@proxy.example.com/simple/",
+                None,
+            )?,
+            "pypi".parse()?,
+            SafeUrl::parse("https://artifact-user:artifact-secret@proxy.example.com/files/")?
+                .with_policy(Stripped),
+        );
+        proxy.name = Some("socket".parse()?);
         let options = ResolverInstallerOptions {
             indexes: IndexOptions {
                 index: Some(vec![upstream]),
@@ -5169,11 +5156,9 @@ mod tests {
             ..ResolverInstallerOptions::default()
         };
 
-        let settings = ResolverInstallerSettings::try_from(options.clone())?;
-        let receipt =
-            uv_settings::ToolOptions::from_options(options, &settings.resolver.index_locations);
-        let wire = uv_settings::ToolOptionsWire::from(receipt);
-        let encoded = toml::to_string(&wire)?;
+        let locations = IndexLocations::try_from(options.indexes.clone())?;
+        let receipt = uv_settings::ToolOptions::from_options(options, &locations);
+        let encoded = toml::to_string(&uv_settings::ToolOptionsWire::from(receipt))?;
 
         insta::assert_snapshot!(encoded, @r#"
         [[index]]
@@ -5183,26 +5168,7 @@ mod tests {
         default = true
         format = "simple"
         authenticate = "auto"
-
-        [[proxy-index]]
-        name = "socket"
-        url = "https://proxy.example.com/simple/"
-        proxy-for = "pypi"
-        artifact-base-url = "https://proxy.example.com/files/"
-        authenticate = "always"
         "#);
-
-        let decoded: uv_settings::ToolOptionsWire = toml::from_str(&encoded)?;
-        let restored = ResolverInstallerOptions::from(uv_settings::ToolOptions::from(decoded));
-        let mut expected = proxy_index(
-            "socket",
-            "pypi",
-            "https://proxy.example.com/simple/",
-            "https://proxy.example.com/files/",
-        )?;
-        expected.authenticate = AuthPolicy::Always;
-
-        assert_eq!(restored.indexes.saved_proxy_index, Some(vec![expected]));
         Ok(())
     }
 

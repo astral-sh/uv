@@ -360,37 +360,23 @@ impl IndexLocations {
         flat_index: Vec<Index>,
         no_index: bool,
     ) -> Result<Self, ProxyIndexConfigError> {
-        Self::new_with_saved_proxies(indexes, proxy_indexes, flat_index, no_index, None)
-    }
-
-    /// Construct routes using saved tool proxies as fallbacks.
-    pub fn new_with_saved_proxies(
-        indexes: Vec<Index>,
-        configured: Vec<ProxyIndex>,
-        flat_index: Vec<Index>,
-        no_index: bool,
-        saved: Option<Vec<ProxyIndex>>,
-    ) -> Result<Self, ProxyIndexConfigError> {
         let mut locations = Self {
             indexes,
             flat_index,
             no_index,
             ..Self::default()
         };
-        if configured.is_empty() && saved.is_none() {
+        if proxy_indexes.is_empty() {
             return Ok(locations);
         }
         // Check names before precedence discards shadowed declarations.
-        locations.check_names(&configured)?;
+        locations.check_names(&proxy_indexes)?;
         if no_index {
-            if let Some(saved) = &saved {
-                locations.check_names(saved)?;
-            }
-            locations.proxy_indexes = saved.unwrap_or(configured);
+            locations.proxy_indexes = proxy_indexes;
             return Ok(locations);
         }
 
-        let selected = locations.select_proxies(configured, saved)?;
+        let selected = locations.select_proxies(proxy_indexes)?;
         let routes = build_routes(&locations, &selected)?;
         locations.proxy_indexes = selected.into_iter().map(|(_, proxy)| proxy).collect();
         locations.routes = routes;
@@ -400,11 +386,6 @@ impl IndexLocations {
     /// All ordinary index declarations in their original order, including shadowed indexes.
     pub fn index_declarations(&self) -> &[Index] {
         &self.indexes
-    }
-
-    /// The proxy declarations to save in a tool receipt.
-    pub fn proxy_declarations(&self) -> &[ProxyIndex] {
-        &self.proxy_indexes
     }
 
     /// Return configured package indexes in declaration order, excluding proxy indexes.
