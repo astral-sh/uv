@@ -26,6 +26,7 @@ encoding_rs_io = { workspace = true }
 fs-err = { workspace = true }
 path-slash = { workspace = true }
 percent-encoding = { workspace = true }
+rayon-core = { workspace = true, optional = true }
 reflink-copy = { workspace = true }
 rustc-hash = { workspace = true }
 same-file = { workspace = true }
@@ -56,6 +57,7 @@ windows = { workspace = true }
 [features]
 default = []
 clap = ["dep:clap"]
+rayon = ["dep:rayon-core"]
 tokio = ["dep:tokio", "fs-err/tokio"]
 
 [dev-dependencies]
