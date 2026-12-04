@@ -4,11 +4,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use uv_configuration::Modifications;
-use uv_distribution_types::{InstalledDistKind, Name, Resolution, ResolvedDist};
-use uv_installer::{Plan, PlanError, SitePackages};
+use uv_distribution_types::{Name, Resolution, ResolvedDist};
+use uv_installer::{BuildSettings, Plan, PlanError, SitePackages, satisfies_locked};
 use uv_lock::{Lock, Package};
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::{Requirement, VersionOrUrl};
+use uv_platform_tags::Tags;
 use uv_pypi_types::ResolverMarkerEnvironment;
 
 /// How to handle distributions outside the selected resolution.
@@ -40,6 +41,8 @@ impl RemovalPolicy<'_> {
         self,
         site_packages: SitePackages,
         resolution: &Resolution,
+        tags: &Tags,
+        build_settings: BuildSettings<'_>,
         build: impl FnOnce(SitePackages) -> Result<Plan, PlanError>,
     ) -> Result<Plan, PlanError> {
         let (lock, previous, requirements) = match self {
@@ -69,7 +72,7 @@ impl RemovalPolicy<'_> {
         // The previous lock describes virtual packages and can fill gaps in installed
         // metadata, but an absent distribution doesn't own any installed dependencies.
         if let Some(previous) = previous {
-            add_locked(&mut graph, previous, &markers, |package| {
+            add_locked(&mut graph, previous, &markers, |package, _| {
                 !readable.contains(package.name())
                     && (package.is_virtual()
                         || site_packages
@@ -86,26 +89,30 @@ impl RemovalPolicy<'_> {
             return Ok(plan);
         }
 
-        // Keep installed edges for packages that survive the sync. A replacement,
-        // including a rebuild of the project itself, contributes its new locked edges.
+        // The resolution covers base dependencies of every selected package.
+        // Installed edges also cover extras requested outside the resolution, even
+        // on a reinstall of the same release. A rebuilt source tree can change its
+        // requirements without changing its version.
         for dist in &plan.reinstalls {
-            // Reinstalling the same registry release can still require extras
-            // requested by other installed packages and absent from the lock.
-            if matches!(dist.kind, InstalledDistKind::Registry(_))
-                && selected.get(dist.name()).is_some_and(|replacement| {
-                    replacement.index().is_some() && replacement.version() == Some(dist.version())
-                })
-            {
-                continue;
+            if selected.get(dist.name()).is_none_or(|replacement| {
+                replacement.source_tree().is_some()
+                    || !satisfies_locked(dist, replacement, tags, build_settings)
+            }) {
+                readable.remove(dist.name());
             }
-            readable.remove(dist.name());
         }
-        graph.retain(|(name, _), _| readable.contains(name));
-        incompatible.retain(|(name, _)| readable.contains(name));
+        let needs_edges = |name: &PackageName, extra: Option<&ExtraName>| {
+            extra.is_some() || !selected.contains_key(name)
+        };
+        let use_installed =
+            |(name, extra): &State| readable.contains(name) && needs_edges(name, extra.as_ref());
+        graph.retain(|state, _| use_installed(state));
+        incompatible.retain(use_installed);
         let incompatible = incompatible_dependents(&graph, incompatible);
 
-        add_locked(&mut graph, lock, &markers, |package| {
+        add_locked(&mut graph, lock, &markers, |package, extra| {
             !readable.contains(package.name())
+                && needs_edges(package.name(), extra)
                 && selected
                     .get(package.name())
                     .and_then(|dist| dist.version())
@@ -120,11 +127,6 @@ impl RemovalPolicy<'_> {
                 roots.extend(states(&name, &extras));
             }
         }
-        roots.extend(
-            resolution
-                .distributions()
-                .map(|dist| (dist.name().clone(), None)),
-        );
         for dist in &plan.extraneous {
             let state = (dist.name().clone(), None);
             if !candidates.contains(&state) {
@@ -182,15 +184,26 @@ fn add_locked(
     graph: &mut Graph,
     lock: &Lock,
     markers: &ResolverMarkerEnvironment,
-    include: impl Fn(&Package) -> bool,
+    include: impl Fn(&Package, Option<&ExtraName>) -> bool,
 ) {
-    for package in lock.packages().iter().filter(|package| include(package)) {
+    for package in lock.packages() {
+        if !package.fork_markers().is_empty()
+            && !package
+                .fork_markers()
+                .iter()
+                .any(|fork| fork.pep508().evaluate(markers, &[]))
+        {
+            continue;
+        }
         for (extra, dependencies) in std::iter::once((None, package.dependencies())).chain(
             package
                 .optional_dependencies()
                 .iter()
                 .map(|(extra, dependencies)| (Some(extra), dependencies.as_slice())),
         ) {
+            if !include(package, extra) {
+                continue;
+            }
             for dependency in dependencies {
                 if dependency.applies_to_environment(markers) {
                     graph
