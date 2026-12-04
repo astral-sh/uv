@@ -30,7 +30,7 @@ use uv_workspace::pyproject::{
 };
 
 use crate::index_environment::{
-    allow_proxy_default, apply_artifact_base_urls, resolve_proxy_defaults,
+    apply_artifact_base_urls, default_index_is_proxy, resolve_proxy_defaults,
 };
 use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError};
 
@@ -636,7 +636,7 @@ impl IndexOptions {
         if !no_index {
             apply_artifact_base_urls(&mut indexes)?;
         }
-        if allow_proxy_default()? {
+        if default_index_is_proxy()? {
             resolve_proxy_defaults(
                 &mut indexes,
                 proxy_index

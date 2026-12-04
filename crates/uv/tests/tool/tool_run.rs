@@ -642,7 +642,7 @@ fn tool_run_reuses_migrated_proxy_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_tool_dirs()
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
         .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         index-url = "https://mirror.example.com/simple/"

@@ -1936,7 +1936,7 @@ async fn tool_upgrade_migrated_proxy_default() -> Result<()> {
         .arg(uv_toml.as_os_str())
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
         .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
-        .env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1")
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
         .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
         .env(
             EnvVars::proxy_index_proxy_for("MIRROR"),
@@ -1984,7 +1984,7 @@ async fn tool_upgrade_migrated_proxy_default() -> Result<()> {
         .arg("--config-file").arg(uv_toml.as_os_str())
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
         .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
-        .env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1")
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
         .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
         .env(EnvVars::proxy_index_proxy_for("MIRROR"), "pypi")
         .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), server.file_url(""))

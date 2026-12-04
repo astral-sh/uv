@@ -51,7 +51,7 @@ impl EnvVars {
     /// same priority. This lets older clients keep using the proxy URL as their default index
     /// while uv records upstream URLs in lockfiles.
     #[attr_added_in("next release")]
-    pub const UV_ALLOW_PROXY_DEFAULT: &'static str = "UV_ALLOW_PROXY_DEFAULT";
+    pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
 
     /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
     /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.

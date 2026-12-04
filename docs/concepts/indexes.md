@@ -176,7 +176,7 @@ export UV_DEFAULT_INDEX=https://proxy.example.com/simple/
 export UV_PROXY_INDEX="mirror=$UV_DEFAULT_INDEX"
 export UV_PROXY_INDEX_MIRROR_PROXY_FOR=https://pypi.org/simple/
 export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL=https://proxy.example.com/files/
-export UV_ALLOW_PROXY_DEFAULT=1
+export UV_DEFAULT_INDEX_IS_PROXY=1
 ```
 
 Run `uv lock` to update the lockfile. uv looks up packages and downloads files through the mirror,

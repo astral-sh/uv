@@ -91,8 +91,8 @@ pub(super) fn proxy_indexes_from_env() -> Result<Option<Vec<ProxyIndex>>, IndexS
 }
 
 /// Whether a bare default index may name a proxy for its upstream.
-pub(crate) fn allow_proxy_default() -> Result<bool, IndexSettingsError> {
-    Ok(parse_boolish_environment_variable(EnvVars::UV_ALLOW_PROXY_DEFAULT)? == Some(true))
+pub(crate) fn default_index_is_proxy() -> Result<bool, IndexSettingsError> {
+    Ok(parse_boolish_environment_variable(EnvVars::UV_DEFAULT_INDEX_IS_PROXY)? == Some(true))
 }
 
 /// Index declarations for pip, which can receive more indexes from requirements files.
@@ -156,7 +156,7 @@ impl EnvironmentOptions {
         indexes: IndexOptions,
     ) -> Result<PipIndexOptions, IndexSettingsError> {
         let options = self.indexes.clone().combine(indexes);
-        let declarations = if allow_proxy_default()? && options.proxy_index.is_some() {
+        let declarations = if default_index_is_proxy()? && options.proxy_index.is_some() {
             Some(options.clone())
         } else {
             None

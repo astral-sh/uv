@@ -1110,7 +1110,7 @@ async fn proxy_index_migrates_managed_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
         .with_env(EnvVars::UV_DEFAULT_INDEX, format!("{}/simple", proxy.uri()))
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
         .with_env(
             EnvVars::UV_PROXY_INDEX,
             format!("mirror={}/simple/", proxy.uri()),
@@ -1161,7 +1161,7 @@ async fn proxy_index_migrates_managed_default() -> Result<()> {
     // Start with a lock and cache populated by a client using the proxy as an ordinary index.
     uv_snapshot!(context.filters(), context.lock()
         .env_remove(EnvVars::UV_PROXY_INDEX)
-        .env_remove(EnvVars::UV_ALLOW_PROXY_DEFAULT), @"
+        .env_remove(EnvVars::UV_DEFAULT_INDEX_IS_PROXY), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -1174,7 +1174,7 @@ async fn proxy_index_migrates_managed_default() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.lock()
         .arg("--offline")
-        .env_remove(EnvVars::UV_ALLOW_PROXY_DEFAULT), @"
+        .env_remove(EnvVars::UV_DEFAULT_INDEX_IS_PROXY), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
@@ -1223,7 +1223,7 @@ async fn proxy_index_add_preserves_upstream_policy() -> Result<()> {
             EnvVars::UV_DEFAULT_INDEX,
             format!("{}/simple/", proxy.uri()),
         )
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1");
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
     let user_config_dir = context.user_config_dir.child("uv");
     user_config_dir.create_dir_all()?;
     user_config_dir.child("uv.toml").write_str(&formatdoc! {r#"
@@ -1287,7 +1287,7 @@ async fn proxy_index_add_preserves_upstream_policy() -> Result<()> {
 fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1");
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         [[proxy-index]]
         url = "https://first.example.com/simple/"
@@ -1329,7 +1329,7 @@ fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
 fn proxy_index_migrates_pip_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1");
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         pip.index-url = "https://mirror.example.com/simple/"
 
@@ -1373,7 +1373,7 @@ fn proxy_index_default_from_requirements() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.pip_compile()
         .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"])
-        .env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1"), @"
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     --index-url https://pypi.org/simple
@@ -1384,7 +1384,7 @@ fn proxy_index_default_from_requirements() -> Result<()> {
     ");
     uv_snapshot!(context.filters(), context.pip_compile()
         .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"])
-        .env_remove(EnvVars::UV_ALLOW_PROXY_DEFAULT), @"
+        .env_remove(EnvVars::UV_DEFAULT_INDEX_IS_PROXY), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
@@ -1397,7 +1397,7 @@ fn proxy_index_default_from_requirements() -> Result<()> {
 fn proxy_index_extra_from_requirements_is_not_a_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1");
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         [[proxy-index]]
         url = "https://mirror.example.com/simple/"
@@ -1429,7 +1429,7 @@ fn proxy_index_late_extra_shadows_configured_default() -> Result<()> {
             EnvVars::UV_DEFAULT_INDEX,
             "https://mirror.example.com/simple/",
         )
-        .with_env(EnvVars::UV_ALLOW_PROXY_DEFAULT, "1");
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         [[index]]
         url = "https://pypi.org/simple/"
