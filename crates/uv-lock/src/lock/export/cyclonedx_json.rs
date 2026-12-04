@@ -11,7 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use uv_configuration::{
-    DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
+    DependencyGroupsWithDefaults, ExportFormat, ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_fs::PortablePath;
 use uv_normalize::PackageName;
@@ -20,7 +20,7 @@ use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::HashAlgorithm;
 use uv_warnings::warn_user;
 
-use crate::lock::export::{ExportableRequirement, ExportableRequirements, VirtualPackages};
+use crate::lock::export::{ExportableRequirement, ExportableRequirements};
 use crate::lock::{LockErrorKind, Package, PackageId, RegistrySource, Source, WheelWireSource};
 use crate::{Installable, LockError};
 
@@ -360,7 +360,7 @@ pub fn from_lock<'lock>(
         groups,
         annotate,
         install_options,
-        VirtualPackages::Include,
+        ExportFormat::CycloneDX1_5,
     )?;
 
     nodes.sort_unstable_by_key(|node| &node.package.id);

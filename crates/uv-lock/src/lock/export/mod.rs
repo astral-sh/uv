@@ -4,7 +4,7 @@ use petgraph::visit::IntoNodeReferences;
 use rustc_hash::FxHashMap;
 
 use uv_configuration::{
-    DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
+    DependencyGroupsWithDefaults, ExportFormat, ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_normalize::PackageName;
 use uv_pep508::MarkerTree;
@@ -17,20 +17,13 @@ pub(crate) use crate::lock::export::metadata::{
 pub use crate::lock::export::pylock_toml::{PylockToml, PylockTomlError, PylockTomlErrorKind};
 pub use crate::lock::export::requirements_txt::RequirementsTxtExport;
 use crate::lock::selection::{ConflictResolution, Node, SelectionGraph};
-use crate::lock::{LockErrorKind, Source};
+use crate::lock::{LockErrorKind, Source, implicit_constraints_marker};
 use crate::{Installable, LockError, Package};
 
 pub mod cyclonedx_json;
 mod metadata;
 mod pylock_toml;
 mod requirements_txt;
-
-/// Whether to include virtual packages in the export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VirtualPackages {
-    Include,
-    Exclude,
-}
 
 /// A flat requirement, with its associated marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +51,7 @@ impl<'lock> ExportableRequirements<'lock> {
         groups: &DependencyGroupsWithDefaults,
         annotate: bool,
         install_options: &'lock InstallOptions,
-        virtual_packages: VirtualPackages,
+        format: ExportFormat,
     ) -> Result<Self, LockError> {
         let SelectionGraph {
             graph,
@@ -67,7 +60,7 @@ impl<'lock> ExportableRequirements<'lock> {
         } = SelectionGraph::from_target(target, prune, extras, groups)?;
         let include_package = |package: &Package| {
             let include_source = match &package.id.source {
-                Source::Virtual(_) => virtual_packages == VirtualPackages::Include,
+                Source::Virtual(_) => format == ExportFormat::CycloneDX1_5,
                 Source::Registry(_)
                 | Source::Git(..)
                 | Source::Direct(..)
@@ -84,8 +77,18 @@ impl<'lock> ExportableRequirements<'lock> {
                 )
         };
 
+        let lock = target.lock();
         let resolution =
-            ConflictResolution::solve(&graph, root, &activated_items, target.lock().conflicts());
+            ConflictResolution::solve(&graph, root, &activated_items, lock.conflicts());
+        let environments = implicit_constraints_marker(
+            lock.requires_python().to_marker_tree(),
+            lock.supported_environments(),
+        );
+        // A software bill of materials can describe mutually exclusive dependencies.
+        if format != ExportFormat::CycloneDX1_5 {
+            resolution.validate(lock.conflicts(), |marker| !marker.is_disjoint(environments))?;
+        }
+
         // Omitted packages still participate in the analysis. Only emitted packages
         // need a definite answer in every supported environment.
         let mut resolved = FxHashMap::default();
@@ -101,7 +104,7 @@ impl<'lock> ExportableRequirements<'lock> {
             let (lower, upper) = *resolved
                 .entry(marker)
                 .or_insert_with(|| resolution.resolve(marker));
-            if !upper.and(lower.negate()).is_false() {
+            if !upper.and(lower.negate()).is_disjoint(environments) {
                 return Err(LockErrorKind::UnresolvedExportConflict {
                     package: package.id.clone(),
                 }
