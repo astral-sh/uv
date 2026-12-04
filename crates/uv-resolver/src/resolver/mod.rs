@@ -31,6 +31,7 @@ use uv_distribution_types::{
     RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist, VariantsJsonContent,
     VersionOrUrlRef,
 };
+use uv_extract::hash::Hasher;
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
 use uv_pep440::{MIN_VERSION, Version, VersionSpecifiers, release_specifiers_to_ranges};
@@ -39,8 +40,10 @@ use uv_pep508::{
 };
 use uv_platform_tags::{IncompatibleTag, TagCompatibility, Tags};
 use uv_preview::PreviewFeature;
-use uv_pypi_types::{ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, VerbatimParsedUrl};
-use uv_resolver_types::{PackageNodeKind, VariantsJsonMetadataError};
+use uv_pypi_types::{
+    ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, HashAlgorithm, VerbatimParsedUrl,
+};
+use uv_resolver_types::{PackageNodeKind, ResolvedVariantsJson, VariantsJsonMetadataError};
 use uv_static::EnvVars;
 use uv_torch::TorchStrategy;
 use uv_types::{BuildContext, HashStrategy, InstalledPackagesProvider};
@@ -87,7 +90,7 @@ pub use crate::resolver::provider::{
 };
 use crate::resolver::provider::{classify_metadata_error, classify_wheel_metadata_error};
 pub use crate::resolver::reporter::Reporter;
-use crate::resolver::requests::{MetadataRequest, MetadataRequests};
+use crate::resolver::requests::{MetadataRequest, MetadataRequests, WheelVariantResponse};
 pub(crate) use crate::resolver::requests::{RegisteredMetadata, RegisteredVariantsJson};
 use crate::resolver::requirements::{RequirementContext, RequirementExpander};
 use crate::resolver::system::SystemDependency;
@@ -1609,9 +1612,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             let mut metadata = Vec::with_capacity(responses.len());
             for (index, response) in &responses {
                 match response.as_ref() {
-                    Ok(content) => {
-                        let supported = supported_variant_properties(content, target);
-                        metadata.push((*index, content, supported));
+                    Ok(file) => {
+                        let supported = supported_variant_properties(&file.content, target);
+                        metadata.push((*index, &file.content, supported));
                     }
                     Err(reason) => {
                         // Keep the first error to report if no distribution works.
@@ -2019,10 +2022,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             } => {
                 if uv_preview::is_enabled(PreviewFeature::WheelVariants)
                     && let Some(variants_json) = pins.variants_json(name, version)
-                    && let Err(reason) = &*variants_json.wait()
+                    && let Err(reason) = variants_json.wait()
                 {
                     return Ok(Dependencies::Unavailable(
-                        self.record_unavailable_metadata(name, version, reason),
+                        self.record_unavailable_metadata(name, version, &reason),
                     ));
                 }
 
@@ -2315,9 +2318,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     response,
                 }) => {
                     trace!("Received variant metadata for: {}", variants_json.filename);
-                    self.index
-                        .variants_json()
-                        .done(variants_json, Arc::new(response));
+                    self.index.variants_json().done(variants_json, response);
                 }
                 None => {}
             }
@@ -2374,14 +2375,23 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .map_err(ResolveError::Client)?;
                 let response = match response {
                     VariantsJsonResponse::Found(contents) => {
-                        VariantsJsonContent::from_slice(&contents).map_err(|source| {
-                            MetadataUnavailable::InvalidVariantMetadata(Arc::new(
-                                VariantsJsonMetadataError::Index {
+                        match VariantsJsonContent::from_slice(&contents) {
+                            Ok(content) => {
+                                let mut hasher = Hasher::from(HashAlgorithm::Sha256);
+                                hasher.update(&contents);
+                                Ok(Arc::new(ResolvedVariantsJson {
+                                    location: variants_json.file.location.clone(),
+                                    hash: hasher.into(),
+                                    content,
+                                }))
+                            }
+                            Err(source) => Err(MetadataUnavailable::InvalidVariantMetadata(
+                                Arc::new(VariantsJsonMetadataError::Index {
                                     filename: variants_json.filename.clone(),
                                     source,
-                                },
-                            ))
-                        })
+                                }),
+                            )),
+                        }
                     }
                     VariantsJsonResponse::Unavailable(reason) => Err(reason),
                 };
@@ -3639,7 +3649,7 @@ pub(crate) enum Request {
     /// A request to read embedded variant metadata from a wheel.
     WheelVariant {
         wheel: BuiltDist,
-        response: oneshot::Sender<Option<ParsedVariantsJsonResponse>>,
+        response: oneshot::Sender<WheelVariantResponse>,
     },
     /// A request to pre-fetch the metadata for a package and the best-guess distribution.
     Prefetch(PackageName, Range<Version>, PythonRequirement),
