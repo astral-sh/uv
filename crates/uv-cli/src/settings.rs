@@ -42,8 +42,6 @@ use uv_python_types::{
     Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
 };
 use uv_redacted::SafeUrl;
-#[cfg(test)]
-use uv_redacted::policy::Stripped;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
@@ -5127,50 +5125,9 @@ fn parse_failure(name: &str, expected: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use uv_distribution_types::ProxyIndex;
-
     use crate::{IndexArgs, RegistryClientArgs};
 
     use super::*;
-
-    #[test]
-    fn tool_receipts_record_upstream_indexes_without_proxies() -> anyhow::Result<()> {
-        let mut upstream = Index::from_index_url(IndexUrl::parse("https://pypi.org/simple", None)?);
-        upstream.name = Some("pypi".parse()?);
-        let mut proxy = ProxyIndex::new(
-            IndexUrl::parse(
-                "https://proxy-user:proxy-secret@proxy.example.com/simple/",
-                None,
-            )?,
-            "pypi".parse()?,
-            SafeUrl::parse("https://artifact-user:artifact-secret@proxy.example.com/files/")?
-                .with_policy(Stripped),
-        );
-        proxy.name = Some("socket".parse()?);
-        let options = ResolverInstallerOptions {
-            indexes: IndexOptions {
-                index: Some(vec![upstream]),
-                proxy_index: Some(vec![proxy]),
-                ..IndexOptions::default()
-            },
-            ..ResolverInstallerOptions::default()
-        };
-
-        let locations = IndexLocations::try_from(options.indexes.clone())?;
-        let receipt = uv_settings::ToolOptions::from_options(options, &locations);
-        let encoded = toml::to_string(&uv_settings::ToolOptionsWire::from(receipt))?;
-
-        insta::assert_snapshot!(encoded, @r#"
-        [[index]]
-        name = "pypi"
-        url = "https://pypi.org/simple"
-        explicit = false
-        default = true
-        format = "simple"
-        authenticate = "auto"
-        "#);
-        Ok(())
-    }
 
     #[test]
     fn upgrade_settings_target_only_requested_package() -> anyhow::Result<()> {

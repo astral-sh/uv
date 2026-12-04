@@ -2387,7 +2387,8 @@ pub struct ToolOptions {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ToolOptionsWire {
     index: Option<Vec<Index>>,
-    // Older receipts can contain proxy declarations. Routing uses the current configuration.
+    // Older receipts can contain proxy declarations.
+    // We don't use previously saved proxy configuration.
     #[serde(rename = "proxy-index", skip_serializing)]
     _proxy_index: Option<serde::de::IgnoredAny>,
     index_url: Option<PipIndex>,
