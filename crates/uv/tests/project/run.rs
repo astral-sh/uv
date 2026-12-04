@@ -408,7 +408,7 @@ fn run_pep723_script() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `main.py.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/main.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Running a script with `UV_LOCKED` should warn (not error).
@@ -418,7 +418,7 @@ fn run_pep723_script() -> Result<()> {
     Hello, world!
 
     ----- stderr -----
-    warning: No lockfile found for Python script (ignoring `UV_LOCKED=1`). To create the lockfile, run `uv lock --no-locked` with `--script` set to `[TEMP_DIR]/main.py` and the same global and resolution options.
+    warning: No lockfile found for Python script (ignoring `UV_LOCKED=1`). To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/ --no-locked` with the same global and resolution options.
     ");
 
     // If the script can't be resolved, we should reference the script.
@@ -1190,7 +1190,7 @@ fn run_pep723_script_lock() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `main.py.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/main.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("main.py"), @"
@@ -1198,7 +1198,7 @@ fn run_pep723_script_lock() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `main.py.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/main.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Explicitly lock the script.
@@ -2628,7 +2628,7 @@ fn run_locked() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Lock the initial requirements.
@@ -2779,7 +2779,7 @@ fn run_missing_script_lockfile_configuration() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `app.py.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/nested/app.py`, `--project` set to `[TEMP_DIR]/nested`, and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/nested/app.py --project [TEMP_DIR]/nested` with the same global and resolution options.
     ");
 
     context
@@ -2843,7 +2843,7 @@ fn run_missing_lockfile_hint_overrides_environment() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `UV_FROZEN=1` was provided.
 
-    hint: To create the lockfile, run `uv lock --no-locked --no-frozen` with `--project` set to `[TEMP_DIR]/child` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/child --no-locked --no-frozen` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.lock()
@@ -2925,7 +2925,7 @@ fn run_frozen() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     context.lock().assert().success();

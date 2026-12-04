@@ -14,7 +14,6 @@ use uv_distribution_types::{
     ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError, RequiresPython,
 };
 use uv_errors::{Hinted, Hints};
-use uv_fs::{CWD, Simplified};
 use uv_lock::{
     Lock, LockError as LockDataError, LockParseError, LockPreviewError, LockSatisfactionError,
 };
@@ -38,6 +37,7 @@ use crate::LockTarget;
 #[derive(Debug)]
 pub struct LockfileCreationHint {
     target: LockfileCreationTarget,
+    project_dir: PathBuf,
     locked: bool,
     frozen: bool,
     retry_edit: bool,
@@ -46,11 +46,8 @@ pub struct LockfileCreationHint {
 /// The input to select when creating a missing lockfile.
 #[derive(Debug)]
 enum LockfileCreationTarget {
-    Project(PathBuf),
-    Script {
-        path: PathBuf,
-        project_dir: Option<PathBuf>,
-    },
+    Project,
+    Script(PathBuf),
     UnsavedScript,
 }
 
@@ -62,17 +59,17 @@ impl LockfileCreationHint {
             |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let project_dir = absolute(project_dir);
         let target = match target {
-            Some(LockTarget::Workspace(_)) => LockfileCreationTarget::Project(project_dir),
-            Some(LockTarget::Script(script)) => LockfileCreationTarget::Script {
-                path: absolute(&script.path),
-                project_dir: (project_dir != *CWD).then_some(project_dir),
-            },
+            Some(LockTarget::Workspace(_)) => LockfileCreationTarget::Project,
+            Some(LockTarget::Script(script)) => {
+                LockfileCreationTarget::Script(absolute(&script.path))
+            }
             None => LockfileCreationTarget::UnsavedScript,
         };
         // A fresh invocation inherits both environment settings, including any shadowed by flags.
         let enabled = |var| matches!(parse_boolish_environment_variable(var), Ok(Some(true)));
         Self {
             target,
+            project_dir,
             locked: enabled(EnvVars::UV_LOCKED),
             frozen: enabled(EnvVars::UV_FROZEN),
             retry_edit: false,
@@ -85,7 +82,7 @@ impl fmt::Display for LockfileCreationHint {
         let locked = if self.locked { " --no-locked" } else { "" };
         let frozen = if self.frozen { " --no-frozen" } else { "" };
         // An edit only writes a script lockfile if one already exists.
-        if self.retry_edit && matches!(self.target, LockfileCreationTarget::Script { .. }) {
+        if self.retry_edit && matches!(self.target, LockfileCreationTarget::Script(_)) {
             write!(
                 f,
                 "To edit the script, rerun the command with `--no-locked{frozen}`. "
@@ -96,33 +93,32 @@ impl fmt::Display for LockfileCreationHint {
                 "To allow this command to create the lockfile with your changes, rerun it with `--no-locked{frozen}`."
             );
         }
-        let (flag, path) = match &self.target {
-            LockfileCreationTarget::Project(directory) => ("--project", directory),
-            LockfileCreationTarget::Script { path, .. } => ("--script", path),
-            LockfileCreationTarget::UnsavedScript => {
-                return write!(
-                    f,
-                    "Save the script to a local file, then run `uv lock{locked}{frozen} --script <path>` for that file with the same global and resolution options."
-                );
+        let (script, script_shell) = match &self.target {
+            LockfileCreationTarget::Project => (String::new(), None),
+            LockfileCreationTarget::Script(path) => {
+                let (argument, shell) = uv_shell::quote_path_argument(path);
+                (format!(" --script {argument}"), shell)
             }
+            LockfileCreationTarget::UnsavedScript => (" --script <path>".to_string(), None),
         };
-        write!(
-            f,
-            "To create the lockfile, run `uv lock{locked}{frozen}` with `{flag}` set to `{}`",
-            path.simplified_display(),
-        )?;
-        if let LockfileCreationTarget::Script {
-            project_dir: Some(directory),
-            ..
-        } = &self.target
-        {
-            write!(
-                f,
-                ", `--project` set to `{}`,",
-                directory.simplified_display()
-            )?;
+        // The invoking shell can start elsewhere, including when uv changes directory
+        // or discovers configuration beside a script. Select the same discovery root.
+        let (project, project_shell) = uv_shell::quote_path_argument(&self.project_dir);
+        let unsaved = matches!(self.target, LockfileCreationTarget::UnsavedScript);
+        if unsaved {
+            f.write_str("Save the script to a local file, then run ")?;
+        } else {
+            f.write_str("To create the lockfile, run ")?;
         }
-        f.write_str(" and the same global and resolution options.")
+        write!(f, "`uv lock{script} --project {project}{locked}{frozen}`")?;
+        if let Some(shell) = script_shell.or(project_shell) {
+            write!(f, " in {shell}")?;
+        }
+        f.write_str(" with the same global and resolution options.")?;
+        if unsaved {
+            f.write_str(" Run the saved file to use its lockfile.")?;
+        }
+        Ok(())
     }
 }
 
