@@ -220,7 +220,7 @@ fn install(
 ) -> Result<Vec<CachedDist>, InstallError> {
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
-    let state = uv_install_wheel::InstallState::new(preview);
+    let state = uv_install_wheel::InstallState::new(preview).with_parallel_linking(order.is_some());
     let install_wheel = |wheel: &CachedDist| {
         uv_install_wheel::install_wheel(
             layout,
