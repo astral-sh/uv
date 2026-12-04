@@ -1,5 +1,7 @@
 use crate::{Shell, Simplified};
 use std::borrow::Cow;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// Quote a path, if necessary, for safe use in a POSIX-compatible shell command.
@@ -8,8 +10,19 @@ pub fn shlex_posix(executable: impl AsRef<Path>) -> String {
 }
 
 /// Quote a path for a suggested command, returning the required shell for
-/// Windows paths that need shell-specific escaping.
+/// arguments that need shell-specific escaping.
 pub fn quote_path_argument(path: &Path) -> (String, Option<Shell>) {
+    // Escape raw bytes before terminal filtering or lossy Unicode conversion can
+    // change which file the suggested command selects.
+    #[cfg(unix)]
+    if path
+        .to_str()
+        .is_none_or(|arg| arg.chars().any(char::is_control))
+    {
+        let escaped = path.as_os_str().as_bytes().escape_ascii();
+        return (format!("$'{escaped}'"), Some(Shell::Bash));
+    }
+
     let argument = path.simplified_display().to_string();
     if !cfg!(windows) {
         return (quote_posix(argument), None);
@@ -81,13 +94,31 @@ pub fn shlex_windows(executable: impl AsRef<Path>, shell: Shell) -> String {
 #[cfg(test)]
 mod tests {
     use super::shlex_posix;
+    #[cfg(any(unix, windows))]
+    use super::{Shell, quote_path_argument};
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(any(unix, windows))]
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_suggested_argument() {
+        let path = Path::new(OsStr::from_bytes(b"hello\xff.py"));
+        let (argument, shell) = quote_path_argument(path);
+        assert_eq!(argument, r"$'hello\xff.py'");
+        assert_eq!(shell, Some(Shell::Bash));
+
+        let (argument, shell) = quote_path_argument(Path::new("control'\\\x1b[2m.py"));
+        assert_eq!(argument, r"$'control\'\\\x1b[2m.py'");
+        assert_eq!(shell, Some(Shell::Bash));
+    }
 
     #[cfg(windows)]
     #[test]
     fn windows_suggested_argument() {
-        use super::{Shell, quote_path_argument};
-        use std::path::Path;
-
         let (argument, shell) = quote_path_argument(Path::new(r"C:\with space\a&b.py"));
         assert_eq!(argument, r#""C:\with space\a&b.py""#);
         assert_eq!(shell, None);
