@@ -19,7 +19,7 @@ use uv_fs::PortablePathBuf;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
 use uv_pep508::MarkerTree;
-use uv_pypi_types::ResolverMarkerEnvironment;
+use uv_pypi_types::{ConflictItem, ConflictSet, ResolverMarkerEnvironment};
 
 use uv_resolver_types::{ConflictMarker, UniversalMarker};
 
@@ -27,6 +27,7 @@ use crate::lock::export::{
     MetadataNode, MetadataNodeId, MetadataNodeKind, MetadataScript, MetadataWorkspace,
     MetadataWorkspaceMember,
 };
+use crate::lock::selection;
 use crate::lock::{Package, PackageId, PackageIndex};
 use crate::{Lock, PackageMap};
 
@@ -67,6 +68,10 @@ pub struct TreeDisplay<'env> {
     lock: &'env Lock,
     /// Whether to show sizes in the rendered output.
     show_sizes: bool,
+    /// Whether consecutive edges must belong to the same marker environment.
+    track_markers: bool,
+    /// The environment in which a path through the selected groups must be possible.
+    selection_environment: Option<&'env ResolverMarkerEnvironment>,
     /// The marker constraints imposed by declared conflicting extras and groups.
     conflict_marker: UniversalMarker,
 }
@@ -113,6 +118,18 @@ impl<'env> TreeDisplay<'env> {
             MarkerTree::TRUE,
             ConflictMarker::from_conflicts(lock.conflicts()),
         );
+
+        // Manifest requirements can depend on choices made by any workspace member. Keep
+        // candidate forks until we know which extras their transitive dependencies request.
+        let select_groups = !lock.dependency_groups().is_empty() && !lock.conflicts().is_empty();
+        let includes = |marker: UniversalMarker| {
+            let marker = if select_groups {
+                marker.pep508()
+            } else {
+                marker.combined()
+            };
+            !marker.is_false() && markers.is_none_or(|env| marker.evaluate(env, &[]))
+        };
 
         // Create a graph.
         let size_guess = lock.packages.len();
@@ -173,9 +190,7 @@ impl<'env> TreeDisplay<'env> {
                     continue;
                 }
 
-                if markers
-                    .is_some_and(|markers| !dep.complexified_marker.evaluate_no_extras(markers))
-                {
+                if !includes(dep.complexified_marker) {
                     continue;
                 }
 
@@ -273,11 +288,10 @@ impl<'env> TreeDisplay<'env> {
                 for requirement in requirements {
                     for &package_index in by_name.get(&requirement.name).into_iter().flatten() {
                         let package = lock.package(package_index);
-                        let marker = package.root_requirement_marker(requirement);
-                        if marker.is_false() {
-                            continue;
-                        }
-                        if markers.is_some_and(|markers| !marker.evaluate(markers, &[])) {
+                        let marker = UniversalMarker::from_combined(
+                            package.root_requirement_marker(requirement),
+                        );
+                        if !includes(marker) {
                             continue;
                         }
                         // Add the package to the graph.
@@ -291,7 +305,7 @@ impl<'env> TreeDisplay<'env> {
                             Edge::Dev(
                                 group,
                                 Some(RequestedExtras::Requirement(requirement.extras.as_ref())),
-                                UniversalMarker::from_combined(marker),
+                                marker,
                             ),
                         );
 
@@ -331,9 +345,7 @@ impl<'env> TreeDisplay<'env> {
                     continue;
                 }
 
-                if markers
-                    .is_some_and(|markers| !dep.complexified_marker.evaluate_no_extras(markers))
-                {
+                if !includes(dep.complexified_marker) {
                     continue;
                 }
 
@@ -369,6 +381,11 @@ impl<'env> TreeDisplay<'env> {
                     }
                 }
             }
+        }
+
+        if select_groups {
+            select_group_dependencies(lock, &mut graph, root, groups);
+            graph.retain_edges(|graph, index| includes(graph[index].marker()));
         }
 
         // Filter the graph to remove any unreachable nodes.
@@ -502,6 +519,8 @@ impl<'env> TreeDisplay<'env> {
             groups: groups.clone(),
             lock,
             show_sizes,
+            track_markers: invert || select_groups,
+            selection_environment: if select_groups { markers } else { None },
             conflict_marker,
         }
     }
@@ -529,7 +548,7 @@ impl<'env> TreeDisplay<'env> {
         let visited_node = VisitedNode {
             package_index,
             expanded_extras: expanded_extras.clone(),
-            marker: self.invert.then_some(cursor.marker()),
+            marker: self.visited_marker(cursor),
         };
 
         let line = {
@@ -619,25 +638,13 @@ impl<'env> TreeDisplay<'env> {
                             {
                                 return None;
                             }
-
-                            // A package node can appear in several universal marker branches. Do
-                            // not join incoming and outgoing edges that cannot coexist.
-                            let mut marker = cursor.marker();
-                            marker.and(edge_kind.marker());
-                            if marker.is_false() {
-                                return None;
-                            }
-                            Some(Cursor::new(edge.target(), edge.id(), marker))
-                        } else {
-                            // Only include extra-conditional dependencies if the activating extra
-                            // is enabled in the current context.
-                            if let Edge::Optional(required_extra, ..) = edge_kind
-                                && !expanded_extras.contains(required_extra)
-                            {
-                                return None;
-                            }
-                            Some(Cursor::new(edge.target(), edge.id(), UniversalMarker::TRUE))
+                        } else if let Edge::Optional(required_extra, ..) = edge_kind
+                            && !expanded_extras.contains(required_extra)
+                        {
+                            return None;
                         }
+                        let marker = self.path_marker(cursor.marker(), edge_kind)?;
+                        Some(Cursor::new(edge.target(), edge.id(), marker))
                     }
                 })
                 .collect::<Vec<_>>()
@@ -710,6 +717,42 @@ impl<'env> TreeDisplay<'env> {
         lines
     }
 
+    /// Two forward paths can share a subtree if they agree wherever this node has children.
+    fn visited_marker(&self, cursor: Cursor) -> Option<UniversalMarker> {
+        if self.invert {
+            return Some(cursor.marker());
+        }
+        if !self.track_markers {
+            return None;
+        }
+        let outgoing = self
+            .graph
+            .edges(cursor.node())
+            .fold(MarkerTree::FALSE, |marker, edge| {
+                marker.or(edge.weight().marker().combined())
+            });
+        Some(UniversalMarker::from_combined(
+            cursor.marker().combined().and(outgoing),
+        ))
+    }
+
+    /// Do not join consecutive edges that cannot occur in the same fork.
+    fn path_marker(&self, mut marker: UniversalMarker, edge: &Edge<'_>) -> Option<UniversalMarker> {
+        if !self.track_markers {
+            return Some(UniversalMarker::TRUE);
+        }
+        marker.and(edge.marker());
+        // Two edges can each apply to the target but coexist only on another platform.
+        if marker.is_false()
+            || self
+                .selection_environment
+                .is_some_and(|env| !marker.combined().without_extras().evaluate(env, &[]))
+        {
+            return None;
+        }
+        Some(marker)
+    }
+
     /// Depth-first traverse the nodes to render the tree.
     fn render(&self) -> Vec<String> {
         let mut path = Vec::new();
@@ -723,8 +766,12 @@ impl<'env> TreeDisplay<'env> {
                     for edge in self.graph.edges_directed(*node, Direction::Outgoing) {
                         let node = edge.target();
                         path.clear();
+                        let Some(marker) = self.path_marker(self.conflict_marker, edge.weight())
+                        else {
+                            continue;
+                        };
                         lines.extend(self.visit(
-                            Cursor::new(node, edge.id(), self.conflict_marker),
+                            Cursor::new(node, edge.id(), marker),
                             &mut visited,
                             &mut path,
                         ));
@@ -794,13 +841,17 @@ impl<'env> TreeDisplay<'env> {
                         let Node::Package(package_index) = self.graph[edge.target()] else {
                             continue;
                         };
+                        let Some(marker) = self.path_marker(self.conflict_marker, edge.weight())
+                        else {
+                            continue;
+                        };
                         let state = JsonTraversalNode {
                             index: edge.target(),
                             expanded_extras: self.expanded_extras(
                                 self.lock.package(package_index),
                                 Some(edge.weight()),
                             ),
-                            marker: UniversalMarker::TRUE,
+                            marker,
                             reached_via_dependency_group: false,
                         };
                         nodes.insert(state.index);
@@ -837,7 +888,7 @@ impl<'env> TreeDisplay<'env> {
 
             for edge in self.graph.edges_directed(source.index, Direction::Outgoing) {
                 let edge_kind = edge.weight();
-                let marker = if self.invert {
+                if self.invert {
                     // If the path to the target requires an extra on this package, only follow
                     // consumers that activate that extra.
                     if !source.expanded_extras.is_empty()
@@ -850,24 +901,13 @@ impl<'env> TreeDisplay<'env> {
                     {
                         continue;
                     }
-
-                    // Do not join incoming and outgoing edges that cannot coexist in the same
-                    // universal marker environment.
-                    let mut marker = source.marker;
-                    marker.and(edge_kind.marker());
-                    if marker.is_false() {
-                        continue;
-                    }
-                    marker
-                } else {
-                    // Only include extra-conditional dependencies if the activating extra is
-                    // enabled in the current context.
-                    if let Edge::Optional(required_extra, ..) = edge_kind
-                        && !source.expanded_extras.contains(required_extra)
-                    {
-                        continue;
-                    }
-                    UniversalMarker::TRUE
+                } else if let Edge::Optional(required_extra, ..) = edge_kind
+                    && !source.expanded_extras.contains(required_extra)
+                {
+                    continue;
+                }
+                let Some(marker) = self.path_marker(source.marker, edge_kind) else {
+                    continue;
                 };
 
                 let target = edge.target();
@@ -895,6 +935,118 @@ impl<'env> TreeDisplay<'env> {
         }
 
         JsonTraversal { nodes, edges }
+    }
+}
+
+/// Resolve manifest requirements and member dependencies under the same group selection.
+/// The display graph links groups to their owners, but a group can be requested independently
+/// of its owner's production dependencies. Start those paths at the root in the selection graph.
+fn select_group_dependencies<'lock>(
+    lock: &'lock Lock,
+    graph: &mut Graph<Node, Edge<'lock>>,
+    root: NodeIndex,
+    groups: &DependencyGroupsWithDefaults,
+) {
+    let items = lock
+        .conflicts()
+        .iter()
+        .flat_map(ConflictSet::iter)
+        .collect::<FxHashSet<_>>();
+    let guard = |item: &ConflictItem| {
+        if items.contains(item) {
+            UniversalMarker::new(MarkerTree::TRUE, ConflictMarker::from_conflict_item(item))
+                .combined()
+        } else {
+            MarkerTree::TRUE
+        }
+    };
+    // Empty groups can also be selected.
+    let mut activated_items = items
+        .iter()
+        .filter(|item| item.group().is_some_and(|group| groups.contains(group)))
+        .copied()
+        .cloned()
+        .collect::<FxHashSet<_>>();
+    let mut paths = Graph::with_capacity(graph.node_count(), graph.edge_count());
+    for node in graph.node_weights() {
+        paths.add_node(match node {
+            Node::Root => selection::Node::Root,
+            Node::Package(index) => selection::Node::Package(lock.package(*index)),
+        });
+    }
+    for edge in graph.edge_references() {
+        let mut source = edge.source();
+        let target = edge.target();
+        let marker = edge.weight().marker().combined();
+        let dep_extras = edge
+            .weight()
+            .extras()
+            .into_iter()
+            .flat_map(RequestedExtras::iter)
+            .collect();
+        let dependency = match edge.weight() {
+            Edge::Dev(group, ..) => {
+                let marker = match paths[source] {
+                    selection::Node::Root => marker,
+                    selection::Node::Package(package) => {
+                        let item = ConflictItem::from((package.name().clone(), (*group).clone()));
+                        marker.and(guard(&item))
+                    }
+                };
+                source = root;
+                selection::Edge::Prod { marker, dep_extras }
+            }
+            Edge::Optional(extra, ..) => {
+                let marker = if let selection::Node::Package(package) = paths[source] {
+                    let item = ConflictItem::from((package.name().clone(), (*extra).clone()));
+                    marker.and(guard(&item))
+                } else {
+                    marker
+                };
+                selection::Edge::Optional {
+                    extra,
+                    marker,
+                    dep_extras,
+                }
+            }
+            Edge::Prod(None, _) => {
+                // Under `--only-group` a workspace member is still displayed as a group owner.
+                if groups.prod()
+                    && let selection::Node::Package(package) = paths[target]
+                {
+                    let project = ConflictItem::from(package.name().clone());
+                    let marker = guard(&project);
+                    activated_items.insert(project);
+                    selection::Edge::Prod {
+                        marker,
+                        dep_extras: package.optional_dependencies.keys().collect(),
+                    }
+                } else {
+                    selection::Edge::Prod {
+                        marker: MarkerTree::FALSE,
+                        dep_extras,
+                    }
+                }
+            }
+            Edge::Prod(Some(_), _) => selection::Edge::Prod { marker, dep_extras },
+        };
+        paths.add_edge(source, target, dependency);
+    }
+    let selection = selection::SelectionGraph {
+        graph: paths,
+        root,
+        activated_items,
+    };
+    for (edge, marker) in graph
+        .edge_weights_mut()
+        .zip(selection.alternative_markers(lock))
+    {
+        match edge {
+            Edge::Prod(None, _) => {}
+            Edge::Prod(Some(_), previous)
+            | Edge::Dev(_, _, previous)
+            | Edge::Optional(_, _, previous) => *previous = marker,
+        }
     }
 }
 

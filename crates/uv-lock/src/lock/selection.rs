@@ -17,9 +17,10 @@ use uv_pep508::{ExtraOperator, MarkerEnvironment, MarkerExpression, MarkerTree, 
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 
 use uv_resolver_types::universal_marker::{ActivatedConflictItems, encode_conflict_item};
+use uv_resolver_types::{ConflictMarker, UniversalMarker};
 
 use crate::lock::{LockErrorKind, PackageIndex};
-use crate::{Installable, InstallableRootKind, LockError, Package};
+use crate::{Installable, InstallableRootKind, Lock, LockError, Package};
 
 /// The candidate edges for a selection, before evaluating conflict markers.
 pub(super) struct SelectionGraph<'lock> {
@@ -313,6 +314,57 @@ impl<'lock> SelectionGraph<'lock> {
         }
         Ok(activated.into_iter().collect())
     }
+
+    /// Return the conditions under which each edge can occur in a tree of conflicting alternatives.
+    ///
+    /// A tree can request both sides of a conflict (e.g., with `--all-groups`). Keep each
+    /// choice symbolic while following indirect requests. In particular, an extra requested
+    /// along one fork must not affect siblings on an incompatible fork.
+    pub(super) fn alternative_markers(&self, lock: &Lock) -> Vec<UniversalMarker> {
+        let conflicts = lock.conflicts();
+        let (variables, mut solver) = SymbolicReachability::from_graph(
+            &self.graph,
+            self.root,
+            &self.activated_items,
+            conflicts,
+        );
+        solver.solve(&variables);
+
+        let items = conflicts.iter().flat_map(ConflictSet::iter);
+        let mut bounds = ActivationBounds::new(&solver.activations, &variables);
+        bounds
+            .choices
+            .extend(items.clone().map(|item| variables.by_item[item]));
+        let bounds = bounds.solve();
+
+        // An item may only be selected where it is requested. For each definite request,
+        // show either that item or one of its conflicting alternatives.
+        let mut selection =
+            UniversalMarker::new(MarkerTree::TRUE, ConflictMarker::from_conflicts(conflicts))
+                .combined();
+        for item in items {
+            let fact = variables.by_item[item];
+            let selected = conflict_variable(&variables.names[fact]);
+            let (required, possible) = variables.resolve(solver.activations[fact], &bounds);
+            selection = selection.and(selected.negate().or(possible)).and(
+                required
+                    .negate()
+                    .or(selected)
+                    .or(lock.conflicting_alternatives(item).combined()),
+            );
+        }
+
+        let mut markers = vec![UniversalMarker::FALSE; self.graph.edge_count()];
+        for node in &solver.nodes {
+            let (_, reachable) = variables.resolve(node.marker, &bounds);
+            for &edge in &node.outgoing {
+                markers[edge.index()] = UniversalMarker::from_combined(
+                    reachable.and(*self.graph[edge].marker()).and(selection),
+                );
+            }
+        }
+        markers
+    }
 }
 
 /// A node in the graph.
@@ -361,22 +413,14 @@ pub(super) struct ConflictResolution {
     reachability: Vec<MarkerTree>,
 }
 
-impl ConflictResolution {
-    /// Compute package reachability before resolving global conflict activations.
-    ///
-    /// Package and optional-extra reachability form a monotone graph problem while conflict
-    /// variables remain symbolic. Combining complete paths first preserves correlations between
-    /// alternative forks. Each referenced conflict item then has one activation equation, shared
-    /// by every branch of the dependency graph.
-    ///
-    /// For example, if the only path requesting `foo[ssl]` has marker `sys_platform == 'linux'`,
-    /// that condition replaces references to `foo[ssl]` throughout the graph, including on siblings.
-    pub(super) fn solve<'lock>(
+impl SymbolicReachability {
+    /// Bind dependency markers and seed the selected roots before resolving any choice of forks.
+    fn from_graph<'lock>(
         graph: &Graph<Node<'lock>, Edge<'lock>>,
         root: NodeIndex,
         known_conflicts: &FxHashSet<ConflictItem>,
         conflicts: &Conflicts,
-    ) -> Self {
+    ) -> (ConflictVariables, Self) {
         let variables = ConflictVariables::from_graph(graph, known_conflicts, conflicts);
 
         // Give each requested package extra its own reachability node. For `a -> foo[ssl]`, the
@@ -437,6 +481,28 @@ impl ConflictResolution {
         solver.add_reachability(root.index(), MarkerTree::TRUE);
 
         resolve_marker_bindings(graph, root, &mut solver, &variables, conflicts);
+        (variables, solver)
+    }
+}
+
+impl ConflictResolution {
+    /// Compute package reachability before resolving global conflict activations.
+    ///
+    /// Package and optional-extra reachability form a monotone graph problem while conflict
+    /// variables remain symbolic. Combining complete paths first preserves correlations between
+    /// alternative forks. Each referenced conflict item then has one activation equation, shared
+    /// by every branch of the dependency graph.
+    ///
+    /// For example, if the only path requesting `foo[ssl]` has marker `sys_platform == 'linux'`,
+    /// that condition replaces references to `foo[ssl]` throughout the graph, including on siblings.
+    pub(super) fn solve<'lock>(
+        graph: &Graph<Node<'lock>, Edge<'lock>>,
+        root: NodeIndex,
+        known_conflicts: &FxHashSet<ConflictItem>,
+        conflicts: &Conflicts,
+    ) -> Self {
+        let (variables, mut solver) =
+            SymbolicReachability::from_graph(graph, root, known_conflicts, conflicts);
         solver.simplify_unconditional_activations(&variables);
         solver.solve(&variables);
 
@@ -511,12 +577,7 @@ impl ConflictResolution {
     /// Return where a marker definitely holds and where it can possibly hold.
     /// Recursive requests for extras can leave the two bounds different.
     pub(super) fn resolve(&self, marker: MarkerTree) -> (MarkerTree, MarkerTree) {
-        marker.resolve_extras_with_bounds(
-            self.variables
-                .inputs(marker)
-                .into_iter()
-                .map(|fact| (self.variables.names[fact].clone(), self.bounds[fact])),
-        )
+        self.variables.resolve(marker, &self.bounds)
     }
 }
 
@@ -614,6 +675,19 @@ impl ConflictVariables {
 
     fn len(&self) -> usize {
         self.names.len()
+    }
+
+    /// Substitute solved activation conditions for the conflict facts in a marker.
+    fn resolve(
+        &self,
+        marker: MarkerTree,
+        bounds: &[(MarkerTree, MarkerTree)],
+    ) -> (MarkerTree, MarkerTree) {
+        marker.resolve_extras_with_bounds(
+            self.inputs(marker)
+                .into_iter()
+                .map(|fact| (self.names[fact].clone(), bounds[fact])),
+        )
     }
 
     /// Return the distinct canonical conflict variables read by a marker.
@@ -909,6 +983,8 @@ enum Bound {
 struct ActivationBounds<'a> {
     /// Activation condition for each global fact; it may refer to itself or other facts.
     conditions: &'a [MarkerTree],
+    /// Facts that can be selected independently when displaying conflicting alternatives.
+    choices: FxHashSet<usize>,
     variables: &'a ConflictVariables,
     inputs: Vec<Vec<usize>>,
     dependents: Vec<Vec<usize>>,
@@ -933,6 +1009,7 @@ impl<'a> ActivationBounds<'a> {
 
         Self {
             conditions,
+            choices: FxHashSet::default(),
             variables,
             inputs,
             dependents,
@@ -1017,11 +1094,19 @@ impl<'a> ActivationBounds<'a> {
 
     /// Evaluate a complete activation equation over the current global intervals.
     fn evaluate(&self, fact: usize) -> (MarkerTree, MarkerTree) {
-        self.conditions[fact].resolve_extras_with_bounds(
+        let (lower, upper) = self.conditions[fact].resolve_extras_with_bounds(
             self.inputs[fact]
                 .iter()
                 .map(|&input| (self.variables.names[input].clone(), self.bounds[input])),
-        )
+        );
+        if self.choices.contains(&fact) {
+            // A request only activates an item on forks that select it. Substitution is
+            // simultaneous, so this variable stays symbolic in downstream conditions.
+            let selected = conflict_variable(&self.variables.names[fact]);
+            (lower.and(selected), upper.and(selected))
+        } else {
+            (lower, upper)
+        }
     }
 
     /// Compute one least fixed point without revisiting unrelated components.

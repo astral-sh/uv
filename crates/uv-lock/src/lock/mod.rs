@@ -2116,23 +2116,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         }
     }
 
-    /// Return selections that cannot coexist with a required conflict item.
-    fn conflicting_alternatives(&self, required: &ConflictItem) -> UniversalMarker {
-        let mut alternatives = UniversalMarker::FALSE;
-        for conflicts in self.lock.conflicts.iter() {
-            if !conflicts.iter().any(|conflict| conflict == required) {
-                continue;
-            }
-            for conflict in conflicts.iter().filter(|conflict| *conflict != required) {
-                alternatives.or(UniversalMarker::new(
-                    MarkerTree::TRUE,
-                    ConflictMarker::from_conflict_item(conflict),
-                ));
-            }
-        }
-        alternatives
-    }
-
     /// Return whether a selected extra conflicts with another selection on its own package.
     fn has_local_conflicting_extra(
         &self,
@@ -2231,6 +2214,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                     .contains(&self.package.id.name, ConflictKindRef::Project)
             {
                 forbidden_conflict.or(self
+                    .lock
                     .conflicting_alternatives(&ConflictItem::from(self.package.id.name.clone())));
             }
             let has_source_forks =
@@ -2239,7 +2223,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                 context.selected_conflict(&self.package.id.name, &self.lock.conflicts)
                 && (!dependency.extra.is_empty() || has_source_forks)
             {
-                forbidden_conflict.or(self.conflicting_alternatives(&selected));
+                forbidden_conflict.or(self.lock.conflicting_alternatives(&selected));
             }
             for extra in &dependency.extra {
                 if self
@@ -2247,10 +2231,9 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                     .conflicts
                     .contains(&dependency.package_id.name, extra)
                 {
-                    forbidden_conflict.or(self.conflicting_alternatives(&ConflictItem::from((
-                        dependency.package_id.name.clone(),
-                        extra.clone(),
-                    ))));
+                    forbidden_conflict.or(self.lock.conflicting_alternatives(&ConflictItem::from(
+                        (dependency.package_id.name.clone(), extra.clone()),
+                    )));
                 }
             }
 
@@ -2584,7 +2567,14 @@ impl Lock {
                     .filter(|fork_markers| !fork_markers.is_disjoint(dist.marker))
                     .copied()
                     .collect::<Vec<_>>();
-                canonicalize_universal_markers(&fork_markers, &requires_python)
+                // Manifest groups record requirements without resolved package IDs. Keep
+                // the conflict markers that distinguish their versions on the same platform.
+                let manifest_dependency = manifest
+                    .dependency_groups
+                    .values()
+                    .flatten()
+                    .any(|requirement| &requirement.name == dist.name());
+                canonicalize_universal_markers(&fork_markers, &requires_python, manifest_dependency)
             } else {
                 vec![]
             };
@@ -2716,7 +2706,7 @@ impl Lock {
         // nothing at the top level, and `uv lock --check` should compare against
         // that canonical form rather than the raw resolver output.
         let fork_markers =
-            canonicalize_universal_markers(&resolution.fork_markers, &requires_python);
+            canonicalize_universal_markers(&resolution.fork_markers, &requires_python, false);
         let lock = Self::new(
             VERSION,
             REVISION,
@@ -3372,6 +3362,23 @@ impl Lock {
     ) -> Option<MarkerTree> {
         let marker = package.root_requirement_marker(requirement);
         (!marker.is_false()).then(|| self.simplify_environment(marker))
+    }
+
+    /// Return selections that cannot coexist with a required conflict item.
+    fn conflicting_alternatives(&self, required: &ConflictItem) -> UniversalMarker {
+        let mut alternatives = UniversalMarker::FALSE;
+        for conflicts in self.conflicts.iter() {
+            if !conflicts.iter().any(|item| item == required) {
+                continue;
+            }
+            for conflict in conflicts.iter().filter(|conflict| *conflict != required) {
+                alternatives.or(UniversalMarker::new(
+                    MarkerTree::TRUE,
+                    ConflictMarker::from_conflict_item(conflict),
+                ));
+            }
+        }
+        alternatives
     }
 
     /// Returns the dependency groups that were used to generate this lock.
@@ -7848,15 +7855,22 @@ impl Package {
         // TODO(konsti): Apply global overrides before evaluating variant markers on script
         // and projectless group roots. Use the effective marker for audits too. Matching
         // by name alone can audit a dependency active only in another group.
-        let marker = requirement.marker.resolve_variants_off();
+        requirement
+            .marker
+            .resolve_variants_off()
+            .and(self.fork_marker())
+    }
+
+    /// Return all environments and conflict selections that include this package.
+    fn fork_marker(&self) -> MarkerTree {
         if self.fork_markers.is_empty() {
-            return marker;
+            return MarkerTree::TRUE;
         }
-        let forks = self
-            .fork_markers
+        self.fork_markers
             .iter()
-            .fold(MarkerTree::FALSE, |markers, fork| markers.or(fork.pep508()));
-        marker.and(forks)
+            .fold(MarkerTree::FALSE, |markers, fork| {
+                markers.or(fork.combined())
+            })
     }
 
     /// Returns whether this package is included by the given PEP 508 marker.
@@ -10897,63 +10911,43 @@ fn simplified_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
 ) -> Vec<String> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .filter_map(MarkerTree::try_to_string)
+    markers
+        .iter()
+        .map(|marker| SimplifiedMarkerTree::new(requires_python, marker.combined()))
+        .filter_map(SimplifiedMarkerTree::try_to_string)
         .collect()
 }
 
 /// Canonicalize universal markers to match the form persisted in `uv.lock`.
 ///
-/// When the PEP 508 portions of the markers are disjoint, the lockfile stores
-/// only those simplified PEP 508 markers. Otherwise, it stores the simplified
-/// combined markers (including conflict markers). Markers that serialize to
-/// `true` are omitted.
+/// Prefer simple environment markers when they are disjoint. Manifest requirements
+/// also need the conflict markers to select a version within a single environment.
 fn canonicalize_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
+    preserve_conflicts: bool,
 ) -> Vec<UniversalMarker> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .map(|marker| {
-            let simplified = SimplifiedMarkerTree::new(requires_python, marker);
-            UniversalMarker::from_combined(simplified.into_marker(requires_python))
-        })
-        .collect()
-}
-
-/// Return the simplified marker trees that would be persisted in `uv.lock`.
-fn canonical_marker_trees(
-    markers: &[UniversalMarker],
-    requires_python: &RequiresPython,
-) -> Vec<MarkerTree> {
-    let mut pep508_only = vec![];
-    let mut seen = FxHashSet::default();
-    for marker in markers {
-        let simplified =
-            SimplifiedMarkerTree::new(requires_python, marker.pep508()).as_simplified_marker_tree();
-        if seen.insert(simplified) {
-            pep508_only.push(simplified);
+    let simplify = |marker| SimplifiedMarkerTree::new(requires_python, marker);
+    let canonicalize = |marker: SimplifiedMarkerTree| {
+        (!marker.as_simplified_marker_tree().is_true())
+            .then(|| UniversalMarker::from_combined(marker.into_marker(requires_python)))
+    };
+    if !preserve_conflicts {
+        let environments = markers
+            .iter()
+            .map(|marker| simplify(marker.pep508()))
+            .unique_by(|marker| marker.as_simplified_marker_tree())
+            .collect::<Vec<_>>();
+        if environments.iter().tuple_combinations().all(|(a, b)| {
+            a.as_simplified_marker_tree()
+                .is_disjoint(b.as_simplified_marker_tree())
+        }) {
+            return environments.into_iter().filter_map(canonicalize).collect();
         }
     }
-    let any_overlap = pep508_only
-        .iter()
-        .tuple_combinations()
-        .any(|(&marker1, &marker2)| !marker1.is_disjoint(marker2));
-    let markers = if !any_overlap {
-        pep508_only
-    } else {
-        markers
-            .iter()
-            .map(|marker| {
-                SimplifiedMarkerTree::new(requires_python, marker.combined())
-                    .as_simplified_marker_tree()
-            })
-            .collect()
-    };
     markers
-        .into_iter()
-        .filter(|marker| !marker.is_true())
+        .iter()
+        .filter_map(|marker| canonicalize(simplify(marker.combined())))
         .collect()
 }
 
