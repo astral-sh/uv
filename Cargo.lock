@@ -7989,6 +7989,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls-pki-types",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",

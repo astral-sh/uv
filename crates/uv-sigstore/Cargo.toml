@@ -29,6 +29,7 @@ rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true, features = ["json"] }
 rustls-pki-types = { workspace = true }
+secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

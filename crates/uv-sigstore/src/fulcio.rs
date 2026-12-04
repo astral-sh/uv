@@ -8,6 +8,7 @@ use rcgen::{
 };
 use reqwest_middleware::ClientWithMiddleware;
 use rustls_pki_types::CertificateDer;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -19,7 +20,7 @@ use uv_macros::DeserializeUntagged;
 use crate::http_status::{HttpStatusError, Service};
 
 /// A token whose audience includes Sigstore. Fulcio validates its signature and expiry.
-pub(super) struct SigstoreToken(String);
+pub(super) struct SigstoreToken(SecretString);
 
 impl SigstoreToken {
     pub(super) fn parse(token: &str) -> Result<Self, FulcioError> {
@@ -60,7 +61,7 @@ impl SigstoreToken {
         if !for_sigstore {
             return Err(FulcioError::TokenAudience);
         }
-        Ok(Self(token.to_owned()))
+        Ok(Self(token.into()))
     }
 }
 
@@ -77,7 +78,7 @@ fn create_certificate_signing_request(
 pub(super) async fn request_certificate(
     client: &ClientWithMiddleware,
     url: &str,
-    token: SigstoreToken,
+    SigstoreToken(token): SigstoreToken,
     key: &KeyPair,
 ) -> Result<CertificateDer<'static>, FulcioError> {
     #[derive(Deserialize)]
@@ -99,14 +100,15 @@ pub(super) async fn request_certificate(
     let pem = csr.pem().map_err(FulcioError::CertificateRequest)?;
     let response = client
         .post(url)
-        .bearer_auth(&token.0)
+        .bearer_auth(token.expose_secret())
         .json(&json!({"certificateSigningRequest": BASE64_STANDARD.encode(pem)}))
         .send()
         .await
         .map_err(FulcioError::Request)?;
     if !response.status().is_success() {
         return Err(FulcioError::Status(
-            HttpStatusError::from_response(Service::Fulcio, response, Some(&token.0)).await,
+            HttpStatusError::from_response(Service::Fulcio, response, Some(token.expose_secret()))
+                .await,
         ));
     }
     let body = response
@@ -192,15 +194,16 @@ mod tests {
     #[tokio::test]
     async fn malformed_fulcio_response_does_not_expose_the_token() -> Result<(), Box<dyn Error>> {
         let server = MockServer::start().await;
-        let token = super::SigstoreToken("synthetic-token".to_owned());
+        let token = "synthetic-token";
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "signedCertificateEmbeddedSct": token.0,
+                "signedCertificateEmbeddedSct": token,
             })))
             .mount(&server)
             .await;
         let client = ClientBuilder::new(Client::new()).build();
         let key = KeyPair::generate()?;
+        let token = super::SigstoreToken(token.into());
         let error = super::request_certificate(&client, &server.uri(), token, &key)
             .await
             .expect_err("invalid certificate response");
