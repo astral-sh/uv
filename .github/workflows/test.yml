@@ -110,6 +110,9 @@ jobs:
           UV_INTERNAL__TEST_NOCOW_FS: /tmpfs
           UV_INTERNAL__TEST_ALT_FS: /tmpfs
           UV_INTERNAL__TEST_LOWLINKS_FS: /minix
+          # Nextest runs each test in a separate process. Give Insta the root
+          # so each snapshot test can skip running `cargo metadata`.
+          INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
           # Write pending snapshots to a separate directory for artifact upload
           INSTA_UPDATE: new
           INSTA_PENDING_DIR: ${{ github.workspace }}/pending-snapshots
@@ -300,6 +303,8 @@ jobs:
           UV_INTERNAL__TEST_ALT_FS: "\\\\localhost\\uv-alt-fs"
           UV_INTERNAL__TEST_SMB_FS: "\\\\localhost\\uv-alt-fs"
           UV_INTERNAL__TEST_LOWLINKS_FS: "C:\\uv"
+          # Resolve snapshots in the Dev Drive checkout where nextest runs.
+          INSTA_WORKSPACE_ROOT: ${{ env.UV_WORKSPACE }}
           # Write pending snapshots to a separate directory for artifact upload
           INSTA_UPDATE: new
           INSTA_PENDING_DIR: ${{ github.workspace }}/pending-snapshots
