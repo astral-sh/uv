@@ -8636,7 +8636,7 @@ fn add_locked_script_missing_lockfile() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `app.py.lock`, but `--locked` was provided.
 
-    hint: To edit the script, rerun the command with `--no-locked`. To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/app.py` and the same global and resolution options.
+    hint: To edit the script, rerun the command with `--no-locked`. To create the lockfile, run `uv lock --script [TEMP_DIR]/app.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     context

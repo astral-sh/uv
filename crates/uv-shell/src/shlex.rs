@@ -4,9 +4,31 @@ use std::path::Path;
 
 /// Quote a path, if necessary, for safe use in a POSIX-compatible shell command.
 pub fn shlex_posix(executable: impl AsRef<Path>) -> String {
-    // Convert to a display path.
-    let executable = executable.as_ref().portable_display().to_string();
+    quote_posix(executable.as_ref().portable_display().to_string())
+}
 
+/// Quote a path for a suggested command, returning the required shell for
+/// Windows paths that need shell-specific escaping.
+pub fn quote_path_argument(path: &Path) -> (String, Option<Shell>) {
+    let argument = path.simplified_display().to_string();
+    if !cfg!(windows) {
+        return (quote_posix(argument), None);
+    }
+
+    if argument
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || br":./\_-".contains(&b))
+    {
+        return (argument, None);
+    }
+    // PowerShell interpolates expressions in double quotes. Command Prompt
+    // expands environment variables even inside a double-quoted argument.
+    let escaped = crate::backtick_escape(&argument);
+    let shell = (escaped != argument || argument.contains(['%', '!'])).then_some(Shell::Powershell);
+    (format!("\"{escaped}\""), shell)
+}
+
+fn quote_posix(executable: String) -> String {
     // Match Python's `shlex.quote` and leave only shell-safe ASCII characters unquoted.
     if !executable.is_empty()
         && executable
@@ -59,6 +81,21 @@ pub fn shlex_windows(executable: impl AsRef<Path>, shell: Shell) -> String {
 #[cfg(test)]
 mod tests {
     use super::shlex_posix;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_suggested_argument() {
+        use super::{Shell, quote_path_argument};
+        use std::path::Path;
+
+        let (argument, shell) = quote_path_argument(Path::new(r"C:\with space\a&b.py"));
+        assert_eq!(argument, r#""C:\with space\a&b.py""#);
+        assert_eq!(shell, None);
+
+        let (argument, shell) = quote_path_argument(Path::new(r"C:\%PATH%\$task.py"));
+        assert_eq!(argument, r#""C:\%PATH%\`$task.py""#);
+        assert_eq!(shell, Some(Shell::Powershell));
+    }
 
     #[test]
     fn posix_safe_path() {

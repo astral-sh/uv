@@ -14432,7 +14432,7 @@ fn frozen_lockfile_nested_project() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested` with the same global and resolution options.
     ");
 
     // Remove the ancestor manifest to ensure the nested project still takes precedence.
@@ -14443,7 +14443,7 @@ fn frozen_lockfile_nested_project() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.lock().current_dir(nested.path()).arg("--offline"), @"
@@ -14551,7 +14551,7 @@ fn frozen_lockfile_workspace_root_without_lock() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested/member` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested/member` with the same global and resolution options.
     ");
 
     // An intervening workspace root must also stop discovery from a member directory.
@@ -14573,7 +14573,7 @@ fn frozen_lockfile_workspace_root_without_lock() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested/member` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested/member` with the same global and resolution options.
     ");
 
     Ok(())
@@ -14630,7 +14630,7 @@ fn frozen_lockfile_member_inside_project() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested/member` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested/member` with the same global and resolution options.
     ");
 
     // The intervening project remains a boundary when the workspace manifest is absent.
@@ -14640,7 +14640,7 @@ fn frozen_lockfile_member_inside_project() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/nested/member` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/nested/member` with the same global and resolution options.
     ");
 
     // With the boundary removed, the remaining member manifest belongs to the frozen workspace.
