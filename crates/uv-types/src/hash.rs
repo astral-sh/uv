@@ -7,9 +7,8 @@ use rustc_hash::FxHashMap;
 
 use uv_configuration::{Constraints, HashCheckingMode};
 use uv_distribution_types::{
-    ArchiveHashPolicy, DistributionMetadata, HashOutput, HashValidation, MetadataHashPolicy, Name,
-    Requirement, RequirementSource, Resolution, UnresolvedRequirement, VersionId,
-    satisfies_require_hashes,
+    ArchiveHashOptions, DistributionMetadata, ExpectedHashes, HashOutput, Name, Requirement,
+    RequirementSource, Resolution, UnresolvedRequirement, VersionId, satisfies_require_hashes,
 };
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version};
@@ -133,58 +132,38 @@ impl HashStrategy {
         &self.verification
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given distribution.
-    pub fn archive_policy<T: DistributionMetadata>(
-        &self,
-        distribution: &T,
-    ) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| distribution.version_id())
+    /// Hashes expected for a distribution's archive.
+    pub fn expected_for<T: DistributionMetadata>(&self, distribution: &T) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| distribution.version_id())
     }
 
-    /// Return the [`MetadataHashPolicy`] for retrieving the given distribution's metadata.
-    pub fn metadata_policy<T: DistributionMetadata>(
+    /// Return the [`ArchiveHashOptions`] for retrieving the given distribution's metadata.
+    pub fn hash_options_for_metadata<T: DistributionMetadata>(
         &self,
         distribution: &T,
-    ) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
+    ) -> ArchiveHashOptions<'_> {
+        ArchiveHashOptions {
             output: self.output,
-            validation: self.validation_for_id(|| distribution.version_id()),
+            expected: self.expected_for(distribution),
         }
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given registry-based package.
-    pub fn archive_policy_for_package(
+    pub fn expected_for_url(&self, url: &SafeUrl) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| VersionId::from_url(url))
+    }
+
+    pub fn expected_for_package(
         &self,
         name: &PackageName,
         version: &Version,
-    ) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
+    ) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given direct URL package.
-    ///
-    /// A direct URL identifies a single concrete artifact, so every provided digest must match.
-    pub fn archive_policy_for_url(&self, url: &SafeUrl) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| VersionId::from_url(url))
-    }
-
-    /// Return the [`MetadataHashPolicy`] for a URL whose package name is not yet known.
-    pub fn metadata_policy_for_url(&self, url: &SafeUrl) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
-            output: self.output,
-            validation: self.validation_for_id(|| VersionId::from_url(url)),
-        }
-    }
-
-    /// Return the archive hash policy for a distribution identity.
-    fn archive_policy_for_id(&self, id: impl FnOnce() -> VersionId) -> ArchiveHashPolicy<'_> {
-        self.validation_for_id(id).into()
-    }
-
-    fn validation_for_id(&self, id: impl FnOnce() -> VersionId) -> HashValidation<'_> {
+    fn expected_for_id(&self, id: impl FnOnce() -> VersionId) -> ExpectedHashes<'_> {
         match self.lookup_for_verification(id) {
-            Some((id, hashes)) => hash_validation(&id, hashes),
-            None => HashValidation::None,
+            Some((id, hashes)) => expected_hashes(&id, hashes),
+            None => ExpectedHashes::none(),
         }
     }
 
@@ -564,14 +543,14 @@ impl HashStrategy {
     }
 }
 
-fn hash_validation<'a>(id: &VersionId, digests: &'a [HashDigest]) -> HashValidation<'a> {
+fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
     match id {
-        VersionId::NameVersion { .. } => HashValidation::Any(digests),
+        VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
         VersionId::ArchiveUrl { .. }
         | VersionId::Git { .. }
         | VersionId::Path { .. }
         | VersionId::Directory { .. }
-        | VersionId::Unknown { .. } => HashValidation::All(digests),
+        | VersionId::Unknown { .. } => ExpectedHashes::all(digests),
     }
 }
 
@@ -730,8 +709,8 @@ mod tests {
     use uv_configuration::HashCheckingMode;
     use uv_distribution_filename::DistExtension;
     use uv_distribution_types::{
-        ArchiveHashPolicy, HashOutput, HashValidation, MetadataHashPolicy, Requirement,
-        RequirementScope, RequirementSource, UnresolvedRequirement, VersionId,
+        ExpectedHashes, HashOutput, Requirement, RequirementScope, RequirementSource,
+        UnresolvedRequirement, VersionId,
     };
     use uv_normalize::PackageName;
     use uv_pep440::Version;
@@ -800,8 +779,8 @@ mod tests {
                 panic!("expected direct URL requirement");
             };
             assert_eq!(
-                hasher.archive_policy_for_url(url),
-                ArchiveHashPolicy::All(expected.as_slice())
+                hasher.expected_for_url(url),
+                ExpectedHashes::all(expected.as_slice())
             );
         }
     }
@@ -840,8 +819,8 @@ mod tests {
             .with_verification(HashVerification::IfPresent(Arc::new(hashes)));
 
         assert_eq!(
-            strategy.archive_policy_for_url(&url),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            strategy.expected_for_url(&url),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
         for fragment in [
             "#subdirectory=.",
@@ -851,35 +830,22 @@ mod tests {
         ] {
             let root_url = format!("{url}{fragment}").parse()?;
             assert_eq!(
-                strategy.archive_policy_for_url(&root_url),
-                ArchiveHashPolicy::All(slice::from_ref(&digest))
+                strategy.expected_for_url(&root_url),
+                ExpectedHashes::all(slice::from_ref(&digest))
             );
         }
         assert_eq!(
-            strategy.archive_policy_for_url(&unknown_url),
-            ArchiveHashPolicy::None
+            strategy.expected_for_url(&unknown_url),
+            ExpectedHashes::none()
+        );
+        assert_eq!(strategy.output(), HashOutput::All);
+        assert_eq!(
+            strategy.expected_for_package(&name, &version),
+            ExpectedHashes::any(slice::from_ref(&digest))
         );
         assert_eq!(
-            strategy.metadata_policy_for_url(&unknown_url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::None,
-            }
-        );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::All(slice::from_ref(&digest)),
-            }
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &version),
-            ArchiveHashPolicy::Any(slice::from_ref(&digest))
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &unknown_version),
-            ArchiveHashPolicy::None
+            strategy.expected_for_package(&name, &unknown_version),
+            ExpectedHashes::none()
         );
 
         Ok(())
@@ -893,20 +859,11 @@ mod tests {
         let strategy = HashStrategy::collect(HashOutput::All)
             .with_verification(HashVerification::Required(Arc::default()));
 
+        assert_eq!(strategy.expected_for_url(&url), ExpectedHashes::all(&[]));
+        assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
-            strategy.archive_policy_for_url(&url),
-            ArchiveHashPolicy::All(&[])
-        );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                output: HashOutput::All,
-                validation: HashValidation::All(&[]),
-            }
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &version),
-            ArchiveHashPolicy::Any(&[])
+            strategy.expected_for_package(&name, &version),
+            ExpectedHashes::any(&[])
         );
         assert!(!strategy.allows_url(&url));
         assert!(!strategy.allows_package(&name, &version));
@@ -928,12 +885,12 @@ mod tests {
             constraints.with_constraint_hashes(&strategy)?,
         ] {
             assert_eq!(
-                strategy.archive_policy_for_url(&url),
-                ArchiveHashPolicy::All(slice::from_ref(&digest))
+                strategy.expected_for_url(&url),
+                ExpectedHashes::all(slice::from_ref(&digest))
             );
             assert_eq!(
-                strategy.archive_policy_for_package(&name, &version),
-                ArchiveHashPolicy::Any(&[])
+                strategy.expected_for_package(&name, &version),
+                ExpectedHashes::any(&[])
             );
             assert!(!strategy.allows_package(&name, &version));
         }

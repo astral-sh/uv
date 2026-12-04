@@ -25,9 +25,9 @@ use uv_client::{
 };
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
-    ArchiveHashPolicy, BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist, DistRef,
-    GitPathBuiltDist, HashOutput, Hashed, IndexLocations, IndexUrl, InstalledDist,
-    MetadataHashPolicy, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
+    ArchiveHashOptions, BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist,
+    DistRef, ExpectedHashes, GitPathBuiltDist, HashOutput, Hashed, IndexLocations, IndexUrl,
+    InstalledDist, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
     parse_url_hashes,
 };
 use uv_extract::dirhash::{DirectoryDigest, HashedFile};
@@ -49,7 +49,7 @@ use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
 use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor};
-use crate::hash::{ArtifactHashPolicy, DownloadHashVerifier, HTTP_DEFAULT_HASH_ALGORITHMS};
+use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
 use crate::{
@@ -199,11 +199,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     /// Validate dist hashes, and return them.
     fn validate_hashes(
         dist: &BuiltDist,
-        verifier: DownloadHashVerifier<'_>,
+        verifier: &ExpectedHashes<'_>,
         hashers: Vec<Hasher>,
     ) -> Result<HashDigests, Error> {
         let computed_hashes: HashDigests = hashers.into_iter().map(HashDigest::from).collect();
-        verifier.verify(dist, computed_hashes.as_slice())?;
+        verify_hashes(verifier, dist, computed_hashes.as_slice())?;
         Ok(computed_hashes)
     }
 
@@ -218,7 +218,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         &self,
         dist: &Dist,
         tags: &Tags,
-        hashes: ArchiveHashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<LocalWheel, Error> {
         match dist {
             Dist::Built(built) => {
@@ -267,7 +267,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn get_or_build_wheel_metadata(
         &self,
         dist: &Dist,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         match dist {
             Dist::Built(built) => self.get_wheel_metadata(built, hashes).await,
@@ -283,8 +283,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn get_wheel_variant_metadata(
         &self,
         wheel: &BuiltDist,
-        hashes: ArchiveHashPolicy<'_>,
-        output: HashOutput,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<Option<VariantsJsonContent>, Error> {
         let filename = wheel.wheel_filename();
         let Some(label) = filename.variant() else {
@@ -298,7 +297,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
             BuiltDist::DirectUrl(url) => {
                 // Hash generation downloads the full wheel, so skip the metadata request.
-                let output_hash = wheel_output_hash(wheel, &hashes, output);
+                let output_hash = wheel_output_hash(wheel, &hashes);
                 if output_hash.is_none() {
                     let result = self
                         .client
@@ -319,7 +318,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 // TODO(konsti): Read `variant.json` from the same archive that supplied the hash.
                 // With `Cache-Control: no-store`, `pip compile --generate-hashes` can hash one
                 // wheel and check compatibility against a different wheel returned by a second GET.
-                let wheel = Box::pin(self.get_wheel(wheel, hashes, output_hash)).await?;
+                let wheel = Box::pin(self.get_wheel(wheel, hashes.expected, output_hash)).await?;
                 return read_extracted_wheel_variant(filename, &wheel.archive, label).map(Some);
             }
             // Registry candidates use index variant metadata.
@@ -340,7 +339,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     async fn get_wheel(
         &self,
         dist: &BuiltDist,
-        hashes: ArchiveHashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<LocalWheel, Error> {
         match dist {
@@ -391,7 +390,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         size,
                         &wheel_entry,
                         dist,
-                        hashes,
+                        hashes.clone(),
                         output_hash,
                     )
                     .await
@@ -470,7 +469,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         wheel.size,
                         &wheel_entry,
                         dist,
-                        ArtifactHashPolicy::required(hashes),
+                        ArtifactHashPolicy::required(hashes.clone()),
                         output_hash,
                     )
                     .await
@@ -611,7 +610,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         &self,
         dist: &SourceDist,
         tags: &Tags,
-        hashes: ArchiveHashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<LocalWheel, Error> {
         let built_wheel = self
             .builder
@@ -701,16 +700,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     async fn get_wheel_metadata(
         &self,
         dist: &BuiltDist,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        let expected = ArchiveHashPolicy::from(hashes.validation);
-        let output = hashes.output;
         // Box the full-wheel futures to keep their state out of metadata-only requests.
         // Fetch the entire wheel only when we need to compute a hash for resolution.
         // TODO(charlie): Request the hashes via a separate method, to reduce the coupling in this API.
-        let output_hash = wheel_output_hash(dist, &expected, output);
+        let output_hash = wheel_output_hash(dist, &hashes);
         if output_hash.is_some() {
-            let wheel = Box::pin(self.get_wheel(dist, expected, output_hash)).await?;
+            let wheel = Box::pin(self.get_wheel(dist, hashes.expected, output_hash)).await?;
             // If the metadata was provided by the user directly, prefer it.
             let metadata = if let Some(metadata) =
                 self.dependency_metadata(dist.name(), Some(dist.version()))
@@ -756,7 +753,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             Err(err) => return Err(err.into()),
         }
 
-        let wheel = Box::pin(self.get_wheel(dist, expected, None)).await?;
+        let wheel = Box::pin(self.get_wheel(dist, hashes.expected, None)).await?;
         Ok(ArchiveMetadata {
             metadata: Metadata::from_metadata23(wheel.metadata()?),
             hashes: wheel.hashes,
@@ -770,7 +767,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub async fn build_wheel_metadata(
         &self,
         source: &BuildableSource<'_>,
-        hashes: MetadataHashPolicy<'_>,
+        hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         // If the metadata was provided by the user directly, prefer it.
         if let Some(dist) = source.as_dist() {
@@ -783,18 +780,18 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
         }
 
-        let mut expected = ArchiveHashPolicy::from(hashes.validation);
-        let output = hashes.output;
-        let mut output_hash = None;
+        let output = hashes.output_for_missing_hashes();
+        let mut expected = hashes.expected;
         let url_hashes;
-        if output != HashOutput::None && expected.is_none() {
+        let mut output_hash = None;
+        if output != HashOutput::None {
             url_hashes = match source {
                 BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
                 BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
                 _ => None,
             };
             if let Some(digests) = &url_hashes {
-                expected = ArchiveHashPolicy::All(digests.as_slice());
+                expected = ExpectedHashes::all(digests.as_slice());
             } else {
                 output_hash = Some(HashAlgorithm::Sha256);
             }
@@ -881,7 +878,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     .into_async_read();
 
                 // Create a hasher for each hash algorithm.
-                let algorithms = verifier.algorithms(HTTP_DEFAULT_HASH_ALGORITHMS);
+                let algorithms = verifier.algorithms_with(HTTP_DEFAULT_HASH_ALGORITHMS);
                 let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
                 let mut hasher = uv_extract::hash::HashReader::new(reader.compat(), &mut hashers);
 
@@ -917,7 +914,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         actual: actual_size,
                     });
                 }
-                let computed_hashes = Self::validate_hashes(dist, verifier, hashers)?;
+                let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
                 // Before we make the wheel accessible by persisting it, ensure that the RECORD is
                 // valid.
@@ -1067,7 +1064,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 expected_size,
                 wheel_entry,
                 dist,
-                hashes,
+                hashes.clone(),
             )
             .instrument(info_span!("wheel", wheel = %dist))
             .await
@@ -1196,7 +1193,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             )
         });
 
-        let algorithms = verifier.algorithms(HTTP_DEFAULT_HASH_ALGORITHMS);
+        let algorithms = verifier.algorithms_with(HTTP_DEFAULT_HASH_ALGORITHMS);
 
         // Download the wheel to a temporary file.
         let temp_file =
@@ -1429,7 +1426,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let mut extracted = tokio::task::spawn_blocking(move || extractor.extract_seekable(file))
             .await?
             .map_err(|err| Error::Extract(filename.to_string(), err))?;
-        let computed_hashes = Self::validate_hashes(dist, verifier, hashers)?;
+        let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
         // Before we make the wheel accessible by persisting it, ensure that the RECORD is
         // valid.
@@ -1459,7 +1456,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         filename: &WheelFilename,
         wheel_entry: CacheEntry,
         dist: &BuiltDist,
-        hashes: ArchiveHashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<LocalWheel, Error> {
         // Acquire an advisory lock, to guard against concurrent writes.
@@ -1473,7 +1470,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let pointer = PathArchivePointer::read_from(&pointer_entry)?;
 
         let index_hashes = wheel_index_hashes(dist);
-        let needs_hashes = !hashes.is_none() || !index_hashes.is_empty() || output_hash.is_some();
+        let needs_hashes = !hashes.is_empty() || !index_hashes.is_empty() || output_hash.is_some();
         let hash_policy = ArtifactHashPolicy::required(hashes);
 
         // Extract the archive from the pointer.
@@ -1538,7 +1535,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .map_err(Error::CacheWrite)?;
 
             let verifier = hash_policy.for_download(index_hashes);
-            let algorithms = verifier.algorithms(output_hash);
+            let algorithms = verifier.algorithms_with(output_hash);
             let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
             let mut hasher = uv_extract::hash::HashReader::new(file, &mut hashers);
 
@@ -1551,7 +1548,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             // Exhaust the reader to compute the hash.
             hasher.finish().await.map_err(Error::HashExhaustion)?;
 
-            let computed_hashes = Self::validate_hashes(dist, verifier, hashers)?;
+            let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
             // Before we make the wheel accessible by persisting it, ensure that the RECORD is
             // valid.
@@ -1690,12 +1687,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 }
 
 /// Return the hash to compute if resolution needs the full wheel for its output.
-fn wheel_output_hash(
-    dist: &BuiltDist,
-    expected: &ArchiveHashPolicy<'_>,
-    output: HashOutput,
-) -> Option<HashAlgorithm> {
-    if !expected.is_none() || output == HashOutput::None {
+fn wheel_output_hash(dist: &BuiltDist, hashes: &ArchiveHashOptions<'_>) -> Option<HashAlgorithm> {
+    let output = hashes.output_for_missing_hashes();
+    if output == HashOutput::None {
         return None;
     }
     let missing = match dist {

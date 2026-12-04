@@ -33,14 +33,14 @@ use uv_distribution_filename::{
     BuildTag, DistExtension, ExtensionError, SourceDistExtension, WheelFilename,
 };
 use uv_distribution_types::{
-    ArchiveHashPolicy, BuiltDist, CanonicalFileLocation, DependencyMetadata, DirectUrlBuiltDist,
+    ArchiveHashOptions, BuiltDist, CanonicalFileLocation, DependencyMetadata, DirectUrlBuiltDist,
     DirectUrlSourceDist, DirectorySourceDist, Dist, ExcludeNewerOverride, ExcludeNewerSpan,
-    ExcludeNewerValue, FirstParty, GitDirectorySourceDist, GitPathBuiltDist, GitPathSourceDist,
-    HashValidation, Identifier, IndexLocations, IndexMetadata, IndexUrl, MetadataHashPolicy,
-    MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
-    PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
-    Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
-    StaticMetadata, ToUrlError, UrlString, VersionId,
+    ExcludeNewerValue, ExpectedHashes, FirstParty, GitDirectorySourceDist, GitPathBuiltDist,
+    GitPathSourceDist, Identifier, IndexLocations, IndexMetadata, IndexUrl, MinimumLibcVersion,
+    Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist, PathSourceDist, RegistryBuiltDist,
+    RegistryBuiltWheel, RegistrySourceDist, RemoteSource, Requirement, RequirementSource,
+    RequiresPython, ResolvedDist, SimplifiedMarkerTree, StaticMetadata, ToUrlError, UrlString,
+    VersionId,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -6135,10 +6135,10 @@ impl Lock {
         )?;
         let locked_hashes = match (&package.id.source, &dist) {
             (Source::Direct(..) | Source::Path(_), Dist::Source(_)) if !hashes.is_empty() => {
-                Some(HashValidation::All(hashes.as_slice()))
+                Some(ExpectedHashes::all(hashes.as_slice()))
             }
             (Source::Registry(_), Dist::Source(_)) if !hashes.is_empty() => {
-                Some(HashValidation::Any(hashes.as_slice()))
+                Some(ExpectedHashes::any(hashes.as_slice()))
             }
             _ => None,
         };
@@ -6149,19 +6149,20 @@ impl Lock {
             } else {
                 None
             }
-        }) && locked_hashes.is_none_or(|validation| {
-            ArchiveHashPolicy::from(validation).matches(archive.hashes.as_slice())
-        }) {
+        }) && locked_hashes
+            .as_ref()
+            .is_none_or(|expected| expected.matches(archive.hashes.as_slice()))
+        {
             return Ok(archive.metadata.clone());
         }
 
-        let metadata_hashes = if let Some(validation) = locked_hashes {
-            MetadataHashPolicy {
+        let metadata_hashes = if let Some(expected) = locked_hashes {
+            ArchiveHashOptions {
                 output: hasher.output(),
-                validation,
+                expected,
             }
         } else {
-            hasher.metadata_policy(&dist)
+            hasher.hash_options_for_metadata(&dist)
         };
         let archive = database
             .get_or_build_wheel_metadata(&dist, metadata_hashes)
@@ -11334,17 +11335,14 @@ wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae
             .expect("valid URL");
         assert_eq!(hasher.output(), HashOutput::None);
         assert_eq!(
-            hasher.archive_policy_for_url(&remote),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            hasher.expected_for_url(&remote),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
         assert_eq!(
-            hasher.archive_policy_for_url(&local),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            hasher.expected_for_url(&local),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
-        assert_eq!(
-            hasher.archive_policy_for_url(&unknown),
-            ArchiveHashPolicy::None
-        );
+        assert_eq!(hasher.expected_for_url(&unknown), ExpectedHashes::none());
     }
 
     #[test]
