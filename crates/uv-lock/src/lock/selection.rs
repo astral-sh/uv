@@ -435,7 +435,7 @@ impl ConflictResolution {
     }
 
     /// Return where a conflict item is definitely and possibly active, respectively.
-    pub(super) fn activation(&self, item: &ConflictItem) -> (MarkerTree, MarkerTree) {
+    fn activation(&self, item: &ConflictItem) -> (MarkerTree, MarkerTree) {
         self.variables
             .by_item
             .get(item)
