@@ -202,27 +202,3 @@ pub(crate) fn apply_artifact_base_urls(indexes: &mut [Index]) -> Result<(), Inde
     }
     Ok(())
 }
-
-/// Replace bare proxy defaults with their upstream in the same priority slot.
-///
-/// Resolve `proxy-for` against the original declarations before changing any defaults.
-/// Dropping the mirror instead could let a lower-priority project default take precedence.
-pub(crate) fn resolve_proxy_defaults<'a>(
-    indexes: &mut [Index],
-    proxies: impl Iterator<Item = &'a ProxyIndex>,
-) {
-    let defaults: Vec<_> = proxies
-        .filter_map(|proxy| {
-            let upstream = proxy.proxy_for.default_index(indexes.iter())?;
-            Some((&proxy.url, upstream.clone()))
-        })
-        .collect();
-    for index in indexes {
-        if let Some((_, upstream)) = defaults
-            .iter()
-            .find(|(url, _)| index.is_bare_default_at(url))
-        {
-            index.clone_from(upstream);
-        }
-    }
-}

@@ -29,9 +29,7 @@ use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
-use crate::index_environment::{
-    apply_artifact_base_urls, default_index_is_proxy, resolve_proxy_defaults,
-};
+use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
 use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
@@ -637,7 +635,7 @@ impl IndexOptions {
             apply_artifact_base_urls(&mut indexes)?;
         }
         if default_index_is_proxy()? {
-            resolve_proxy_defaults(
+            IndexLocations::resolve_proxy_defaults(
                 &mut indexes,
                 proxy_index
                     .iter()

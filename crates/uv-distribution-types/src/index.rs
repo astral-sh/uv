@@ -585,9 +585,8 @@ impl From<IndexHashAlgorithm> for HashAlgorithm {
 impl Index {
     /// A default that carries only a URL can select its upstream without losing a
     /// name, credentials, or index-specific policy. Equality ignores the origin.
-    pub fn is_bare_default_at(&self, url: &IndexUrl) -> bool {
+    pub fn is_bare_default(&self) -> bool {
         self.default
-            && self.url().is_same_index(url)
             && self.raw_url().username().is_empty()
             && self.raw_url().password().is_none()
             && self.raw_url().query().is_none()
@@ -962,7 +961,7 @@ mod tests {
     fn only_bare_defaults_can_stand_in_for_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
         let url = IndexUrl::parse("https://mirror.example.com/simple/", None)?;
         let default = Index::from_index_url(url.clone());
-        assert!(default.is_bare_default_at(&url));
+        assert!(default.is_bare_default());
         let named = Index {
             name: Some("mirror".parse()?),
             ..default.clone()
@@ -975,9 +974,9 @@ mod tests {
             "https://user:secret@mirror.example.com/simple/",
             None,
         )?);
-        let extra = Index::from_extra_index_url(url.clone());
+        let extra = Index::from_extra_index_url(url);
         for index in [named, policy, credentials, extra] {
-            assert!(!index.is_bare_default_at(&url));
+            assert!(!index.is_bare_default());
         }
         Ok(())
     }

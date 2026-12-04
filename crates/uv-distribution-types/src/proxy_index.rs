@@ -371,6 +371,20 @@ impl IndexRoute {
     }
 }
 
+/// The first proxy for an upstream wins, even when one selector uses a name and another a URL.
+pub(super) fn select_proxy<'a, P>(
+    selected: &mut Vec<(&'a Index, P)>,
+    upstream: &'a Index,
+    proxy: P,
+) {
+    if !selected
+        .iter()
+        .any(|(index, _)| index.url().is_same_index(upstream.url()))
+    {
+        selected.push((upstream, proxy));
+    }
+}
+
 impl IndexLocations {
     pub(super) fn check_names<'a>(
         &'a self,
@@ -403,12 +417,7 @@ impl IndexLocations {
         let mut selected: Vec<(&Index, ProxyIndex)> = Vec::new();
         for proxy in configured {
             let upstream = self.resolve_proxy_target(&proxy.proxy_for)?;
-            if !selected
-                .iter()
-                .any(|(index, _)| index.url().is_same_index(upstream.url()))
-            {
-                selected.push((upstream, proxy));
-            }
+            select_proxy(&mut selected, upstream, proxy);
         }
         if let Some(saved) = saved {
             for previous in saved {
@@ -902,6 +911,29 @@ pub(crate) mod tests {
             Err(ProxyIndexConfigError::MissingCanonicalArtifactBase { .. })
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_default_respects_precedence_across_names_and_urls() -> TestResult {
+        let first = named_proxy(
+            "first",
+            "https://first.example.com/simple/",
+            "https://first.example.com/files/",
+            "https://pypi.org/simple",
+        )?;
+        let second = pypi_proxy()?;
+        let default = Index::from_index_url(second.url.clone());
+        let mut indexes = [
+            default.clone(),
+            pypi_index()?,
+            Index::from_extra_index_url(index_url("https://pypi.org/simple")?),
+        ];
+
+        // The first proxy targets the extra index by URL. It takes precedence over
+        // the second proxy, which targets the default at the same URL by name.
+        IndexLocations::resolve_proxy_defaults(&mut indexes, [&first, &second]);
+        assert_eq!(indexes[0], default);
         Ok(())
     }
 

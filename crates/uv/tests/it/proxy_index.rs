@@ -1298,9 +1298,9 @@ async fn proxy_index_add_preserves_upstream_policy() -> Result<()> {
     Ok(())
 }
 
-/// The selected proxy can differ from the one named by the default. Neither belongs in the project.
+/// Only the first proxy for an upstream can stand in for the default.
 #[test]
-fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
+fn proxy_index_add_ignores_shadowed_proxy() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
         .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
@@ -1312,7 +1312,7 @@ fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
 
         [[proxy-index]]
         url = "https://second.example.com/simple/"
-        proxy-for = "https://pypi.org/simple/"
+        proxy-for = "https://pypi.org/simple"
         artifact-base-url = "https://second.example.com/files/"
     "#})?;
     context
@@ -1327,7 +1327,19 @@ fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
     "#})?;
 
     uv_snapshot!(context.filters(), context.add()
-        .args(["--frozen", "--default-index", "https://second.example.com/simple/", "basic-package==0.1.0"]), @"exit_code: 0 (success)");
+        .arg("--frozen")
+        .args(["--default-index", "https://second.example.com/simple/"])
+        .arg("basic-package==0.1.0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
+    ");
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("--frozen")
+        .args(["--default-index", "https://first.example.com/simple/"])
+        .args(["--index", "https://extra.example.com/simple/"])
+        .arg("basic-package==0.1.0"), @"exit_code: 0 (success)");
     insta::assert_snapshot!(context.read("pyproject.toml"), @r#"
     [project]
     name = "project"
@@ -1336,6 +1348,9 @@ fn proxy_index_add_omits_shadowed_proxy_default() -> Result<()> {
     dependencies = [
         "basic-package==0.1.0",
     ]
+
+    [[tool.uv.index]]
+    url = "https://extra.example.com/simple/"
     "#);
     Ok(())
 }

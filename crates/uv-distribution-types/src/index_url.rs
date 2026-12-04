@@ -18,7 +18,7 @@ use uv_redacted::SafeUrl;
 use uv_redacted::policy::{SerializationPolicy, Stripped};
 use uv_warnings::warn_user;
 
-use crate::proxy_index::build_routes;
+use crate::proxy_index::{build_routes, select_proxy};
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
     ProxyIndexUpstream, ProxyRoute, Verbatim,
@@ -316,24 +316,43 @@ fn declared_indexes<'a>(
     indexes.filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
 }
 
-impl ProxyIndexUpstream {
-    /// Find the default this proxy serves, including implicit PyPI even when another default
-    /// shadows it. A matching non-default index cannot be promoted to the default.
-    pub fn default_index<'a>(&self, indexes: impl Iterator<Item = &'a Index>) -> Option<&'a Index> {
-        let mut default = None;
-        for index in declared_indexes(indexes).chain(std::iter::once(&*DEFAULT_INDEX)) {
-            if self.matches(index) {
-                if !index.default {
-                    return None;
-                }
-                default.get_or_insert(index);
+impl IndexLocations {
+    /// Replace bare proxy defaults with their upstream in the same priority slot.
+    ///
+    /// Select the first proxy for each upstream before changing any defaults. Include
+    /// shadowed defaults and implicit PyPI here, since the proxy URL can shadow its own
+    /// upstream. As in normal proxy resolution, a matching non-default index takes priority.
+    pub fn resolve_proxy_defaults<'a>(
+        indexes: &mut [Index],
+        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
+    ) {
+        let mut selected = Vec::new();
+        for proxy in proxies {
+            if let Some(upstream) = declared_indexes(indexes.iter())
+                .chain(std::iter::once(&*DEFAULT_INDEX))
+                .filter(|index| proxy.proxy_for.matches(index))
+                .min_by_key(|index| index.default)
+            {
+                select_proxy(&mut selected, upstream, proxy);
             }
         }
-        default
-    }
-}
 
-impl IndexLocations {
+        let defaults: Vec<_> = selected
+            .into_iter()
+            .filter(|(upstream, _)| upstream.default)
+            .map(|(upstream, proxy)| (&proxy.url, upstream.clone()))
+            .collect();
+        for index in indexes {
+            if index.is_bare_default()
+                && let Some((_, upstream)) = defaults
+                    .iter()
+                    .find(|(url, _)| index.url().is_same_index(url))
+            {
+                index.clone_from(upstream);
+            }
+        }
+    }
+
     /// Determine the index URLs to use for fetching packages.
     pub fn new(
         indexes: Vec<Index>,
