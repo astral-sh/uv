@@ -43,17 +43,13 @@ test-group = 'serial'
 platform = 'cfg(target_os = "macos")'
 filter = 'test(/^python_(find|install|upgrade)::/)'
 slow-timeout = { period = "10s", terminate-after = 24 }
+test-group = 'python-install-macos'
+priority = 1 # Start earlier so these can complete before the end
 
 [[profile.ci-windows.overrides]]
 platform = 'cfg(target_os = "windows")'
 filter = 'test(/^python_install::/) + test(/^python_update::/) + test(/^python_find::/)'
 test-group = 'io-bound'
-priority = 1 # Start earlier so these can complete before the end
-
-[[profile.ci-macos.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'test(/^python_install::/) + test(/^python_upgrade::/) + test(/^python_find::/)'
-test-group = 'python-install-macos'
 priority = 1 # Start earlier so these can complete before the end
 
 [scripts.setup.setup-hook-unix]
