@@ -141,9 +141,12 @@ To instead replace the version constraints, reinstall the tool with `uv tool ins
 $ uv tool install "black>=24"
 ```
 
-Similarly, tool upgrades will retain the settings provided when installing the tool. For example,
-`uv tool install black --prerelease allow` followed by `uv tool upgrade black` will retain the
-`--prerelease allow` setting.
+Tool upgrades also retain settings such as `--prerelease`. For example, if you run
+`uv tool install black --prerelease allow`, subsequent runs of `uv tool upgrade black` will allow
+pre-releases.
+
+For [proxy indexes](./indexes.md#proxy-indexes), `uv tool upgrade` uses the current configuration.
+If you remove the only proxy for an index, uv queries that index directly.
 
 !!! note
 
