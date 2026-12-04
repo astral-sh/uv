@@ -100,39 +100,20 @@ impl Binary {
         format: ArchiveFormat,
         astral_mirror_url: Option<&str>,
     ) -> Result<Vec<SafeUrl>, Error> {
-        let astral_mirror_url = custom_astral_mirror_url(astral_mirror_url);
+        let url = parse_url(format!(
+            "{}{version}/{}-{platform}.{}",
+            self.github_url_prefix(),
+            self.name(),
+            format.extension()
+        ))?;
+        self.mirror_urls_with_astral_mirror(url, astral_mirror_url)
+    }
+
+    fn github_url_prefix(self) -> &'static str {
         match self {
-            Self::Ruff => {
-                let suffix = format!("{version}/ruff-{platform}.{}", format.extension());
-                let mirror_base = astral_mirror_base_url(astral_mirror_url);
-                let mirror = format!("{mirror_base}{RUFF_MIRROR_SUFFIX}{suffix}");
-                let mut urls = vec![parse_url(mirror)?];
-                // When using the default mirror, also fall back to GitHub.
-                if astral_mirror_url.is_none() {
-                    let canonical = format!("{RUFF_GITHUB_URL_PREFIX}{suffix}");
-                    urls.push(parse_url(canonical)?);
-                }
-                Ok(urls)
-            }
-            Self::Ty => {
-                let suffix = format!("{version}/ty-{platform}.{}", format.extension());
-                let mirror_base = astral_mirror_base_url(astral_mirror_url);
-                let mirror = format!("{mirror_base}{TY_MIRROR_SUFFIX}{suffix}");
-                let mut urls = vec![parse_url(mirror)?];
-                // When using the default mirror, also fall back to GitHub.
-                if astral_mirror_url.is_none() {
-                    let canonical = format!("{TY_GITHUB_URL_PREFIX}{suffix}");
-                    urls.push(parse_url(canonical)?);
-                }
-                Ok(urls)
-            }
-            Self::Uv => {
-                let canonical = format!(
-                    "{UV_GITHUB_URL_PREFIX}{version}/uv-{platform}.{}",
-                    format.extension()
-                );
-                Ok(vec![parse_url(canonical)?])
-            }
+            Self::Ruff => RUFF_GITHUB_URL_PREFIX,
+            Self::Ty => TY_GITHUB_URL_PREFIX,
+            Self::Uv => UV_GITHUB_URL_PREFIX,
         }
     }
 
@@ -171,34 +152,27 @@ impl Binary {
         canonical_url: SafeUrl,
         astral_mirror_url: Option<&str>,
     ) -> Result<Vec<SafeUrl>, Error> {
+        let mirror_prefix = match self {
+            Self::Ruff => RUFF_MIRROR_SUFFIX,
+            Self::Ty => TY_MIRROR_SUFFIX,
+            Self::Uv => return Ok(vec![canonical_url]),
+        };
+        let Some(suffix) = canonical_url
+            .as_str()
+            .strip_prefix(self.github_url_prefix())
+        else {
+            return Ok(vec![canonical_url]);
+        };
+
         let astral_mirror_url = custom_astral_mirror_url(astral_mirror_url);
-        match self {
-            Self::Ruff => {
-                if let Some(suffix) = canonical_url.as_str().strip_prefix(RUFF_GITHUB_URL_PREFIX) {
-                    let mirror_base = astral_mirror_base_url(astral_mirror_url);
-                    let mirror = format!("{mirror_base}{RUFF_MIRROR_SUFFIX}{suffix}");
-                    let mirror_url = parse_url(mirror)?;
-                    if astral_mirror_url.is_some() {
-                        return Ok(vec![mirror_url]);
-                    }
-                    return Ok(vec![mirror_url, canonical_url]);
-                }
-                Ok(vec![canonical_url])
-            }
-            Self::Ty => {
-                if let Some(suffix) = canonical_url.as_str().strip_prefix(TY_GITHUB_URL_PREFIX) {
-                    let mirror_base = astral_mirror_base_url(astral_mirror_url);
-                    let mirror = format!("{mirror_base}{TY_MIRROR_SUFFIX}{suffix}");
-                    let mirror_url = parse_url(mirror)?;
-                    if astral_mirror_url.is_some() {
-                        return Ok(vec![mirror_url]);
-                    }
-                    return Ok(vec![mirror_url, canonical_url]);
-                }
-                Ok(vec![canonical_url])
-            }
-            Self::Uv => Ok(vec![canonical_url]),
+        let mirror_base = astral_mirror_base_url(astral_mirror_url);
+        let mirror = format!("{mirror_base}{mirror_prefix}{suffix}");
+        let mut urls = vec![parse_url(mirror)?];
+        // When using the default mirror, also fall back to GitHub.
+        if astral_mirror_url.is_none() {
+            urls.push(canonical_url);
         }
+        Ok(urls)
     }
 
     /// Get the executable name
