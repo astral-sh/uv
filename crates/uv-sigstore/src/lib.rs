@@ -10,7 +10,7 @@
 
 mod fulcio;
 
-use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{CertificateSigningRequest, KeyPair, PKCS_ECDSA_P256_SHA256};
 use thiserror::Error;
 
 use fulcio::FulcioError;
@@ -24,7 +24,7 @@ enum SigningError {
     Fulcio(#[from] FulcioError),
 }
 
-fn sign_with_services() -> Result<(KeyPair, fulcio::CertificateSigningRequest), SigningError> {
+fn sign_with_services() -> Result<(KeyPair, CertificateSigningRequest), SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
@@ -48,9 +48,11 @@ mod tests {
     #[test]
     fn sign_with_services_signs_a_certificate_request() -> Result<(), Box<dyn Error>> {
         let (key, csr) = sign_with_services()?;
-        let request = CertificateSigningRequestParams::from_pem(&csr.pem)?;
-        assert_eq!(csr.public_key, key.subject_public_key_info());
-        assert_eq!(request.public_key.subject_public_key_info(), csr.public_key);
+        let request = CertificateSigningRequestParams::from_der(csr.der())?;
+        assert_eq!(
+            request.public_key.subject_public_key_info(),
+            key.subject_public_key_info()
+        );
         Ok(())
     }
 }
