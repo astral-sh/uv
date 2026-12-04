@@ -14,6 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_cache::CacheBucket;
 use uv_fs::Simplified;
+use uv_lock::Lock;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_test::package_server::PackageServer;
@@ -48,6 +49,83 @@ fn sync() -> Result<()> {
 
     assert!(context.temp_dir.child("uv.lock").exists());
 
+    Ok(())
+}
+
+/// Pin the variant metadata even when the index omits its hash.
+#[test]
+fn lock_registry_wheel_variants() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    // Use two variants to verify that uv locks both even though the provider prefers MKL.
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
+        [packages.ok.versions."1.0.0".variants]
+        namespaces = ["blas"]
+        providers.blas.static-properties.library = ["mkl", "openblas"]
+        wheels.mkl.properties = ["blas :: library :: mkl"]
+        wheels.openblas.properties = ["blas :: library :: openblas"]
+    "#})?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--preview-features", "wheel-variants", "--default-index"])
+        .arg(server.index_url())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    assert_eq!(Lock::from_canonical_toml(&lock)?.to_toml()?, lock);
+    insta::with_settings!({filters => context.filters()}, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        requires-preview-features = ["wheel-variants"]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        sdist = { url = "http://[LOCALHOST]/files/ok-1.0.0.tar.gz", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-mkl.whl", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-openblas.whl", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any.whl", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+        variant-metadata = { url = "http://[LOCALHOST]/files/ok-1.0.0-variants.json", hash = "sha256:7049c22d59394cac5104d8cfc60186dd4bcfc1c5438049aac2fc6c6fd0073441" }
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "ok" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "ok" }]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--preview-features", "wheel-variants"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use uv_pypi_types::ConflictKind;
 use super::{
     Dependency, DirectSource, ExcludeNewerOverride, ExcludeNewerValue, ForkStrategy, Lock, Package,
     PackageId, PrereleaseMode, RegistrySource, ResolutionMode, ResolverManifest, ResolverOptions,
-    Source, SourceDist, Wheel, WheelWireSource, simplified_universal_markers,
+    Source, SourceDist, VariantMetadata, Wheel, WheelWireSource, simplified_universal_markers,
 };
 
 /// Serializes a lockfile directly while preserving the canonical `uv.lock` layout.
@@ -326,6 +326,25 @@ fn write_package(
 
     if !package.wheels.is_empty() {
         writer.key_multiline_array("wheels", &package.wheels, write_wheel_inline)?;
+    }
+
+    if let Some(metadata) = &package.variant_metadata {
+        writer.key_start("variant-metadata")?;
+        writer.start_inline_table();
+        let mut first = true;
+        let hash = match metadata.as_ref() {
+            VariantMetadata::Url { url, hash } => {
+                writer.inline_value(&mut first, "url", url.as_ref())?;
+                hash
+            }
+            VariantMetadata::Path { path, hash } => {
+                writer.inline_value(&mut first, "path", path.to_string())?;
+                hash
+            }
+        };
+        writer.inline_value(&mut first, "hash", hash.to_string())?;
+        writer.finish_inline_table(first);
+        writer.raw("\n");
     }
 
     if !package.optional_dependencies.is_empty() {

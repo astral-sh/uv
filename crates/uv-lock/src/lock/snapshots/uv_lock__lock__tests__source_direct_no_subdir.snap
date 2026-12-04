@@ -70,6 +70,7 @@ Ok(
                 },
                 sdist: None,
                 wheels: [],
+                variant_metadata: None,
                 fork_markers: [],
                 dependencies: [],
                 optional_dependencies: {},
