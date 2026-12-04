@@ -971,6 +971,9 @@ pub fn is_virtualenv_base(path: impl AsRef<Path>) -> bool {
 
 /// Read a `.venv` redirect file (PEP 832), resolving relative paths from its physical parent.
 pub fn read_venv_redirect(path: &Path) -> io::Result<PathBuf> {
+    // Canonicalize now, without checking, to ensure that if we succeed then we avoid a TOCTOU
+    // when reading. Canonicalisation can fail if the result is too long, so we only require it
+    // to succeed when we need it to resolve a relative path.
     let physical_path = fs_err::canonicalize(path);
     let contents = fs_err::read_to_string(physical_path.as_deref().unwrap_or(path))?;
     let line = contents
