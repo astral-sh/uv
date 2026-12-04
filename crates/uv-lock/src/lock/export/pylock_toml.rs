@@ -15,8 +15,8 @@ use toml_edit::{Array, ArrayOfTables, Item, Table, Value, value};
 
 use uv_client::{FileHashError, RegistryClient};
 use uv_configuration::{
-    BuildOptions, DependencyGroupsWithDefaults, EditableMode, ExtrasSpecificationWithDefaults,
-    InstallOptions,
+    BuildOptions, DependencyGroupsWithDefaults, EditableMode, ExportFormat,
+    ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_distribution_filename::{
     BuildTag, DistExtension, ExtensionError, SourceDistExtension, SourceDistFilename,
@@ -43,7 +43,7 @@ use uv_warnings::warn_user_once;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
-use crate::lock::export::{ExportableRequirements, VirtualPackages};
+use crate::lock::export::ExportableRequirements;
 use crate::lock::{Source, WheelTagHint, is_wheel_unreachable_for_marker};
 use crate::{Installable, LockError, LockHashError};
 
@@ -758,7 +758,7 @@ impl<'lock> PylockToml {
             dev,
             annotate,
             install_options,
-            VirtualPackages::Exclude,
+            ExportFormat::PylockToml,
         )?;
 
         // Sort the nodes.

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::mem;
 
 use either::Either;
+use itertools::Itertools;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::prelude::EdgeRef;
@@ -13,7 +14,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use uv_configuration::{DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults};
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::{ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra};
-use uv_pypi_types::{ConflictItem, ConflictSet, Conflicts};
+use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 
 use uv_resolver_types::universal_marker::encode_conflict_item;
 
@@ -385,11 +386,18 @@ impl ConflictResolution {
             solver.nodes[source].outgoing.push(edge.id());
         }
 
-        // Link package-local extra nodes to their global facts, and seed the selected root items.
+        // A dependency can activate a conflicting project or extra even when the user
+        // didn't select it directly. Link both kinds of nodes to their global facts.
+        for index in graph.node_indices() {
+            if let Node::Package(package) = graph[index] {
+                let item = ConflictItem::from(package.name().clone());
+                solver.nodes[index.index()].fact = variables.by_item.get(&item).copied();
+            }
+        }
         for ((package_index, extra), extra_index) in extra_nodes {
             if let Node::Package(package) = graph[package_index] {
                 let item = ConflictItem::from((package.name().clone(), extra.clone()));
-                solver.nodes[extra_index].extra_fact = variables.by_item.get(&item).copied();
+                solver.nodes[extra_index].fact = variables.by_item.get(&item).copied();
                 if known_conflicts.contains(&item) {
                     // Selected extras belong to unique, unconditionally reached production roots.
                     solver.add_reachability(extra_index, MarkerTree::TRUE);
@@ -403,9 +411,9 @@ impl ConflictResolution {
         }
         solver.add_reachability(root.index(), MarkerTree::TRUE);
 
-        resolve_marker_bindings(graph, root, &mut solver, &variables);
+        resolve_marker_bindings(graph, root, &mut solver, &variables, conflicts);
         solver.simplify_unconditional_activations(&variables);
-        solver.solve();
+        solver.solve(&variables);
 
         let bounds = ActivationBounds::new(&solver.activations, &variables).solve();
         let reachability = solver
@@ -426,6 +434,55 @@ impl ConflictResolution {
         self.reachability[index.index()]
     }
 
+    /// Return where a conflict item is definitely and possibly active, respectively.
+    fn activation(&self, item: &ConflictItem) -> (MarkerTree, MarkerTree) {
+        self.variables
+            .by_item
+            .get(item)
+            .map_or((MarkerTree::FALSE, MarkerTree::FALSE), |&fact| {
+                self.bounds[fact]
+            })
+    }
+
+    /// Reject conflicting items that are both definitely active in the same target environment.
+    pub(super) fn validate(
+        &self,
+        conflicts: &Conflicts,
+        applies: impl Fn(MarkerTree) -> bool,
+    ) -> Result<(), LockError> {
+        for set in conflicts.iter() {
+            let active = set.iter().filter_map(|item| {
+                let (lower, _) = self.activation(item);
+                (!lower.is_false()).then_some((item, lower))
+            });
+            for ((first, left), (second, right)) in active.tuple_combinations() {
+                if !applies(left.and(right)) {
+                    continue;
+                }
+                if let (Some(extra1), Some(extra2)) = (first.extra(), second.extra()) {
+                    return Err(LockErrorKind::ConflictingExtra {
+                        package1: first.package().clone(),
+                        extra1: extra1.clone(),
+                        package2: second.package().clone(),
+                        extra2: extra2.clone(),
+                    }
+                    .into());
+                }
+                let describe = |item: &ConflictItem| match item.kind() {
+                    ConflictKind::Project => format!("package `{}`", item.package()),
+                    ConflictKind::Extra(extra) => format!("extra `{}[{extra}]`", item.package()),
+                    ConflictKind::Group(group) => format!("group `{}:{group}`", item.package()),
+                };
+                return Err(LockErrorKind::ConflictingItems {
+                    first: describe(first),
+                    second: describe(second),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Return where a marker definitely holds and where it can possibly hold.
     /// Recursive requests for extras can leave the two bounds different.
     pub(super) fn resolve(&self, marker: MarkerTree) -> (MarkerTree, MarkerTree) {
@@ -444,6 +501,8 @@ struct ConflictVariables {
     by_item: FxHashMap<ConflictItem, usize>,
     by_encoded_name: FxHashMap<ExtraName, usize>,
     names: Vec<ExtraName>,
+    /// Extras that select an alternative to their own project's production dependencies.
+    project_extras: FxHashMap<usize, Vec<usize>>,
 }
 
 impl ConflictVariables {
@@ -499,6 +558,23 @@ impl ConflictVariables {
             }
         }
 
+        for set in conflicts.iter() {
+            for project in set
+                .iter()
+                .filter(|item| item.kind() == &ConflictKind::Project)
+            {
+                for extra in set
+                    .iter()
+                    .filter(|item| item.package() == project.package() && item.extra().is_some())
+                {
+                    variables
+                        .project_extras
+                        .entry(variables.by_item[project])
+                        .or_default()
+                        .push(variables.by_item[extra]);
+                }
+            }
+        }
         variables
     }
 
@@ -543,12 +619,13 @@ fn resolve_marker_bindings(
     root: NodeIndex,
     solver: &mut SymbolicReachability,
     variables: &ConflictVariables,
+    conflicts: &Conflicts,
 ) {
     // Request lists follow edge order, so membership checks can use binary search.
     let mut requests = vec![Vec::new(); variables.len()];
     for (index, edge) in solver.edges.iter().enumerate() {
         for &target in &edge.targets {
-            if let Some(fact) = solver.nodes[target].extra_fact {
+            if let Some(fact) = solver.nodes[target].fact {
                 requests[fact].push(EdgeIndex::new(index));
             }
         }
@@ -611,9 +688,26 @@ fn resolve_marker_bindings(
         }
     }
 
-    // Replace each extra name with its bound fact. An edge's own request is already active
-    // when evaluating that edge's marker.
+    // The lock can simplify a request's marker assuming its alternatives are inactive.
+    // For example, an edge requesting `a` on Linux can have marker `a and (linux or b)`
+    // when `a` conflicts with `b`. Evaluate the request under that same assumption so
+    // requesting `b` on another platform doesn't activate `a` there too.
+    let mut sets = vec![Vec::new(); variables.len()];
+    for set in conflicts.iter() {
+        for item in set.iter() {
+            sets[variables.by_item[item]].push(set);
+        }
+    }
+
     for edge in graph.edge_references() {
+        let reaches = |fact: usize| requests[fact].binary_search(&edge.id()).is_ok();
+        let requested = |fact| {
+            reaches(fact)
+                && !variables
+                    .project_extras
+                    .get(&fact)
+                    .is_some_and(|extras| extras.iter().any(|&extra| reaches(extra)))
+        };
         let mut replacements = Vec::new();
         edge.weight().marker().visit_extras(|_, name| {
             let fact = variables
@@ -622,8 +716,13 @@ fn resolve_marker_bindings(
                 .map(|&fact| overrides.get(&(edge.id(), fact)).copied().unwrap_or(fact))
                 .or_else(|| scoped_fact(edge.source(), name));
             let marker = fact.map_or(MarkerTree::FALSE, |fact| {
-                if requests[fact].binary_search(&edge.id()).is_ok() {
+                if requested(fact) {
                     MarkerTree::TRUE
+                } else if sets[fact]
+                    .iter()
+                    .any(|set| set.iter().any(|item| requested(variables.by_item[item])))
+                {
+                    MarkerTree::FALSE
                 } else {
                     conflict_variable(&variables.names[fact])
                 }
@@ -651,7 +750,7 @@ struct SymbolicReachability {
 struct ReachabilityNode {
     marker: MarkerTree,
     outgoing: Vec<EdgeIndex>,
-    extra_fact: Option<usize>,
+    fact: Option<usize>,
     queued: bool,
 }
 
@@ -661,7 +760,7 @@ impl ReachabilityNode {
         Self {
             marker: MarkerTree::FALSE,
             outgoing: Vec::new(),
-            extra_fact: None,
+            fact: None,
             queued: false,
         }
     }
@@ -708,7 +807,9 @@ impl SymbolicReachability {
             if mem::replace(&mut reached[source], true) {
                 continue;
             }
-            if let Some(fact) = self.nodes[source].extra_fact {
+            if let Some(fact) = self.nodes[source].fact
+                && !variables.project_extras.contains_key(&fact)
+            {
                 active[fact] = true;
             }
             for &edge in &self.nodes[source].outgoing {
@@ -730,7 +831,7 @@ impl SymbolicReachability {
     }
 
     /// Close package/extra reachability, then derive each global activation from its local nodes.
-    fn solve(&mut self) {
+    fn solve(&mut self, variables: &ConflictVariables) {
         while let Some(source) = self.queue.pop_front() {
             self.nodes[source].queued = false;
             let marker = self.nodes[source].marker;
@@ -744,8 +845,16 @@ impl SymbolicReachability {
         }
 
         for node in &self.nodes {
-            if let Some(fact) = node.extra_fact {
-                self.activations[fact] = self.activations[fact].or(node.marker);
+            if let Some(fact) = node.fact {
+                // Requesting a project's own conflicting extra reaches the base package too,
+                // but selects the extra's fork instead of the project's production fork.
+                let mut marker = node.marker;
+                if let Some(extras) = variables.project_extras.get(&fact) {
+                    for &extra in extras {
+                        marker = marker.and(conflict_variable(&variables.names[extra]).negate());
+                    }
+                }
+                self.activations[fact] = self.activations[fact].or(marker);
             }
         }
     }

@@ -585,6 +585,193 @@ fn requirements_txt_transitive_extra_activation_cycle() -> Result<()> {
     Ok(())
 }
 
+/// A group can enable an extra that conflicts with another selected group. Omitting the
+/// affected packages from the output doesn't make that selection valid.
+#[cfg(feature = "test-universal")]
+#[test]
+fn export_group_conflicts_with_transitive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        new = ["sortedcontainers==2.4.0"]
+
+        [dependency-groups]
+        old = ["sortedcontainers==2.3.0"]
+        test = ["project[new]"]
+
+        [tool.uv]
+        conflicts = [[{ group = "old" }, { extra = "new" }]]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--format").arg("pylock.toml")
+        .arg("--all-groups")
+        .arg("--no-emit-package").arg("sortedcontainers"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: Found conflicting extra `project[new]` and group `project:old` enabled simultaneously
+    ");
+
+    Ok(())
+}
+
+/// The two extras are compatible across disjoint platforms. Adding an unconditional
+/// request for the new version makes the selection conflict on Linux.
+#[cfg(feature = "test-universal")]
+#[test]
+fn export_transitive_extra_conflicts_by_platform() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["sortedcontainers==2.3.0"]
+        new = ["sortedcontainers==2.4.0"]
+
+        [dependency-groups]
+        test = [
+            "project[old] ; sys_platform == 'linux'",
+            "project[new] ; sys_platform != 'linux'",
+        ]
+        docs = ["project[new]"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "old" }, { extra = "new" }]]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--group").arg("test")
+        .arg("--no-header").arg("--no-annotate").arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers==2.3.0 ; sys_platform == 'linux'
+    sortedcontainers==2.4.0 ; sys_platform != 'linux'
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.export().arg("--frozen").arg("--all-groups"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Found conflicting extras `project[new]` and `project[old]` enabled simultaneously
+    ");
+
+    Ok(())
+}
+
+/// A group that depends on a conflicting workspace member selects that member's production
+/// dependencies even when no project was selected directly.
+#[cfg(feature = "test-universal")]
+#[test]
+fn export_group_activates_conflicting_project() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["sortedcontainers==2.3.0"]
+
+        [dependency-groups]
+        tools = ["child"]
+
+        [tool.uv]
+        conflicts = [[{ package = "root" }, { package = "child" }]]
+
+        [tool.uv.workspace]
+        members = ["child"]
+
+        [tool.uv.sources]
+        child = { workspace = true }
+        "#,
+    )?;
+    context.temp_dir.child("child/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "child"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["sortedcontainers==2.4.0"]
+
+        [tool.uv]
+        package = false
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--preview-features").arg("package-conflicts")
+        .arg("--only-group").arg("tools")
+        .arg("--no-header").arg("--no-annotate").arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers==2.4.0
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// When an extra conflicts with its own project, requesting the extra still reaches
+/// the base package. Only the plain request should activate the production fork.
+#[cfg(feature = "test-universal")]
+#[test]
+fn export_group_selects_project_or_its_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["sortedcontainers"]
+
+        [project.optional-dependencies]
+        old = ["sortedcontainers==2.3.0"]
+
+        [dependency-groups]
+        test = [
+            "project[old] ; sys_platform == 'linux'",
+            "project ; sys_platform != 'linux'",
+        ]
+
+        [tool.uv]
+        conflicts = [[{ package = "project" }, { extra = "old" }]]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--preview-features").arg("package-conflicts")
+        .arg("--only-group").arg("test")
+        .arg("--no-header").arg("--no-annotate").arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers==2.3.0 ; sys_platform == 'linux'
+    sortedcontainers==2.4.0 ; sys_platform != 'linux'
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// A transitive request for shared[a] selects one of two conflicting versions only on Linux.
 /// The other version's negative marker must account for that request before it contributes output.
 #[cfg(feature = "test-universal")]

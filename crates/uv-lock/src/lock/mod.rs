@@ -10764,6 +10764,8 @@ enum LockErrorKind {
         package2: PackageName,
         extra2: ExtraName,
     },
+    #[error("Found conflicting {first} and {second} enabled simultaneously")]
+    ConflictingItems { first: String, second: String },
     #[error(transparent)]
     GitUrlParse(#[from] GitUrlParseError),
     #[error("Failed to read `{path}`")]
