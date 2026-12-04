@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "astral-ini"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24bfed807c1e54bfc16a9e45e0ed0d349622877055e96c92ba5756e2fab7445a"
+checksum = "5a671d9d254e3df4064b15d8c3c7c81be7d1deb1eb0030b1d474d688a144e582"
 dependencies = [
  "indexmap",
  "memchr",
@@ -7464,6 +7464,7 @@ dependencies = [
  "anyhow",
  "astral-mail-headers",
  "hashbrown 0.17.1",
+ "icu_properties",
  "indexmap",
  "indoc",
  "insta",
