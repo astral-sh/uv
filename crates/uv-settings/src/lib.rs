@@ -5,13 +5,17 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::ValueEnum;
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
+use toml::de::DeTable;
 use tracing::info_span;
 use uv_client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD};
 use uv_configuration::{
-    ProjectBuildBackend, RequiredVersion, RequirementsInput, RequirementsInputError,
+    ExcludeNewerPackage, ProjectBuildBackend, RequiredVersion, RequirementsInput,
+    RequirementsInputError,
 };
 use uv_dirs::{system_config_file, user_config_dir};
-use uv_distribution_types::{IndexUrlError, Origin};
+use uv_distribution_types::{ExcludeNewerOverride, IndexUrlError, Origin};
 use uv_flags::EnvironmentFlags;
 use uv_fs::Simplified;
 use uv_normalize::{GroupName, PackageName};
@@ -122,10 +126,7 @@ impl FilesystemOptions {
                         textwrap::indent(&err.to_string(), "  ")
                     );
                 }
-                Err(err) => {
-                    // Otherwise, warn and stop.
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
         }
         Ok(None)
@@ -179,9 +180,7 @@ impl FilesystemOptions {
                 let pyproject =
                     info_span!("toml::from_str filesystem options pyproject.toml", path = %path.display())
                         .in_scope(|| toml::from_str::<PyProjectToml>(&content))
-                        .map_err(|err| {
-                            check_pyproject_required_version(&path, &content, err)
-                        })?;
+                        .map_err(|err| pyproject_parse_error(&path, &content, err))?;
                 let Some(tool) = pyproject.tool else {
                     tracing::debug!(
                         "Skipping `pyproject.toml` in `{}` (no `[tool]` section)",
@@ -262,23 +261,52 @@ fn required_version_mismatch(required_version: Option<RequiredVersion>) -> Optio
     }
 }
 
-/// On a `pyproject.toml` settings parse error, check whether `tool.uv.required-version` should
-/// take precedence over that error.
-fn check_pyproject_required_version(path: &Path, content: &str, source: toml::de::Error) -> Error {
-    let fallback = || Error::PyprojectToml(path.to_path_buf(), Box::new(source));
-    let Ok(pyproject) = info_span!(
-        "toml::from_str filesystem required-version pyproject.toml",
-        path = %path.display()
-    )
-    .in_scope(|| toml::from_str::<PyProjectRequiredVersionToml>(content)) else {
-        return fallback();
-    };
+/// Validate cutoffs independently so another invalid setting cannot mask a malformed cutoff.
+fn validate_exclude_newer(options: &DeTable<'_>) -> Result<(), toml::de::Error> {
+    let pip = options.get("pip").and_then(|pip| pip.get_ref().as_table());
+    let indexes = options
+        .get("index")
+        .and_then(|value| value.get_ref().as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|index| index.get_ref().as_table());
 
-    let required_version = pyproject
-        .tool
-        .and_then(|tool| tool.uv)
-        .and_then(|uv| uv.required_version);
-    required_version_mismatch(required_version).unwrap_or_else(fallback)
+    for table in std::iter::once(options).chain(pip).chain(indexes) {
+        if let Some(value) = table.get("exclude-newer") {
+            ExcludeNewerOverride::deserialize(value.clone().into_deserializer())?;
+        }
+        if let Some(value) = table.get("exclude-newer-package") {
+            ExcludeNewerPackage::deserialize(value.clone().into_deserializer())?;
+        }
+    }
+    Ok(())
+}
+
+/// A version mismatch or invalid cutoff takes precedence over other settings errors.
+fn pyproject_parse_error(path: &Path, content: &str, source: toml::de::Error) -> Error {
+    let pyproject = info_span!("toml::de::DeTable::parse pyproject.toml", path = %path.display())
+        .in_scope(|| DeTable::parse(content));
+    if let Ok(pyproject) = pyproject
+        && let Some(options) = pyproject
+            .get_ref()
+            .get("tool")
+            .and_then(|tool| tool.get_ref().get("uv"))
+            .and_then(|uv| uv.get_ref().as_table())
+    {
+        let required_version = options
+            .get("required-version")
+            .and_then(|value| RequiredVersion::deserialize(value.clone().into_deserializer()).ok());
+        if let Some(err) = required_version_mismatch(required_version) {
+            return err;
+        }
+
+        if let Err(mut err) = validate_exclude_newer(options) {
+            err.set_input(Some(content));
+            return Error::FatalPyprojectToml(path.to_path_buf(), Box::new(err));
+        }
+    }
+
+    Error::PyprojectToml(path.to_path_buf(), Box::new(source))
 }
 
 /// On a `uv.toml` settings parse or schema error, check whether top-level `required-version`
@@ -706,6 +734,10 @@ pub enum Error {
 
     #[error("Failed to parse: {}", _0.user_display())]
     PyprojectToml(PathBuf, #[source] Box<toml::de::Error>),
+
+    /// A `pyproject.toml` parse error that stops settings discovery.
+    #[error("Failed to parse: {}", _0.user_display())]
+    FatalPyprojectToml(PathBuf, #[source] Box<toml::de::Error>),
 
     #[error("Failed to parse: {}", _0.user_display())]
     UvToml(PathBuf, #[source] Box<toml::de::Error>),
