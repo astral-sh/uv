@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.13.13
+
+Released on 2026-12-04.
+
+### Enhancements
+
+- Preserve lowering hints for PEP 723 scripts ([#23484](https://github.com/astral-sh/uv/pull/23484))
+
+### Preview features
+
+- Allow `proxy-for` to select an upstream index by URL ([#23449](https://github.com/astral-sh/uv/pull/23449))
+- Allow a proxy URL as the default index ([#23490](https://github.com/astral-sh/uv/pull/23490))
+- Allow configuring proxy indexes with environment variables ([#23463](https://github.com/astral-sh/uv/pull/23463))
+- Require the metadata-free preview when omitting package metadata ([#23385](https://github.com/astral-sh/uv/pull/23385))
+- Require the wheel-variants preview only for locks with variant wheels ([#23383](https://github.com/astral-sh/uv/pull/23383))
+
+### Bug fixes
+
+- Check fork compatibility before reusing markers after an `exclude-newer` change ([#23510](https://github.com/astral-sh/uv/pull/23510))
+- Compare relative `exclude-newer` cutoffs by span during lock validation ([#23512](https://github.com/astral-sh/uv/pull/23512))
+- Fix handling of symlinks to PEP 832 redirect files which contain relative paths ([#23538](https://github.com/astral-sh/uv/pull/23538))
+- Match `proxy-for` names and URLs when merging tool options ([#23450](https://github.com/astral-sh/uv/pull/23450))
+- Preserve environment markers when fixing invalid requirements ([#23454](https://github.com/astral-sh/uv/pull/23454))
+- Preserve required proxy authentication when merging tool options ([#23486](https://github.com/astral-sh/uv/pull/23486))
+- Reserve the Sigstore audience for signing ([#23419](https://github.com/astral-sh/uv/pull/23419))
+- Reuse locks after removing redundant `exclude-newer-package` overrides ([#23515](https://github.com/astral-sh/uv/pull/23515))
+
+### Documentation
+
+- Correct table headers in generated uv.toml examples ([#23274](https://github.com/astral-sh/uv/pull/23274))
+
+### Other changes
+
+- Add PyEmscripten 2025_0 alias for the Pyodide 2025 target triple ([#23505](https://github.com/astral-sh/uv/pull/23505))
+- Add PyEmscripten 2026_0 target triple ([#23504](https://github.com/astral-sh/uv/pull/23504))
+- Bound Python installation concurrency in macOS CI ([#21628](https://github.com/astral-sh/uv/pull/21628))
+- Generate an ephemeral ECDSA P-256 key for each Sigstore statement ([#23420](https://github.com/astral-sh/uv/pull/23420))
+- Name release wheel test steps by package ([#23499](https://github.com/astral-sh/uv/pull/23499))
+- Prefer the longest matching index root for HTTP authentication ([#23457](https://github.com/astral-sh/uv/pull/23457))
+- Redact CloudFront and Google Cloud Storage signatures in `SafeUrl` ([#23518](https://github.com/astral-sh/uv/pull/23518))
+- Reject invalid HTTP status codes in the shared client middleware ([#23517](https://github.com/astral-sh/uv/pull/23517))
+- Sign a Fulcio certificate request with the ephemeral key ([#23421](https://github.com/astral-sh/uv/pull/23421))
+
 ## 0.13.12
 
 Released on 2026-12-01.
