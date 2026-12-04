@@ -1892,6 +1892,71 @@ fn check_locked_tool_uses_sibling_extra() -> Result<()> {
     Ok(())
 }
 
+/// A workspace group can select a tool through an extra requested by another dependency.
+#[test]
+#[cfg(feature = "test-pypi")]
+fn check_locked_tool_in_workspace_group() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_filter((r"ty 0\.0\.16(?: \([^)]*\))?", "ty 0.0.16"));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["member", "via"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+        via = { workspace = true }
+
+        [dependency-groups]
+        dev = ["ty", "via"]
+        new = ["ty==0.0.17"]
+
+        [tool.uv]
+        conflicts = [[{ group = "new" }, { package = "member", extra = "old" }]]
+    "#})?;
+    context
+        .temp_dir
+        .child("via/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "via"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member[old]"]
+    "#})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["ty==0.0.16"]
+    "#})?;
+    context
+        .temp_dir
+        .child("member/main.py")
+        .write_str("x = 1")?;
+
+    uv_snapshot!(context.filters(), context.check().arg("--no-sync").arg("--show-version").arg("--exclude-newer").arg("2026-02-15T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
+    Installed 1 package in [TIME]
+    Using ty 0.0.16
+    ");
+
+    Ok(())
+}
+
 /// Ensure that the cached environment for a locked tool rejects invalid lockfile hashes.
 #[test]
 #[cfg(feature = "test-pypi")]

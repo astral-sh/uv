@@ -501,25 +501,33 @@ enum MetadataScriptNodeKind {
     Script,
 }
 
+/// Match a manifest requirement to the packages reachable when its group is selected.
+/// Both the direct edges and the reachability of their children use these markers.
+fn root_packages<'lock>(
+    lock: &'lock Lock,
+    requirement: &'lock Requirement,
+    activation: MarkerTree,
+) -> impl Iterator<Item = (&'lock Package, MarkerTree)> {
+    lock.packages_for_name(&requirement.name)
+        .iter()
+        .filter_map(move |package| {
+            let marker = lock
+                .root_requirement_marker(requirement, package)?
+                .and(activation);
+            (!marker.is_false()).then_some((package, marker))
+        })
+}
+
 fn root_dependencies<'lock>(
     workspace_root: &PortablePathBuf,
     lock: &'lock Lock,
     requirements: impl IntoIterator<Item = &'lock Requirement>,
+    activation: MarkerTree,
 ) -> Vec<MetadataDependency> {
     let mut dependencies = Vec::new();
 
-    // Root requirements retain names, extras, and markers rather than resolved package IDs. Match
-    // them to the locked packages using the same name and fork-marker logic as lock export.
     for requirement in requirements {
-        for package in lock
-            .packages()
-            .iter()
-            .filter(|package| package.name() == &requirement.name)
-        {
-            let Some(marker) = lock.root_requirement_marker(requirement, package) else {
-                continue;
-            };
-
+        for (package, marker) in root_packages(lock, requirement, activation) {
             let marker = marker.try_to_string();
             let mut has_extra_node = false;
             for extra in requirement
@@ -601,19 +609,22 @@ fn metadata_reachability<'lock>(
         }
     }
 
-    for requirement in lock
+    for (requirement, activation) in lock
         .requirements()
         .iter()
-        .chain(lock.dependency_groups().values().flatten())
+        .map(|requirement| (requirement, MarkerTree::TRUE))
+        .chain(
+            lock.dependency_groups()
+                .iter()
+                .flat_map(|(group, requirements)| {
+                    let activation = lock.workspace_group_marker(group);
+                    requirements
+                        .iter()
+                        .map(move |requirement| (requirement, activation))
+                }),
+        )
     {
-        for package in lock
-            .packages()
-            .iter()
-            .filter(|package| package.name() == &requirement.name)
-        {
-            let Some(marker) = lock.root_requirement_marker(requirement, package) else {
-                continue;
-            };
+        for (package, marker) in root_packages(lock, requirement, activation) {
             let mut has_extra_node = false;
             for extra in requirement
                 .extras
@@ -1204,6 +1215,7 @@ struct MetadataConflicts {
 
 impl MetadataConflicts {
     fn from_conflicts(
+        workspace_root: &PortablePathBuf,
         members: &[MetadataWorkspaceMember],
         resolve: &BTreeMap<MetadataNodeIdFlat, MetadataNode>,
         conflicts: &Conflicts,
@@ -1211,7 +1223,9 @@ impl MetadataConflicts {
         Self {
             sets: conflicts
                 .iter()
-                .map(|set| MetadataConflictSet::from_conflicts(members, resolve, set))
+                .map(|set| {
+                    MetadataConflictSet::from_conflicts(workspace_root, members, resolve, set)
+                })
                 .collect(),
         }
     }
@@ -1224,6 +1238,7 @@ struct MetadataConflictSet {
 
 impl MetadataConflictSet {
     fn from_conflicts(
+        workspace_root: &PortablePathBuf,
         members: &[MetadataWorkspaceMember],
         resolve: &BTreeMap<MetadataNodeIdFlat, MetadataNode>,
         set: &ConflictSet,
@@ -1231,7 +1246,9 @@ impl MetadataConflictSet {
         Self {
             items: set
                 .iter()
-                .map(|item| MetadataConflictItem::from_conflicts(members, resolve, item))
+                .map(|item| {
+                    MetadataConflictItem::from_conflicts(workspace_root, members, resolve, item)
+                })
                 .collect(),
         }
     }
@@ -1239,8 +1256,8 @@ impl MetadataConflictSet {
 
 #[derive(Clone, Debug, serde::Serialize)]
 struct MetadataConflictItem {
-    /// These should always be names of packages referred to in [`Metadata::members`]
-    package: PackageName,
+    /// The owning workspace member, or `None` for a workspace-root group.
+    package: Option<PackageName>,
     kind: MetadataConflictKind,
     /// This should never be None (should be a validation error way earlier in uv)
     /// ...but I'd rather not error if wrong.
@@ -1249,24 +1266,34 @@ struct MetadataConflictItem {
 
 impl MetadataConflictItem {
     fn from_conflicts(
+        workspace_root: &PortablePathBuf,
         members: &[MetadataWorkspaceMember],
         resolve: &BTreeMap<MetadataNodeIdFlat, MetadataNode>,
         item: &ConflictItem,
     ) -> Self {
         let kind = MetadataConflictKind::from_conflicts(item.kind());
-        let id = members
-            .iter()
-            .find(|member| &member.name == item.package())
-            .and_then(|member| {
-                let package_id = resolve.get(&member.id)?.id.as_package()?;
-                let id = MetadataNodeId::Package(MetadataPackageNodeId {
-                    kind: kind.to_node_kind(),
-                    ..package_id.clone()
-                });
-                Some(id.to_flat())
-            });
+        let id = if let Some(package) = item.package() {
+            members
+                .iter()
+                .find(|member| &member.name == package)
+                .and_then(|member| {
+                    let package_id = resolve.get(&member.id)?.id.as_package()?;
+                    let id = MetadataNodeId::Package(MetadataPackageNodeId {
+                        kind: kind.to_node_kind(),
+                        ..package_id.clone()
+                    });
+                    Some(id.to_flat())
+                })
+        } else {
+            item.group()
+                .map(|group| {
+                    MetadataNodeId::from_workspace_group(workspace_root.clone(), group.clone())
+                        .to_flat()
+                })
+                .filter(|id| resolve.contains_key(id))
+        };
         Self {
-            package: item.package().clone(),
+            package: item.package().cloned(),
             kind,
             id,
         }
@@ -1440,7 +1467,7 @@ impl Metadata {
             let path = PortablePathBuf::from(path);
             let node = MetadataNode::from_script(
                 path.clone(),
-                root_dependencies(&workspace_root, lock, lock.requirements()),
+                root_dependencies(&workspace_root, lock, lock.requirements(), MarkerTree::TRUE),
             );
             let id = node.id.to_flat();
             resolve.insert(id.clone(), node);
@@ -1457,7 +1484,12 @@ impl Metadata {
                     let node = MetadataNode::from_workspace_group(
                         workspace_root.clone(),
                         group.clone(),
-                        root_dependencies(&workspace_root, lock, requirements),
+                        root_dependencies(
+                            &workspace_root,
+                            lock,
+                            requirements,
+                            lock.workspace_group_marker(group),
+                        ),
                     );
                     let id = node.id.to_flat();
                     resolve.insert(id.clone(), node);
@@ -1473,7 +1505,8 @@ impl Metadata {
                 Some(MetadataWorkspace::new(workspace_root.clone(), id))
             }
         };
-        let conflicts = MetadataConflicts::from_conflicts(&members, &resolve, &lock.conflicts);
+        let conflicts =
+            MetadataConflicts::from_conflicts(&workspace_root, &members, &resolve, &lock.conflicts);
 
         Self {
             schema: SchemaReport {

@@ -13,14 +13,14 @@ use uv_configuration::{
 use uv_dispatch::{BuildDispatch, UniversalState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
-    HashOutput, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
+    HashOutput, NameRequirementSpecification, RequirementScope, RequiresPython, ResolutionRecorder,
     UnresolvedRequirementSpecification,
 };
 use uv_git::ResolvedRepositoryReference;
 use uv_lock::{GroupMetadata, Lock, LockSatisfactionError, ResolverManifest};
 use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
-use uv_pypi_types::{ConflictKind, SupportedEnvironments};
+use uv_pypi_types::{ConflictItem, ConflictKind, SupportedEnvironments};
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_requirements::{ExtrasResolver, script_extra_build_requires};
 use uv_resolve_operations::Error as ResolveError;
@@ -489,14 +489,7 @@ async fn do_lock(
     let dependency_groups = lowered_dependency_groups;
 
     // Collect the conflicts.
-    let mut conflicts = target.conflicts()?;
-    if let LockTarget::Workspace(workspace) = target {
-        if let Some(groups) = &workspace.pyproject_toml().dependency_groups {
-            if let Some(project) = &workspace.pyproject_toml().project {
-                conflicts.expand_transitive_group_includes(&project.name, groups);
-            }
-        }
-    }
+    let conflicts = target.conflicts()?;
 
     // Check if any conflicts contain project-level conflicts
     if !preview.is_enabled(PreviewFeature::PackageConflicts)
@@ -981,11 +974,17 @@ async fn do_lock(
                     .into_iter()
                     .chain(target.group_requirements())
                     .chain(requirements.iter().cloned())
-                    .chain(
-                        dependency_groups
-                            .values()
-                            .flat_map(|requirements| requirements.iter().cloned()),
-                    )
+                    .chain(dependency_groups.iter().flat_map(|(group, requirements)| {
+                        // The workspace root has no package node to carry its group into the solver.
+                        let item = ConflictItem::from(group.clone());
+                        let conflicting = conflicts.iter().any(|set| set.contains_item(&item));
+                        requirements.iter().cloned().map(move |mut requirement| {
+                            if conflicting {
+                                requirement.scope = RequirementScope::WorkspaceGroup(group.clone());
+                            }
+                            requirement
+                        })
+                    }))
                     .map(UnresolvedRequirementSpecification::from)
                     .collect(),
                 constraints

@@ -175,7 +175,10 @@ pub fn simplify_conflict_markers(
             let mut new_set = BTreeSet::default();
             for item in set {
                 for conflict_set in conflicts.iter() {
-                    if !conflict_set.contains(item.package(), item.kind()) {
+                    if !conflict_set
+                        .iter()
+                        .any(|candidate| candidate.as_ref() == item)
+                    {
                         continue;
                     }
                     for conflict_item in conflict_set.iter() {
@@ -222,30 +225,13 @@ pub fn simplify_conflict_markers(
         // simplifications. Namely, because it follows that out inferences
         // aren't always true. Some of them may sometimes be false.
         let all_paths_satisfied = inference_sets.iter().all(|set| {
-            let extras = set
-                .iter()
-                .filter_map(|inf| {
-                    if !inf.included {
-                        return None;
-                    }
-                    Some((inf.item.package(), inf.item.extra()?))
-                })
-                .collect::<Vec<_>>();
-            let groups = set
-                .iter()
-                .filter_map(|inf| {
-                    if !inf.included {
-                        return None;
-                    }
-                    Some((inf.item.package(), inf.item.group()?))
-                })
-                .collect::<Vec<_>>();
+            let activated = set.iter().filter(|inf| inf.included).map(|inf| &inf.item);
             // Notably, the marker must be possible to satisfy with the extras and groups alone.
             // For example, when `a` and `b` conflict, this marker does not simplify:
             // ```
             // (platform_machine == 'x86_64' and extra == 'extra-5-foo-b') or extra == 'extra-5-foo-a'
             // ````
-            graph[edge_index].evaluate_only_extras(&extras, &groups)
+            graph[edge_index].evaluate_only_extras(activated)
         });
         if all_paths_satisfied {
             for set in inference_sets {

@@ -986,15 +986,17 @@ fn select_group_dependencies<'lock>(
             .collect();
         let dependency = match edge.weight() {
             Edge::Dev(group, ..) => {
-                let marker = match paths[source] {
-                    selection::Node::Root => marker,
+                let item = match paths[source] {
+                    selection::Node::Root => ConflictItem::from((*group).clone()),
                     selection::Node::Package(package) => {
-                        let item = ConflictItem::from((package.name().clone(), (*group).clone()));
-                        marker.and(guard(&item))
+                        ConflictItem::from((package.name().clone(), (*group).clone()))
                     }
                 };
                 source = root;
-                selection::Edge::Prod { marker, dep_extras }
+                selection::Edge::Prod {
+                    marker: marker.and(guard(&item)),
+                    dep_extras,
+                }
             }
             Edge::Optional(extra, ..) => {
                 let marker = if let selection::Node::Package(package) = paths[source] {

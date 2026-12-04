@@ -87,9 +87,16 @@ impl std::fmt::Display for ConflictError {
             .set
             .iter()
             .map(|item| match item.kind() {
-                ConflictKind::Project => format!("{}", item.package()),
-                ConflictKind::Extra(extra) => format!("`{}[{}]`", item.package(), extra),
-                ConflictKind::Group(group) => format!("`{}:{}`", item.package(), group),
+                ConflictKind::Project => item.package().expect("a project has a name").to_string(),
+                ConflictKind::Extra(extra) => format!(
+                    "`{}[{}]`",
+                    item.package().expect("extras belong to a package"),
+                    extra
+                ),
+                ConflictKind::Group(group) => match item.package() {
+                    Some(package) => format!("`{package}:{group}`"),
+                    None => format!("`{group}`"),
+                },
             })
             .join(", ");
 
@@ -144,7 +151,10 @@ impl std::fmt::Display for ConflictError {
                         .map(|(i, conflict)| {
                             let conflict = match conflict.kind() {
                                 ConflictKind::Project => {
-                                    format!("package `{}`", conflict.package())
+                                    format!(
+                                        "package `{}`",
+                                        conflict.package().expect("a project has a name")
+                                    )
                                 }
                                 ConflictKind::Extra(extra) => format!("extra `{extra}`"),
                                 ConflictKind::Group(group)
@@ -2193,14 +2203,17 @@ pub fn detect_conflicts(
     for set in conflicts.iter() {
         let mut conflicts: Vec<ConflictItem> = vec![];
         for item in set.iter() {
-            if !packages.contains(item.package()) {
+            if item
+                .package()
+                .is_some_and(|package| !packages.contains(package))
+            {
                 // Ignore items that are not in the install targets
                 continue;
             }
             let is_conflicting = match item.kind() {
                 ConflictKind::Project => groups.prod(),
                 ConflictKind::Extra(extra) => extras.contains(extra),
-                ConflictKind::Group(group1) => groups.contains(group1),
+                ConflictKind::Group(group) => target.includes_group(item.package(), group, groups),
             };
             if is_conflicting {
                 conflicts.push(item.clone());

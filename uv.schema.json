@@ -2502,14 +2502,14 @@
       "additionalProperties": false
     },
     "SchemaConflictSet": {
-      "description": "Like [`ConflictSet`], but for deserialization in `pyproject.toml`.\n\nThe schema format is different from the in-memory format. Specifically, the\nschema format does not allow specifying the package name (or will make it\noptional in the future), where as the in-memory format needs the package\nname.",
+      "description": "A set of mutually exclusive entries in `tool.uv.conflicts`.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/SchemaConflictItem"
       }
     },
     "SchemaConflicts": {
-      "description": "Like [`Conflicts`], but for deserialization in `pyproject.toml`.\n\nThe schema format is different from the in-memory format. Specifically, the\nschema format does not allow specifying the package name (or will make it\noptional in the future), where as the in-memory format needs the package\nname.\n\nN.B. `Conflicts` is still used for (de)serialization. Specifically, in the\nlock file, where the package name is required.",
+      "description": "Conflicts declared in `pyproject.toml`.\n\nAn entry without a package refers to the current project. In a workspace root\nwithout a `[project]` table, only dependency groups can omit the package.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/SchemaConflictSet"

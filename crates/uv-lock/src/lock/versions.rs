@@ -542,37 +542,29 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
         let environment = self.environment();
         // Flattened group requirements carry their individual Python bounds. The combined
         // group bound includes bounds inherited from other groups for interpreter selection.
-        let requirements = lock
-            .manifest
-            .requirements
-            .iter()
-            .chain(lock.manifest.dependency_groups.values().flatten());
-        self.modifiers
-            .apply(DependencyModifierScope::Global, requirements)
-            .flat_map(move |requirement| {
+        let sections = iter::once((MarkerTree::TRUE, &lock.manifest.requirements)).chain(
+            lock.dependency_groups()
+                .iter()
+                .map(|(group, requirements)| (lock.workspace_group_marker(group), requirements)),
+        );
+        sections
+            .flat_map(move |(activation, requirements)| {
+                self.modifiers
+                    .apply(DependencyModifierScope::Global, requirements)
+                    .map(move |requirement| (activation, requirement))
+            })
+            .flat_map(move |(activation, requirement)| {
                 // Script requirements and root dependency groups both use the production
                 // marker because neither has an active parent extra. A requirement like
                 // `anyio[trio]` activates `trio` on `anyio` once this marker matches.
                 let marker = environment
+                    .and(activation)
                     .and(DependencyContext::Production.requirement_marker(requirement.marker));
                 lock.packages_for_name(&requirement.name)
                     .iter()
                     .filter_map(move |package| {
-                        let marker = if package.fork_markers.is_empty() {
-                            marker
-                        } else {
-                            // The name lookup can return versions selected for other forks.
-                            // Check this version only where it was selected and the
-                            // requirement applies.
-                            marker.and(
-                                package
-                                    .fork_markers
-                                    .iter()
-                                    .fold(MarkerTree::FALSE, |forks, fork| {
-                                        forks.or(fork.combined())
-                                    }),
-                            )
-                        };
+                        // The name lookup can return versions selected for other forks.
+                        let marker = marker.and(package.fork_marker());
                         if marker.is_false() {
                             return None;
                         }

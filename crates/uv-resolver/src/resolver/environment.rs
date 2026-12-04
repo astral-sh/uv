@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::iter;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -8,7 +9,8 @@ use uv_distribution_types::{RequiresPython, RequiresPythonRange};
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerEnvironment, MarkerTree};
 use uv_pypi_types::{
-    ConflictItem, ConflictItemRef, ConflictKind, ConflictKindRef, ResolverMarkerEnvironment,
+    ConflictItem, ConflictItemRef, ConflictKind, ConflictKindRef, ConflictSet, Conflicts,
+    ResolverMarkerEnvironment,
 };
 
 use crate::pubgrub::{PubGrubDependency, PubGrubPackage};
@@ -209,13 +211,13 @@ impl ResolverEnvironment {
                 // package — they are independent dependency sets — so
                 // they can safely remain active even when the project
                 // itself is excluded.
-                if matches!(group.kind(), ConflictKindRef::Extra(_)) {
-                    if exclude.contains(&ConflictItemRef::from(group.package())) {
-                        // But if this specific extra is explicitly
-                        // included (e.g., in a conflict between a project
-                        // and one of its own extras), respect the inclusion.
-                        return include.contains(&group);
-                    }
+                if let (Some(package), ConflictKindRef::Extra(_)) = (group.package(), group.kind())
+                    && exclude.contains(&ConflictItemRef::from(package))
+                {
+                    // But if this specific extra is explicitly
+                    // included (e.g., in a conflict between a project
+                    // and one of its own extras), respect the inclusion.
+                    return include.contains(&group);
                 }
                 true
             }
@@ -340,6 +342,45 @@ impl ResolverEnvironment {
         }
     }
 
+    /// Split this environment into one fork per possible selection, including selecting nothing.
+    /// Return `None` when earlier forks already satisfy this conflict.
+    pub(crate) fn fork_by_conflict<'a>(
+        &'a self,
+        set: &'a ConflictSet,
+        conflicts: &Conflicts,
+    ) -> Option<impl Iterator<Item = Self> + use<'a>> {
+        // If only one item remains, we only need a separate fork that excludes it when
+        // it still conflicts with a possible selection in another set.
+        let mut remaining = set
+            .iter()
+            .filter(|item| self.included_by_group(item.as_ref()));
+        let first = remaining.next()?;
+        if remaining.next().is_none()
+            && !conflicts.iter().any(|other| {
+                other.contains_item(first)
+                    && other
+                        .iter()
+                        .any(|item| item != first && self.included_by_group(item.as_ref()))
+            })
+        {
+            return None;
+        }
+
+        Some(
+            iter::once(None)
+                .chain(set.iter().map(Some))
+                .filter_map(move |selected| {
+                    self.filter_by_group(set.iter().map(|item| {
+                        if Some(item) == selected {
+                            Ok(item.clone())
+                        } else {
+                            Err(item.clone())
+                        }
+                    }))
+                }),
+        )
+    }
+
     /// Create an initial set of forked states based on this resolver
     /// environment configuration.
     ///
@@ -423,7 +464,9 @@ impl ResolverEnvironment {
                 let format_conflict_item = |conflict_item: &ConflictItem| {
                     format!(
                         "{}{}",
-                        conflict_item.package(),
+                        conflict_item
+                            .package()
+                            .map_or("", |package| package.as_str()),
                         match conflict_item.kind() {
                             ConflictKind::Extra(extra) => format!("[{extra}]"),
                             ConflictKind::Group(group) => {

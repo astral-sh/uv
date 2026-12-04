@@ -528,7 +528,7 @@ impl DependencyContext<'_> {
                     continue;
                 }
                 for item in conflict_set.iter() {
-                    if item.package() == package && item.extra().is_some() {
+                    if item.package() == Some(package) && item.extra().is_some() {
                         marker = marker.or(UniversalMarker::new(
                             MarkerTree::TRUE,
                             ConflictMarker::from_conflict_item(item),
@@ -721,7 +721,7 @@ impl<'a> LockedDependencyBuilder<'a> {
                             else {
                                 return false;
                             };
-                            alternative.package() == &requirement.name
+                            alternative.package() == Some(&requirement.name)
                                 && alternative_extra != extra
                                 && !project_conflicts_with_extra(alternative_extra)
                                 && expected
@@ -771,7 +771,7 @@ impl<'a> LockedDependencyBuilder<'a> {
                     let ConflictKindRef::Extra(extra) = alternative.kind().as_ref() else {
                         continue;
                     };
-                    if alternative.package() != &requirement.name
+                    if alternative.package() != Some(&requirement.name)
                         || expected
                             .lock
                             .packages_for_name(&requirement.name)
@@ -813,7 +813,7 @@ impl<'a> LockedDependencyBuilder<'a> {
                             .iter()
                             .filter(|conflicts| conflicts.contains(&requirement.name, extra))
                             .flat_map(ConflictSet::iter)
-                            .any(|alternative| alternative.package() != &requirement.name)
+                            .any(|alternative| alternative.package() != Some(&requirement.name))
                     });
                 let mut package_conflict_marker = if root_extra_has_external_conflict {
                     UniversalMarker::TRUE
@@ -1340,7 +1340,7 @@ impl<'a> LockedDependencyBuilder<'a> {
                 .filter(|conflicts| conflicts.iter().any(|conflict| conflict == &selected))
             {
                 for alternative in conflicts.iter().filter(|item| *item != &selected) {
-                    if alternative.package() == &expected.package.id.name {
+                    if alternative.package() == Some(&expected.package.id.name) {
                         competing_marker = MarkerTree::TRUE;
                         continue;
                     }
@@ -1348,7 +1348,7 @@ impl<'a> LockedDependencyBuilder<'a> {
                     else {
                         continue;
                     };
-                    if alternative.package() != &package_id.name {
+                    if alternative.package() != Some(&package_id.name) {
                         continue;
                     }
                     for parent_extra in expected.provides_extra {
@@ -2083,7 +2083,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             self.lock.conflicts.iter().any(|conflicts| {
                 conflicts.contains(package, extra)
                     && conflicts.iter().any(|alternative| {
-                        alternative.package() == package && alternative != &selected
+                        alternative.package() == Some(package) && alternative != &selected
                     })
             })
         })
@@ -2208,7 +2208,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                 let ConflictKindRef::Extra(extra) = alternative.kind().as_ref() else {
                     continue;
                 };
-                if alternative.package() != &dependency.package_id.name
+                if alternative.package() != Some(&dependency.package_id.name)
                     || target.has_extra_payload(extra)
                     || dependencies.iter().any(|existing| {
                         existing.package_id.name == dependency.package_id.name
@@ -3296,7 +3296,7 @@ impl Lock {
     fn conflicting_alternatives(&self, required: &ConflictItem) -> UniversalMarker {
         let mut alternatives = UniversalMarker::FALSE;
         for conflicts in self.conflicts.iter() {
-            if !conflicts.iter().any(|item| item == required) {
+            if !conflicts.contains_item(required) {
                 continue;
             }
             for conflict in conflicts.iter().filter(|conflict| *conflict != required) {
@@ -3307,6 +3307,17 @@ impl Lock {
             }
         }
         alternatives
+    }
+
+    /// Return the conflict conditions implied by selecting a workspace-root group.
+    fn workspace_group_marker(&self, group: &GroupName) -> MarkerTree {
+        let item = ConflictItem::from(group.clone());
+        if !self.conflicts.iter().any(|set| set.contains_item(&item)) {
+            return MarkerTree::TRUE;
+        }
+        UniversalMarker::new(MarkerTree::TRUE, ConflictMarker::from_conflict_item(&item))
+            .combined()
+            .and(self.conflicting_alternatives(&item).combined().negate())
     }
 
     /// Returns the dependency groups that were used to generate this lock.
