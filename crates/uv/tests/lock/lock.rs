@@ -5961,6 +5961,66 @@ fn lock_dependency_non_existent_extra() -> Result<()> {
     Ok(())
 }
 
+/// Older lockfiles can list inferred conflicts in any order.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_inferred_conflict_order() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+
+    // Declare the conflict with `d` explicitly to put it before the inferred conflict with `c`.
+    let project = r#"
+        [project]
+        name = "example"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        a = []
+        b = []
+        c = [{ include-group = "a" }]
+        d = [{ include-group = "a" }]
+
+        [tool.uv]
+        conflicts = [
+            [{ group = "a" }, { group = "b" }],
+            [{ group = "b" }, { group = "d" }],
+        ]
+    "#;
+    pyproject.write_str(project)?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Both conflicts are now inferred. Only their order differs from the lockfile.
+    let project = project.replace(r#"[{ group = "b" }, { group = "d" }],"#, "");
+    pyproject.write_str(&project)?;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Including `b` instead changes which group conflicts with `d`.
+    pyproject.write_str(&project.replace(
+        r#"d = [{ include-group = "a" }]"#,
+        r#"d = [{ include-group = "b" }]"#,
+    ))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured conflicts changed
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
 /// This tests a "basic" case for specifying a group that conflicts with the
 /// project itself.
 #[cfg(feature = "test-universal")]

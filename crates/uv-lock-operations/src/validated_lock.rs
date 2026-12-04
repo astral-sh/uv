@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -214,8 +214,11 @@ impl ValidatedLock {
             return Ok(Self::Versions(lock, LockMismatchReason::MinimumLibcVersion));
         }
 
-        // If the conflicting group config has changed, we have to perform a clean resolution.
-        if conflicts != lock.conflicts() {
+        // Older lockfiles list inferred conflicts in hash table iteration order. Only changes
+        // to the conflicts themselves require a clean resolution.
+        if conflicts.iter().collect::<BTreeSet<_>>()
+            != lock.conflicts().iter().collect::<BTreeSet<_>>()
+        {
             debug!(
                 "Resolving despite existing lockfile due to change in conflicting groups: `{:?}` vs. `{:?}`",
                 conflicts,
