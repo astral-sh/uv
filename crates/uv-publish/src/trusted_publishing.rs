@@ -28,6 +28,8 @@ pub enum TrustedPublishingError {
     /// publishing outside of something like GitHub Actions or GitLab CI.
     #[error("No OIDC token discovered: are you in a supported trusted publishing environment?")]
     NoToken,
+    #[error("The registry requested the `sigstore` audience, which is reserved for signing")]
+    ReservedAudience,
     #[error("Failed to fetch: {0}")]
     Reqwest(SafeUrl, #[source] reqwest::Error),
     #[error("Failed to fetch: {0}")]
@@ -148,6 +150,11 @@ pub(crate) trait TrustedPublishingService {
     async fn get_token(&self) -> Result<Option<TrustedPublishingToken>, TrustedPublishingError> {
         // Get the OIDC token's audience from the registry.
         let audience = self.audience().await?;
+        // The registry receives this token. Don't let it request a signing credential.
+        // GitLab uppercases the audience to find the token's environment variable.
+        if audience.eq_ignore_ascii_case("sigstore") {
+            return Err(TrustedPublishingError::ReservedAudience);
+        }
 
         // Perform ambient OIDC token discovery.
         // Depending on the host (GitHub Actions, GitLab CI, etc.)
