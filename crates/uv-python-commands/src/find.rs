@@ -1,10 +1,12 @@
-use anyhow::Result;
 use std::fmt::Write;
 use std::path::Path;
+
+use anyhow::Result;
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
+use uv_errors::{ErrorOptions, Hints};
 use uv_fs::Simplified;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
@@ -17,8 +19,8 @@ use uv_warnings::{warn_user, warn_user_once_with_chain};
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
 use uv_command_support::UvError;
+use uv_command_support::{Printer, diagnostic_for_error};
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::ScriptInterpreter;
 
@@ -66,7 +68,11 @@ pub async fn find(
                         | WorkspaceErrorKind::MissingPyprojectToml
                         | WorkspaceErrorKind::NonWorkspace(_)
                 ) {
-                    warn_user_once_with_chain!(&err);
+                    warn_user_once_with_chain!(
+                        &err,
+                        Hints::none(),
+                        ErrorOptions::default().with_diagnostic(diagnostic_for_error),
+                    );
                 }
                 None
             }

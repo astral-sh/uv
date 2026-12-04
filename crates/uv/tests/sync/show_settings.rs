@@ -2653,6 +2653,90 @@ fn resolve_both_preview() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A TOML type error can repeat a credential-bearing value in both the cause and the excerpt.
+#[test]
+fn config_error_redacts_url_in_message_and_source() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"no-build = "https://a:pass@host/?private=value#fragment""#)?;
+
+    uv_snapshot!(context.filters(), context.command().args(["cache", "dir", "--config-file", "uv.toml"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: invalid type: string "https://a:****@host/?**********************", expected a boolean
+       --> uv.toml:1:12
+        |
+      1 | no-build = "https://a:****@host/?**********************"
+        |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    "#);
+    Ok(())
+}
+
+#[test]
+fn config_error_redacts_delimiter_in_variant() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context.temp_dir.child("uv.toml").write_str(
+        r#"index-strategy = "https://user:fixture`password@example.invalid/?sig=a`b""#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.command().args(["cache", "dir", "--config-file", "uv.toml"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: unknown variant `https://user:****************@example.invalid/?*******`, expected one of `first-index`, `unsafe-any-match`, `unsafe-first-match`, `unsafe-best-match`
+       --> uv.toml:1:18
+        |
+      1 | index-strategy = "https://user:****************@example.invalid/?*******"
+        |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    "#);
+    Ok(())
+}
+
+#[test]
+fn config_error_redacts_delimiter_in_timestamp() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("exclude-newer = 'https://user:pa`ss@example.invalid/'")?;
+
+    uv_snapshot!(context.filters(), context.command().args(["cache", "dir", "--config-file", "uv.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: `https://user:*****@example.invalid/` could not be parsed as a valid exclude-newer value (expected a date like `2024-01-01`, a timestamp like `2024-01-01T00:00:00Z`, or a duration like `3 days` or `P3D`)
+       --> uv.toml:1:17
+        |
+      1 | exclude-newer = 'https://user:*****@example.invalid/'
+        |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ");
+    Ok(())
+}
+
+#[test]
+fn config_error_redacts_multiline_url() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context.temp_dir.child("uv.toml").write_str(
+        r#"no-build = """https://user:sentinel-secret
+@example.invalid/""""#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.command().args(["cache", "dir", "--config-file", "uv.toml"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: invalid type: string "https://user:*****************@example.invalid/", expected a boolean
+       --> uv.toml:1:12
+        |
+      1 | no-build = """https://user:***************
+        |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    "#);
+    Ok(())
+}
+
 /// Tests that errors when parsing `conflicts` are reported.
 #[test]
 fn invalid_conflicts() -> anyhow::Result<()> {
@@ -2677,11 +2761,11 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: pyproject.toml
-      cause: TOML parse error at line 7, column 13
-               |
-             7 | conflicts = [
-               |             ^
-             Each set of conflicts must have at least two entries, but found only one
+      cause: Each set of conflicts must have at least two entries, but found only one
+       --> pyproject.toml:7:13
+        |
+      7 | conflicts = [
+        |             ^
     "
     );
 
@@ -2701,11 +2785,11 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: pyproject.toml
-      cause: TOML parse error at line 7, column 13
-               |
-             7 | conflicts = [[]]
-               |             ^^^^
-             Each set of conflicts must have at least two entries, but found none
+      cause: Each set of conflicts must have at least two entries, but found none
+       --> pyproject.toml:7:13
+        |
+      7 | conflicts = [[]]
+        |             ^^^^
     "
     );
 
@@ -2727,11 +2811,11 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: pyproject.toml
-      cause: TOML parse error at line 7, column 13
-               |
-             7 | conflicts = [
-               |             ^
-             Each set of conflicts must have at least two entries, but found only one
+      cause: Each set of conflicts must have at least two entries, but found only one
+       --> pyproject.toml:7:13
+        |
+      7 | conflicts = [
+        |             ^
     "
     );
 
@@ -2920,11 +3004,11 @@ fn resolve_config_file() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: [CACHE_DIR]/uv.toml
-      cause: TOML parse error at line 1, column 2
-               |
-             1 | [project]
-               |  ^^^^^^^
-             unknown field `project`, expected one of [...]
+      cause: unknown field `project`, expected one of [...]
+       --> [CACHE_DIR]/uv.toml:1:2
+        |
+      1 | [project]
+        |  ^^^^^^^
     "
     );
 
@@ -2952,11 +3036,11 @@ fn resolve_config_file() -> anyhow::Result<()> {
     ----- stderr -----
     warning: The `--config-file` argument expects to receive a `uv.toml` file, not a `pyproject.toml`. If you're trying to run a command from another project, use the `--project` argument instead.
     error: Failed to parse: [CACHE_DIR]/pyproject.toml
-      cause: TOML parse error at line 9, column 3
-               |
-             9 | ""
-               |   ^
-             key with no value, expected `=`
+      cause: key with no value, expected `=`
+       --> [CACHE_DIR]/pyproject.toml:9:3
+        |
+      9 | ""
+        |   ^
     "#
     );
 
@@ -3107,11 +3191,11 @@ fn allow_insecure_host_invalid_fields() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: uv.toml
-      cause: TOML parse error at line 1, column 24
-               |
-             1 | allow-insecure-host = [{ scheme = "https" }]
-               |                        ^^^^^^^^^^^^^^^^^^^^
-             missing field `host`
+      cause: missing field `host`
+       --> uv.toml:1:24
+        |
+      1 | allow-insecure-host = [{ scheme = "https" }]
+        |                        ^^^^^^^^^^^^^^^^^^^^
     "#);
 
     config.write_str(r#"allow-insecure-host = [{ host = "example.com", port = "bad" }]"#)?;
@@ -3120,11 +3204,11 @@ fn allow_insecure_host_invalid_fields() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: uv.toml
-      cause: TOML parse error at line 1, column 55
-               |
-             1 | allow-insecure-host = [{ host = "example.com", port = "bad" }]
-               |                                                       ^^^^^
-             invalid type: string "bad", expected u16
+      cause: invalid type: string "bad", expected u16
+       --> uv.toml:1:55
+        |
+      1 | allow-insecure-host = [{ host = "example.com", port = "bad" }]
+        |                                                       ^^^^^
     "#);
 
     Ok(())
@@ -4584,11 +4668,11 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: uv.toml
-      cause: TOML parse error at line 1, column 20
-               |
-             1 | preview-features = ["  "]
-               |                    ^^^^^^
-             preview feature name cannot be empty
+      cause: preview feature name cannot be empty
+       --> uv.toml:1:20
+        |
+      1 | preview-features = ["  "]
+        |                    ^^^^^^
     "#);
 
     config.write_str("preview-features = 123")?;
@@ -4598,11 +4682,11 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: uv.toml
-      cause: TOML parse error at line 1, column 20
-               |
-             1 | preview-features = 123
-               |                    ^^^
-             invalid type: integer `123`, expected a boolean or a list of preview feature names
+      cause: invalid type: integer `123`, expected a boolean or a list of preview feature names
+       --> uv.toml:1:20
+        |
+      1 | preview-features = 123
+        |                    ^^^
     ");
 
     Ok(())
@@ -4670,13 +4754,12 @@ fn preview_features_pyproject_toml() -> anyhow::Result<()> {
      }
     +
     +----- stderr -----
-    +warning: Failed to parse `pyproject.toml` during settings discovery:
-    +  TOML parse error at line 1, column 1
+    +warning: Failed to parse `pyproject.toml` during settings discovery
+    +  cause: cannot specify both `preview` and `preview-features`
+    +   --> pyproject.toml:1:1
     +    |
     +  1 | [tool.uv]
     +    | ^^^^^^^^^
-    +  cannot specify both `preview` and `preview-features`
-    +
     ...
     "
     );
@@ -4699,13 +4782,12 @@ fn preview_features_pyproject_toml() -> anyhow::Result<()> {
      }
     +
     +----- stderr -----
-    +warning: Failed to parse `pyproject.toml` during settings discovery:
-    +  TOML parse error at line 2, column 20
+    +warning: Failed to parse `pyproject.toml` during settings discovery
+    +  cause: invalid type: integer `123`, expected a boolean or a list of preview feature names
+    +   --> pyproject.toml:2:20
     +    |
     +  2 | preview-features = 123
     +    |                    ^^^
-    +  invalid type: integer `123`, expected a boolean or a list of preview feature names
-    +
     ...
     "
     );
