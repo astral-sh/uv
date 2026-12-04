@@ -4,7 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::{FileTouch, PathChild};
-use assert_fs::{fixture::FileWriteStr, prelude::PathCreateDir};
+use assert_fs::{
+    fixture::{FileWriteBin, FileWriteStr},
+    prelude::PathCreateDir,
+};
 use indoc::indoc;
 
 use uv_platform::{Arch, Os};
@@ -410,6 +413,43 @@ fn python_find_pin() {
     exit_code: 0 (success)
     ----- stdout -----
     [PYTHON-3.11]
+    ");
+}
+
+/// Windows PowerShell writes `.python-version` as UTF-16 with `>` and as UTF-8 with a BOM with
+/// `Set-Content -Encoding UTF8`; both should be read as the pinned version.
+#[test]
+fn python_find_pin_bom() {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+
+    // UTF-16LE with a BOM, as written by `"3.12" > .python-version`
+    let utf16: Vec<u8> = "\u{feff}3.12\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    context
+        .temp_dir
+        .child(".python-version")
+        .write_binary(&utf16)
+        .unwrap();
+
+    uv_snapshot!(context.filters(), context.python_find(), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.12]
+    ");
+
+    // UTF-8 with a BOM, as written by `Set-Content -Encoding UTF8`
+    context
+        .temp_dir
+        .child(".python-version")
+        .write_str("\u{feff}3.12\r\n")
+        .unwrap();
+
+    uv_snapshot!(context.filters(), context.python_find(), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.12]
     ");
 }
 
