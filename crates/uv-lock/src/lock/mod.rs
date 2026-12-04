@@ -35,12 +35,12 @@ use uv_distribution_filename::{
 use uv_distribution_types::{
     ArchiveHashOptions, BuiltDist, CanonicalFileLocation, DependencyMetadata, DirectUrlBuiltDist,
     DirectUrlSourceDist, DirectorySourceDist, Dist, ExcludeNewerOverride, ExcludeNewerSpan,
-    ExcludeNewerValue, ExpectedHashes, FirstParty, GitDirectorySourceDist, GitPathBuiltDist,
-    GitPathSourceDist, Identifier, IndexLocations, IndexMetadata, IndexUrl, MinimumLibcVersion,
-    Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist, PathSourceDist, RegistryBuiltDist,
-    RegistryBuiltWheel, RegistrySourceDist, RemoteSource, Requirement, RequirementSource,
-    RequiresPython, ResolvedDist, SimplifiedMarkerTree, StaticMetadata, ToUrlError, UrlString,
-    VersionId,
+    ExcludeNewerValue, ExpectedHashes, FileLocation, FirstParty, GitDirectorySourceDist,
+    GitPathBuiltDist, GitPathSourceDist, Identifier, IndexLocations, IndexMetadata, IndexUrl,
+    MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
+    PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
+    Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
+    StaticMetadata, ToUrlError, UrlString, VersionId,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -9474,38 +9474,12 @@ impl Wheel {
         wheel: &RegistryBuiltWheel,
         index_locations: &IndexLocations,
     ) -> Result<Self, LockError> {
-        let url = match &wheel.index {
-            IndexUrl::Pypi(_) | IndexUrl::Url(_) => {
-                let url = normalize_file_location(&wheel.file.location)
-                    .map_err(LockErrorKind::InvalidUrl)
-                    .map_err(LockError::from)?;
-                WheelWireSource::Url { url }
-            }
-            IndexUrl::Path(path) => {
-                let index_path = path.to_file_path().map_err(|()| LockErrorKind::UrlToPath {
-                    url: path.to_url().into_url(),
-                })?;
-                let wheel_url = wheel
-                    .file
-                    .location
-                    .to_url()
-                    .map_err(LockErrorKind::InvalidUrl)?;
-
-                if wheel_url.scheme() == "file" {
-                    let wheel_path = wheel_url
-                        .to_file_path()
-                        .map_err(|()| LockErrorKind::UrlToPath { url: wheel_url })?;
-                    let path = try_relative_to_if(&wheel_path, index_path, path.prefers_relative())
-                        .map_err(LockErrorKind::DistributionRelativePath)?
-                        .into_boxed_path();
-                    WheelWireSource::Path { path }
-                } else {
-                    let url = normalize_file_location(&wheel.file.location)
-                        .map_err(LockErrorKind::InvalidUrl)
-                        .map_err(LockError::from)?;
-                    WheelWireSource::Url { url }
-                }
-            }
+        let url = if let Some(path) = registry_file_path(&wheel.index, &wheel.file.location)? {
+            WheelWireSource::Path { path }
+        } else {
+            let url =
+                normalize_file_location(&wheel.file.location).map_err(LockErrorKind::InvalidUrl)?;
+            WheelWireSource::Url { url }
         };
         let filename = wheel.filename.clone();
         let hash = select_registry_hash(
@@ -9959,6 +9933,31 @@ where
     let hash: Option<String> = serde::Deserialize::deserialize(deserializer)?;
     hash.map(|hash| HashDigest::from_str(&hash).map_err(serde::de::Error::custom))
         .transpose()
+}
+
+/// Local indexes can link to remote files. Only store a path for files on disk.
+fn registry_file_path<P>(
+    index: &IndexUrl,
+    location: &FileLocation<P>,
+) -> Result<Option<Box<Path>>, LockError> {
+    let IndexUrl::Path(index) = index else {
+        return Ok(None);
+    };
+    let base = index
+        .to_file_path()
+        .map_err(|()| LockErrorKind::UrlToPath {
+            url: index.to_url().into_url(),
+        })?;
+    let url = location.to_url().map_err(LockErrorKind::InvalidUrl)?;
+    if url.scheme() != "file" {
+        return Ok(None);
+    }
+    let path = url
+        .to_file_path()
+        .map_err(|()| LockErrorKind::UrlToPath { url })?;
+    let path = try_relative_to_if(&path, base, index.prefers_relative())
+        .map_err(LockErrorKind::DistributionRelativePath)?;
+    Ok(Some(path.into_boxed_path()))
 }
 
 /// Convert a [`CanonicalFileLocation`] into a normalized [`UrlString`].
