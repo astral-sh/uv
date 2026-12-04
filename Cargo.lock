@@ -7166,6 +7166,7 @@ dependencies = [
  "unicode-width 0.2.3",
  "url",
  "uv-cache-key",
+ "uv-distribution-filename",
  "uv-fs",
  "uv-normalize",
  "uv-pep440",
