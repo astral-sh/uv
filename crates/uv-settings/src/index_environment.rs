@@ -98,7 +98,7 @@ pub(crate) fn default_index_is_proxy() -> Result<bool, IndexSettingsError> {
 /// Index declarations for pip, which can receive more indexes from requirements files.
 #[derive(Clone)]
 pub struct PipIndexOptions {
-    locations: IndexLocations,
+    index_locations: IndexLocations,
     /// A requirements file can change which index a proxy targets. Keep the original
     /// declarations only when a proxy can stand in for a default.
     declarations: Option<IndexOptions>,
@@ -134,18 +134,18 @@ impl PipIndexOptions {
             return options.into_index_locations(indexes);
         }
         Ok(self
-            .locations
+            .index_locations
             .combine(indexes, flat_index.collect(), no_index)?)
     }
 
     pub fn into_locations(self) -> IndexLocations {
-        self.locations
+        self.index_locations
     }
 }
 
 impl std::fmt::Debug for PipIndexOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.locations.fmt(f)
+        self.index_locations.fmt(f)
     }
 }
 
@@ -162,7 +162,7 @@ impl EnvironmentOptions {
             None
         };
         Ok(PipIndexOptions {
-            locations: options.try_into()?,
+            index_locations: options.try_into()?,
             declarations,
         })
     }

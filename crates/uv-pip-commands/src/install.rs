@@ -98,7 +98,7 @@ pub async fn pip_install(
     prerelease: Prerelease,
     dependency_mode: DependencyMode,
     upgrade: Upgrade,
-    index_locations: PipIndexOptions,
+    index_options: PipIndexOptions,
     index_strategy: IndexStrategy,
     torch_backend: Option<TorchMode>,
     cuda_driver_version: Option<Version>,
@@ -421,7 +421,7 @@ pub async fn pip_install(
 
     // Incorporate any index locations from the provided sources.
     let index_locations =
-        index_locations.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
+        index_options.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
 
     // Determine the PyTorch backend.
     let torch_backend = torch_backend

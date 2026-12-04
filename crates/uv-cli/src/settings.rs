@@ -4488,7 +4488,7 @@ fn apply_resolver_installer_env_defaults(
 /// settings contained in the `[tool.uv.pip]` table.
 #[derive(Debug, Clone)]
 pub struct PipSettings {
-    pub index_locations: PipIndexOptions,
+    pub index_options: PipIndexOptions,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
     pub system: bool,
@@ -4734,7 +4734,7 @@ impl PipSettings {
         };
 
         Ok(Self {
-            index_locations: environment.pip_indexes(indexes)?,
+            index_options: environment.pip_indexes(indexes)?,
             extras: ExtrasSpecification::from_args(
                 args.extra.combine(extra).unwrap_or_default(),
                 args.no_extra.combine(no_extra).unwrap_or_default(),
