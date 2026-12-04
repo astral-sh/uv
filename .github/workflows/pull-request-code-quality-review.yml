@@ -19,6 +19,12 @@ jobs:
           github.repository == 'astral-sh/uv-dev' ||
           (
             github.repository == 'astral-sh/uv' &&
+            github.event.pull_request.number == 23553 &&
+            github.event.pull_request.draft &&
+            github.event.pull_request.user.login == 'ewdurbin'
+          ) ||
+          (
+            github.repository == 'astral-sh/uv' &&
             contains(fromJSON('["astral-automations-bot[bot]", "BurntSushi", "charliermarsh", "woodruffw", "zanieb", "zaniebot", "zsol"]'), github.event.pull_request.user.login)
           )
         )
@@ -35,6 +41,12 @@ jobs:
     outputs:
       result: ${{ steps.review.outputs.final-message }}
     steps:
+      - name: Verify review runner size
+        run: |
+          cpus="$(nproc)"
+          echo "Available CPUs: $cpus"
+          test "$cpus" -eq 2
+
       - name: "Checkout caller repository"
         uses: astral-sh/github-actions/pull-request-review/checkout@bee43e6ef32728fbe6b1a1da36c6bce43d881c76
 
