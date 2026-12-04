@@ -385,28 +385,6 @@ impl ProxyIndex {
             cache_control: None,
         }
     }
-
-    /// Keep a saved authentication requirement when reusing the same endpoint.
-    /// An anonymous request can get a 404 and fall through to the next index.
-    pub(crate) fn inherit_auth_policy(&mut self, saved: &Self) {
-        if saved.authenticate == AuthPolicy::Always
-            && self.authenticate == AuthPolicy::Auto
-            && self.url.is_same_index(&saved.url)
-        {
-            self.authenticate = AuthPolicy::Always;
-        }
-    }
-
-    /// Promote automatic authentication when configured credentials will be stripped on persistence.
-    #[must_use]
-    pub fn with_promoted_auth_policy(mut self) -> Self {
-        if self.authenticate == AuthPolicy::Auto
-            && index_has_credentials(self.name.as_ref(), &self.url)
-        {
-            self.authenticate = AuthPolicy::Always;
-        }
-        self
-    }
 }
 
 #[derive(Debug, Error)]
@@ -415,12 +393,6 @@ pub struct IndexCredentialsError {
     url: SafeUrl,
     #[source]
     source: CredentialsFromUrlError,
-}
-
-fn index_has_credentials(name: Option<&IndexName>, url: &IndexUrl) -> bool {
-    name.is_some_and(|name| Credentials::from_env(name.to_env_var()).is_some())
-        || !url.url().username().is_empty()
-        || url.url().password().is_some()
 }
 
 impl PartialEq for Index {
@@ -686,7 +658,11 @@ impl Index {
     /// credentials, since this is used to preserve the authentication policy after credentials are
     /// removed from the stored URL; parsing errors are reported when the credentials are retrieved.
     fn has_credentials(&self) -> bool {
-        index_has_credentials(self.name.as_ref(), &self.url)
+        self.name
+            .as_ref()
+            .is_some_and(|name| Credentials::from_env(name.to_env_var()).is_some())
+            || !self.raw_url().username().is_empty()
+            || self.raw_url().password().is_some()
     }
 
     /// Retrieve the credentials for the index, either from the environment, or from the URL itself.

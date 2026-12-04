@@ -5249,9 +5249,10 @@ pub enum ToolCommand {
     /// If a tool was installed with version constraints, they will be respected on upgrade — to
     /// upgrade a tool beyond the originally provided constraints, use `uv tool install` again.
     ///
-    /// If a tool was installed with specific settings, they will be respected on upgraded. For
-    /// example, if `--prereleases allow` was provided during installation, it will continue to be
-    /// respected in upgrades.
+    /// If you installed a tool with `--prerelease allow`, upgrades will also allow pre-releases.
+    ///
+    /// uv uses the currently configured proxy indexes. If no proxy is configured for an index,
+    /// uv queries that index directly.
     #[command(alias = "update")]
     Upgrade(ToolUpgradeArgs),
     /// List installed tools.

@@ -1755,9 +1755,9 @@ async fn mount_simple_launcher_index(server: &PackageServer, hash: &str, wheel: 
         .await;
 }
 
-/// Switching `proxy-for` from an index name to its URL should replace the saved proxy.
+/// A tool can use a newly configured proxy for its saved upstream without saving the proxy.
 #[tokio::test]
-async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> {
+async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
     let wheel = context.read_bytes(
@@ -1787,16 +1787,10 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
         explicit = true
 
         [[proxy-index]]
-        name = "receipt-proxy"
+        name = "configured-proxy"
         url = "http://proxy-user:proxy-secret@{address}/simple"
         artifact-base-url = "{artifact_url}"
         proxy-for = "private"
-
-        [[proxy-index]]
-        name = "shadowed"
-        url = "https://other.example.com/simple/"
-        artifact-base-url = "https://other.example.com/files/"
-        proxy-for = "https://private.example.com/simple"
         "#,
         address = server.mock_server().address(),
         artifact_url = server.file_url(""),
@@ -1808,7 +1802,6 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
         .arg("--config-file")
         .arg(uv_toml.as_os_str())
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
         .env(
             EnvVars::index_artifact_base_url("PRIVATE"),
             "https://private.example.com/files/",
@@ -1821,18 +1814,14 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
         .assert()
         .success();
 
-    let installed: toml::Value =
+    let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
     assert_eq!(
-        installed["tool"]["options"]["index"][0]["artifact-base-url"].as_str(),
+        options["index"][0]["artifact-base-url"].as_str(),
         Some("https://private.example.com/files/")
     );
-    let Some(proxies) = installed["tool"]["options"]["proxy-index"].as_array() else {
-        bail!("expected proxy indexes in the tool receipt");
-    };
-    assert_eq!(proxies.len(), 1);
-    assert_eq!(proxies[0]["name"].as_str(), Some("receipt-proxy"));
-    assert_eq!(proxies[0]["proxy-for"].as_str(), Some("private"));
+    assert!(options.get("proxy-index").is_none());
 
     // Only the receipt defines the upstream selected by URL in the environment.
     let replacement = PackageServer::new(&"simple-launcher".parse()?).await;
@@ -1845,8 +1834,8 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("simple-launcher")
         .arg("--no-config")
+        .arg("--no-cache")
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
         .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}", replacement.index_url()))
         .env(EnvVars::proxy_index_proxy_for("MIRROR"), "https://private.example.com/simple")
         .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), replacement.file_url(""))
@@ -1859,145 +1848,106 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
 
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
     assert_eq!(
-        receipt["tool"]["options"]["index"][0]["artifact-base-url"].as_str(),
+        options["index"][0]["artifact-base-url"].as_str(),
         Some("https://private.example.com/packages/")
     );
     // The receipt also retains the override for the index without a proxy.
     assert_eq!(
-        receipt["tool"]["options"]["index"][1]["artifact-base-url"].as_str(),
+        options["index"][1]["artifact-base-url"].as_str(),
         Some("https://extra.example.com/packages/")
     );
-    let Some(proxies) = receipt["tool"]["options"]["proxy-index"].as_array() else {
-        bail!("expected proxy indexes in the tool receipt");
-    };
-    assert_eq!(proxies.len(), 1);
-    assert_eq!(proxies[0]["name"].as_str(), Some("mirror"));
-    assert_eq!(
-        proxies[0]["proxy-for"].as_str(),
-        Some("https://private.example.com/simple")
-    );
-    assert_eq!(
-        proxies[0]["url"].as_str(),
-        Some(replacement.index_url().as_str())
-    );
-
-    // Without a live declaration, the next upgrade uses the replacement saved in the receipt.
-    uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
-        .arg("--no-config")
-        .arg("--offline")
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
-        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Nothing to upgrade
-    ");
-    let updated: toml::Value =
-        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
-    assert_eq!(
-        updated["tool"]["options"]["index"],
-        receipt["tool"]["options"]["index"]
-    );
-    assert_eq!(
-        updated["tool"]["options"]["proxy-index"],
-        receipt["tool"]["options"]["proxy-index"]
+    assert!(options.get("proxy-index").is_none());
+    assert!(
+        replacement
+            .mock_server()
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests
+                .iter()
+                .any(|request| request.url.path() == "/simple/simple-launcher/"))
     );
 
     Ok(())
 }
 
-/// An unnamed proxy must match its saved copy by upstream, including a name supplied only on the CLI.
+/// Older receipts can contain a proxy declaration. Without a configured proxy, the upgrade
+/// should use the saved upstream and omit the proxy when rewriting the receipt.
 #[tokio::test]
-async fn tool_upgrade_reconciles_saved_proxy_url_target() -> Result<()> {
+async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
+    let name = "simple-launcher".parse()?;
     let wheel = context.read_bytes(
         context
             .workspace_root
             .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
     );
-    let server = PackageServer::new(&"simple-launcher".parse()?).await;
+    let upstream = PackageServer::new(&name).await;
     mount_simple_launcher_index(
-        &server,
+        &upstream,
         "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
         &wheel,
     )
     .await;
-    let uv_toml = context.temp_dir.child("uv.toml");
-    let proxy = format!(
-        indoc! {r#"
-            [[proxy-index]]
-            url = "http://proxy-user:proxy-secret@{}/simple"
-            artifact-base-url = "{}"
-            proxy-for = "https://pypi.org/simple"
-        "#},
-        server.mock_server().address(),
-        server.file_url(""),
-    );
-    uv_toml.write_str(&proxy)?;
 
     context
         .tool_install()
         .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .arg("--no-config")
+        .arg("--default-index")
+        .arg(format!("private={}", upstream.index_url()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            upstream.file_url(""),
+        )
         .env(EnvVars::PATH, bin_dir.as_os_str())
         .assert()
         .success();
 
-    let receipt: toml::Value =
-        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
-    assert_eq!(
-        receipt["tool"]["options"]["proxy-index"][0]["proxy-for"].as_str(),
-        Some("https://pypi.org/simple")
-    );
+    let proxy = PackageServer::new(&name).await;
+    let receipt_path = "tools/simple-launcher/uv-receipt.toml";
+    let receipt = context.read(receipt_path);
+    let receipt_file = context.temp_dir.child(receipt_path);
+    receipt_file.write_str(&formatdoc! {r#"
+        {receipt}
+        [[tool.options.proxy-index]]
+        name = "old-proxy"
+        url = "{proxy_url}"
+        artifact-base-url = "{artifact_url}"
+        proxy-for = "private"
+        "#,
+        proxy_url = proxy.index_url(),
+        artifact_url = proxy.file_url(""),
+    })?;
 
-    uv_toml.write_str(&proxy.replace("https://pypi.org/simple", "https://pypi.org/simple/"))?;
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .arg("--no-config")
+        .arg("--no-cache")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Nothing to upgrade
     ");
 
-    uv_toml.write_str(&proxy.replace("https://pypi.org/simple", "pypi"))?;
-    uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
-        .arg("--default-index")
-        .arg("pypi=https://pypi.org/simple/")
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
-        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Nothing to upgrade
-    ");
-
-    let receipt: toml::Value =
-        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
-    assert_eq!(
-        receipt["tool"]["options"]["proxy-index"][0]["proxy-for"].as_str(),
-        Some("pypi")
+    assert!(
+        proxy
+            .mock_server()
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
     );
+    assert_eq!(context.read(receipt_path), receipt);
 
     Ok(())
 }
 
-/// If a private proxy returns 404 to anonymous requests, dropping the receipt's
-/// authentication requirement lets the upgrade install a same-named tool from the next index.
+/// A configured authentication requirement prevents a private proxy's anonymous 404 from
+/// leading the upgrade to a same-named tool on the next index.
 #[tokio::test]
-async fn tool_upgrade_preserves_required_proxy_authentication() -> Result<()> {
+async fn tool_upgrade_enforces_configured_proxy_authentication() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
     let name = "simple-launcher".parse()?;
@@ -2045,6 +1995,7 @@ async fn tool_upgrade_preserves_required_proxy_authentication() -> Result<()> {
         url = "{proxy_url}"
         artifact-base-url = "{artifact_url}"
         proxy-for = "private"
+        authenticate = "always"
         "#,
         fallback_url = fallback.index_url(),
         proxy_url = proxy.index_url(),

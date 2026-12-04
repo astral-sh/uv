@@ -372,10 +372,7 @@ impl IndexRoute {
 }
 
 impl IndexLocations {
-    pub(super) fn check_names<'a>(
-        &'a self,
-        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
-    ) -> Result<(), ProxyIndexConfigError> {
+    pub(super) fn check_names(&self, proxies: &[ProxyIndex]) -> Result<(), ProxyIndexConfigError> {
         let mut indexes_by_name: FxHashMap<_, _> = self
             .configured_indexes()
             .filter_map(|index| index.name.as_ref().map(|name| (name, index.raw_url())))
@@ -394,11 +391,10 @@ impl IndexLocations {
         Ok(())
     }
 
-    /// Select the first proxy for each upstream, falling back to saved tool proxies.
+    /// Select the first configured proxy for each upstream.
     pub(super) fn select_proxies(
         &self,
         configured: Vec<ProxyIndex>,
-        saved: Option<Vec<ProxyIndex>>,
     ) -> Result<Vec<(&Index, ProxyIndex)>, ProxyIndexConfigError> {
         let mut selected: Vec<(&Index, ProxyIndex)> = Vec::new();
         for proxy in configured {
@@ -409,20 +405,6 @@ impl IndexLocations {
             {
                 selected.push((upstream, proxy));
             }
-        }
-        if let Some(saved) = saved {
-            for previous in saved {
-                let upstream = self.resolve_proxy_target(&previous.proxy_for)?;
-                if let Some((_, proxy)) = selected
-                    .iter_mut()
-                    .find(|(index, _)| index.url().is_same_index(upstream.url()))
-                {
-                    proxy.inherit_auth_policy(&previous);
-                } else {
-                    selected.push((upstream, previous));
-                }
-            }
-            self.check_names(selected.iter().map(|(_, proxy)| proxy))?;
         }
         Ok(selected)
     }
@@ -961,28 +943,6 @@ pub(crate) mod tests {
                     && index.as_str() == "https://proxy.example.com/simple/"
         ));
 
-        Ok(())
-    }
-
-    #[test]
-    fn proxy_index_rejects_a_saved_name_for_another_upstream() -> TestResult {
-        let private = named_index("private", "https://private.example.com/simple/", None)?;
-        let saved = named_proxy(
-            "socket",
-            "https://other-proxy.example.com/simple/",
-            "https://other-proxy.example.com/files/",
-            "private",
-        )?;
-        assert!(matches!(
-            IndexLocations::new_with_saved_proxies(
-                vec![pypi_index()?, private],
-                vec![pypi_proxy()?],
-                Vec::new(),
-                false,
-                Some(vec![saved]),
-            ),
-            Err(ProxyIndexConfigError::DuplicateIndexName { .. })
-        ));
         Ok(())
     }
 
