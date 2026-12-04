@@ -40,7 +40,7 @@ use uv_distribution_types::{
     MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
     PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
-    StaticMetadata, ToUrlError, UrlString, VersionId,
+    StaticMetadata, ToUrlError, UrlString, VariantsJsonFilename, VersionId,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -63,7 +63,7 @@ use uv_pypi_types::{
 use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_resolver_types::{
     AnnotatedDist, ConflictMarker, DistributionMetadataIndex, MetadataResponse, PackageRole,
-    ResolutionGraphNode, ResolverOutput, UniversalMarker,
+    ResolutionGraphNode, ResolvedVariantsJson, ResolverOutput, UniversalMarker,
 };
 use uv_small_str::SmallString;
 use uv_types::{BuildContext, HashStrategy};
@@ -7192,6 +7192,8 @@ pub struct Package {
     id: PackageId,
     sdist: Option<SourceDist>,
     wheels: Vec<Wheel>,
+    /// The index file describing the locked wheel variants.
+    variant_metadata: Option<Box<VariantMetadata>>,
     /// If there are multiple versions or sources for the same package name, we add the markers of
     /// the fork(s) that contained this version or source, so we can set the correct preferences in
     /// the next resolution.
@@ -7233,6 +7235,18 @@ impl Package {
             requires_python,
             wheel_marker,
         )?;
+        // The index can advertise variant metadata even when no variant wheels are
+        // reachable for the environments in this lock.
+        let variant_metadata = if let Some(metadata) = &annotated_dist.variant_metadata
+            && wheels
+                .iter()
+                .any(|wheel| wheel.filename.variant().is_some())
+            && let Some(index) = annotated_dist.index()
+        {
+            Some(Box::new(VariantMetadata::from_registry(index, metadata)?))
+        } else {
+            None
+        };
         let metadata = if id.source.is_immutable() {
             PackageMetadata::default()
         } else {
@@ -7243,6 +7257,7 @@ impl Package {
             id,
             sdist,
             wheels,
+            variant_metadata,
             fork_markers,
             dependencies: vec![],
             optional_dependencies: BTreeMap::default(),
@@ -8015,6 +8030,7 @@ struct PackageWire {
     sdist: Option<SourceDist>,
     #[serde(default)]
     wheels: Vec<Wheel>,
+    variant_metadata: Option<Box<VariantMetadata>>,
     #[serde(default, rename = "resolution-markers")]
     fork_markers: Vec<SimplifiedMarkerTree>,
     #[serde(default)]
@@ -8182,6 +8198,7 @@ impl PackageWire {
             group_requires_python: self.group_requires_python,
             sdist: self.sdist,
             wheels: self.wheels,
+            variant_metadata: self.variant_metadata,
             fork_markers: self
                 .fork_markers
                 .into_iter()
@@ -9484,6 +9501,33 @@ impl Wheel {
             // Reject distributions from registries that don't match the index URL, as can occur with
             // `--find-links`.
             .filter(|wheel| Some(&wheel.index) == index)
+            // A variant wheel's filename gives us only a label. Include the wheel in the
+            // lockfile only if the selected index's `*-variants.json` defines its properties.
+            .filter(|wheel| {
+                let Some(label) = wheel.filename.variant() else {
+                    return true;
+                };
+                let Some(metadata) = &annotated_dist.variant_metadata else {
+                    debug!(
+                        "Skipping `{}` because `{}` is unavailable",
+                        wheel.filename,
+                        VariantsJsonFilename {
+                            name: wheel.filename.name.clone(),
+                            version: wheel.filename.version.clone(),
+                        }
+                    );
+                    return false;
+                };
+                if !metadata.content.contains_variant(label) {
+                    debug!(
+                        "Skipping `{}` because `{}` has no entry for variant label `{label}`",
+                        wheel.filename,
+                        metadata.location.raw_filename()
+                    );
+                    return false;
+                }
+                true
+            })
             .filter(|wheel| is_reachable(&wheel.filename))
             .map(|wheel| Self::from_registry_wheel(wheel, index_locations))
             .collect()
@@ -9942,6 +9986,51 @@ fn warn_index_hash_algorithm_preview() {
             PreviewFeature::IndexHashAlgorithm
         );
     }
+}
+
+/// The location and digest of a registry's `*-variants.json` file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum VariantMetadata {
+    Url {
+        url: UrlString,
+        #[serde(deserialize_with = "deserialize_hash_digest")]
+        hash: HashDigest,
+    },
+    Path {
+        path: PortablePathBuf,
+        #[serde(deserialize_with = "deserialize_hash_digest")]
+        hash: HashDigest,
+    },
+}
+
+impl VariantMetadata {
+    fn from_registry(index: &IndexUrl, metadata: &ResolvedVariantsJson) -> Result<Self, LockError> {
+        let hash = metadata.hash.clone();
+        if let Some(path) = registry_file_path(index, &metadata.location)? {
+            return Ok(Self::Path {
+                path: path.into(),
+                hash,
+            });
+        }
+        let url = metadata
+            .location
+            .to_url()
+            .map_err(LockErrorKind::InvalidUrl)?;
+        Ok(Self::Url {
+            url: normalize_url(url.without_credentials().into_owned()),
+            hash,
+        })
+    }
+}
+
+/// Parse the lockfile's `{algorithm}:{digest}` string since [`HashDigest`] deserializes as an enum.
+fn deserialize_hash_digest<'de, D>(deserializer: D) -> Result<HashDigest, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let hash: String = serde::Deserialize::deserialize(deserializer)?;
+    hash.parse().map_err(serde::de::Error::custom)
 }
 
 /// Deserialize an optional hash from the lockfile's `{algorithm}:{digest}` string format.
@@ -10967,12 +11056,8 @@ fn is_wheel_unreachable_for_marker(
     marker: &UniversalMarker,
     tags: Option<&Tags>,
 ) -> bool {
-    // TODO(konsti): Include wheel variants in lockfiles when supported.
-    if filename.variant().is_some() {
-        return true;
-    }
     if let Some(tags) = tags
-        && !filename.compatibility(tags).is_compatible()
+        && !filename.tag_compatibility(tags).is_compatible()
     {
         return true;
     }

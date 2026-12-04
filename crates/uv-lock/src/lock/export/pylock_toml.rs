@@ -695,6 +695,7 @@ impl<'lock> PylockToml {
         } else {
             wheels
                 .iter()
+                .filter(|wheel| wheel.filename.variant().is_none())
                 .filter(|wheel| {
                     !is_wheel_unreachable_for_marker(
                         &wheel.filename,
@@ -799,6 +800,7 @@ impl<'lock> PylockToml {
                     let wheels = package
                         .wheels
                         .iter()
+                        .filter(|wheel| wheel.filename.variant().is_none())
                         .map(|wheel| wheel.to_registry_wheel(source, target.install_path()))
                         .collect::<Result<Vec<RegistryBuiltWheel>, LockError>>()?;
                     Some(
