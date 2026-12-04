@@ -5473,14 +5473,7 @@ fn tool_install_publish_url_receipt() -> Result<()> {
 /// Test installing a tool with `--with-executables-from`.
 #[test]
 fn tool_install_with_executables_from() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "tool-executables"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.main-tool.versions."1.0.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -5565,14 +5558,7 @@ fn tool_install_with_executables_from() -> Result<()> {
 
 #[test]
 fn tool_install_sdist_entry_point() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "sdist-entry-point"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.scenario-tool.versions."1.0.0"]
         wheel = false
         entry_points = ["scenario.tool"]

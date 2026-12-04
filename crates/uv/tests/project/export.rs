@@ -18,7 +18,7 @@ use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 #[cfg(feature = "test-universal")]
 use uv_test::copy_dir_ignore;
-use uv_test::packse::{PackseServer, WheelBuilder, scenario::Scenario};
+use uv_test::packse::{PackseServer, WheelBuilder};
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use uv_test::{READ_ONLY_GITHUB_SSH_DEPLOY_KEY, READ_ONLY_GITHUB_TOKEN, decode_token};
 use uv_test::{TestContext, apply_filters, uv_snapshot};
@@ -5823,18 +5823,10 @@ fn pep_751_supported_environments() -> Result<()> {
 fn pep_751_missing_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "pylock-missing-hashes"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
         [packages.filelock.versions."3.13.1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario_without_hashes(&scenario);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(&formatdoc! {r#"

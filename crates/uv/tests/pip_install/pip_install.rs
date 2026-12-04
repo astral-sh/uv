@@ -4524,14 +4524,7 @@ fn install_build_policy_cache() {
 #[cfg(feature = "test-universal")]
 #[test]
 fn exclude_newer_does_not_reuse_cached_wheel() -> Result<()> {
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "exclude-newer-cached-wheel"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = { upload_time = "2024-03-24T00:00:00Z" }
         wheel = { upload_time = "2024-03-24T12:00:00Z" }
