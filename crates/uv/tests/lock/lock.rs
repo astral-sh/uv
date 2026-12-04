@@ -9434,6 +9434,63 @@ fn lock_requires_python_fork() -> Result<()> {
     Ok(())
 }
 
+/// The project depends directly on `shared` below Python 3.10.2. When `parent` triggers
+/// a fork at Python 3.11, only `parent` should depend on `shared` in the newer fork.
+///
+/// Regression test for <https://github.com/astral-sh/uv/issues/23410>.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
+    let server = PackseServer::from_toml(indoc! {r#"
+        name = "disjoint-dependency-after-python-fork"
+
+        [root]
+
+        [expected]
+        satisfiable = true
+
+        [packages.shared.versions."1.0"]
+        requires_python = ">=3.10"
+        sdist = false
+
+        [packages.shared.versions."2.0"]
+        requires_python = ">=3.11"
+        sdist = false
+
+        [packages.parent.versions."1.0"]
+        requires_python = ">=3.10"
+        requires = ["shared>=2; python_version >= '3.11'"]
+        sdist = false
+    "#})?;
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.10"
+        dependencies = ["shared; python_full_version < '3.10.2'", "parent"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    context.lock().assert().success();
+    let lock = context.read("uv.lock");
+
+    // Force a new resolution that starts with the forks saved in the lockfile.
+    pyproject_toml.write_str(&pyproject.replace("0.1.0", "0.2.0"))?;
+    context.lock().assert().success();
+    let updated = context.read("uv.lock");
+    assert_eq!(updated, lock.replace("0.1.0", "0.2.0"));
+    // An always-false marker here means the project still has an edge to `shared==2.0`.
+    assert!(!updated.contains("python_version < '0'"));
+
+    context.lock().arg("--upgrade").assert().success();
+    assert_eq!(context.read("uv.lock"), updated);
+    Ok(())
+}
+
 /// Wheel tags must overlap the Python fork, even when `Requires-Python` is broader.
 #[cfg(feature = "test-universal")]
 #[test]
