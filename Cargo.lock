@@ -7996,7 +7996,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "uv-auth",
- "uv-macros",
  "wiremock",
  "x509-parser",
 ]

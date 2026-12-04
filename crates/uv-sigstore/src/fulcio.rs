@@ -15,38 +15,24 @@ use thiserror::Error;
 use x509_parser::{error::X509Error, nom, parse_x509_certificate};
 
 use uv_auth::{OidcTokenError, decode_oidc_token};
-use uv_macros::DeserializeUntagged;
 
 use crate::http_status::{HttpStatusError, Service};
 
-/// A token whose audience includes Sigstore. Fulcio validates its signature and expiry.
+/// A token for the `sigstore` audience. Fulcio validates its signature and expiry.
 pub(super) struct SigstoreToken(SecretString);
 
 impl SigstoreToken {
     pub(super) fn parse(token: &str) -> Result<Self, FulcioError> {
         #[derive(Deserialize)]
         struct Claims {
-            aud: Audience,
-        }
-
-        #[derive(DeserializeUntagged)]
-        #[serde(untagged)]
-        enum Audience {
-            #[untagged(string)]
-            One(String),
-            #[untagged(seq)]
-            Many(Vec<String>),
+            aud: String,
         }
 
         // HTTP trims surrounding whitespace, so use the same token for sending and redaction.
         let token = token.trim();
         // Check the intended audience before sending the token. Fulcio authenticates the identity.
         let claims: Claims = decode_oidc_token(token)?;
-        let for_sigstore = match claims.aud {
-            Audience::One(audience) => audience == "sigstore",
-            Audience::Many(audiences) => audiences.iter().any(|audience| audience == "sigstore"),
-        };
-        if !for_sigstore {
+        if claims.aud != "sigstore" {
             return Err(FulcioError::TokenAudience);
         }
         Ok(Self(token.into()))
@@ -136,9 +122,11 @@ pub(super) async fn request_certificate(
 /// Failure to obtain a signing certificate from Fulcio for the ephemeral key.
 #[derive(Debug, Error)]
 pub(super) enum FulcioError {
-    #[error("Failed to read the `aud` claim from the Sigstore identity token")]
+    #[error(
+        "Failed to decode the Sigstore identity token: expected `aud` to be the string `sigstore`"
+    )]
     Token(#[from] OidcTokenError),
-    #[error("The OIDC token must include `sigstore` in its audience")]
+    #[error("The OIDC token audience must be `sigstore`")]
     TokenAudience,
     #[error("Failed to construct the Fulcio certificate signing request")]
     CertificateRequest(#[source] rcgen::Error),

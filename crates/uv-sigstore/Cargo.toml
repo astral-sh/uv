@@ -16,7 +16,6 @@ doctest = false
 
 [dev-dependencies]
 uv-auth = { workspace = true }
-uv-macros = { workspace = true }
 
 base64 = { workspace = true }
 hex = { workspace = true }
