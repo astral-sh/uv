@@ -110,27 +110,6 @@ impl ActivatedConflictItems {
     pub fn contains(&self, item: &ConflictItem) -> bool {
         self.0.contains(&encode_conflict_item(item))
     }
-
-    /// Encodes the given activated projects, extras, and groups.
-    ///
-    /// Each extra and group must be scoped to the particular package that it's enabled for.
-    fn new<P, E, G>(
-        projects: impl Iterator<Item = P>,
-        extras: impl Iterator<Item = (P, E)>,
-        groups: impl Iterator<Item = (P, G)>,
-    ) -> Self
-    where
-        P: Borrow<PackageName>,
-        E: Borrow<ExtraName>,
-        G: Borrow<GroupName>,
-    {
-        let projects = projects.map(|package| encode_project(package.borrow()));
-        let extras =
-            extras.map(|(package, extra)| encode_package_extra(package.borrow(), extra.borrow()));
-        let groups =
-            groups.map(|(package, group)| encode_package_group(package.borrow(), group.borrow()));
-        Self(projects.chain(extras).chain(groups).collect())
-    }
 }
 
 impl UniversalMarker {
@@ -374,28 +353,6 @@ impl UniversalMarker {
     /// have any extras. For example, the PEP 508 markers on a fork.
     pub fn evaluate_no_extras(self, env: &MarkerEnvironment) -> bool {
         self.marker.evaluate(env, &[])
-    }
-
-    /// Returns true if this universal marker is satisfied by the given marker
-    /// environment and list of activated projects, extras, and groups.
-    ///
-    /// The activated extras and groups should be the complete set activated
-    /// for a particular context. And each extra and group must be scoped to
-    /// the particular package that it's enabled for.
-    pub fn evaluate<P, E, G>(
-        self,
-        env: &MarkerEnvironment,
-        projects: impl Iterator<Item = P>,
-        extras: impl Iterator<Item = (P, E)>,
-        groups: impl Iterator<Item = (P, G)>,
-    ) -> bool
-    where
-        P: Borrow<PackageName>,
-        E: Borrow<ExtraName>,
-        G: Borrow<GroupName>,
-    {
-        let activated = ActivatedConflictItems::new(projects, extras, groups);
-        self.evaluate_activated(env, &activated)
     }
 
     /// Returns true if this universal marker is satisfied by an already encoded activated set.
@@ -985,18 +942,14 @@ mod tests {
         );
         let env = marker_environment();
 
-        let activated = ActivatedConflictItems::new(
-            [&package].into_iter(),
-            [(&package, &extra)].into_iter(),
-            [(&package, &group)].into_iter(),
-        );
+        let project = ConflictItem::from(package.clone());
+        let extra = ConflictItem::from((package.clone(), extra));
+        let group = ConflictItem::from((package, group));
+
+        let activated = [&project, &extra, &group].into_iter().collect();
         assert!(marker.evaluate_activated(&env, &activated));
 
-        let without_group = ActivatedConflictItems::new(
-            [&package].into_iter(),
-            [(&package, &extra)].into_iter(),
-            std::iter::empty::<(&PackageName, &GroupName)>(),
-        );
+        let without_group = [&project, &extra].into_iter().collect();
         assert!(!marker.evaluate_activated(&env, &without_group));
     }
 
