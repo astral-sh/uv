@@ -426,7 +426,7 @@ impl SymbolicReachability {
         // Give each requested package extra its own reachability node. For `a -> foo[ssl]`, the
         // edge reaches both `foo` and `foo[ssl]`; the optional dependencies of `foo[ssl]` leave
         // from the extra node, so reaching `foo` alone cannot activate them.
-        let mut solver = SymbolicReachability {
+        let mut solver = Self {
             edges: Vec::with_capacity(graph.edge_count()),
             nodes: vec![ReachabilityNode::new(); graph.node_count()],
             activations: vec![MarkerTree::FALSE; variables.len()],
