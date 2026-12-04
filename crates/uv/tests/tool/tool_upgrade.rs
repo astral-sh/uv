@@ -8,14 +8,14 @@ use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
 use wiremock::{
-    Mock, Request, ResponseTemplate,
+    Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
 use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
-use uv_test::packse::{PackseServer, WheelBuilder};
+use uv_test::packse::PackseServer;
 use uv_test::{uv_snapshot, venv_bin_path};
 
 #[test]
@@ -1755,146 +1755,16 @@ async fn mount_simple_launcher_index(server: &PackageServer, hash: &str, wheel: 
         .await;
 }
 
-/// A tool can use a newly configured proxy for its saved upstream without saving the proxy.
-#[tokio::test]
-async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
-    let bin_dir = context.temp_dir.child("bin");
-    let wheel = context.read_bytes(
-        context
-            .workspace_root
-            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
-    );
-    let server = PackageServer::new(&"simple-launcher".parse()?).await;
-    mount_simple_launcher_index(
-        &server,
-        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
-        &wheel,
-    )
-    .await;
-
-    let uv_toml = context.temp_dir.child("uv.toml");
-    uv_toml.write_str(&formatdoc! {r#"
-        [[index]]
-        name = "private"
-        url = "https://private.example.com/simple/"
-        default = true
-
-        [[index]]
-        name = "extra"
-        url = "https://extra.example.com/simple/"
-        artifact-base-url = "https://extra.example.com/files/"
-        explicit = true
-
-        [[proxy-index]]
-        name = "configured-proxy"
-        url = "http://proxy-user:proxy-secret@{address}/simple"
-        artifact-base-url = "{artifact_url}"
-        proxy-for = "private"
-        "#,
-        address = server.mock_server().address(),
-        artifact_url = server.file_url(""),
-    })?;
-
-    context
-        .tool_install()
-        .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env(
-            EnvVars::index_artifact_base_url("PRIVATE"),
-            "https://private.example.com/files/",
-        )
-        .env(
-            EnvVars::index_artifact_base_url("EXTRA"),
-            "https://extra.example.com/packages/",
-        )
-        .env(EnvVars::PATH, bin_dir.as_os_str())
-        .assert()
-        .success();
-
-    let receipt: toml::Value =
-        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
-    let options = &receipt["tool"]["options"];
-    assert_eq!(
-        options["index"][0]["artifact-base-url"].as_str(),
-        Some("https://private.example.com/files/")
-    );
-    assert!(options.get("proxy-index").is_none());
-
-    // Only the receipt defines the upstream selected by URL in the environment.
-    let replacement = PackageServer::new(&"simple-launcher".parse()?).await;
-    mount_simple_launcher_index(
-        &replacement,
-        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
-        &wheel,
-    )
-    .await;
-    uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
-        .arg("--no-config")
-        .arg("--no-cache")
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}", replacement.index_url()))
-        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "https://private.example.com/simple")
-        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), replacement.file_url(""))
-        .env(EnvVars::index_artifact_base_url("PRIVATE"), "https://private.example.com/packages/")
-        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Nothing to upgrade
-    ");
-
-    let receipt: toml::Value =
-        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
-    let options = &receipt["tool"]["options"];
-    assert_eq!(
-        options["index"][0]["artifact-base-url"].as_str(),
-        Some("https://private.example.com/packages/")
-    );
-    // The receipt also retains the override for the index without a proxy.
-    assert_eq!(
-        options["index"][1]["artifact-base-url"].as_str(),
-        Some("https://extra.example.com/packages/")
-    );
-    assert!(options.get("proxy-index").is_none());
-    assert!(
-        replacement
-            .mock_server()
-            .received_requests()
-            .await
-            .is_some_and(|requests| requests
-                .iter()
-                .any(|request| request.url.path() == "/simple/simple-launcher/"))
-    );
-
-    Ok(())
-}
-
-/// Older receipts can contain a proxy declaration. Without a configured proxy, the upgrade
-/// should use the saved upstream and omit the proxy when rewriting the receipt.
+/// Even a no-op upgrade should drop an old proxy from the receipt without contacting it.
 #[tokio::test]
 async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
-    let name = "simple-launcher".parse()?;
-    let wheel = context.read_bytes(
-        context
-            .workspace_root
-            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
-    );
-    let upstream = PackageServer::new(&name).await;
-    mount_simple_launcher_index(
-        &upstream,
-        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
-        &wheel,
-    )
-    .await;
+    let upstream = old_tool_index();
 
     context
         .tool_install()
-        .arg("simple-launcher")
+        .arg("python-dotenv")
         .arg("--no-config")
         .arg("--default-index")
         .arg(format!("private={}", upstream.index_url()))
@@ -1906,24 +1776,24 @@ async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
         .assert()
         .success();
 
-    let proxy = PackageServer::new(&name).await;
-    let receipt_path = "tools/simple-launcher/uv-receipt.toml";
-    let receipt = context.read(receipt_path);
-    let receipt_file = context.temp_dir.child(receipt_path);
+    let proxy = MockServer::start().await;
+    let receipt_file = context
+        .temp_dir
+        .child("tools/python-dotenv/uv-receipt.toml");
+    let receipt = context.read(&receipt_file);
     receipt_file.write_str(&formatdoc! {r#"
         {receipt}
         [[tool.options.proxy-index]]
-        name = "old-proxy"
-        url = "{proxy_url}"
-        artifact-base-url = "{artifact_url}"
+        name = "mirror"
+        url = "{url}/simple/"
+        artifact-base-url = "{url}/files/"
         proxy-for = "private"
         "#,
-        proxy_url = proxy.index_url(),
-        artifact_url = proxy.file_url(""),
+        url = proxy.uri(),
     })?;
 
     uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
+        .arg("python-dotenv")
         .arg("--no-config")
         .arg("--no-cache")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
@@ -1934,87 +1804,89 @@ async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
 
     assert!(
         proxy
-            .mock_server()
             .received_requests()
             .await
             .is_some_and(|requests| requests.is_empty())
     );
-    assert_eq!(context.read(receipt_path), receipt);
-
+    assert_eq!(context.read(&receipt_file), receipt);
     Ok(())
 }
 
-/// A configured authentication requirement prevents a private proxy's anonymous 404 from
-/// leading the upgrade to a same-named tool on the next index.
+/// Only the newly configured proxy has the newer release. It requires credentials on upgrade.
 #[tokio::test]
-async fn tool_upgrade_enforces_configured_proxy_authentication() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
-    let name = "simple-launcher".parse()?;
-    let proxy = PackageServer::new(&name).await;
-    let wheel = context.read_bytes(
-        context
-            .workspace_root
-            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
-    );
-    mount_simple_launcher_index(
-        &proxy,
-        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
-        &wheel,
-    )
-    .await;
-    Mock::given(path("/simple/simple-launcher/"))
-        .and(|request: &Request| !request.headers.contains_key("authorization"))
-        .respond_with(ResponseTemplate::new(404))
-        .with_priority(1)
-        .expect(0)
-        .mount(proxy.mock_server())
-        .await;
-
-    let fallback = PackageServer::new(&name).await;
-    let (filename, wheel) = WheelBuilder::new(&name, &"0.2.0".parse()?)
-        .entry_points(&["simple-launcher".to_string()])
-        .build();
-    fallback.serve(&filename, &wheel, None).await;
-
-    let uv_toml = context.temp_dir.child("uv.toml");
-    uv_toml.write_str(&formatdoc! {r#"
-        preview-features = ["proxy-index"]
-
-        [[index]]
-        name = "private"
-        url = "https://private.example.com/simple"
-        artifact-base-url = "https://private.example.com/files/"
-
-        [[index]]
-        url = "{fallback_url}"
-        default = true
-
-        [[proxy-index]]
-        name = "mirror"
-        url = "{proxy_url}"
-        artifact-base-url = "{artifact_url}"
-        proxy-for = "private"
-        authenticate = "always"
-        "#,
-        fallback_url = fallback.index_url(),
-        proxy_url = proxy.index_url(),
-        artifact_url = proxy.file_url(""),
-    })?;
+    let old_proxy = old_tool_index();
+    let new_proxy = new_tool_index();
+    let fallback = MockServer::start().await;
 
     context
         .tool_install()
-        .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--index")
+        .arg("private=https://private.example.com/simple/")
+        .arg("--default-index")
+        .arg(format!("fallback={}/simple/", fallback.uri()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            "https://private.example.com/files/",
+        )
+        .env(
+            EnvVars::index_artifact_base_url("FALLBACK"),
+            "https://fallback.example.com/files/",
+        )
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}", old_proxy.index_url()),
+        )
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            old_proxy.file_url(""),
+        )
         .env(EnvVars::index_username("MIRROR"), "user")
         .env(EnvVars::index_password("MIRROR"), "secret")
         .env(EnvVars::PATH, bin_dir.as_os_str())
         .assert()
         .success();
 
+    let receipt_path = "tools/python-dotenv/uv-receipt.toml";
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/files/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&formatdoc! {r#"
+        preview-features = ["proxy-index"]
+
+        [[proxy-index]]
+        name = "mirror"
+        url = "{proxy_url}"
+        artifact-base-url = "{artifact_url}"
+        proxy-for = "https://private.example.com/simple"
+        authenticate = "always"
+        "#,
+        proxy_url = new_proxy.index_url(),
+        artifact_url = new_proxy.file_url(""),
+    })?;
+
     uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
+        .arg("python-dotenv")
         .arg("--config-file")
         .arg(uv_toml.as_os_str())
         .arg("--no-cache")
@@ -2023,18 +1895,47 @@ async fn tool_upgrade_enforces_configured_proxy_authentication() -> Result<()> {
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Failed to upgrade simple-launcher
-      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
-      cause: Missing credentials for: http://[LOCALHOST]/simple/simple-launcher/
+    error: Failed to upgrade python-dotenv
+      cause: Failed to fetch: http://[LOCALHOST]/simple/python-dotenv/
+      cause: Missing credentials for: http://[LOCALHOST]/simple/python-dotenv/
     ");
-
     assert!(
         fallback
-            .mock_server()
             .received_requests()
             .await
             .is_some_and(|requests| requests.is_empty())
     );
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), "https://private.example.com/packages/")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.1
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.1
+    Installed 1 executable: dotenv
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/packages/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
     Ok(())
 }
 
