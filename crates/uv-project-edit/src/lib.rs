@@ -1386,6 +1386,7 @@ fn add_dependency(
                     //     "flask",
                     // ]
                     // ```
+                    move_final_item_suffix_comment_to_trailing(deps);
                     decor.set_prefix(deps.trailing().clone());
                     deps.set_trailing("");
                 }
@@ -1677,6 +1678,27 @@ fn try_parse_requirement(req: &str) -> Option<Requirement> {
     Requirement::from_str(req).ok()
 }
 
+/// Without a trailing comma, `toml_edit` stores comments after the final item in its
+/// suffix. Once a trailing comma is added, those comments must follow the comma instead.
+fn move_final_item_suffix_comment_to_trailing(deps: &mut Array) {
+    if deps.trailing_comma() {
+        return;
+    }
+    let Some(last) = deps.iter_mut().last() else {
+        return;
+    };
+    let Some(suffix) = last.decor().suffix().and_then(RawString::as_str) else {
+        return;
+    };
+    if !suffix.contains('#') {
+        return;
+    }
+    let suffix = suffix.to_string();
+    last.decor_mut().set_suffix("");
+    let trailing = deps.trailing().as_str().unwrap_or_default();
+    deps.set_trailing(format!("{suffix}{trailing}"));
+}
+
 /// Reformats a TOML array to multi line while trying to preserve all comments
 /// and move them around. This also formats the array to have a trailing comma.
 fn reformat_array_multiline(deps: &mut Array) {
@@ -1727,18 +1749,7 @@ fn reformat_array_multiline(deps: &mut Array) {
         Box::new(iter)
     }
 
-    // Without a trailing comma, `toml_edit` stores comments after the final item in its
-    // suffix. Once we add a trailing comma, those comments must follow the comma instead.
-    if !deps.trailing_comma()
-        && let Some(last) = deps.iter_mut().last()
-        && let Some(suffix) = last.decor().suffix().and_then(RawString::as_str)
-        && suffix.contains('#')
-    {
-        let suffix = suffix.to_string();
-        last.decor_mut().set_suffix("");
-        let trailing = deps.trailing().as_str().unwrap_or_default();
-        deps.set_trailing(format!("{suffix}{trailing}"));
-    }
+    move_final_item_suffix_comment_to_trailing(deps);
 
     let mut indentation_prefix = None;
 
@@ -2236,6 +2247,91 @@ dependencies = [
 ]
 "#
         );
+    }
+
+    #[test]
+    fn add_preserves_end_of_line_comment_on_last_item_without_trailing_comma() -> Result<()> {
+        let serialized = add_comment_repro(
+            "\
+    \"idna\",
+    \"iniconfig\"  # needed for config",
+            "sniffio",
+        )?;
+        assert_snapshot!(
+            serialized,
+            @r#"
+[project]
+name = "comment-repro"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = [
+    "idna",
+    "iniconfig",  # needed for config
+    "sniffio",
+]
+"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn add_preserves_end_of_line_comment_on_last_item_with_trailing_comma() -> Result<()> {
+        let serialized = add_comment_repro(
+            "\
+    \"idna\",
+    \"iniconfig\",  # needed for config",
+            "sniffio",
+        )?;
+        assert_snapshot!(
+            serialized,
+            @r#"
+[project]
+name = "comment-repro"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = [
+    "idna",
+    "iniconfig",  # needed for config
+    "sniffio",
+]
+"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn add_preserves_end_of_line_comment_when_inserting_at_front() -> Result<()> {
+        let serialized = add_comment_repro(
+            "\
+    \"idna\",
+    \"iniconfig\"  # needed for config",
+            "anyio",
+        )?;
+        assert_snapshot!(
+            serialized,
+            @r#"
+[project]
+name = "comment-repro"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = [
+    "anyio",
+    "idna",
+    "iniconfig",  # needed for config
+]
+"#
+        );
+        Ok(())
+    }
+
+    fn add_comment_repro(dependencies: &str, package: &str) -> Result<String> {
+        let toml = format!(
+            "[project]\nname = \"comment-repro\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\n{dependencies}\n]\n"
+        );
+        let mut pyproject = PyProjectTomlMut::from_toml(&toml, DependencyTarget::PyProjectToml)?;
+        let requirement = Requirement::from_str(package)?;
+        pyproject.add_dependency(&requirement, None, false)?;
+        Ok(pyproject.to_string())
     }
 
     #[test]
