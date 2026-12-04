@@ -25,7 +25,12 @@ pub fn quote_path_argument(path: &Path) -> (String, Option<Shell>) {
 
     let argument = path.simplified_display().to_string();
     if !cfg!(windows) {
-        return (quote_posix(argument), None);
+        // Embedded apostrophes need POSIX quote concatenation. PowerShell
+        // also recognizes these Unicode apostrophes as quote delimiters.
+        let shell = argument
+            .contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'])
+            .then_some(Shell::Bash);
+        return (quote_posix(argument), shell);
     }
 
     if argument
@@ -106,6 +111,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_suggested_argument() {
+        let (argument, shell) = quote_path_argument(Path::new("it's.py"));
+        assert_eq!(argument, r#"'it'"'"'s.py'"#);
+        assert_eq!(shell, Some(Shell::Bash));
+
+        let (argument, shell) = quote_path_argument(Path::new("it’s.py"));
+        assert_eq!(argument, "'it’s.py'");
+        assert_eq!(shell, Some(Shell::Bash));
+
         let path = Path::new(OsStr::from_bytes(b"hello\xff.py"));
         let (argument, shell) = quote_path_argument(path);
         assert_eq!(argument, r"$'hello\xff.py'");
