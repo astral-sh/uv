@@ -406,7 +406,9 @@ fn run_pep723_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
+    error: Unable to find lockfile at `main.py.lock`, but `--locked` was provided.
+
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Running a script with `UV_LOCKED` should warn (not error).
@@ -416,7 +418,7 @@ fn run_pep723_script() -> Result<()> {
     Hello, world!
 
     ----- stderr -----
-    warning: No lockfile found for Python script (ignoring `UV_LOCKED=1`); run `uv lock --script` to generate a lockfile
+    warning: No lockfile found for Python script (ignoring `UV_LOCKED=1`). To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/ --no-locked` with the same global and resolution options.
     ");
 
     // If the script can't be resolved, we should reference the script.
@@ -1186,7 +1188,9 @@ fn run_pep723_script_lock() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
+    error: Unable to find lockfile at `main.py.lock`, but `--locked` was provided.
+
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/main.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Explicitly lock the script.
@@ -2614,7 +2618,9 @@ fn run_locked() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("--").arg("python").arg("--version"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile at `uv.lock`, but `--locked` was provided. To create a lockfile, run `uv lock` or `uv sync` without the flag.
+    error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
+
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Lock the initial requirements.
@@ -2745,6 +2751,141 @@ fn run_locked() -> Result<()> {
     Ok(())
 }
 
+/// Recovery uses the configuration discovered alongside the script by `uv run`.
+#[test]
+fn run_missing_script_lockfile_configuration() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let nested = context.temp_dir.child("nested");
+    nested
+        .child("uv.toml")
+        .write_str("resolution = 'lowest-direct'\n")?;
+    nested.child("app.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run().args(["--locked", "nested/app.py"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile at `app.py.lock`, but `--locked` was provided.
+
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/nested/app.py --project [TEMP_DIR]/nested` with the same global and resolution options.
+    ");
+
+    context
+        .lock()
+        .arg("--script")
+        .arg(nested.join("app.py"))
+        .arg("--project")
+        .arg(nested.path())
+        .assert()
+        .success();
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("nested/app.py.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        resolution-mode = "lowest-direct"
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+    context
+        .run()
+        .args(["--locked", "nested/app.py"])
+        .assert()
+        .success();
+    Ok(())
+}
+
+/// The suggested command creates the selected lockfile with the original configuration,
+/// even when a CLI flag masks one of the environment restrictions.
+#[test]
+fn run_missing_lockfile_hint_overrides_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
+    context
+        .temp_dir
+        .child("child")
+        .child("policy.toml")
+        .write_str("resolution = 'lowest-direct'\n")?;
+
+    uv_snapshot!(context.filters(), context.run()
+        .env(EnvVars::UV_FROZEN, "yes")
+        .env(EnvVars::UV_LOCKED, "true")
+        .args(["--directory", "child", "--config-file", "policy.toml"])
+        .arg("--no-locked")
+        .arg("python")
+        .arg("--version"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile at `uv.lock`, but `UV_FROZEN=1` was provided.
+
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/child --no-locked --no-frozen` with the same global and resolution options.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .env(EnvVars::UV_FROZEN, "yes")
+        .env(EnvVars::UV_LOCKED, "true")
+        .args(["--directory", "child", "--config-file", "policy.toml"])
+        .args(["--no-locked", "--no-frozen", "--project"])
+        .arg(context.temp_dir.join("child")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        resolution-mode = "lowest-direct"
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.run()
+        .env(EnvVars::UV_FROZEN, "yes")
+        .env(EnvVars::UV_LOCKED, "true")
+        .args(["--directory", "child", "--config-file", "policy.toml"])
+        .arg("--no-locked")
+        .arg("python")
+        .arg("--version"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Python 3.12.[X]
+
+    ----- stderr -----
+    Checked in [TIME]
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn run_frozen() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -2774,7 +2915,9 @@ fn run_frozen() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("--").arg("python").arg("--version"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided. To create a lockfile, run `uv lock` or `uv sync` without the flag.
+    error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
+
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     context.lock().assert().success();
