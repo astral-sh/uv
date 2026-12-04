@@ -12,15 +12,15 @@ use uv_configuration::{
 };
 use uv_distribution_types::{Edge, FirstParty, Node, Resolution, ResolvedDist};
 use uv_normalize::{DefaultExtras, ExtraName, GroupName, PackageName};
+use uv_pep508::MarkerEnvironment;
 use uv_platform_tags::Tags;
-use uv_pypi_types::{ConflictItem, ConflictSet, ResolverMarkerEnvironment};
+use uv_pypi_types::{ConflictSet, ResolverMarkerEnvironment};
 
 use uv_resolver_types::universal_marker::ActivatedConflictItems;
 
 use crate::lock::selection::SelectionGraph;
 use crate::lock::{
-    Dependency, DependencySelectionContext, HashedDist, LockErrorKind, Package, PackageIndex,
-    SelectedDependency, TagPolicy,
+    Dependency, HashedDist, LockErrorKind, Package, PackageIndex, SelectedDependency, TagPolicy,
 };
 use crate::{Lock, LockError};
 
@@ -89,6 +89,33 @@ pub trait Installable<'lock> {
     /// Return the [`PackageName`] of the target, if available.
     fn project_name(&self) -> Option<&PackageName>;
 
+    /// Select a direct dependency using the same conflict choices as a full installation.
+    ///
+    /// If the requested section is excluded from the installation, resolve it separately.
+    fn select_dependency(
+        &self,
+        project_name: Option<&PackageName>,
+        name: &PackageName,
+        group: Option<&GroupName>,
+        environment: &MarkerEnvironment,
+        extras: &ExtrasSpecificationWithDefaults,
+        groups: &DependencyGroupsWithDefaults,
+    ) -> Result<Option<SelectedDependency<'lock>>, String> {
+        let lock = self.lock();
+        let included = group.map_or_else(
+            || groups.prod(),
+            |group| self.includes_group(project_name, group, groups),
+        );
+        lock.select_direct_dependency(project_name, group, name, environment, |project| {
+            if included {
+                SelectionGraph::from_target(self, &[], extras, groups)?
+                    .activate(lock.conflicts(), environment)
+            } else {
+                lock.activate_section(project, group, environment)
+            }
+        })
+    }
+
     /// Convert the [`Lock`] to a [`Resolution`] using the given marker environment, tags, and root.
     fn to_resolution(
         &self,
@@ -111,7 +138,7 @@ pub trait Installable<'lock> {
             &roots,
             group_root,
             true,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -181,7 +208,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         roots: &[&'lock Package],
         group_root: Option<&'lock Package>,
         include_manifest: bool,
-        selection_context: DependencySelectionContext<'lock>,
+        selected: Option<&ActivatedConflictItems>,
         marker_env: &ResolverMarkerEnvironment,
         tags: &Tags,
         extras: &ExtrasSpecificationWithDefaults,
@@ -196,7 +223,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         let mut queue: VecDeque<(PackageIndex, Option<&ExtraName>)> = VecDeque::new();
         let mut seen = FxHashSet::default();
         let has_conflicts = !self.lock().conflicts().is_empty();
-        let validate_conflicts = !include_manifest && has_conflicts;
+        let validate_conflicts = !include_manifest && selected.is_none() && has_conflicts;
         let mut dependencies_for_conflict_validation = vec![];
 
         let root = petgraph.add_node(Node::Root);
@@ -209,29 +236,20 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
         // A group dependency can depend on an extra requested by another group, even
         // transitively. Resolve those requests before selecting any concrete package.
-        let activated = if has_conflicts {
-            let mut selection = SelectionGraph::from_roots(
-                self,
+        let activated = if let Some(activated) = selected {
+            // A locked tool can depend on a choice made by a sibling outside its subgraph.
+            activated.clone()
+        } else if has_conflicts {
+            SelectionGraph::from_roots(
+                self.lock(),
                 roots.clone(),
                 include_manifest,
                 &[],
                 extras,
-                groups,
-            );
-            match selection_context {
-                DependencySelectionContext::None => {}
-                DependencySelectionContext::Production(project) => {
-                    selection
-                        .activated_items
-                        .insert(ConflictItem::from(project.clone()));
-                }
-                DependencySelectionContext::Group(project, group) => {
-                    selection
-                        .activated_items
-                        .insert(ConflictItem::from((project.clone(), group.clone())));
-                }
-            }
-            selection.activate(self.lock().conflicts(), marker_env)?
+                groups.prod(),
+                |package, group| self.includes_group(package, group, groups),
+            )
+            .activate(self.lock().conflicts(), marker_env)?
         } else {
             ActivatedConflictItems::default()
         };
@@ -552,7 +570,6 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     index.map(|_| &self.lock().packages[package_index].id.name)
                 })
                 .collect::<FxHashSet<_>>();
-            let selection_context_package = selection_context.package();
 
             // The environment and conflict state are shared by every dependency, so repeated
             // markers have the same result.
@@ -563,9 +580,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 }
                 let mut marker = dependency.complexified_marker;
                 for item in self.lock().conflicts().iter().flat_map(ConflictSet::iter) {
-                    if selection_context_package != Some(item.package())
-                        && !subgraph_packages.contains(item.package())
-                    {
+                    if !subgraph_packages.contains(item.package()) {
                         continue;
                     }
 
@@ -662,7 +677,7 @@ impl Lock {
             &[package],
             None,
             false,
-            dependency.context(),
+            Some(&dependency.activated),
             marker_env,
             tags,
             &extras,
@@ -727,7 +742,7 @@ impl Lock {
             &concrete_roots,
             None,
             false,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -1084,18 +1099,19 @@ provides-extras = ["cli"]
         let project_name = PackageName::from_str("project").expect("valid package name");
         let dependency_name = PackageName::from_str("tool").expect("valid package name");
         let group = GroupName::from_str(group).expect("valid group name");
-        let selection = lock
-            .dependency_selection(
+        let dependency = lock
+            .select_dependency(
                 Some(&project_name),
                 &dependency_name,
+                Some(&group),
                 DARWIN_MARKERS.markers(),
             )
-            .expect("unique dependency selection");
-        let dependency = selection.group(&group).expect("group dependency");
+            .expect("unique dependency selection")
+            .expect("group dependency");
 
         lock.to_resolution_from_dependency(
             Path::new("."),
-            dependency,
+            &dependency,
             Some(&project_name),
             &DARWIN_MARKERS,
             &TAGS,
@@ -1266,7 +1282,7 @@ provides-extras = ["cli"]
             &[project],
             Some(group_root),
             false,
-            DependencySelectionContext::None,
+            None,
             &DARWIN_MARKERS,
             &TAGS,
             &extras,

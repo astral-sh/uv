@@ -21,10 +21,10 @@ use uv_cache_key::GitUpstreamUrl;
 use uv_configuration::{
     BuildOptions, Constraints, DependencyGroupsWithDefaults, DependencyModifierScope,
     DependencyModifiers, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, Excludes,
-    ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget, NormalizedConstraints,
-    NormalizedExcludes, NormalizedOverrideEntries, NormalizedRequirements, Override, Overrides,
-    PackageOverride, Prerelease, PrereleaseMode, PrereleasePackage, ResolutionMode,
-    ScopedOverrideSourceError, Upgrade,
+    ExtrasSpecification, ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget,
+    NormalizedConstraints, NormalizedExcludes, NormalizedOverrideEntries, NormalizedRequirements,
+    Override, Overrides, PackageOverride, Prerelease, PrereleaseMode, PrereleasePackage,
+    ResolutionMode, ScopedOverrideSourceError, Upgrade,
 };
 use uv_distribution::{
     DistributionDatabase, FlatRequiresDist, Metadata as DistributionMetadata, RequiresDist,
@@ -47,7 +47,9 @@ use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relat
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
 use uv_macros::DebugNoInline;
-use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, ExtraName, GroupName, PackageName};
+use uv_normalize::{
+    DEV_DEPENDENCIES, DefaultExtras, DefaultGroups, ExtraName, GroupName, PackageName,
+};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::{
     MarkerEnvironment, MarkerTree, Scheme, VerbatimUrl, VerbatimUrlError, split_scheme,
@@ -81,6 +83,7 @@ pub use crate::lock::hash_error::LockHashError;
 use crate::lock::inputs::ManifestFilter;
 pub use crate::lock::installable::{Installable, InstallableRootKind};
 pub use crate::lock::map::PackageMap;
+use crate::lock::selection::SelectionGraph;
 pub use crate::lock::tree::{TreeDisplay, TreeJsonTarget};
 
 use self::requirements::{RequirementNormalizer, normalize_collection, normalize_requirement};
@@ -432,38 +435,11 @@ pub fn implicit_constraints_marker(
 pub struct SelectedDependency<'lock> {
     package: &'lock Package,
     extras: BTreeSet<&'lock ExtraName>,
-    context: DependencySelectionContext<'lock>,
+    /// Sibling dependencies can select a fork even when only this package will be installed.
+    activated: ActivatedConflictItems,
 }
 
 impl<'lock> SelectedDependency<'lock> {
-    fn from_dependency(
-        package: &'lock Package,
-        dependency: &'lock Dependency,
-        context: DependencySelectionContext<'lock>,
-    ) -> Self {
-        Self {
-            package,
-            extras: dependency.extra.iter().collect(),
-            context,
-        }
-    }
-
-    fn from_requirement(package: &'lock Package, requirement: &'lock Requirement) -> Self {
-        Self {
-            package,
-            extras: requirement.extras.iter().collect(),
-            context: DependencySelectionContext::None,
-        }
-    }
-
-    fn extend_dependency(&mut self, dependency: &'lock Dependency) {
-        self.extras.extend(&dependency.extra);
-    }
-
-    fn extend_requirement(&mut self, requirement: &'lock Requirement) {
-        self.extras.extend(&requirement.extras);
-    }
-
     /// Returns the selected package.
     fn package(&self) -> &'lock Package {
         self.package
@@ -472,26 +448,6 @@ impl<'lock> SelectedDependency<'lock> {
     /// Returns the extras activated by the direct dependency edge.
     fn extras(&self) -> impl Iterator<Item = &'lock ExtraName> + '_ {
         self.extras.iter().copied()
-    }
-
-    fn context(&self) -> DependencySelectionContext<'lock> {
-        self.context
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum DependencySelectionContext<'lock> {
-    None,
-    Production(&'lock PackageName),
-    Group(&'lock PackageName, &'lock GroupName),
-}
-
-impl<'lock> DependencySelectionContext<'lock> {
-    fn package(self) -> Option<&'lock PackageName> {
-        match self {
-            Self::None => None,
-            Self::Production(package) | Self::Group(package, _) => Some(package),
-        }
     }
 }
 
@@ -2478,34 +2434,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
     }
 }
 
-/// Direct dependency selections from a [`Lock`] for a named package.
-///
-/// The dependency can come from the lock manifest, a dependency group, the production packages,
-/// or a combination thereof.
-#[derive(Debug)]
-pub struct DependencySelection<'lock> {
-    root: Option<SelectedDependency<'lock>>,
-    production: Option<SelectedDependency<'lock>>,
-    groups: BTreeMap<&'lock GroupName, SelectedDependency<'lock>>,
-}
-
-impl<'lock> DependencySelection<'lock> {
-    /// Returns the direct requirement selection from the lock manifest.
-    pub fn root(&self) -> Option<&SelectedDependency<'lock>> {
-        self.root.as_ref()
-    }
-
-    /// Returns the production dependency selection.
-    pub fn production(&self) -> Option<&SelectedDependency<'lock>> {
-        self.production.as_ref()
-    }
-
-    /// Returns the dependency selection for the given dependency group.
-    pub fn group(&self, group: &GroupName) -> Option<&SelectedDependency<'lock>> {
-        self.groups.get(group)
-    }
-}
-
 impl Lock {
     /// Initialize a [`Lock`] from a [`ResolverOutput`] and [`ResolverManifest`], applying any
     /// index-specific hash requirements to registry artifacts.
@@ -3386,207 +3314,148 @@ impl Lock {
         &self.manifest.dependency_groups
     }
 
-    /// Returns the environment-specific direct dependency selections for a lock target.
+    /// Select one direct dependency from a dependency group or the production requirements.
     ///
-    /// If `project_name` is provided, dependencies attached to that package are used. Otherwise,
-    /// requirements and dependency groups attached directly to the lock manifest are used.
-    pub fn dependency_selection<'lock>(
-        &'lock self,
+    /// Without a project, look in the lock manifest. Resolve each selection independently,
+    /// so a conflict in an unrelated group cannot affect the result.
+    pub fn select_dependency(
+        &self,
         project_name: Option<&PackageName>,
-        dependency_name: &PackageName,
-        marker_environment: &MarkerEnvironment,
-    ) -> Result<DependencySelection<'lock>, String> {
-        let (root, production, groups) = if let Some(project_name) = project_name {
-            let Some(project) = self.find_by_name(project_name)? else {
-                return Ok(DependencySelection {
-                    root: None,
-                    production: None,
-                    groups: BTreeMap::new(),
-                });
-            };
-            let production =
-                self.find_project_dependency(project, dependency_name, marker_environment)?;
-            let mut groups = BTreeMap::new();
-            for group in project.resolved_dependency_groups().keys() {
-                if let Some(dependency) = self.find_project_dependency_group(
-                    project,
-                    group,
-                    dependency_name,
-                    marker_environment,
-                )? {
-                    groups.insert(group, dependency);
-                }
-            }
-            (None, production, groups)
-        } else {
-            let root_applies = self.manifest.requirements.iter().any(|requirement| {
-                &requirement.name == dependency_name
-                    && requirement.marker.evaluate(marker_environment, &[])
-            });
-            let group_applies =
-                self.manifest
-                    .dependency_groups
-                    .values()
-                    .flatten()
-                    .any(|requirement| {
-                        &requirement.name == dependency_name
-                            && requirement.marker.evaluate(marker_environment, &[])
-                    });
-
-            // Lock-manifest requirements and dependency groups only record requirements, not
-            // resolved package IDs. Select the environment-specific package once, then preserve
-            // every applicable direct edge that selected it.
-            let package = if root_applies || group_applies {
-                self.find_by_markers(
-                    dependency_name,
-                    marker_environment,
-                    &ActivatedConflictItems::default(),
-                )?
-            } else {
-                None
-            };
-            let root = package.and_then(|package| {
-                let mut applicable = self.manifest.requirements.iter().filter(|requirement| {
-                    &requirement.name == dependency_name
-                        && requirement.marker.evaluate(marker_environment, &[])
-                });
-                let requirement = applicable.next()?;
-                let mut selection = SelectedDependency::from_requirement(package, requirement);
-                for requirement in applicable {
-                    selection.extend_requirement(requirement);
-                }
-                Some(selection)
-            });
-            let mut groups = BTreeMap::new();
-            if let Some(package) = package {
-                for (group, requirements) in &self.manifest.dependency_groups {
-                    let mut applicable = requirements.iter().filter(|requirement| {
-                        &requirement.name == dependency_name
-                            && requirement.marker.evaluate(marker_environment, &[])
-                    });
-                    let Some(requirement) = applicable.next() else {
-                        continue;
-                    };
-                    let mut selection = SelectedDependency::from_requirement(package, requirement);
-                    for requirement in applicable {
-                        selection.extend_requirement(requirement);
-                    }
-                    groups.insert(group, selection);
-                }
-            }
-            (root, None, groups)
-        };
-        Ok(DependencySelection {
-            root,
-            production,
-            groups,
+        name: &PackageName,
+        group: Option<&GroupName>,
+        environment: &MarkerEnvironment,
+    ) -> Result<Option<SelectedDependency<'_>>, String> {
+        self.select_direct_dependency(project_name, group, name, environment, |project| {
+            self.activate_section(project, group, environment)
         })
     }
 
-    /// Returns the direct dependency selected by a dependency group on a non-virtual project.
-    fn find_project_dependency_group<'lock>(
-        &'lock self,
-        project: &'lock Package,
-        group: &'lock GroupName,
-        dependency_name: &PackageName,
-        marker_environment: &MarkerEnvironment,
-    ) -> Result<Option<SelectedDependency<'lock>>, String> {
-        let Some(dependencies) = project.resolved_dependency_groups().get(group) else {
-            return Ok(None);
-        };
-        let project_name = project.name();
-
-        let mut selected: Option<SelectedDependency<'lock>> = None;
-        for dependency in dependencies
-            .iter()
-            .filter(|dependency| &dependency.package_id.name == dependency_name)
-        {
-            // The complex marker combines the dependency's PEP 508 marker with uv's conflict
-            // markers. Evaluate it with this dependency's extras and the selected group active.
-            // For example, if this group declares `foo; sys_platform == 'linux'`, another
-            // dependency can still keep `foo` in the universal lock on macOS; this group's edge
-            // must not match there.
-            if !dependency.complexified_marker.evaluate(
-                marker_environment,
-                std::iter::empty::<&PackageName>(),
-                dependency
-                    .extra
-                    .iter()
-                    .map(|extra| (&dependency.package_id.name, extra)),
-                std::iter::once((project_name, group)),
-            ) {
-                continue;
-            }
-
-            let package = self.package(dependency.index);
-            if selected
-                .as_ref()
-                .is_some_and(|selected| selected.package.id != package.id)
-            {
-                return Err(format!(
-                    "found multiple packages matching `{dependency_name}` in dependency group `{group}` for `{project_name}`"
-                ));
-            }
-            if let Some(selected) = selected.as_mut() {
-                selected.extend_dependency(dependency);
-            } else {
-                selected = Some(SelectedDependency::from_dependency(
-                    package,
-                    dependency,
-                    DependencySelectionContext::Group(project_name, group),
-                ));
-            }
-        }
-        Ok(selected)
+    /// Resolve the full section before isolating one of its direct dependencies.
+    fn activate_section(
+        &self,
+        project: Option<&Package>,
+        group: Option<&GroupName>,
+        environment: &MarkerEnvironment,
+    ) -> Result<ActivatedConflictItems, LockError> {
+        let roots = project
+            .into_iter()
+            .map(|project| (project, InstallableRootKind::Production));
+        SelectionGraph::from_roots(
+            self,
+            roots,
+            project.is_none(),
+            &[],
+            &ExtrasSpecification::default().with_defaults(DefaultExtras::default()),
+            group.is_none(),
+            |_, candidate| Some(candidate) == group,
+        )
+        .activate(self.conflicts(), environment)
     }
 
-    /// Returns the direct production dependency selected on a non-virtual project.
-    fn find_project_dependency<'lock>(
+    /// Match the direct edges first, so an unrelated group cannot invalidate a tool selection.
+    fn select_direct_dependency<'lock>(
         &'lock self,
-        project: &'lock Package,
-        dependency_name: &PackageName,
-        marker_environment: &MarkerEnvironment,
+        project_name: Option<&PackageName>,
+        group: Option<&GroupName>,
+        name: &PackageName,
+        environment: &MarkerEnvironment,
+        activate: impl FnOnce(Option<&Package>) -> Result<ActivatedConflictItems, LockError>,
     ) -> Result<Option<SelectedDependency<'lock>>, String> {
-        let project_name = project.name();
-
-        let mut selected: Option<SelectedDependency<'lock>> = None;
-        for dependency in project
-            .dependencies()
-            .iter()
-            .filter(|dependency| &dependency.package_id.name == dependency_name)
-        {
-            if !dependency.complexified_marker.evaluate(
-                marker_environment,
-                std::iter::once(project_name),
-                dependency
-                    .extra
-                    .iter()
-                    .map(|extra| (&dependency.package_id.name, extra)),
-                std::iter::empty::<(&PackageName, &GroupName)>(),
-            ) {
-                continue;
-            }
-
-            let package = self.package(dependency.index);
-            if selected
-                .as_ref()
-                .is_some_and(|selected| selected.package.id != package.id)
-            {
-                return Err(format!(
-                    "found multiple packages matching production dependency `{dependency_name}` for `{project_name}`"
-                ));
-            }
-            if let Some(selected) = selected.as_mut() {
-                selected.extend_dependency(dependency);
+        let project = if let Some(name) = project_name {
+            let Some(project) = self.find_by_name(name)? else {
+                return Ok(None);
+            };
+            Some(project)
+        } else {
+            None
+        };
+        let activate = || {
+            if self.conflicts().is_empty() {
+                Ok(ActivatedConflictItems::default())
             } else {
-                selected = Some(SelectedDependency::from_dependency(
-                    package,
-                    dependency,
-                    DependencySelectionContext::Production(project_name),
-                ));
+                activate(project).map_err(|err| err.to_string())
             }
+        };
+        let Some(project) = project else {
+            let requirements = match group {
+                Some(group) => {
+                    let Some(requirements) = self.manifest.dependency_groups.get(group) else {
+                        return Ok(None);
+                    };
+                    requirements
+                }
+                None => &self.manifest.requirements,
+            };
+            let mut applicable = requirements
+                .iter()
+                .filter(|requirement| {
+                    &requirement.name == name && requirement.marker.evaluate(environment, &[])
+                })
+                .peekable();
+            if applicable.peek().is_none() {
+                return Ok(None);
+            }
+            let activated = activate()?;
+            let Some(package) = self.find_by_markers(name, environment, &activated)? else {
+                return Ok(None);
+            };
+            let extras = applicable
+                .flat_map(|requirement| &requirement.extras)
+                .collect();
+            return Ok(Some(SelectedDependency {
+                package,
+                extras,
+                activated,
+            }));
+        };
+
+        let dependencies = match group {
+            Some(group) => {
+                let Some(dependencies) = project.resolved_dependency_groups().get(group) else {
+                    return Ok(None);
+                };
+                dependencies.as_slice()
+            }
+            None => project.dependencies(),
+        };
+        let mut candidates = dependencies
+            .iter()
+            .filter(|dependency| &dependency.package_id.name == name)
+            .peekable();
+        if candidates.peek().is_none() {
+            return Ok(None);
         }
-        Ok(selected)
+        let activated = activate()?;
+        // A different group may keep this package in the lock even when the marker on
+        // the requested group's edge excludes the current environment.
+        let mut applicable = candidates.filter(|dependency| {
+            dependency
+                .complexified_marker
+                .evaluate_activated(environment, &activated)
+        });
+        let Some(first) = applicable.next() else {
+            return Ok(None);
+        };
+        let mut extras: BTreeSet<_> = first.extra.iter().collect();
+        for dependency in applicable {
+            if first.index != dependency.index {
+                let project = project.name();
+                return Err(match group {
+                    Some(group) => format!(
+                        "found multiple packages matching `{name}` in dependency group `{group}` for `{project}`"
+                    ),
+                    None => format!(
+                        "found multiple packages matching production dependency `{name}` for `{project}`"
+                    ),
+                });
+            }
+            extras.extend(&dependency.extra);
+        }
+        Ok(Some(SelectedDependency {
+            package: self.package(first.index),
+            extras,
+            activated,
+        }))
     }
 
     /// Returns the build constraints that were used to generate this lock.
@@ -11418,18 +11287,20 @@ source = { registry = "https://example.com/simple" }
         let typing = GroupName::from_str("typing").expect("valid group name");
         let marker_environment = marker_environment();
 
-        let selection = lock
-            .dependency_selection(Some(&project_name), &dependency_name, &marker_environment)
-            .expect("unique project package");
-        let preferred = selection.group(&dev).expect("dev dependency").package();
-        let included = selection
-            .group(&typing)
-            .expect("typing dependency")
-            .package();
-        let production = selection
-            .production()
-            .expect("production dependency")
-            .package();
+        let select = |group| {
+            lock.select_dependency(
+                Some(&project_name),
+                &dependency_name,
+                group,
+                &marker_environment,
+            )
+            .expect("unique project package")
+            .expect("direct dependency")
+            .package()
+        };
+        let preferred = select(Some(&dev));
+        let included = select(Some(&typing));
+        let production = select(None);
 
         assert!(std::ptr::eq(preferred, included));
         assert!(std::ptr::eq(preferred, production));
@@ -11456,17 +11327,16 @@ source = { registry = "https://example.com/simple" }
         let dependency_name = PackageName::from_str("ty").expect("valid package name");
         let marker_environment = marker_environment();
 
-        let selection = lock
-            .dependency_selection(None, &dependency_name, &marker_environment)
-            .expect("unique root package");
-        let root = selection.root().expect("root dependency");
+        let root = lock
+            .select_dependency(None, &dependency_name, None, &marker_environment)
+            .expect("unique root package")
+            .expect("root dependency");
 
         assert_eq!(root.package().name(), &dependency_name);
-        assert!(selection.production().is_none());
     }
 
     #[test]
-    fn dependency_selection_returns_any_selection_error() {
+    fn dependency_selection_only_checks_the_requested_section() {
         let lock: Lock = toml::from_str(
             r#"
 version = 1
@@ -11503,8 +11373,23 @@ source = { registry = "https://example.com/simple" }
         let dependency_name = PackageName::from_str("ty").expect("valid package name");
         let marker_environment = marker_environment();
 
+        let dev = GroupName::from_str("dev").expect("valid group name");
+        lock.select_dependency(
+            Some(&project_name),
+            &dependency_name,
+            Some(&dev),
+            &marker_environment,
+        )
+        .expect("an ambiguous production dependency does not affect the group")
+        .expect("dev dependency");
+
         let error = lock
-            .dependency_selection(Some(&project_name), &dependency_name, &marker_environment)
+            .select_dependency(
+                Some(&project_name),
+                &dependency_name,
+                None,
+                &marker_environment,
+            )
             .expect_err("ambiguous production selection");
         insta::assert_snapshot!(error, @"found multiple packages matching production dependency `ty` for `project`");
     }
