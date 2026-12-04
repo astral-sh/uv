@@ -385,16 +385,21 @@ impl Hashes {
         }
     }
 
+    /// Return the hash parameters in a URL fragment, preserving their spelling for later validation.
+    pub fn url_hash_parameters(fragment: &str) -> impl Iterator<Item = &str> {
+        fragment.split('&').filter(|parameter| {
+            parameter
+                .split_once('=')
+                .is_some_and(|(algorithm, _)| HashAlgorithm::from_str(algorithm).is_ok())
+        })
+    }
+
     /// Parse a supported hash from a URL fragment, ignoring unrelated fragment parameters.
     pub fn parse_url_fragment(fragment: &str) -> Result<Option<Self>, HashError> {
-        for fragment in fragment.split('&') {
-            if let Some((algorithm, _)) = fragment.split_once('=')
-                && HashAlgorithm::from_str(algorithm).is_ok()
-            {
-                return Self::parse_fragment(fragment).map(Some);
-            }
-        }
-        Ok(None)
+        Self::url_hash_parameters(fragment)
+            .next()
+            .map(Self::parse_fragment)
+            .transpose()
     }
 
     /// Insert a digest into its algorithm-specific slot.

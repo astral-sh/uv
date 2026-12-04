@@ -19,7 +19,6 @@ use uv_distribution_types::{
 };
 use uv_lock::Lock;
 use uv_normalize::{GroupName, PackageName};
-use uv_pep508::RequirementOrigin;
 use uv_pypi_types::{Conflicts, SupportedEnvironments, VerbatimParsedUrl};
 use uv_python_discovery::find_requires_python;
 use uv_scripts::Pep723Script;
@@ -427,6 +426,7 @@ impl<'lock> LockTarget<'lock> {
             constraints.extend(
                 self.lower(
                     vec![requirement],
+                    None,
                     locations,
                     sources,
                     cache,
@@ -448,6 +448,7 @@ impl<'lock> LockTarget<'lock> {
     pub(crate) async fn lower(
         self,
         requirements: Vec<uv_pep508::Requirement<VerbatimParsedUrl>>,
+        group: Option<&GroupName>,
         locations: &IndexLocations,
         sources: &NoSources,
         cache: &Cache,
@@ -456,19 +457,9 @@ impl<'lock> LockTarget<'lock> {
     ) -> Result<Vec<Requirement>, uv_distribution::MetadataError> {
         match self {
             Self::Workspace(workspace) => {
-                let name = workspace
-                    .pyproject_toml()
-                    .project
-                    .as_ref()
-                    .map(|project| project.name.clone());
-
-                // We model these as `build-requires`, since, like build requirements, it doesn't define extras
-                // or dependency groups.
-                let metadata = uv_distribution::BuildRequires::from_workspace(
-                    uv_pypi_types::BuildRequires {
-                        name,
-                        requires_dist: requirements,
-                    },
+                LoweredRequirement::from_workspace(
+                    requirements,
+                    group,
                     workspace,
                     locations,
                     sources,
@@ -476,13 +467,7 @@ impl<'lock> LockTarget<'lock> {
                     workspace_cache,
                     credentials_cache,
                 )
-                .await?;
-
-                Ok(metadata
-                    .requires_dist
-                    .into_iter()
-                    .map(|requirement| requirement.with_origin(RequirementOrigin::Workspace))
-                    .collect::<Vec<_>>())
+                .await
             }
             Self::Script(script) => {
                 // Collect any `tool.uv.index` from the script.
