@@ -4205,6 +4205,193 @@ fn dependency_groups_only() -> Result<()> {
     Ok(())
 }
 
+/// A group at the workspace root follows conflicts declared only by a named member.
+#[test]
+fn non_project_group_member_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [tool.uv.workspace]
+        members = ["member", "shared"]
+
+        [tool.uv.sources]
+        shared = { workspace = true }
+
+        [dependency-groups]
+        dev = ["sortedcontainers"]
+        "#,
+    )?;
+    context.temp_dir.child("member/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        old = ["shared", "sortedcontainers==2.3.0"]
+        new = [
+            "shared",
+            "sortedcontainers==2.4.0 ; sys_platform == 'linux'",
+            "sortedcontainers==2.3.0 ; sys_platform != 'linux'",
+        ]
+
+        [tool.uv]
+        conflicts = [[{ group = "old" }, { group = "new" }]]
+        "#,
+    )?;
+
+    context.temp_dir.child("shared/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "shared"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["sortedcontainers"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.tree().arg("--group=old"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers v2.3.0 (group: dev)
+    shared v0.1.0
+    └── sortedcontainers v2.3.0
+    member v0.1.0
+    ├── shared v0.1.0 (group: old) (*)
+    └── sortedcontainers v2.3.0 (group: old)
+    (*) Package tree already displayed
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    // Both versions occur on Linux, but only one belongs under each group's shared package.
+    uv_snapshot!(context.filters(), context.tree().args(["--frozen", "--all-groups", "--python-platform=linux"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers v2.4.0 (group: dev)
+    sortedcontainers v2.3.0 (group: dev)
+    shared v0.1.0
+    ├── sortedcontainers v2.3.0
+    └── sortedcontainers v2.4.0
+    member v0.1.0
+    ├── shared v0.1.0 (group: new)
+    │   └── sortedcontainers v2.4.0
+    ├── sortedcontainers v2.4.0 (group: new)
+    ├── shared v0.1.0 (group: old)
+    │   └── sortedcontainers v2.3.0
+    └── sortedcontainers v2.3.0 (group: old)
+    ");
+
+    Ok(())
+}
+
+/// Only the old idna fork requests `member[containers]`. Its request must not select
+/// old sortedcontainers on the other fork, including in a universal JSON tree.
+#[test]
+fn non_project_group_indirect_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+
+        [dependency-groups]
+        plain = ["idna", "sortedcontainers"]
+        conditional = ["idna", "sortedcontainers", "member[old] ; sys_platform == 'linux'"]
+
+        [tool.uv]
+        constraint-dependencies = ["idna<=3.6"]
+        dependency-metadata = [
+            { name = "idna", version = "3.4", requires-dist = ["member[containers]"] },
+        ]
+        "#,
+    )?;
+    context.temp_dir.child("member/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["idna==3.4"]
+        containers = ["sortedcontainers==2.3.0"]
+
+        [dependency-groups]
+        new-idna = ["idna==3.6"]
+        new-containers = ["sortedcontainers==2.4.0"]
+
+        [tool.uv]
+        conflicts = [
+            [{ group = "new-idna" }, { extra = "old" }],
+            [{ group = "new-containers" }, { extra = "containers" }],
+        ]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.tree().arg("--only-group=plain"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers v2.4.0 (group: plain)
+    idna v3.6 (group: plain)
+    member v0.1.0
+
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    let output = context
+        .tree()
+        .args([
+            "--frozen",
+            "--only-group=conditional",
+            "--universal",
+            "--format=json",
+            "--preview-features=json-output",
+        ])
+        .output()?
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    let root = report["roots"][0]["id"]
+        .as_str()
+        .context("workspace group root")?;
+    let dependencies = &report["resolution"][root]["dependencies"];
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_json_snapshot!(dependencies, @r#"
+        [
+          {
+            "id": "idna==3.4@registry+https://pypi.org/simple",
+            "marker": "sys_platform == 'linux'"
+          },
+          {
+            "id": "idna==3.6@registry+https://pypi.org/simple",
+            "marker": "sys_platform != 'linux'"
+          },
+          {
+            "id": "member[old]==0.1.0@editable+[TEMP_DIR]/member",
+            "marker": "sys_platform == 'linux'"
+          },
+          {
+            "id": "sortedcontainers==2.3.0@registry+https://pypi.org/simple",
+            "marker": "sys_platform == 'linux'"
+          },
+          {
+            "id": "sortedcontainers==2.4.0@registry+https://pypi.org/simple",
+            "marker": "sys_platform != 'linux'"
+          }
+        ]
+        "#);
+    });
+
+    Ok(())
+}
+
 #[test]
 fn non_project_group_selection_with_extras() -> Result<()> {
     let context = uv_test::test_context!("3.12");
