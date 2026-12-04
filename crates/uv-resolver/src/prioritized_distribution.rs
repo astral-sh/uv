@@ -533,7 +533,7 @@ impl PrioritizedDist {
             }
         }
         // Track the hashes.
-        if !compatibility.is_excluded() {
+        if !compatibility.is_excluded(&dist.filename) {
             self.0.hashes.extend(hashes);
         }
         // Before checking variant properties, prefer ordinary wheels as metadata sources even
@@ -623,7 +623,9 @@ impl PrioritizedDist {
             (
                 Some((wheel, compatibility @ WheelCompatibility::Incompatible(_))),
                 Some((sdist, SourceDistCompatibility::Compatible(_))),
-            ) if !compatibility.is_excluded() && wheel.filename.variant().is_none() => {
+            ) if !compatibility.is_excluded(&wheel.filename)
+                && wheel.filename.variant().is_none() =>
+            {
                 Some(CompatibleDist::IncompatibleWheel {
                     sdist,
                     wheel,
@@ -687,7 +689,7 @@ impl PrioritizedDist {
         let mut adjusted_wheels = Vec::with_capacity(self.0.wheels.len());
         let mut adjusted_best_index = 0;
         for (i, (wheel, compatibility)) in self.0.wheels.iter().enumerate() {
-            if compatibility.is_excluded() {
+            if compatibility.is_excluded(&wheel.filename) {
                 continue;
             }
             if i == best_wheel_index {
@@ -726,7 +728,7 @@ impl PrioritizedDist {
             .0
             .wheels
             .iter()
-            .filter(|(_, compatibility)| !compatibility.is_excluded())
+            .filter(|(wheel, compatibility)| !compatibility.is_excluded(&wheel.filename))
             .map(|(wheel, _)| wheel.clone())
             .collect();
         Some(sdist)
@@ -856,8 +858,12 @@ impl WheelCompatibility {
     }
 
     /// Return `true` if the distribution is excluded.
-    fn is_excluded(&self) -> bool {
+    fn is_excluded(&self, filename: &WheelFilename) -> bool {
+        // The lock omits yank status, so readers cannot exclude yanked variants later.
+        // A permitted yank (e.g., an exact pin) never receives this incompatibility.
         matches!(self, Self::Incompatible(IncompatibleWheel::ExcludeNewer(_)))
+            || (filename.variant().is_some()
+                && matches!(self, Self::Incompatible(IncompatibleWheel::Yanked(_))))
     }
 
     /// Return `true` if the current compatibility is more compatible than another.
