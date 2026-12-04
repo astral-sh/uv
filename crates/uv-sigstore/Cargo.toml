@@ -17,7 +17,7 @@ doctest = false
 [dev-dependencies]
 # Use the same AWS-LC backend as uv's TLS client. Enabling it here keeps the NASM
 # requirement out of standalone Windows trampoline tests.
-rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
 thiserror = { workspace = true }
 
 [lints]
