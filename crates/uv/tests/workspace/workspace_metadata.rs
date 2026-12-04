@@ -424,7 +424,7 @@ fn workspace_metadata_lockfile() -> Result<()> {
     warning: The `uv workspace metadata` command is experimental and may change without warning. Pass `--preview-features workspace-metadata` to disable this warning.
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
     uv_snapshot!(context.filters(), context.workspace_metadata().arg("--locked"), @"
     exit_code: 1 (failure)
@@ -432,7 +432,7 @@ fn workspace_metadata_lockfile() -> Result<()> {
     warning: The `uv workspace metadata` command is experimental and may change without warning. Pass `--preview-features workspace-metadata` to disable this warning.
     error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     context

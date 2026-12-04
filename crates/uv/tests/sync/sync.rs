@@ -1419,7 +1419,7 @@ fn locked() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // Lock the initial requirements.
@@ -1493,7 +1493,7 @@ fn frozen() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     context.lock().assert().success();
@@ -1554,7 +1554,7 @@ fn sync_frozen_lockfile_before_environment() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // A malformed lockfile also fails before creating an environment.
@@ -14571,7 +14571,7 @@ fn sync_script() -> Result<()> {
     Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     error: Unable to find lockfile at `script.py.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/script.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/script.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
@@ -14579,7 +14579,7 @@ fn sync_script() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `script.py.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/script.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/script.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     Ok(())
@@ -14650,7 +14650,7 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `script.py.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--script` set to `[TEMP_DIR]/script.py` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/script.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     // A malformed lockfile also fails before creating an environment.

@@ -14502,7 +14502,7 @@ fn lock_exclusion() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--locked` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     Ok(())
@@ -20139,7 +20139,7 @@ fn check_no_lock() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--check` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
     Ok(())
 }
@@ -48899,7 +48899,7 @@ fn lock_frozen_errors_report_source() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.lock().arg("--check-exists"), @"
@@ -48907,7 +48907,7 @@ fn lock_frozen_errors_report_source() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `--check-exists` was provided.
 
-    hint: To create the lockfile, run `uv lock` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 
     uv_snapshot!(context.filters(), context.lock().env(EnvVars::UV_FROZEN, "1"), @"
@@ -48915,7 +48915,7 @@ fn lock_frozen_errors_report_source() -> Result<()> {
     ----- stderr -----
     error: Unable to find lockfile at `uv.lock`, but `UV_FROZEN=1` was provided.
 
-    hint: To create the lockfile, run `uv lock --no-frozen` with `--project` set to `[TEMP_DIR]/` and the same global and resolution options.
+    hint: To create the lockfile, run `uv lock --project [TEMP_DIR]/ --no-frozen` with the same global and resolution options.
     ");
 
     context.lock().assert().success();
