@@ -9,7 +9,8 @@ use predicates::{prelude::predicate, str::contains};
 use serde_json::json;
 use std::io;
 use std::path::Path;
-use uv_python_discovery::PYTHON_VERSION_FILENAME;
+use uv_cache::Cache;
+use uv_python_discovery::{PYTHON_VERSION_FILENAME, ProjectEnvironmentCache};
 use uv_static::EnvVars;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -8035,6 +8036,7 @@ fn run_centralized_environment_no_sync_uses_incompatible_python() -> Result<()> 
         .write_str(&context.read("pyproject.toml").replace(">=3.11", ">=3.13"))?;
 
     uv_snapshot!(context.filters(), context.run()
+        .env_remove(EnvVars::VIRTUAL_ENV)
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")
@@ -8077,6 +8079,12 @@ fn run_centralized_environment_path_file() -> Result<()> {
         .assert()
         .success();
 
+    // Exercise the redirect fallback used by projects without a recorded cache selection.
+    let cache = Cache::from_path(context.cache_dir.path());
+    let current =
+        ProjectEnvironmentCache::new(context.temp_dir.path(), Some("project"), &cache).current();
+    fs_err::remove_file(current.path())?;
+
     // Point the path file at an environment outside the centralized store.
     let environment = context.temp_dir.child(".venv");
     uv_fs::remove_virtualenv(environment.path())?;
@@ -8093,6 +8101,7 @@ fn run_centralized_environment_path_file() -> Result<()> {
 
     // Like a directory link, use the path file's interpreter to select the cached environment.
     uv_snapshot!(context.filters(), context.run()
+        .env(EnvVars::VIRTUAL_ENV, external.path())
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")

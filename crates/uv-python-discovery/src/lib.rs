@@ -21,6 +21,7 @@ mod installation;
 #[cfg(windows)]
 mod microsoft_store;
 mod project;
+mod project_environment;
 mod reporter;
 mod script;
 mod selection_error;
@@ -34,12 +35,14 @@ pub use project::{
     PythonRequirementConflicts, PythonRequirementSource, find_requires_python,
     format_requires_python_sources,
 };
+pub use project_environment::ProjectEnvironmentCache;
 pub use reporter::{PythonDownloadReporter, report_interpreter};
 pub use script::{
     EnvironmentIncompatibilityError, EnvironmentKind, ScriptInterpreter,
     check_environment_compatibility, init_script_python_requirement,
 };
 pub use selection_error::PythonSelectionError;
+pub use virtualenv_discovery::ProjectEnvironmentDiscovery;
 
 #[cfg(not(test))]
 fn current_dir() -> Result<std::path::PathBuf, std::io::Error> {
@@ -979,6 +982,7 @@ mod tests {
                 EnvironmentPreference::OnlySystem,
                 PythonPreference::OnlySystem,
                 None,
+                None,
                 &context.cache,
             );
 
@@ -1184,6 +1188,7 @@ mod tests {
                     &request,
                     EnvironmentPreference::OnlySystem,
                     PythonPreference::OnlySystem,
+                    None,
                     None,
                     &sequential_cache,
                 ) {

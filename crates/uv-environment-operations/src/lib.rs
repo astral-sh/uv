@@ -9,7 +9,7 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use tracing::{debug, warn};
 use uv_cache::{Cache, CacheBucket};
-use uv_cache_key::{cache_digest, cache_name};
+use uv_cache_key::cache_digest;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroupsWithDefaults, DryRun,
@@ -27,13 +27,11 @@ use uv_lock::{Installable, Lock};
 use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentCache, PythonInstallation};
 use uv_python_interpreter::{BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment};
-use uv_python_managed::{PythonMinorVersionLink, UpgradePolicy};
+use uv_python_managed::UpgradePolicy;
 use uv_python_types::{
-    EnvironmentPreference, LenientImplementationName, PythonArchitecture, PythonDownloads,
-    PythonPreference, PythonRequest,
+    EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
@@ -405,9 +403,7 @@ impl ProjectEnvironmentRoot {
         install_path: &Path,
         cache: &Cache,
     ) -> Result<Self, EnvironmentError> {
-        let path = selection
-            .explicit_path()
-            .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
+        let path = selection.path(install_path);
         match selection {
             ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
                 resolve_project_env(&path, cache)
@@ -491,58 +487,6 @@ pub fn is_centralized_environment_reference(path: &Path, cache: &Cache) -> bool 
             .is_ok_and(|target| is_centralized_environment_path(&target, cache))
 }
 
-/// Return the centralized environment path for a project and interpreter.
-pub fn centralized_environment_root(
-    target: ProjectEnvironmentTarget<'_>,
-    interpreter: &Interpreter,
-    upgrade_policy: UpgradePolicy,
-    cache: &Cache,
-) -> PathBuf {
-    let install_path = target.install_path();
-    let workspace_path =
-        fs_err::canonicalize(install_path).unwrap_or_else(|_| install_path.to_path_buf());
-    let interpreter_key = interpreter.key();
-    // Use the workspace path to isolate projects and the interpreter key to maximize intra-project
-    // environment re-use while avoiding clashes with incompatible environments. Ignoring the patch
-    // version allows upgradeable managed environments to be re-used after an upgrade.
-    let (digest, python_version) =
-        if let Some(link) = PythonMinorVersionLink::from_interpreter(interpreter, upgrade_policy) {
-            (
-                cache_digest(&(&workspace_path, link.key())),
-                interpreter.python_minor_version(),
-            )
-        } else {
-            (
-                cache_digest(&(&workspace_path, &interpreter_key)),
-                interpreter.python_version().clone(),
-            )
-        };
-    let name = target
-        .project_name()
-        .and_then(|name| cache_name(name.as_ref(), Some(100)))
-        .or_else(|| {
-            workspace_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| cache_name(name, Some(100)))
-        });
-    let implementation = interpreter_key.implementation();
-    let implementation = match implementation.as_ref() {
-        LenientImplementationName::Known(implementation) => implementation
-            .short_name()
-            .unwrap_or_else(|| implementation.long_name()),
-        LenientImplementationName::Unknown(implementation) => implementation,
-    };
-    let entry = name.map_or_else(
-        // A virtual workspace can be nameless if its directory has no cache-safe characters.
-        || format!("{implementation}{python_version}-{digest}"),
-        |name| format!("{name}-{implementation}{python_version}-{digest}"),
-    );
-    cache
-        .shard(CacheBucket::Environments, entry)
-        .into_path_buf()
-}
-
 /// How to report failures updating `.venv`.
 #[derive(Clone, Copy)]
 pub enum LinkErrorReporting {
@@ -552,8 +496,9 @@ pub enum LinkErrorReporting {
     Log,
 }
 
-/// Point the project's `.venv` to the centralized environment, returning whether the link was
-/// successfully updated.
+/// Point the project's `.venv` to the centralized environment.
+///
+/// Returns whether `.venv` was successfully updated to a directory link.
 pub fn update_project_environment_link(
     environment: &PythonEnvironment,
     target: ProjectEnvironmentTarget<'_>,
@@ -646,6 +591,15 @@ impl<'a> ProjectEnvironmentTarget<'a> {
         }
     }
 
+    /// Return the cache entries for this project's centralized environments.
+    pub fn environment_cache(self, cache: &Cache) -> ProjectEnvironmentCache<'_> {
+        ProjectEnvironmentCache::new(
+            self.install_path(),
+            self.project_name().map(AsRef::as_ref),
+            cache,
+        )
+    }
+
     /// Return the project associated with this environment, if any.
     fn project_name(self) -> Option<&'a PackageName> {
         match self {
@@ -680,19 +634,28 @@ pub enum ProjectInterpreter {
 impl ProjectInterpreter {
     /// Discover an existing project environment without selecting or downloading an interpreter.
     pub fn discover_existing(
-        install_path: &Path,
+        target: ProjectEnvironmentTarget<'_>,
         active: ActiveEnvironment,
         cache: &Cache,
     ) -> Result<Option<PythonEnvironment>, EnvironmentError> {
+        let install_path = target.install_path();
         let selection = ProjectEnvironmentSelection::from_install_path(install_path, active);
-        let Ok(root) = ProjectEnvironmentRoot::from_selection(&selection, install_path, cache)
-        else {
+        let centralized = centralized_environments_enabled(&selection, cache);
+        let root = if centralized
+            && let Some(current) = target.environment_cache(cache).resolve_current()
+        {
+            ProjectEnvironmentRoot::Directory(current)
+        } else if let Ok(root) =
+            ProjectEnvironmentRoot::from_selection(&selection, install_path, cache)
+        {
+            root
+        } else {
             return Ok(None);
         };
         let Some(path) = root.discovery_path() else {
             return Ok(None);
         };
-        let centralized = centralized_environments_enabled(&selection, cache)
+        let centralized = centralized
             || match &root {
                 ProjectEnvironmentRoot::Directory(_) => false,
                 ProjectEnvironmentRoot::CacheReference { .. } => true,
@@ -733,25 +696,20 @@ impl ProjectInterpreter {
             ProjectEnvironmentSelection::from_install_path(target.install_path(), active);
         let centralized = centralized_environments_enabled(&environment_selection, cache);
 
-        // Prefer `.venv`'s interpreter to keep its compatible cached environment selected; derive
-        // the cache root instead of trusting the link target.
         if centralized {
-            let project_environment_path = target.install_path().join(".venv");
-            if let Ok(candidate) = PythonEnvironment::from_root(
-                read_venv_redirect(&project_environment_path)
-                    .ok()
-                    .as_deref()
-                    .unwrap_or(&project_environment_path),
-                cache,
-            ) {
-                let environment_root = centralized_environment_root(
-                    target,
-                    candidate.interpreter(),
-                    upgrade_policy,
-                    cache,
-                );
+            // Fall back to `.venv` for projects without a recorded environment. Use the
+            // interpreter to derive the cache key for this workspace and upgrade policy.
+            let environments = target.environment_cache(cache);
+            let path = environments.resolve_current().unwrap_or_else(|| {
+                let path = target.install_path().join(".venv");
+                read_venv_redirect(&path).unwrap_or(path)
+            });
+            ProjectEnvironmentSelection::warn_if_active_mismatch(active, &path);
+            if let Ok(candidate) = PythonEnvironment::from_root(&path, cache) {
+                let environment_root =
+                    environments.for_interpreter(candidate.interpreter(), upgrade_policy);
                 if let Some(environment) = discover_project_environment(
-                    &environment_root,
+                    environment_root.path(),
                     python_request,
                     python_preference,
                     python_arch,
@@ -777,7 +735,9 @@ impl ProjectInterpreter {
             };
             if let Some(root) = root
                 && let Some(path) = root.discovery_path()
-                && let Some(environment) = discover_project_environment(
+            {
+                ProjectEnvironmentSelection::warn_if_active_mismatch(active, path);
+                if let Some(environment) = discover_project_environment(
                     path,
                     python_request,
                     python_preference,
@@ -786,9 +746,9 @@ impl ProjectInterpreter {
                     policy,
                     centralized,
                     cache,
-                )?
-            {
-                return Ok(Self::Environment(environment));
+                )? {
+                    return Ok(Self::Environment(environment));
+                }
             }
         }
 
@@ -810,10 +770,11 @@ impl ProjectInterpreter {
         .await?;
 
         if centralized {
-            let environment_root =
-                centralized_environment_root(target, python.interpreter(), upgrade_policy, cache);
+            let environment_root = target
+                .environment_cache(cache)
+                .for_interpreter(python.interpreter(), upgrade_policy);
             if let Some(environment) = discover_project_environment(
-                &environment_root,
+                environment_root.path(),
                 python_request,
                 python_preference,
                 python_arch,
@@ -997,7 +958,7 @@ impl ProjectEnvironment {
             .await?
         };
 
-        match ProjectInterpreter::discover(
+        let environment = match ProjectInterpreter::discover(
             target,
             project_python,
             client_builder,
@@ -1017,12 +978,7 @@ impl ProjectEnvironment {
         .await?
         {
             // Use the environment accepted by the compatibility policy.
-            ProjectInterpreter::Environment(environment) => {
-                if centralized && !dry_run.enabled() {
-                    update_project_environment_link(&environment, target, link_error_reporting);
-                }
-                Ok(Self::Existing(environment))
-            }
+            ProjectInterpreter::Environment(environment) => Self::Existing(environment),
 
             // Otherwise, create a virtual environment with the discovered interpreter.
             ProjectInterpreter::Interpreter(interpreter) => {
@@ -1030,12 +986,10 @@ impl ProjectEnvironment {
                 let upgrade_policy = UpgradePolicy::from_request(requested.request());
                 let interpreter = requested.into_interpreter();
                 let root = if centralized {
-                    ProjectEnvironmentRoot::Directory(centralized_environment_root(
-                        target,
-                        &interpreter,
-                        upgrade_policy,
-                        cache,
-                    ))
+                    let environment_root = target
+                        .environment_cache(cache)
+                        .for_interpreter(&interpreter, upgrade_policy);
+                    ProjectEnvironmentRoot::Directory(environment_root.into_path_buf())
                 } else {
                     ProjectEnvironmentRoot::from_selection(
                         &environment_selection,
@@ -1183,17 +1137,19 @@ impl ProjectEnvironment {
                     upgrade_policy,
                 )?;
 
-                if centralized {
-                    update_project_environment_link(&environment, target, link_error_reporting);
-                }
-
                 if replace_environment {
-                    Ok(Self::Replaced(environment))
+                    Self::Replaced(environment)
                 } else {
-                    Ok(Self::Created(environment))
+                    Self::Created(environment)
                 }
             }
+        };
+
+        if centralized && !dry_run.enabled() {
+            target.environment_cache(cache).set_current(&environment)?;
+            update_project_environment_link(&environment, target, link_error_reporting);
         }
+        Ok(environment)
     }
 
     /// Convert the [`ProjectEnvironment`] into a [`PythonEnvironment`].
