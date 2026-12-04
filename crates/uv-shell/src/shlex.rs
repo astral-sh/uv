@@ -23,27 +23,37 @@ pub fn quote_path_argument(path: &Path) -> (String, Option<Shell>) {
         return (format!("$'{escaped}'"), Some(Shell::Bash));
     }
 
-    let argument = path.simplified_display().to_string();
-    if !cfg!(windows) {
-        // Embedded apostrophes need POSIX quote concatenation. PowerShell
-        // also recognizes these Unicode apostrophes as quote delimiters.
-        let shell = argument
-            .contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'])
-            .then_some(Shell::Bash);
-        return (quote_posix(argument), shell);
-    }
+    // Forward slashes work with ordinary Windows drives in both native and
+    // Unix shells. UNC and verbatim paths retain their native separators.
+    let value = path.to_string_lossy();
+    let argument = match path.components().next() {
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_)) =>
+        {
+            value.replace('\\', "/")
+        }
+        _ => value.into_owned(),
+    };
 
-    if argument
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || br":./\_-".contains(&b))
-    {
+    // A small common syntax covers plain paths and simple double-quoted
+    // literals. Name the shell whenever its quoting rules are needed.
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, ':' | '.' | '/' | '_' | '-');
+    if !argument.is_empty() && argument.is_ascii() && argument.chars().all(plain) {
         return (argument, None);
     }
-    // PowerShell interpolates expressions in double quotes. Command Prompt
-    // expands environment variables even inside a double-quoted argument.
-    let escaped = crate::escape_powershell_string(&argument);
-    let shell = (escaped != argument || argument.contains(['%', '!'])).then_some(Shell::Powershell);
-    (format!("\"{escaped}\""), shell)
+    if argument
+        .chars()
+        .all(|c| plain(c) || matches!(c, ' ' | '\'' | '&'))
+    {
+        return (format!("\"{argument}\""), None);
+    }
+
+    if cfg!(windows) {
+        let escaped = crate::escape_powershell_string(&argument);
+        (format!("\"{escaped}\""), Some(Shell::Powershell))
+    } else {
+        (quote_posix(argument), Some(Shell::Bash))
+    }
 }
 
 fn quote_posix(executable: String) -> String {
@@ -112,7 +122,11 @@ mod tests {
     #[test]
     fn unix_suggested_argument() {
         let (argument, shell) = quote_path_argument(Path::new("it's.py"));
-        assert_eq!(argument, r#"'it'"'"'s.py'"#);
+        assert_eq!(argument, r#""it's.py""#);
+        assert_eq!(shell, None);
+
+        let (argument, shell) = quote_path_argument(Path::new(r"two\\slashes"));
+        assert_eq!(argument, r"'two\\slashes'");
         assert_eq!(shell, Some(Shell::Bash));
 
         let (argument, shell) = quote_path_argument(Path::new("it’s.py"));
@@ -132,16 +146,24 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_suggested_argument() {
+        let (argument, shell) = quote_path_argument(Path::new(r"C:\work\project"));
+        assert_eq!(argument, "C:/work/project");
+        assert_eq!(shell, None);
+
+        let (argument, shell) = quote_path_argument(Path::new(r"\\?\C:\work\project."));
+        assert_eq!(argument, r#""\\?\C:\work\project.""#);
+        assert_eq!(shell, Some(Shell::Powershell));
+
         let (argument, shell) = quote_path_argument(Path::new(r"C:\with space\a&b.py"));
-        assert_eq!(argument, r#""C:\with space\a&b.py""#);
+        assert_eq!(argument, r#""C:/with space/a&b.py""#);
         assert_eq!(shell, None);
 
         let (argument, shell) = quote_path_argument(Path::new(r"C:\%PATH%\$task.py"));
-        assert_eq!(argument, r#""C:\%PATH%\`$task.py""#);
+        assert_eq!(argument, r#""C:/%PATH%/`$task.py""#);
         assert_eq!(shell, Some(Shell::Powershell));
 
         let (argument, shell) = quote_path_argument(Path::new("C:\\$task\\erase\x7f.py"));
-        assert_eq!(argument, r#""C:\`$task\erase$([char]127).py""#);
+        assert_eq!(argument, r#""C:/`$task/erase$([char]127).py""#);
         assert_eq!(shell, Some(Shell::Powershell));
     }
 
