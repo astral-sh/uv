@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use uv_distribution::Metadata;
 use uv_distribution_types::{
-    BuiltDist, Dist, DistributionMetadata, IndexUrl, Name, ResolvedDist, SourceDist,
-    VersionOrUrlRef,
+    BuiltDist, Dist, DistributionMetadata, FileLocation, IndexUrl, Name, ResolvedDist, SourceDist,
+    VariantsJsonContent, VersionOrUrlRef,
 };
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
-use uv_pypi_types::HashDigests;
+use uv_pypi_types::{HashDigest, HashDigests};
 
 use crate::{MetadataResponse, UniversalMarker};
 
@@ -55,6 +55,14 @@ pub enum PackageRole {
     Dependency,
 }
 
+/// The index metadata used to select variants and the exact file a lock can reference.
+#[derive(Debug, Clone)]
+pub struct ResolvedVariantsJson {
+    pub location: FileLocation,
+    pub hash: HashDigest,
+    pub content: VariantsJsonContent,
+}
+
 /// A pinned package with its resolved distribution and metadata. The [`ResolvedDist`] refers to a
 /// specific distribution (e.g., a specific wheel), while the [`Metadata`] describes
 /// the package-version pair.
@@ -66,6 +74,8 @@ pub struct AnnotatedDist {
     pub kind: PackageNodeKind,
     pub hashes: HashDigests,
     pub metadata: Option<Arc<MetadataResponse>>,
+    /// Variant metadata from the selected index.
+    pub variant_metadata: Option<Arc<ResolvedVariantsJson>>,
     /// The role of this package relative to the resolver manifest.
     pub role: PackageRole,
     /// The "full" marker for this distribution. It precisely describes all
