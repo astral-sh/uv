@@ -882,39 +882,37 @@ impl PyProjectToml {
     ///
     /// Returns `None` if no entrypoints were defined.
     pub(crate) fn to_entry_points(&self) -> Result<Option<String>, ValidationError> {
-        let mut writer = String::new();
-
-        if self.project.scripts.is_none()
-            && self.project.gui_scripts.is_none()
-            && self.project.entry_points.is_none()
-        {
+        let has_scripts = self.project.scripts.is_some() || self.project.gui_scripts.is_some();
+        if !has_scripts && self.project.entry_points.is_none() {
             return Ok(None);
         }
 
+        let mut writer = String::new();
         if let Some(scripts) = &self.project.scripts {
-            self.write_group(&mut writer, "console_scripts", scripts)?;
+            Self::write_group(&mut writer, "console_scripts", scripts, true)?;
         }
         if let Some(gui_scripts) = &self.project.gui_scripts {
-            self.write_group(&mut writer, "gui_scripts", gui_scripts)?;
+            Self::write_group(&mut writer, "gui_scripts", gui_scripts, true)?;
         }
         for (group, entries) in self.project.entry_points.iter().flatten() {
-            if group == "console_scripts" {
-                return Err(ValidationError::ReservedScripts);
-            }
-            if group == "gui_scripts" {
-                return Err(ValidationError::ReservedGuiScripts);
-            }
-            self.write_group(&mut writer, group, entries)?;
+            let inherited_by_scripts = match group.as_str() {
+                "console_scripts" => return Err(ValidationError::ReservedScripts),
+                "gui_scripts" => return Err(ValidationError::ReservedGuiScripts),
+                // Even empty script sections inherit the entries in [DEFAULT].
+                "DEFAULT" => has_scripts,
+                _ => false,
+            };
+            Self::write_group(&mut writer, group, entries, inherited_by_scripts)?;
         }
         Ok(Some(writer))
     }
 
     /// Write a group to `entry_points.txt`.
-    fn write_group<'a>(
-        &self,
+    fn write_group(
         writer: &mut String,
         group: &str,
-        entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+        entries: &BTreeMap<String, String>,
+        validate_script_names: bool,
     ) -> Result<(), ValidationError> {
         if !group
             .chars()
@@ -926,13 +924,6 @@ impl PyProjectToml {
         {
             return Err(ValidationError::InvalidGroup(group.to_string()));
         }
-
-        let validate_script_names = match group {
-            "console_scripts" | "gui_scripts" => true,
-            // Even empty script sections inherit the entries in [DEFAULT].
-            "DEFAULT" => self.project.scripts.is_some() || self.project.gui_scripts.is_some(),
-            _ => false,
-        };
 
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
