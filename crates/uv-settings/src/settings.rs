@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use uv_cache_info::CacheKey;
 use uv_configuration::{
-    AddBoundsKind, AnnotationStyle, BuildIsolation, ExcludeDependency, ExcludeNewerPackage,
-    ForkStrategy, IndexStrategy, KeyringProviderType, PackageNameSpecifier, PrereleaseMode,
-    PrereleasePackage, ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple,
-    TrustedHost, TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
+    AddBoundsKind, AnnotationStyle, Attestations, BuildIsolation, ExcludeDependency,
+    ExcludeNewerPackage, ForkStrategy, IndexStrategy, KeyringProviderType, PackageNameSpecifier,
+    PrereleaseMode, PrereleasePackage, ProxyUrl, Reinstall, RequiredVersion, ResolutionMode,
+    TargetTriple, TrustedHost, TrustedPublishing, Upgrade,
+    serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -2694,6 +2695,7 @@ struct OptionsWire {
     // publish: PublishOptions
     publish_url: Option<SafeUrl>,
     trusted_publishing: Option<TrustedPublishing>,
+    attestations: Option<Attestations>,
     check_url: Option<IndexUrl>,
 
     // #[serde(flatten)]
@@ -2805,6 +2807,7 @@ impl TryFrom<OptionsWire> for Options {
             conflicts,
             publish_url,
             trusted_publishing,
+            attestations,
             check_url,
             workspace,
             sources,
@@ -2898,6 +2901,7 @@ impl TryFrom<OptionsWire> for Options {
             publish: PublishOptions {
                 publish_url,
                 trusted_publishing,
+                attestations,
                 check_url,
             },
             add: AddOptions { add_bounds: bounds },
@@ -2942,6 +2946,23 @@ pub struct PublishOptions {
         "#
     )]
     pub trusted_publishing: Option<TrustedPublishing>,
+
+    /// Control when to generate PEP 740 publish attestations.
+    ///
+    /// With the `pypi-attestations` preview feature enabled, uv signs distributions by default
+    /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
+    /// on other indexes, or `never` to upload only attestations that already exist.
+    ///
+    /// Signing sends the filename and digest to Sigstore and records the signing identity and
+    /// signature in its public transparency log.
+    #[option(
+        default = "never",
+        value_type = "str",
+        example = r#"
+            attestations = "always"
+        "#
+    )]
+    pub attestations: Option<Attestations>,
 
     /// Check an index URL for existing files to skip duplicate uploads.
     ///
