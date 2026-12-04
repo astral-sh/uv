@@ -36,7 +36,7 @@ pub fn quote_path_argument(path: &Path) -> (String, Option<Shell>) {
     }
     // PowerShell interpolates expressions in double quotes. Command Prompt
     // expands environment variables even inside a double-quoted argument.
-    let escaped = crate::backtick_escape(&argument);
+    let escaped = crate::escape_powershell_string(&argument);
     let shell = (escaped != argument || argument.contains(['%', '!'])).then_some(Shell::Powershell);
     (format!("\"{escaped}\""), shell)
 }
@@ -125,6 +125,10 @@ mod tests {
 
         let (argument, shell) = quote_path_argument(Path::new(r"C:\%PATH%\$task.py"));
         assert_eq!(argument, r#""C:\%PATH%\`$task.py""#);
+        assert_eq!(shell, Some(Shell::Powershell));
+
+        let (argument, shell) = quote_path_argument(Path::new("C:\\$task\\erase\x7f.py"));
+        assert_eq!(argument, r#""C:\`$task\erase$([char]127).py""#);
         assert_eq!(shell, Some(Shell::Powershell));
     }
 
