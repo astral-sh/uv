@@ -11,6 +11,9 @@ use uv_static::EnvVars;
 
 pub(crate) mod pypi;
 
+/// The OIDC audience Fulcio accepts when issuing signing certificates.
+const SIGSTORE_AUDIENCE: &str = "sigstore";
+
 #[derive(Debug, Error)]
 pub enum TrustedPublishingError {
     #[error(transparent)]
@@ -150,7 +153,7 @@ pub(crate) trait TrustedPublishingService {
         let audience = self.audience().await?;
         // The registry receives this token. Don't let it request a signing credential.
         // GitLab uppercases the audience to find the token's environment variable.
-        if audience.eq_ignore_ascii_case("sigstore") {
+        if audience.eq_ignore_ascii_case(SIGSTORE_AUDIENCE) {
             return Err(TrustedPublishingError::ReservedAudience);
         }
 
@@ -178,7 +181,7 @@ pub(crate) trait TrustedPublishingService {
     }
 }
 
-/// Perform ambient OIDC token discovery.
+/// Discover the CI identity for a specific recipient. Only reveal the token to that recipient.
 async fn get_oidc_token(
     audience: &str,
     client: &ClientWithMiddleware,
