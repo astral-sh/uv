@@ -267,6 +267,11 @@ impl InstallationPlan {
         })
     }
 
+    /// Installed distributions outside the selected resolution that the plan keeps.
+    pub fn retained(&self) -> &[InstalledDist] {
+        &self.plan.retained
+    }
+
     /// Returns `true` if executing the plan would not modify the environment.
     pub fn is_noop(&self, compile: Option<BytecodeCompilation>, dry_run: DryRun) -> bool {
         self.plan.is_empty() && (compile.is_none() || dry_run.enabled())
@@ -393,20 +398,8 @@ impl InstallationPlan {
             return report_dry_run(dry_run, resolution, plan, start, logger.as_ref(), printer);
         }
 
-        let Plan {
-            cached,
-            remote,
-            reinstalls,
-            extraneous,
-        } = plan;
-
         // Nothing to do.
-        if remote.is_empty()
-            && cached.is_empty()
-            && reinstalls.is_empty()
-            && extraneous.is_empty()
-            && compile.is_none()
-        {
+        if plan.is_empty() && compile.is_none() {
             logger.on_check(resolution.len(), start, printer, dry_run)?;
             return Ok(Changelog::default());
         }
@@ -414,13 +407,8 @@ impl InstallationPlan {
         // Partition into two sets: those that require build isolation, and those that disable it. This
         // is effectively a heuristic to make `--no-build-isolation` work "more often" by way of giving
         // `--no-build-isolation` packages "access" to the rest of the environment.
-        let (isolated_phase, shared_phase) = Plan {
-            cached,
-            remote,
-            reinstalls,
-            extraneous,
-        }
-        .partition(|name| build_dispatch.build_isolation().is_isolated(Some(name)));
+        let (isolated_phase, shared_phase) =
+            plan.partition(|name| build_dispatch.build_isolation().is_isolated(Some(name)));
 
         let has_isolated_phase = !isolated_phase.is_empty();
         let has_shared_phase = !shared_phase.is_empty();
@@ -664,6 +652,7 @@ async fn execute_plan(
         remote,
         reinstalls,
         extraneous,
+        retained: _,
     } = plan;
 
     // Download, build, and unzip any missing distributions.
@@ -777,6 +766,7 @@ fn report_dry_run(
         remote,
         reinstalls,
         extraneous,
+        retained: _,
     } = plan;
 
     // Nothing to do.

@@ -329,6 +329,7 @@ impl<'a> Planner<'a> {
         let mut remote = vec![];
         let mut reinstalls = vec![];
         let mut extraneous = vec![];
+        let mut retained = vec![];
 
         // TODO(charlie): There are a few assumptions here that are hard to spot:
         //
@@ -810,6 +811,7 @@ impl<'a> Planner<'a> {
             for dist_info in site_packages {
                 if seed_packages && is_seed_package(&dist_info, venv) {
                     debug!("Preserving seed package: {dist_info}");
+                    retained.push(dist_info);
                     continue;
                 }
 
@@ -823,6 +825,7 @@ impl<'a> Planner<'a> {
             remote,
             reinstalls,
             extraneous,
+            retained,
         })
     }
 }
@@ -887,10 +890,13 @@ pub struct Plan {
     /// Any distributions that are already installed in the current environment, and are
     /// _not_ necessary to satisfy the requirements.
     pub extraneous: Vec<InstalledDist>,
+
+    /// Installed distributions outside the selected resolution that the plan keeps.
+    pub retained: Vec<InstalledDist>,
 }
 
 impl Plan {
-    /// Returns `true` if the plan is empty.
+    /// Returns `true` if the plan has no distributions to install or remove.
     pub fn is_empty(&self) -> bool {
         self.cached.is_empty()
             && self.remote.is_empty()
@@ -915,6 +921,7 @@ impl Plan {
             remote,
             reinstalls,
             extraneous,
+            retained,
         } = self;
 
         // Partition the remote distributions based on the predicate function.
@@ -947,6 +954,7 @@ impl Plan {
             remote: left_remote,
             reinstalls: left_reinstalls,
             extraneous: left_extraneous,
+            retained,
         };
 
         // The right plan will only contain the remote distributions that did not match the predicate,
@@ -956,6 +964,7 @@ impl Plan {
             remote: right_remote,
             reinstalls: right_reinstalls,
             extraneous: right_extraneous,
+            retained: Vec::new(),
         };
 
         (left_plan, right_plan)

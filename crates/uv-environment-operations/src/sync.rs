@@ -145,9 +145,6 @@ pub async fn sync_from_lock<'a>(
     .into_inner();
 
     let client_builder = client_builder.clone().keyring(keyring_provider);
-    // Save an authenticated builder for the malware check before moving the
-    // primary builder into the registry client below.
-    let malware_check_client_builder = client_builder.clone();
 
     // Validate that the Python version is supported by the lockfile.
     if !target
@@ -244,20 +241,22 @@ pub async fn sync_from_lock<'a>(
         &tags,
     )?;
 
+    // Run a malware check against OSV before installing.
+    maybe_check_malware(
+        &target,
+        &resolution,
+        installation_plan.retained(),
+        &client_builder,
+        concurrency,
+        cache,
+        preview,
+        &malware_context,
+    )
+    .await?;
+
     // Avoid constructing an HTTP client and build dispatch when planning shows that there is no
     // installation work to perform.
     if installation_plan.is_noop(bytecode_compilation, dry_run) {
-        maybe_check_malware(
-            &target,
-            &resolution,
-            &malware_check_client_builder,
-            concurrency,
-            cache,
-            preview,
-            &malware_context,
-        )
-        .await?;
-
         return Ok(installation_plan.finish_noop(
             &resolution,
             bytecode_compilation,
@@ -327,18 +326,6 @@ pub async fn sync_from_lock<'a>(
         concurrency.clone(),
         preview,
     );
-
-    // Run a malware check against OSV before installing.
-    maybe_check_malware(
-        &target,
-        &resolution,
-        &malware_check_client_builder,
-        concurrency,
-        cache,
-        preview,
-        &malware_context,
-    )
-    .await?;
 
     // Sync the environment.
     let changelog = installation_plan
