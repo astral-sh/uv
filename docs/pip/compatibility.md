@@ -14,6 +14,21 @@ details; and in others, they may be bugs.
 This document outlines the known differences between uv and `pip`, along with rationale,
 workarounds, and a statement of intent for compatibility in the future.
 
+## Installation order
+
+Within a batch of prepared wheels, uv finishes installing runtime dependencies before installing
+their dependents. This includes dependencies from selected extras. Independent packages can install
+concurrently. Packages in a dependency cycle install in alphabetical order by normalized name.
+
+The order follows the dependency relationships recorded in the resolution. Inputs such as
+`uv pip sync` with a requirements file, `uv pip install --no-deps`, and `pylock.toml` can omit
+these relationships. When disabling build isolation for specific packages, uv installs those
+packages in a separate stage after the packages with build isolation.
+
+When unrelated wheels contain the same file, either wheel can overwrite the other. Uninstalling one
+can remove files shared with the other. The `--preview-features detect-module-conflicts` option can
+help identify overlapping modules.
+
 ## Configuration files and environment variables
 
 uv does not read configuration files or environment variables that are specific to `pip`, like
