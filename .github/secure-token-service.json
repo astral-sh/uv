@@ -157,7 +157,7 @@
       "environment": "automations",
       "caller_ref": "refs/pull/*/merge",
       "caller_workflow": "ci.yml",
-      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@672453c871ea2430f8d250a92f90aecae9a88d24",
+      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@bee43e6ef32728fbe6b1a1da36c6bce43d881c76",
       "on": ["pull_request"],
       "permissions": { "pull_requests": "write" },
       "target": "uv"

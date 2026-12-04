@@ -23,7 +23,7 @@ jobs:
           )
         )
       }}
-    runs-on: depot-ubuntu-24.04-16
+    runs-on: depot-ubuntu-24.04
     environment:
       name: automations
       deployment: false
@@ -36,10 +36,7 @@ jobs:
       result: ${{ steps.review.outputs.final-message }}
     steps:
       - name: "Checkout caller repository"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+        uses: astral-sh/github-actions/pull-request-review/checkout@bee43e6ef32728fbe6b1a1da36c6bce43d881c76
 
       - uses: $/.github/actions/setup-uv-toolchain
         with:
