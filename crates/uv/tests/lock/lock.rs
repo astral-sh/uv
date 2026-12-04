@@ -352,6 +352,35 @@ fn lock_equivalent_requirements() -> Result<()> {
     Ok(())
 }
 
+/// A group can look different after normalization even when a fresh lock would be identical.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_equivalent_workspace_group_markers() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    // The lockfile combines the overlapping constraints. Both markers simplify to false
+    // during validation, so comparing the original constraints alone would reject this lock.
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        dev = ["dep>=1; python_version < '3.11'", "dep<2; python_version < '3.12'"]
+    "#})?;
+
+    context
+        .lock()
+        .args(["--preview-features", "lockfile-normalization", "--offline"])
+        .assert()
+        .success();
+    uv_snapshot!(context.filters(), context.lock().args(["--preview-features", "lockfile-normalization", "--offline", "--locked"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved in [TIME]
+    ");
+    Ok(())
+}
+
 /// Normalize each manifest input within its own scope and with its own candidate policies.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -2905,6 +2934,75 @@ async fn lock_sdist_registry_relock_hash_mismatch() -> Result<()> {
     Updated demo-pkg v1.0.0 -> v1.0.0+local
     ");
     assert!(sentinel.exists());
+    Ok(())
+}
+
+/// Reject a new group source in locked mode before running its build backend.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_reject_new_group_source_before_building() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "demo-pkg".parse()?;
+    let version = "1.0.0".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &version).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+    let sentinel = context.temp_dir.child("backend-executed");
+    let archive = generate_source_archive(&name, &version, "", Some(sentinel.path()))?;
+    context
+        .temp_dir
+        .child("demo_pkg-1.0.0.tar.gz")
+        .write_binary(&archive)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        dev = ["demo-pkg"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["wheels"]
+
+        [tool.uv.sources]
+        demo-pkg = { path = "demo_pkg-1.0.0.tar.gz", group = "dev" }
+    "#})?;
+
+    // Start with a lock that selects the registry wheel for this group.
+    context.lock().arg("--no-sources").assert().success();
+    let locked = context.read("uv.lock");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency group `dev` uses a new source for `demo-pkg`
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+    assert!(!sentinel.exists());
+    assert_eq!(context.read("uv.lock"), locked);
+
+    // Refresh skips ordinary lockfile validation and would otherwise resolve the new source.
+    context
+        .lock()
+        .args(["--locked", "--refresh"])
+        .assert()
+        .failure();
+    assert!(!sentinel.exists());
+    assert_eq!(context.read("uv.lock"), locked);
+
+    context.lock().assert().success();
+    assert!(sentinel.exists());
+    context
+        .lock()
+        .args(["--locked", "--refresh"])
+        .assert()
+        .success();
     Ok(())
 }
 

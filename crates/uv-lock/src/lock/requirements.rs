@@ -10,6 +10,8 @@ use uv_distribution_types::{
 };
 use uv_fs::normalize_path;
 use uv_git_types::GitUrl;
+use uv_normalize::PackageName;
+use uv_pep440::VersionSpecifiers;
 use uv_pep508::VerbatimUrl;
 use uv_pypi_types::{ParsedArchiveUrl, ParsedGitDirectoryUrl, ParsedGitPathUrl};
 use uv_redacted::SafeUrl;
@@ -113,8 +115,41 @@ pub(super) fn normalize_requirement(
     requirement.scope = RequirementScope::Global;
     requirement.origin = None;
 
-    // Normalize the requirement source.
-    requirement.source = match requirement.source {
+    requirement.source = normalize_source(requirement.source, root)?;
+    Ok(requirement)
+}
+
+/// Collect explicit sources independently of version bounds and group conflicts.
+pub(super) fn explicit_sources<'a>(
+    requirements: impl IntoIterator<Item = &'a Requirement>,
+    root: &Path,
+) -> Result<BTreeSet<(PackageName, RequirementSource)>, LockError> {
+    let mut sources = BTreeSet::new();
+    for requirement in requirements {
+        let source = match &requirement.source {
+            RequirementSource::Registry { index: None, .. } => continue,
+            RequirementSource::Registry { index, .. } => RequirementSource::Registry {
+                index: index.clone(),
+                specifier: VersionSpecifiers::empty(),
+                conflict: None,
+            },
+            RequirementSource::Url { .. }
+            | RequirementSource::GitDirectory { .. }
+            | RequirementSource::GitPath { .. }
+            | RequirementSource::Path { .. }
+            | RequirementSource::Directory { .. } => requirement.source.clone(),
+        };
+        sources.insert((requirement.name.clone(), normalize_source(source, root)?));
+    }
+    Ok(sources)
+}
+
+/// Compare sources using the same paths and URLs on both sides of the lockfile.
+fn normalize_source(
+    source: RequirementSource,
+    root: &Path,
+) -> Result<RequirementSource, LockError> {
+    Ok(match source {
         RequirementSource::GitDirectory {
             git,
             subdirectory,
@@ -269,6 +304,5 @@ pub(super) fn normalize_requirement(
                 url: VerbatimUrl::from_url(url),
             }
         }
-    };
-    Ok(requirement)
+    })
 }

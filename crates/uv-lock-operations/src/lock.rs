@@ -625,6 +625,22 @@ async fn do_lock(
         }
     }
 
+    // A new group source must change the manifest. Reject it before validation can fall
+    // back to resolving (and possibly building) that source, even with `--refresh`.
+    if let LockMode::Locked(_, lock_source) = mode
+        && let Some(lock) = &existing_lock
+        && let Some(mismatch) =
+            lock.missing_group_source(target.install_path(), &dependency_groups)?
+    {
+        let reason = LockMismatchReason::Satisfaction(Box::new(mismatch));
+        return Err(LockError::LockMismatch {
+            filename: target.lock_filename(),
+            lock_source,
+            resolved: None,
+            reason: Some(Box::new(reason)),
+        });
+    }
+
     // Determine the Python requirement.
     let python_requirement =
         PythonRequirement::from_requires_python(interpreter, requires_python.clone());
