@@ -1842,6 +1842,56 @@ async fn check_uses_exact_ty_version_from_selected_included_group() -> Result<()
     Ok(())
 }
 
+/// A sibling dependency can select the version of a tool installed in a separate environment.
+#[test]
+#[cfg(feature = "test-pypi")]
+fn check_locked_tool_uses_sibling_extra() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_filter((r"ty 0\.0\.16(?: \([^)]*\))?", "ty 0.0.16"));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["ty==0.0.16"]
+
+        [dependency-groups]
+        dev = ["ty", "project[old]"]
+        new = ["ty==0.0.17"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "old" }, { group = "new" }]]
+    "#})?;
+    context.temp_dir.child("main.py").write_str("x = 1")?;
+
+    uv_snapshot!(context.filters(), context.check().arg("--no-sync").arg("--show-version").arg("--exclude-newer").arg("2026-02-15T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
+    Installed 1 package in [TIME]
+    Using ty 0.0.16
+    ");
+    // With dev excluded, check still resolves the tool in the context of that group.
+    uv_snapshot!(context.filters(), context.check().arg("--frozen").arg("--no-default-groups").arg("--show-version"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
+    Using ty 0.0.16
+    ");
+    Ok(())
+}
+
 /// Ensure that the cached environment for a locked tool rejects invalid lockfile hashes.
 #[test]
 #[cfg(feature = "test-pypi")]

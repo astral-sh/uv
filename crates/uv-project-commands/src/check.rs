@@ -429,13 +429,13 @@ pub async fn check(
             && ty_version.is_none()
             && result
                 .lock()
-                .dependency_selection(
+                .select_dependency(
                     None,
                     &PackageName::from_str("ty")?,
+                    None,
                     marker_environment.markers(),
                 )
                 .map_err(anyhow::Error::msg)?
-                .root()
                 .is_some()
         {
             locked_ty_path = Some(
@@ -616,10 +616,11 @@ pub async fn check(
             && ty_version.is_none()
             && let Some(tool) = toolchain::find_locked_tool(
                 project,
-                result.lock(),
+                &target,
                 lock_interpreter,
                 &PackageName::from_str("ty")?,
                 &DEV_DEPENDENCIES,
+                &extras,
                 &groups,
             )?
         {

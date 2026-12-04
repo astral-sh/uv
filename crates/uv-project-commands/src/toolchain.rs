@@ -1,8 +1,10 @@
 use anyhow::Result;
 
-use uv_configuration::{BuildOptions, DependencyGroupsWithDefaults, InstallOptions};
+use uv_configuration::{
+    BuildOptions, DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
+};
 use uv_distribution_types::Resolution;
-use uv_lock::{Lock, SelectedDependency};
+use uv_lock::{Installable, Lock, SelectedDependency};
 use uv_normalize::{GroupName, PackageName};
 use uv_python_interpreter::Interpreter;
 use uv_resolve_operations::{resolution_markers, resolution_tags};
@@ -29,24 +31,35 @@ impl<'lock> LockedTool<'lock> {
 /// dependencies.
 pub(super) fn find_locked_tool<'lock>(
     project: &VirtualProject,
-    lock: &'lock Lock,
+    target: &impl Installable<'lock>,
     interpreter: &Interpreter,
     package_name: &PackageName,
     dependency_group: &GroupName,
+    extras: &ExtrasSpecificationWithDefaults,
     groups: &DependencyGroupsWithDefaults,
 ) -> Result<Option<LockedTool<'lock>>> {
     let marker_environment = interpreter.to_resolver_marker_environment();
-    let selection = lock
-        .dependency_selection(
-            project.project_name(),
-            package_name,
-            marker_environment.markers(),
+    let select = |group: Option<&GroupName>| {
+        target
+            .select_dependency(
+                project.project_name(),
+                package_name,
+                group,
+                marker_environment.markers(),
+                extras,
+                groups,
+            )
+            .map_err(anyhow::Error::msg)
+    };
+    let (dependency, installed) = if let Some(dependency) = select(Some(dependency_group))? {
+        (
+            dependency,
+            target.includes_group(project.project_name(), dependency_group, groups),
         )
-        .map_err(anyhow::Error::msg)?;
-    let (dependency, installed) = if let Some(dependency) = selection.group(dependency_group) {
-        (dependency.clone(), groups.contains(dependency_group))
-    } else if let Some(dependency) = selection.production() {
-        (dependency.clone(), groups.prod())
+    } else if project.project_name().is_some()
+        && let Some(dependency) = select(None)?
+    {
+        (dependency, groups.prod())
     } else {
         return Ok(None);
     };

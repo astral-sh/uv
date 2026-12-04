@@ -12,7 +12,7 @@ use petgraph::{Direction, Graph};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use uv_configuration::{DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults};
-use uv_normalize::{ExtraName, PackageName};
+use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep508::{ExtraOperator, MarkerEnvironment, MarkerExpression, MarkerTree, MarkerValueExtra};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 
@@ -32,7 +32,7 @@ pub(super) struct SelectionGraph<'lock> {
 impl<'lock> SelectionGraph<'lock> {
     /// Collect the dependencies of selected roots, including every possible conflict fork.
     pub(super) fn from_target(
-        target: &impl Installable<'lock>,
+        target: &(impl Installable<'lock> + ?Sized),
         prune: &[PackageName],
         extras: &ExtrasSpecificationWithDefaults,
         groups: &DependencyGroupsWithDefaults,
@@ -48,19 +48,28 @@ impl<'lock> SelectionGraph<'lock> {
             .filter(|(name, _)| !prune.contains(name))
             .map(|(name, kind)| Ok((target.lock().find_root(name)?, kind)))
             .collect::<Result<Vec<_>, LockError>>()?;
-        Ok(Self::from_roots(target, roots, true, prune, extras, groups))
+        Ok(Self::from_roots(
+            target.lock(),
+            roots,
+            true,
+            prune,
+            extras,
+            groups.prod(),
+            |package, group| target.includes_group(package, group, groups),
+        ))
     }
 
     /// Include only the given packages when materializing a subgraph of a lock.
     pub(super) fn from_roots(
-        target: &(impl Installable<'lock> + ?Sized),
+        lock: &'lock Lock,
         roots: impl IntoIterator<Item = (&'lock Package, InstallableRootKind)>,
         include_manifest: bool,
         prune: &[PackageName],
         extras: &ExtrasSpecificationWithDefaults,
-        groups: &DependencyGroupsWithDefaults,
+        prod: bool,
+        includes_group: impl Fn(Option<&PackageName>, &GroupName) -> bool,
     ) -> Self {
-        let size_guess = target.lock().packages.len();
+        let size_guess = lock.packages.len();
         let mut graph = Graph::<Node<'lock>, Edge<'lock>>::with_capacity(size_guess, size_guess);
         let mut node_by_package = vec![None; size_guess];
 
@@ -72,11 +81,11 @@ impl<'lock> SelectionGraph<'lock> {
 
         // Add the workspace packages and any additional dependency-group roots to the queue.
         for (dist, root_kind) in roots {
-            if root_kind == InstallableRootKind::Production && groups.prod() {
+            if root_kind == InstallableRootKind::Production && prod {
                 // Track the activated package in the list of known conflicts.
                 activated_items.insert(ConflictItem::from(dist.id.name.clone()));
 
-                let package_index = target.lock().by_id[&dist.id];
+                let package_index = lock.by_id[&dist.id];
 
                 // Add the workspace package to the graph.
                 let index = *node_by_package[package_index.0]
@@ -107,7 +116,7 @@ impl<'lock> SelectionGraph<'lock> {
             for (group, dependencies) in dist
                 .dependency_groups
                 .iter()
-                .filter(|(group, _)| target.includes_group(Some(&dist.id.name), group, groups))
+                .filter(|(group, _)| includes_group(Some(&dist.id.name), group))
             {
                 // Empty selected groups still participate in conflicts.
                 activated_items.insert(ConflictItem::from((dist.id.name.clone(), group.clone())));
@@ -117,7 +126,7 @@ impl<'lock> SelectionGraph<'lock> {
                         continue;
                     }
 
-                    let dep_dist = target.lock().package(dep.index);
+                    let dep_dist = lock.package(dep.index);
 
                     // Add the dependency to the graph.
                     let dep_index = *node_by_package[dep.index.0]
@@ -151,17 +160,14 @@ impl<'lock> SelectionGraph<'lock> {
         if include_manifest {
             // Add requirements that are exclusive to the workspace root (e.g., dependency groups in
             // non-project workspace roots).
-            let root_requirements = target
-                .lock()
+            let root_requirements = lock
                 .requirements()
                 .iter()
                 .chain(
-                    target
-                        .lock()
-                        .dependency_groups()
+                    lock.dependency_groups()
                         .iter()
                         .filter_map(|(group, deps)| {
-                            if target.includes_group(None, group, groups) {
+                            if includes_group(None, group) {
                                 Some(deps)
                             } else {
                                 None
@@ -179,7 +185,7 @@ impl<'lock> SelectionGraph<'lock> {
                         .iter()
                         .map(|dep| &dep.name)
                         .collect::<FxHashSet<_>>();
-                    target.lock().packages().iter().fold(
+                    lock.packages().iter().fold(
                         FxHashMap::with_capacity_and_hasher(size_guess, FxBuildHasher),
                         |mut map, package| {
                             if names.contains(&package.id.name) {
@@ -194,11 +200,10 @@ impl<'lock> SelectionGraph<'lock> {
                     for dist in by_name.get(&requirement.name).into_iter().flatten() {
                         // Determine whether this entry is relevant for the requirement by
                         // intersecting and simplifying the markers.
-                        let Some(marker) = target.lock().root_requirement_marker(requirement, dist)
-                        else {
+                        let Some(marker) = lock.root_requirement_marker(requirement, dist) else {
                             continue;
                         };
-                        let package_index = target.lock().by_id[&dist.id];
+                        let package_index = lock.by_id[&dist.id];
 
                         // Add the dependency to the graph and get its index.
                         let dep_index = *node_by_package[package_index.0]
@@ -231,7 +236,7 @@ impl<'lock> SelectionGraph<'lock> {
         // Traverse each package's regular and requested optional dependencies separately.
         while let Some((package_index, extra)) = queue.pop_front() {
             let index = node_by_package[package_index.0].expect("queued package has a graph node");
-            let package = target.lock().package(package_index);
+            let package = lock.package(package_index);
 
             let deps = if let Some(extra) = extra {
                 Either::Left(
@@ -250,7 +255,7 @@ impl<'lock> SelectionGraph<'lock> {
                     continue;
                 }
 
-                let dep_dist = target.lock().package(dep.index);
+                let dep_dist = lock.package(dep.index);
 
                 // Add the dependency to the graph.
                 let dep_index = *node_by_package[dep.index.0]
