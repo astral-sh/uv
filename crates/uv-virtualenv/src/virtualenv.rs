@@ -522,6 +522,10 @@ pub(crate) fn create(
 
         let virtual_prompt = prompt.as_deref().unwrap_or_default();
         let virtual_prompt = match *name {
+            // Escape outside the quotes in csh, where history expansion and tcsh's
+            // backslash_quote option can affect even single-quoted strings.
+            "activate.csh" => regex!(r"['\\!]").replace_all(virtual_prompt, r"'\$0'"),
+            "activate.fish" => regex!(r"['\\]").replace_all(virtual_prompt, r"\$0"),
             "activate.nu" => Cow::Owned(quote_nushell(virtual_prompt)),
             "activate.xsh" => Cow::Owned(format!(
                 r#"b"{}".decode("utf-8")"#,

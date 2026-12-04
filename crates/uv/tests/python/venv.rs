@@ -2164,6 +2164,12 @@ fn create_venv_apostrophe() -> Result<()> {
     assert!(activate_nu.contains(&format!(r#"const virtual_env = "{}""#, venv_dir.display())));
     assert!(activate_nu.contains(r#""O'Brien""#));
 
+    let activate_csh = fs_err::read_to_string(venv_dir.join("bin/activate.csh"))?;
+    assert!(activate_csh.contains(r"setenv VIRTUAL_ENV_PROMPT 'O'\''Brien'"));
+
+    let activate_fish = fs_err::read_to_string(venv_dir.join("bin/activate.fish"))?;
+    assert!(activate_fish.contains(r"set -gx VIRTUAL_ENV_PROMPT 'O\'Brien'"));
+
     Ok(())
 }
 
