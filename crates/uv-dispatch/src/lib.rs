@@ -487,6 +487,7 @@ impl BuildContext for BuildDispatch<'_> {
             remote,
             reinstalls,
             extraneous: _,
+            retained: _,
         } = Planner::new(resolution).build(
             site_packages,
             InstallationStrategy::Permissive,
