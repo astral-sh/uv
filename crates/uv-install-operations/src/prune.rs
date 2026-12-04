@@ -46,7 +46,7 @@ impl RemovalPolicy<'_> {
             Self::Exact => return build(site_packages),
             Self::Sufficient => {
                 let mut plan = build(site_packages)?;
-                plan.extraneous.clear();
+                plan.retained.append(&mut plan.extraneous);
                 return Ok(plan);
             }
             Self::Prune {
@@ -131,17 +131,17 @@ impl RemovalPolicy<'_> {
                 roots.push(state);
             }
         }
-        let retained = reachable(
+        let required = reachable(
             &graph,
             roots
                 .into_iter()
                 .filter(|root| !incompatible.contains(root)),
         );
-        plan.extraneous.retain(|dist| {
+        plan.retained.extend(plan.extraneous.extract_if(.., |dist| {
             let state = (dist.name().clone(), None);
-            incompatible.contains(&state)
-                || (candidates.contains(&state) && !retained.contains(&state))
-        });
+            !incompatible.contains(&state)
+                && (!candidates.contains(&state) || required.contains(&state))
+        }));
         Ok(plan)
     }
 }

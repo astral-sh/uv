@@ -5218,6 +5218,49 @@ fn remove_switches_conflicting_versions() -> Result<()> {
     Ok(())
 }
 
+/// A locked package from an unselected group can remain installed after removal.
+#[tokio::test]
+async fn remove_checks_retained_packages_for_malware() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+
+        [dependency-groups]
+        lint = ["sortedcontainers==2.4.0"]
+    "#})?;
+    context.sync().args(["--group", "lint"]).assert().success();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{"vulns": [{"id": "MAL-RETAINED"}]}]
+        })))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .remove()
+        .arg("iniconfig")
+        .args(["--preview-features", "malware-check"])
+        .env(EnvVars::UV_MALWARE_CHECK, "1")
+        .env(EnvVars::UV_MALWARE_CHECK_URL, server.uri()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    warning: Malware detected in locked dependencies:
+      - `sortedcontainers==2.4.0`: MAL-RETAINED (https://osv.dev/vulnerability/MAL-RETAINED)
+    error: Malware detected in one or more dependencies that would be installed; aborting sync. Set `UV_MALWARE_CHECK=0` to bypass this check.
+    ");
+    context.assert_command("import iniconfig").success();
+    Ok(())
+}
+
 #[test]
 fn add_preserves_indentation_in_pyproject_toml() -> Result<()> {
     let context = uv_test::test_context!("3.12");
