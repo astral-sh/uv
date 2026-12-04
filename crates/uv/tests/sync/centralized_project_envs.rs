@@ -739,6 +739,49 @@ fn sync_venv_redirect_file() -> Result<()> {
     Ok(())
 }
 
+/// When both the symlink and the redirect file have an `env` beside them, sync must rebuild
+/// the one beside the redirect file.
+#[test]
+#[cfg(unix)]
+fn sync_symlinked_venv_redirect_file() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+    write_project(&context, ">=3.11", &[])?;
+    context
+        .venv()
+        .args(["env", "--python", "3.12"])
+        .assert()
+        .success();
+    context
+        .venv()
+        .args(["shared/env", "--python", "3.12"])
+        .assert()
+        .success();
+    let keep = context.temp_dir.child("env/keep");
+    keep.touch()?;
+    context
+        .temp_dir
+        .child("shared/redirect")
+        .write_str("env\n")?;
+    context
+        .temp_dir
+        .child(".venv")
+        .symlink_to_file("shared/redirect")?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--preview-features").arg("venv-redirect-files")
+        .arg("--python").arg("3.11"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
+    Removed virtual environment at: shared/env
+    Creating virtual environment at: shared/env
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    assert!(keep.is_file());
+    Ok(())
+}
+
 #[test]
 fn sync_venv_redirect_file_override() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
