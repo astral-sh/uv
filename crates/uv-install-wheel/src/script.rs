@@ -50,11 +50,22 @@ impl Script {
 /// Console and GUI scripts declared by an `entry_points.txt` metadata file.
 #[derive(Default)]
 pub(crate) struct EntryPoints {
-    pub(crate) console_scripts: Vec<Script>,
-    pub(crate) gui_scripts: Vec<Script>,
+    console_scripts: Vec<Script>,
+    gui_scripts: Vec<Script>,
 }
 
 impl EntryPoints {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.console_scripts.is_empty() && self.gui_scripts.is_empty()
+    }
+
+    /// Iterate over scripts in installation order, indicating whether each is a GUI script.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Script, bool)> {
+        let console = self.console_scripts.iter().map(|script| (script, false));
+        let gui = self.gui_scripts.iter().map(|script| (script, true));
+        console.chain(gui)
+    }
+
     pub(crate) fn read(path: impl AsRef<Path>, python_minor: u8) -> Result<Self, Error> {
         let ini = match fs_err::read_to_string(path) {
             Ok(ini) => ini,
@@ -81,6 +92,7 @@ impl EntryPoints {
                 .into_iter()
                 .flat_map(Section::iter)
         };
+        // Check both sections before parsing any callable or rewriting pip launchers.
         for section in ["console_scripts", "gui_scripts"] {
             for (name, _) in scripts(section) {
                 if !is_valid_script_name(name) {
@@ -145,8 +157,11 @@ mod test {
             &format!("[console_scripts]\n{name} = pkg:main\n[gui_scripts]\n{name} = pkg:main"),
             12,
         )?;
-        assert_eq!(points.console_scripts[0].name, name);
-        assert_eq!(points.gui_scripts[0].name, name);
+        let scripts = points
+            .iter()
+            .map(|(script, is_gui)| (script.name.as_str(), is_gui))
+            .collect::<Vec<_>>();
+        assert_eq!(scripts, [(name, false), (name, true)]);
         Ok(())
     }
 
@@ -181,9 +196,7 @@ mod test {
     #[test_case("[console_scripts]\n[example] = pkg:main\nbad+key = value"; "section header")]
     #[test_case("[console_scripts]\rbad+key = pkg:main"; "bare CR")]
     fn ignores_non_script_keys(ini: &str) -> Result<(), Error> {
-        let points = EntryPoints::parse(ini, 12)?;
-        assert!(points.console_scripts.is_empty());
-        assert!(points.gui_scripts.is_empty());
+        assert!(EntryPoints::parse(ini, 12)?.is_empty());
         Ok(())
     }
 

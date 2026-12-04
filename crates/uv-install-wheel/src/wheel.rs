@@ -362,16 +362,15 @@ impl<'script> ValidatedScript<'script> {
     }
 }
 
-/// Create the wrapper scripts in the bin folder of the venv for launching console scripts.
+/// Create the console and GUI wrappers in the virtual environment's scripts directory.
 pub(crate) fn write_script_entrypoints(
     layout: &Layout,
     relocatable: bool,
     site_packages: &Path,
-    entrypoints: &[Script],
+    entry_points: &EntryPoints,
     record: &mut Vec<RecordEntry>,
-    is_gui: bool,
 ) -> Result<(), Error> {
-    for script in entrypoints {
+    for (script, is_gui) in entry_points.iter() {
         let script = ValidatedScript::try_from_script(script, layout)?;
         let entrypoint_relative = script.relative_to_site_package(site_packages)?;
 
@@ -771,8 +770,7 @@ pub(crate) fn install_data(
     site_packages: &Path,
     data_dir: &Path,
     dist_name: &PackageName,
-    console_scripts: &[Script],
-    gui_scripts: &[Script],
+    entry_points: &EntryPoints,
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     for entry in fs::read_dir(data_dir)? {
@@ -814,10 +812,9 @@ pub(crate) fn install_data(
                         .or_else(|| name.strip_suffix("-script.py"))
                         .or_else(|| name.strip_suffix(".pya"))
                         .unwrap_or(&name);
-                    if console_scripts
+                    if entry_points
                         .iter()
-                        .chain(gui_scripts)
-                        .any(|script| script.name == match_name)
+                        .any(|(script, _)| script.name == match_name)
                     {
                         continue;
                     }
@@ -1215,28 +1212,6 @@ pub(crate) fn dist_info_metadata(
     Ok(fs::read(metadata_file)?)
 }
 
-/// Parses the `entry_points.txt` entry in the wheel for console scripts
-///
-/// Returns (`script_name`, module, function)
-///
-/// Extras declared by an entry point are accepted but ignored.
-pub(crate) fn parse_scripts(
-    wheel: impl AsRef<Path>,
-    dist_info_prefix: &str,
-    python_minor: u8,
-) -> Result<(Vec<Script>, Vec<Script>), Error> {
-    let entry_points_path = wheel
-        .as_ref()
-        .join(format!("{dist_info_prefix}.dist-info/entry_points.txt"));
-
-    let EntryPoints {
-        console_scripts,
-        gui_scripts,
-    } = EntryPoints::read(entry_points_path, python_minor)?;
-
-    Ok((console_scripts, gui_scripts))
-}
-
 /// Rename a file with a fallback to copy that switches over on the first failure.
 #[derive(Default, Copy, Clone)]
 enum RenameOrCopy {
@@ -1279,9 +1254,8 @@ mod test {
     use indoc::{formatdoc, indoc};
 
     use super::{
-        Error, RecordEntry, Script, WheelFile, find_script_encoding, format_shebang,
-        get_script_executable, parse_email_message_file, parse_scripts, read_record,
-        write_installer_metadata,
+        EntryPoints, Error, RecordEntry, Script, WheelFile, find_script_encoding, format_shebang,
+        get_script_executable, parse_email_message_file, read_record, write_installer_metadata,
     };
 
     #[test]
@@ -1362,11 +1336,10 @@ mod test {
     #[test]
     fn invalid_utf8_entry_points() -> Result<()> {
         let wheel = assert_fs::TempDir::new()?;
-        wheel
-            .child("example-1.0.0.dist-info/entry_points.txt")
-            .write_binary(&[0xff])?;
+        let path = wheel.child("example-1.0.0.dist-info/entry_points.txt");
+        path.write_binary(&[0xff])?;
 
-        let error = parse_scripts(&wheel, "example-1.0.0", 13)
+        let error = EntryPoints::read(&path, 13)
             .err()
             .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 should fail to parse"))?;
 
