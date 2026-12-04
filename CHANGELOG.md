@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.13.13
+
+Released on 2026-12-04.
+
+### Enhancements
+
+- Add the `wasm32-pyemscripten_2026_0` target triple ([astral-sh/uv#23504](https://github.com/astral-sh/uv/pull/23504))
+- Accept `wasm32-pyemscripten_2025_0` as an alias for the Pyodide 2025 target triple ([astral-sh/uv#23505](https://github.com/astral-sh/uv/pull/23505))
+- Show the correct inline-metadata hint when a PEP 723 script references an undeclared index ([astral-sh/uv#23484](https://github.com/astral-sh/uv/pull/23484))
+
+### Preview features
+
+- Allow `proxy-for` to select an upstream index by URL instead of requiring a named index ([astral-sh/uv#23449](https://github.com/astral-sh/uv/pull/23449))
+- Allow the default index to be a proxy while retaining upstream URLs in `uv.lock` ([astral-sh/uv#23490](https://github.com/astral-sh/uv/pull/23490))
+- Configure proxy indexes with environment variables, including `UV_PROXY_INDEX` ([astral-sh/uv#23463](https://github.com/astral-sh/uv/pull/23463))
+- Allow `uv tool upgrade` to merge equivalent `proxy-for` values expressed as index names or URLs ([astral-sh/uv#23450](https://github.com/astral-sh/uv/pull/23450))
+- Preserve required proxy authentication when `uv tool upgrade` merges saved and configured proxy settings ([astral-sh/uv#23486](https://github.com/astral-sh/uv/pull/23486))
+- Resolve relative paths in symlinked PEP 832 redirect files from the redirect file's physical directory ([astral-sh/uv#23538](https://github.com/astral-sh/uv/pull/23538))
+- Record the `lock-without-metadata` preview requirement when package metadata is omitted from `uv.lock` ([astral-sh/uv#23385](https://github.com/astral-sh/uv/pull/23385))
+- Require the `wheel-variants` preview only when a lockfile contains variant wheels ([astral-sh/uv#23383](https://github.com/astral-sh/uv/pull/23383))
+
+### Bug fixes
+
+- Prevent registries from requesting Sigstore signing credentials during trusted publishing ([astral-sh/uv#23419](https://github.com/astral-sh/uv/pull/23419))
+- Redact CloudFront and Google Cloud Storage signing credentials in logs and error messages ([astral-sh/uv#23518](https://github.com/astral-sh/uv/pull/23518))
+- Use the most specific matching index path to choose the HTTP authentication policy ([astral-sh/uv#23457](https://github.com/astral-sh/uv/pull/23457))
+- Re-resolve platform-specific dependencies when requested environments and an `exclude-newer` cutoff change together ([astral-sh/uv#23510](https://github.com/astral-sh/uv/pull/23510))
+- Preserve environment markers when repairing malformed requirement version specifiers ([astral-sh/uv#23454](https://github.com/astral-sh/uv/pull/23454))
+- Report invalid HTTP status codes directly instead of processing their response bodies as package files ([astral-sh/uv#23517](https://github.com/astral-sh/uv/pull/23517))
+- Detect tighter package cutoffs when validating locks with unchanged relative `exclude-newer-package` overrides ([astral-sh/uv#23512](https://github.com/astral-sh/uv/pull/23512))
+- Reuse lockfiles after removing a redundant absolute `exclude-newer-package` override ([astral-sh/uv#23515](https://github.com/astral-sh/uv/pull/23515))
+
+### Documentation
+
+- Correct table headers in generated `uv.toml` examples ([astral-sh/uv#23274](https://github.com/astral-sh/uv/pull/23274))
+
 ## 0.13.12
 
 Released on 2026-12-01.

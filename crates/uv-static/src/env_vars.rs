@@ -44,18 +44,18 @@ impl EnvVars {
     /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
     /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
     /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.13")]
     pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
 
     /// If the default index is just the URL of a configured proxy, use its upstream at the
     /// same priority. This lets older clients keep using the proxy URL as their default index
     /// while uv records upstream URLs in lockfiles.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.13")]
     pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
 
     /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
     /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.13")]
     #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
     pub fn proxy_index_proxy_for(name: &str) -> String {
         format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
@@ -63,7 +63,7 @@ impl EnvVars {
 
     /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
     /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.13")]
     #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
     pub fn proxy_index_artifact_base_url(name: &str) -> String {
         format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
@@ -71,7 +71,7 @@ impl EnvVars {
 
     /// Sets or overrides `artifact-base-url` for a named index.
     /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.13")]
     #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
     pub fn index_artifact_base_url(name: &str) -> String {
         format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
