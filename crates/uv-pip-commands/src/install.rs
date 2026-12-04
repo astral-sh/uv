@@ -18,8 +18,8 @@ use uv_configuration::{
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Index, IndexLocations, Name,
-    NameRequirementSpecification, Origin, PackageConfigSettings, Requirement, Resolution,
+    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Name, NameRequirementSpecification,
+    PackageConfigSettings, Requirement, Resolution,
 };
 use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
@@ -40,7 +40,7 @@ use uv_resolver::{
     DependencyMode, ExcludeNewer, FlatIndex, OptionsBuilder, Prerelease, PythonRequirement,
     ResolutionMode, ResolverEnvironment,
 };
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_torch::{AmdGpuArchitecture, TorchMode, TorchStrategy};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::warn_user;
@@ -98,7 +98,7 @@ pub async fn pip_install(
     prerelease: Prerelease,
     dependency_mode: DependencyMode,
     upgrade: Upgrade,
-    index_locations: IndexLocations,
+    index_options: PipIndexOptions,
     index_strategy: IndexStrategy,
     torch_backend: Option<TorchMode>,
     cuda_driver_version: Option<Version>,
@@ -420,20 +420,8 @@ pub async fn pip_install(
     };
 
     // Incorporate any index locations from the provided sources.
-    let index_locations = index_locations.combine(
-        extra_index_urls
-            .into_iter()
-            .map(Index::from_extra_index_url)
-            .chain(index_url.map(Index::from_index_url))
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        find_links
-            .into_iter()
-            .map(Index::from_find_links)
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        no_index,
-    )?;
+    let index_locations =
+        index_options.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
 
     // Determine the PyTorch backend.
     let torch_backend = torch_backend

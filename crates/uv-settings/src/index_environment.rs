@@ -2,17 +2,21 @@ use std::collections::BTreeMap;
 use std::env;
 
 use thiserror::Error;
-use uv_distribution_types::{Index, IndexLocations, IndexName, ProxyIndex, ProxyIndexConfigError};
+use uv_distribution_types::{
+    Index, IndexLocations, IndexName, IndexUrl, Origin, ProxyIndex, ProxyIndexConfigError,
+};
 use uv_pep508::VerbatimUrl;
 use uv_redacted::policy::Stripped;
 use uv_redacted::{SafeUrl, SafeUrlError};
-use uv_static::EnvVars;
+use uv_static::{EnvVars, InvalidEnvironmentVariable, parse_boolish_environment_variable};
 
 use crate::{Combine, EnvironmentOptions, IndexOptions};
 
 /// Errors identify the setting without echoing values that may contain credentials.
 #[derive(Debug, Error)]
 pub enum IndexSettingsError {
+    #[error(transparent)]
+    Environment(#[from] InvalidEnvironmentVariable),
     #[error(transparent)]
     Proxy(#[from] ProxyIndexConfigError),
     #[error("`{0}` must be valid UTF-8")]
@@ -86,7 +90,83 @@ pub(super) fn proxy_indexes_from_env() -> Result<Option<Vec<ProxyIndex>>, IndexS
     Ok(Some(proxies))
 }
 
+/// Whether a bare default index may name a proxy for its upstream.
+pub(crate) fn default_index_is_proxy() -> Result<bool, IndexSettingsError> {
+    Ok(parse_boolish_environment_variable(EnvVars::UV_DEFAULT_INDEX_IS_PROXY)? == Some(true))
+}
+
+/// Index declarations for pip, which can receive more indexes from requirements files.
+#[derive(Clone)]
+pub struct PipIndexOptions {
+    index_locations: IndexLocations,
+    /// A requirements file can change which index a proxy targets. Keep the original
+    /// declarations only when a proxy can stand in for a default.
+    declarations: Option<IndexOptions>,
+}
+
+impl PipIndexOptions {
+    /// Resolve the configured indexes together with the lower-priority requirements file entries.
+    pub fn with_requirements(
+        self,
+        index_url: Option<IndexUrl>,
+        extra_index_urls: Vec<IndexUrl>,
+        find_links: Vec<IndexUrl>,
+        no_index: bool,
+    ) -> Result<IndexLocations, IndexSettingsError> {
+        let indexes: Vec<_> = extra_index_urls
+            .into_iter()
+            .map(Index::from_extra_index_url)
+            .chain(index_url.map(Index::from_index_url))
+            .map(|index| index.with_origin(Origin::RequirementsTxt))
+            .collect();
+        let flat_index = find_links
+            .into_iter()
+            .map(Index::from_find_links)
+            .map(|index| index.with_origin(Origin::RequirementsTxt));
+        if !indexes.is_empty()
+            && let Some(mut options) = self.declarations
+        {
+            options
+                .find_links
+                .get_or_insert_default()
+                .extend(flat_index.map(Into::into));
+            options.no_index = Some(options.no_index.unwrap_or_default() || no_index);
+            return options.into_index_locations(indexes);
+        }
+        Ok(self
+            .index_locations
+            .combine(indexes, flat_index.collect(), no_index)?)
+    }
+
+    pub fn into_locations(self) -> IndexLocations {
+        self.index_locations
+    }
+}
+
+impl std::fmt::Debug for PipIndexOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.index_locations.fmt(f)
+    }
+}
+
 impl EnvironmentOptions {
+    /// Validate the command settings, retaining the declarations for requirements files.
+    pub fn pip_indexes(
+        &self,
+        indexes: IndexOptions,
+    ) -> Result<PipIndexOptions, IndexSettingsError> {
+        let options = self.indexes.clone().combine(indexes);
+        let declarations = if default_index_is_proxy()? && options.proxy_index.is_some() {
+            Some(options.clone())
+        } else {
+            None
+        };
+        Ok(PipIndexOptions {
+            index_locations: options.try_into()?,
+            declarations,
+        })
+    }
+
     /// Resolve index locations for commands that do not merge resolver options.
     pub fn resolve_index_locations(
         &self,

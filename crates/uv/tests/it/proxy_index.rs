@@ -1098,6 +1098,392 @@ async fn proxy_index_from_env_checks_existing_uploads() -> Result<()> {
     Ok(())
 }
 
+/// A managed default can point at the proxy for older clients. The environment default must
+/// keep its priority over the project's default, even when the user config repeats the proxy URL.
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+async fn proxy_index_migrates_managed_default() -> Result<()> {
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, format!("{}/simple", proxy.uri()));
+    let user_config_dir = context.user_config_dir.child("uv");
+    user_config_dir.create_dir_all()?;
+    user_config_dir.child("uv.toml").write_str(&formatdoc! {r#"
+        index-url = "{proxy}/simple/"
+    "#, proxy = proxy.uri()})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "https://private.example.com/simple/"
+        default = true
+    "#})?;
+    let wheel = fixture(&context, WHEEL_FILENAME)?;
+    mount_simple(
+        &proxy,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", proxy.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+    mount_metadata(&proxy, WHEEL_FILENAME, WHEEL_METADATA, 1).await;
+    mount_artifact(&proxy, WHEEL_FILENAME, wheel, 1).await;
+
+    // Start with a lock and cache populated by a client using the proxy as an ordinary index.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let context = context
+        .with_env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}/simple/", proxy.uri()),
+        )
+        .with_env(
+            EnvVars::proxy_index_proxy_for("MIRROR"),
+            "https://pypi.org/simple/",
+        )
+        .with_env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            format!("{}/files/", proxy.uri()),
+        );
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
+    ");
+
+    let context = context.with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    let diff = context.diff_lock(|context| {
+        let mut lock = context.lock();
+        lock.arg("--offline");
+        lock
+    });
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        insta::assert_snapshot!(diff, @r#"
+        --- old
+        +++ new
+        @@ -1,23 +1,23 @@
+         version = 1
+         revision = 5
+         requires-python = ">=3.12"
+
+         [options]
+         exclude-newer = "2024-03-25T00:00:00Z"
+
+         [[package]]
+         name = "basic-package"
+         version = "0.1.0"
+        -source = { registry = "http://[LOCALHOST]/simple" }
+        +source = { registry = "https://pypi.org/simple" }
+         wheels = [
+        -    { url = "http://[LOCALHOST]/files/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82", upload-time = "2024-03-24T00:00:00Z" },
+        +    { url = "https://files.pythonhosted.org/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82", upload-time = "2024-03-24T00:00:00Z" },
+         ]
+
+         [[package]]
+         name = "project"
+         version = "0.1.0"
+         source = { virtual = "." }
+         dependencies = [
+             { name = "basic-package" },
+         ]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + basic-package==0.1.0
+    ");
+    Ok(())
+}
+
+/// Writing the proxy's upstream into the project would shadow the user's index-specific cutoff
+/// the next time uv reads the project.
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+async fn proxy_index_add_preserves_upstream_policy() -> Result<()> {
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context!("3.12")
+        .with_env(
+            EnvVars::UV_PREVIEW_FEATURES,
+            "proxy-index,index-exclude-newer",
+        )
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("{}/simple/", proxy.uri()),
+        )
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    let user_config_dir = context.user_config_dir.child("uv");
+    user_config_dir.create_dir_all()?;
+    user_config_dir.child("uv.toml").write_str(&formatdoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple"
+        default = true
+        exclude-newer = "2020-01-01"
+
+        [[proxy-index]]
+        url = "{proxy}/simple/"
+        artifact-base-url = "{proxy}/files/"
+        proxy-for = "https://pypi.org/simple/"
+    "#, proxy = proxy.uri()})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
+    mount_simple(
+        &proxy,
+        "basic-package",
+        vec![advertised_file(
+            WHEEL_FILENAME,
+            &format!("{}/files/{WHEEL_FILENAME}", proxy.uri()),
+            Some(WHEEL_HASH),
+        )],
+        1,
+    )
+    .await;
+
+    // Disabling lookups for the edit must not write the local proxy into the project.
+    uv_snapshot!(context.filters(), context.add()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--no-index", "--frozen", "basic-package==0.1.0"]), @"exit_code: 0 (success)");
+    uv_snapshot!(context.filters(), context.lock().env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there is no version of basic-package==0.1.0 and your project depends on basic-package==0.1.0, we can conclude that your project's requirements are unsatisfiable.
+    ");
+    insta::assert_snapshot!(context.read("pyproject.toml"), @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = [
+        "basic-package==0.1.0",
+    ]
+    "#);
+    Ok(())
+}
+
+/// Only the first proxy for an upstream can stand in for the default.
+#[test]
+fn proxy_index_add_ignores_shadowed_proxy() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        url = "https://first.example.com/simple/"
+        proxy-for = "https://pypi.org/simple/"
+        artifact-base-url = "https://first.example.com/files/"
+
+        [[proxy-index]]
+        url = "https://second.example.com/simple/"
+        proxy-for = "https://pypi.org/simple"
+        artifact-base-url = "https://second.example.com/files/"
+    "#})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("--frozen")
+        .args(["--default-index", "https://second.example.com/simple/"])
+        .arg("basic-package==0.1.0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
+    ");
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("--frozen")
+        .args(["--default-index", "https://first.example.com/simple/"])
+        .args(["--index", "https://extra.example.com/simple/"])
+        .arg("basic-package==0.1.0"), @"exit_code: 0 (success)");
+    insta::assert_snapshot!(context.read("pyproject.toml"), @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = [
+        "basic-package==0.1.0",
+    ]
+
+    [[tool.uv.index]]
+    url = "https://extra.example.com/simple/"
+    "#);
+    Ok(())
+}
+
+/// The default in `pip.index-url` takes precedence over the one in the requirements file.
+#[test]
+fn proxy_index_migrates_pip_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        pip.index-url = "https://mirror.example.com/simple/"
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+        proxy-for = "https://pypi.org/simple/"
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("--index-url https://other.example.com/simple/\n")?;
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --index-url https://pypi.org/simple
+
+
+    ----- stderr -----
+    Resolved in [TIME]
+    ");
+    Ok(())
+}
+
+/// The first default that refers to the proxy can arrive after the proxy routes are built.
+#[test]
+fn proxy_index_default_from_requirements() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "https://pypi.org/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("--index-url https://mirror.example.com/simple/\n")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"])
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --index-url https://pypi.org/simple
+
+
+    ----- stderr -----
+    Resolved in [TIME]
+    ");
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"])
+        .env_remove(EnvVars::UV_DEFAULT_INDEX_IS_PROXY), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The proxy index references package index `https://pypi.org/simple/`, which was not found in your configuration
+    ");
+    Ok(())
+}
+
+/// A PyPI extra index in the same file shadows implicit PyPI when resolving the proxy target.
+#[test]
+fn proxy_index_extra_from_requirements_is_not_a_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "https://pypi.org/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        --extra-index-url https://pypi.org/simple/
+        --index-url https://mirror.example.com/simple/
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Proxy index `https://mirror.example.com/simple/` cannot use the same URL as ordinary index `https://mirror.example.com/simple/`
+    ");
+    Ok(())
+}
+
+/// A requirements-file extra also takes precedence over a matching default declared earlier.
+#[test]
+fn proxy_index_late_extra_shadows_configured_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            "https://mirror.example.com/simple/",
+        )
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        url = "https://pypi.org/simple/"
+        default = true
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "https://pypi.org/simple/"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("--extra-index-url https://pypi.org/simple/\n")?;
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["requirements.in", "--offline", "--no-header", "--emit-index-url"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Proxy index `https://mirror.example.com/simple/` cannot use the same URL as ordinary index `https://mirror.example.com/simple/`
+    ");
+    Ok(())
+}
+
 /// The proxy and upstream have separate artifact URLs even when their names map to the same suffix.
 #[tokio::test]
 async fn proxy_index_from_env_locks_and_installs_by_url() -> Result<()> {

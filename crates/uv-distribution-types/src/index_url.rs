@@ -18,7 +18,7 @@ use uv_redacted::SafeUrl;
 use uv_redacted::policy::{SerializationPolicy, Stripped};
 use uv_warnings::warn_user;
 
-use crate::proxy_index::build_routes;
+use crate::proxy_index::{build_routes, select_proxy};
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
     ProxyIndexUpstream, ProxyRoute, Verbatim,
@@ -308,7 +308,51 @@ impl std::fmt::Debug for IndexLocations {
     }
 }
 
+/// Return the first declaration of each named index, even when lookups are disabled.
+fn declared_indexes<'a>(
+    indexes: impl Iterator<Item = &'a Index>,
+) -> impl Iterator<Item = &'a Index> {
+    let mut seen = FxHashSet::default();
+    indexes.filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
+}
+
 impl IndexLocations {
+    /// Replace bare proxy defaults with their upstream in the same priority slot.
+    ///
+    /// Select the first proxy for each upstream before changing any defaults. Include
+    /// shadowed defaults and implicit PyPI here, since the proxy URL can shadow its own
+    /// upstream. As in normal proxy resolution, a matching non-default index takes priority.
+    pub fn resolve_proxy_defaults<'a>(
+        indexes: &mut [Index],
+        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
+    ) {
+        let mut selected = Vec::new();
+        for proxy in proxies {
+            if let Some(upstream) = declared_indexes(indexes.iter())
+                .chain(std::iter::once(&*DEFAULT_INDEX))
+                .filter(|index| proxy.proxy_for.matches(index))
+                .min_by_key(|index| index.default)
+            {
+                select_proxy(&mut selected, upstream, proxy);
+            }
+        }
+
+        let defaults: Vec<_> = selected
+            .into_iter()
+            .filter(|(upstream, _)| upstream.default)
+            .map(|(upstream, proxy)| (&proxy.url, upstream.clone()))
+            .collect();
+        for index in indexes {
+            if index.is_bare_default()
+                && let Some((_, upstream)) = defaults
+                    .iter()
+                    .find(|(url, _)| index.url().is_same_index(url))
+            {
+                index.clone_from(upstream);
+            }
+        }
+    }
+
     /// Determine the index URLs to use for fetching packages.
     pub fn new(
         indexes: Vec<Index>,
@@ -364,13 +408,8 @@ impl IndexLocations {
     }
 
     /// Return configured package indexes in declaration order, excluding proxy indexes.
-    ///
-    /// When ordinary index names repeat, the first definition wins.
     pub(crate) fn configured_indexes(&self) -> impl Iterator<Item = &Index> {
-        let mut seen = FxHashSet::default();
-        self.indexes.iter().filter(move |index| {
-            !self.no_index && index.name.as_ref().is_none_or(|name| seen.insert(name))
-        })
+        declared_indexes(self.indexes.iter()).filter(|_| !self.no_index)
     }
 
     /// Return the configured proxy indexes in declaration order.

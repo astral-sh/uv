@@ -583,6 +583,17 @@ impl From<IndexHashAlgorithm> for HashAlgorithm {
 }
 
 impl Index {
+    /// A default that carries only a URL can select its upstream without losing a
+    /// name, credentials, or index-specific policy. Equality ignores the origin.
+    pub fn is_bare_default(&self) -> bool {
+        self.default
+            && self.raw_url().username().is_empty()
+            && self.raw_url().password().is_none()
+            && self.raw_url().query().is_none()
+            && self.raw_url().fragment().is_none()
+            && *self == Self::from_index_url(self.url.clone())
+    }
+
     /// Initialize an [`Index`] from a pip-style `--index-url`.
     pub fn from_index_url(url: IndexUrl) -> Self {
         Self {
@@ -945,6 +956,30 @@ mod tests {
     use http::HeaderValue;
 
     use crate::IndexLocations;
+
+    #[test]
+    fn only_bare_defaults_can_stand_in_for_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
+        let url = IndexUrl::parse("https://mirror.example.com/simple/", None)?;
+        let default = Index::from_index_url(url.clone());
+        assert!(default.is_bare_default());
+        let named = Index {
+            name: Some("mirror".parse()?),
+            ..default.clone()
+        };
+        let policy = Index {
+            hash_algorithm: Some(IndexHashAlgorithm::Sha256),
+            ..default
+        };
+        let credentials = Index::from_index_url(IndexUrl::parse(
+            "https://user:secret@mirror.example.com/simple/",
+            None,
+        )?);
+        let extra = Index::from_extra_index_url(url);
+        for index in [named, policy, credentials, extra] {
+            assert!(!index.is_bare_default());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_proxy_index_serialization_redacts_artifact_credentials()

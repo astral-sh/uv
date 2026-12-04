@@ -724,7 +724,13 @@ pub async fn add(
     // Validate any indexes that were provided on the command-line to ensure
     // they point to existing non-empty directories when using path URLs.
     let mut valid_indexes = Vec::with_capacity(indexes.len());
+    let resolved = settings.resolver.index_locations.index_declarations();
     for index in indexes {
+        // A bare default disappears from the declarations when uv substitutes its upstream.
+        // Keep the machine-local proxy out of the project.
+        if index.is_bare_default() && !resolved.contains(&index) {
+            continue;
+        }
         if let IndexUrl::Path(url) = &index.url {
             let path = url
                 .to_file_path()

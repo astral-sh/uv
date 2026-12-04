@@ -251,7 +251,7 @@ fn pip_compile_baseline() {
             ),
         ),
         settings: PipSettings {
-            index_locations: IndexLocations {
+            index_options: IndexLocations {
                 indexes: [],
                 flat_index: [],
                 no_index: false,
@@ -650,7 +650,7 @@ fn pip_install_baseline() {
             ),
         ),
         settings: PipSettings {
-            index_locations: IndexLocations {
+            index_options: IndexLocations {
                 indexes: [],
                 flat_index: [],
                 no_index: false,
@@ -1258,7 +1258,7 @@ fn resolve_uv_toml() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -1415,7 +1415,7 @@ fn resolve_pyproject_toml() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -1577,7 +1577,7 @@ fn resolve_index_url() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -1765,7 +1765,7 @@ fn resolve_find_links() -> anyhow::Result<()> {
         .arg("requirements.in"), @r#"
     ...
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
                  indexes: [],
     -            flat_index: [],
     -            no_index: false,
@@ -1892,7 +1892,7 @@ fn resolve_top_level() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -2345,7 +2345,7 @@ fn resolve_both() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -2482,7 +2482,7 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -2831,7 +2831,7 @@ fn resolve_config_file() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
@@ -3318,7 +3318,7 @@ fn index_priority() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {

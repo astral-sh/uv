@@ -1908,6 +1908,94 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
     Ok(())
 }
 
+/// A tool installed during migration can still use its saved proxy after the legacy
+/// default and the migration environment are removed.
+#[tokio::test]
+async fn tool_upgrade_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let wheel = context.read_bytes(
+        context
+            .workspace_root
+            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+    );
+    let server = PackageServer::new(&"simple-launcher".parse()?).await;
+    mount_simple_launcher_index(
+        &server,
+        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
+        &wheel,
+    )
+    .await;
+    let proxy = format!("http://{}/simple/", server.mock_server().address());
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&format!("index-url = \"{proxy}\"\n"))?;
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(
+            EnvVars::proxy_index_proxy_for("MIRROR"),
+            "https://pypi.org/simple/",
+        )
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            server.file_url(""),
+        )
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_eq!(
+        options["index"][0]["url"].as_str(),
+        Some("https://pypi.org/simple")
+    );
+    assert_eq!(
+        options["index-url"].as_str(),
+        Some("https://pypi.org/simple")
+    );
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .args(["simple-launcher", "--no-config"])
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    // The saved URL and the live name must still resolve to the same upstream while
+    // the environment default selects the proxy.
+    uv_toml.write_str(indoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple"
+        default = true
+    "#})?;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--config-file").arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "pypi")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), server.file_url(""))
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+    Ok(())
+}
+
 /// An unnamed proxy must match its saved copy by upstream, including a name supplied only on the CLI.
 #[tokio::test]
 async fn tool_upgrade_reconciles_saved_proxy_url_target() -> Result<()> {

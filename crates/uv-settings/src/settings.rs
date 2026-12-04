@@ -29,7 +29,7 @@ use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
-use crate::index_environment::apply_artifact_base_urls;
+use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
 use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
@@ -608,13 +608,13 @@ impl IndexOptions {
 
         Ok(self)
     }
-}
 
-impl TryFrom<IndexOptions> for IndexLocations {
-    type Error = IndexSettingsError;
-
-    fn try_from(options: IndexOptions) -> Result<Self, Self::Error> {
-        let IndexOptions {
+    /// Resolve all index declarations, with requirements file entries at the lowest priority.
+    pub(crate) fn into_index_locations(
+        self,
+        requirements: impl IntoIterator<Item = Index>,
+    ) -> Result<IndexLocations, IndexSettingsError> {
+        let Self {
             index,
             proxy_index,
             saved_proxy_index,
@@ -622,24 +622,42 @@ impl TryFrom<IndexOptions> for IndexLocations {
             extra_index_url,
             no_index,
             find_links,
-        } = options;
+        } = self;
         let no_index = no_index.unwrap_or_default();
         let mut indexes: Vec<_> = index
             .into_iter()
             .flatten()
             .chain(extra_index_url.into_iter().flatten().map(Index::from))
             .chain(index_url.into_iter().map(Index::from))
+            .chain(requirements)
             .collect();
         if !no_index {
             apply_artifact_base_urls(&mut indexes)?;
         }
-        Ok(Self::new_with_saved_proxies(
+        if default_index_is_proxy()? {
+            IndexLocations::resolve_proxy_defaults(
+                &mut indexes,
+                proxy_index
+                    .iter()
+                    .flatten()
+                    .chain(saved_proxy_index.iter().flatten()),
+            );
+        }
+        Ok(IndexLocations::new_with_saved_proxies(
             indexes,
             proxy_index.unwrap_or_default(),
             find_links.into_iter().flatten().map(Index::from).collect(),
             no_index,
             saved_proxy_index,
         )?)
+    }
+}
+
+impl TryFrom<IndexOptions> for IndexLocations {
+    type Error = IndexSettingsError;
+
+    fn try_from(options: IndexOptions) -> Result<Self, Self::Error> {
+        options.into_index_locations([])
     }
 }
 
@@ -2440,7 +2458,13 @@ impl ToolOptions {
                     .map(ProxyIndex::with_promoted_auth_policy)
                     .collect()
             }),
-            index_url: value.indexes.index_url,
+            // The legacy default is the last declaration. Keep only its resolved URL so
+            // the options compare equal to the receipt read back by `uv tool run`.
+            index_url: value
+                .indexes
+                .index_url
+                .and(locations.index_declarations().last())
+                .map(|index| Index::from_index_url(index.url.clone()).into()),
             extra_index_url: value.indexes.extra_index_url,
             no_index: value.indexes.no_index,
             find_links: value.indexes.find_links,
