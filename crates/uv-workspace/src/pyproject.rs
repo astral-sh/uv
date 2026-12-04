@@ -30,10 +30,7 @@ use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, ExtraName, GroupName, Packag
 use uv_options_metadata::{OptionSet, OptionsMetadata, Visit};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::MarkerTree;
-use uv_pypi_types::{
-    ConflictError, Conflicts, DependencyGroups, SchemaConflicts, SupportedEnvironments,
-    VerbatimParsedUrl,
-};
+use uv_pypi_types::{DependencyGroups, SchemaConflicts, SupportedEnvironments, VerbatimParsedUrl};
 use uv_redacted::SafeUrl;
 use uv_redacted::policy::Raw;
 use uv_toml::deserialize_unique_map;
@@ -183,22 +180,9 @@ impl PyProjectToml {
         }
     }
 
-    /// Returns the set of conflicts for the project.
-    pub(crate) fn conflicts(&self) -> Result<Conflicts, ConflictError> {
-        let empty = Conflicts::empty();
-        let Some(project) = self.project.as_ref() else {
-            return Ok(empty);
-        };
-        let Some(tool) = self.tool.as_ref() else {
-            return Ok(empty);
-        };
-        let Some(tooluv) = tool.uv.as_ref() else {
-            return Ok(empty);
-        };
-        let Some(conflicting) = tooluv.conflicts.as_ref() else {
-            return Ok(empty);
-        };
-        conflicting.to_conflicts_with_package_name(&project.name)
+    /// Returns the conflicts declared in this file.
+    pub(crate) fn conflicts(&self) -> Option<&SchemaConflicts> {
+        self.tool.as_ref()?.uv.as_ref()?.conflicts.as_ref()
     }
 }
 
@@ -824,7 +808,7 @@ pub struct ToolUv {
             ]
         "#
     )]
-    pub(crate) conflicts: Option<SchemaConflicts>,
+    conflicts: Option<SchemaConflicts>,
 
     // Only exists on this type for schema and docs generation, the build backend settings are
     // never merged in a workspace and read separately by the backend code.

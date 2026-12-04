@@ -7,7 +7,6 @@ use petgraph::{
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 #[cfg(feature = "schemars")]
 use std::borrow::Cow;
-use std::fmt;
 use std::{collections::BTreeSet, hash::Hash, rc::Rc};
 use uv_normalize::{ExtraName, GroupName, PackageName};
 
@@ -86,23 +85,23 @@ impl Conflicts {
     /// resolver fork during resolution.
     pub fn expand_transitive_group_includes(
         &mut self,
-        package: &PackageName,
+        package: Option<&PackageName>,
         groups: &DependencyGroups,
-    ) {
+    ) -> Result<(), ConflictError> {
         // Nothing to infer without a conflicting group and at least one
         // group include.
         if !self.0.iter().any(|set| {
             set.iter()
-                .any(|item| matches!(item.kind(), ConflictKind::Group(_)))
+                .any(|item| item.package() == package && item.group().is_some())
         }) {
-            return;
+            return Ok(());
         }
         if !groups.iter().any(|(_, specifiers)| {
             specifiers
                 .iter()
                 .any(|specifier| matches!(specifier, DependencyGroupSpecifier::IncludeGroup { .. }))
         }) {
-            return;
+            return Ok(());
         }
 
         let mut graph = DiGraph::new();
@@ -127,7 +126,7 @@ impl Conflicts {
                     // TODO(john): Do we also want to handle extras here?
                     continue;
                 };
-                if !seen.insert(group) {
+                if item.package() != package || !seen.insert(group) {
                     continue;
                 }
                 let item = Rc::new(item.clone());
@@ -146,7 +145,7 @@ impl Conflicts {
                 continue;
             }
             let group_conflict_item = ConflictItem {
-                package: package.clone(),
+                package: package.cloned(),
                 kind: ConflictKind::Group(group.clone()),
             };
             let node_id = graph.add_node(FxHashSet::default());
@@ -169,7 +168,7 @@ impl Conflicts {
         }
 
         let Ok(topo_nodes) = toposort(&graph, None) else {
-            return;
+            return Ok(());
         };
         // Propagate canonical items through the graph and populate substitutions.
         for node in topo_nodes {
@@ -207,9 +206,18 @@ impl Conflicts {
                 .filter(|set| set.contains_item(&canonical_item))
             {
                 for sub in &subs {
-                    let new_set = conflict_set
-                        .replaced_item(&canonical_item, (**sub).clone())
-                        .expect("`ConflictItem` should be in `ConflictSet`");
+                    // If the same group replaces two alternatives, selecting it would
+                    // enable mutually exclusive groups. A singleton conflict cannot express this.
+                    if conflict_set.contains_item(sub) {
+                        return Err(ConflictError::ConflictingIncludes(
+                            sub.group()
+                                .expect("only groups can include other groups")
+                                .clone(),
+                        ));
+                    }
+                    let mut new_set = conflict_set.clone();
+                    new_set.set.remove(&canonical_item);
+                    new_set.set.insert((**sub).clone());
                     if !conflict_sets.contains(&new_set) {
                         new_conflict_sets.insert(new_set);
                     }
@@ -222,6 +230,7 @@ impl Conflicts {
         // hash table iteration order doesn't affect the lockfile.
         self.0
             .extend(conflict_sets.into_iter().skip(seeded).sorted_unstable());
+        Ok(())
     }
 }
 
@@ -254,24 +263,12 @@ impl ConflictSet {
     ) -> bool {
         let kind = kind.into();
         self.iter()
-            .any(|set| set.package() == package && *set.kind() == kind)
+            .any(|set| set.package() == Some(package) && *set.kind() == kind)
     }
 
-    /// Returns true if these conflicts contain any set that contains the given
-    /// [`ConflictItem`].
-    fn contains_item(&self, conflict_item: &ConflictItem) -> bool {
+    /// Returns true if this set contains the given [`ConflictItem`].
+    pub fn contains_item(&self, conflict_item: &ConflictItem) -> bool {
         self.set.contains(conflict_item)
-    }
-
-    /// Replace an old [`ConflictItem`] with a new one.
-    fn replaced_item(&self, old: &ConflictItem, new: ConflictItem) -> Result<Self, ConflictError> {
-        let mut new_set = self.set.clone();
-        if !new_set.contains(old) {
-            return Err(ConflictError::ReplaceMissingConflictItem);
-        }
-        new_set.remove(old);
-        new_set.insert(new);
-        Ok(Self { set: new_set })
     }
 }
 
@@ -301,30 +298,28 @@ impl TryFrom<Vec<ConflictItem>> for ConflictSet {
 
 /// A single item in a conflicting set.
 ///
-/// Each item is a pair of a package and a corresponding extra or group name
-/// for that package.
+/// A project or extra always belongs to a named package. A group can also
+/// belong to a workspace root without a `[project]` table.
 #[derive(
     Debug, Clone, Eq, Hash, PartialEq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
 )]
 #[serde(
     deny_unknown_fields,
-    try_from = "ConflictItemWire",
-    into = "ConflictItemWire"
+    try_from = "SchemaConflictItem",
+    into = "SchemaConflictItem"
 )]
 pub struct ConflictItem {
-    package: PackageName,
+    package: Option<PackageName>,
     kind: ConflictKind,
 }
 
 impl ConflictItem {
-    /// Returns the package name of this conflicting item.
-    pub fn package(&self) -> &PackageName {
-        &self.package
+    /// Returns the owning package, or `None` for a workspace-root group.
+    pub fn package(&self) -> Option<&PackageName> {
+        self.package.as_ref()
     }
 
-    /// Returns the package-specific conflict.
-    ///
-    /// i.e., Either an extra or a group name.
+    /// Returns the kind of conflict.
     pub fn kind(&self) -> &ConflictKind {
         &self.kind
     }
@@ -339,6 +334,11 @@ impl ConflictItem {
         self.kind.group()
     }
 
+    /// Return the group if it belongs to a workspace root without a project.
+    pub fn workspace_group(&self) -> Option<&GroupName> {
+        self.group().filter(|_| self.package.is_none())
+    }
+
     /// Returns this item as a new type with its fields borrowed.
     pub fn as_ref(&self) -> ConflictItemRef<'_> {
         ConflictItemRef {
@@ -350,44 +350,54 @@ impl ConflictItem {
 
 impl From<PackageName> for ConflictItem {
     fn from(package: PackageName) -> Self {
-        let kind = ConflictKind::Project;
-        Self { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKind::Project,
+        }
     }
 }
 
 impl From<(PackageName, ExtraName)> for ConflictItem {
     fn from((package, extra): (PackageName, ExtraName)) -> Self {
-        let kind = ConflictKind::Extra(extra);
-        Self { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKind::Extra(extra),
+        }
     }
 }
 
 impl From<(PackageName, GroupName)> for ConflictItem {
     fn from((package, group): (PackageName, GroupName)) -> Self {
-        let kind = ConflictKind::Group(group);
-        Self { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKind::Group(group),
+        }
     }
 }
 
-/// A single item in a conflicting set, by reference.
-///
-/// Each item is a pair of a package and a corresponding extra name for that
-/// package.
+impl From<GroupName> for ConflictItem {
+    fn from(group: GroupName) -> Self {
+        Self {
+            package: None,
+            kind: ConflictKind::Group(group),
+        }
+    }
+}
+
+/// A borrowed [`ConflictItem`].
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub struct ConflictItemRef<'a> {
-    package: &'a PackageName,
+    package: Option<&'a PackageName>,
     kind: ConflictKindRef<'a>,
 }
 
 impl<'a> ConflictItemRef<'a> {
-    /// Returns the package name of this conflicting item.
-    pub fn package(&self) -> &'a PackageName {
+    /// Returns the owning package, or `None` for a workspace-root group.
+    pub fn package(&self) -> Option<&'a PackageName> {
         self.package
     }
 
-    /// Returns the package-specific conflict.
-    ///
-    /// i.e., Either an extra or a group name.
+    /// Returns the kind of conflict.
     pub fn kind(&self) -> ConflictKindRef<'a> {
         self.kind
     }
@@ -395,7 +405,7 @@ impl<'a> ConflictItemRef<'a> {
     /// Converts this borrowed conflicting item to its owned variant.
     pub fn to_owned(&self) -> ConflictItem {
         ConflictItem {
-            package: self.package().clone(),
+            package: self.package().cloned(),
             kind: self.kind.to_owned(),
         }
     }
@@ -403,22 +413,37 @@ impl<'a> ConflictItemRef<'a> {
 
 impl<'a> From<&'a PackageName> for ConflictItemRef<'a> {
     fn from(package: &'a PackageName) -> Self {
-        let kind = ConflictKindRef::Project;
-        Self { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKindRef::Project,
+        }
     }
 }
 
 impl<'a> From<(&'a PackageName, &'a ExtraName)> for ConflictItemRef<'a> {
     fn from((package, extra): (&'a PackageName, &'a ExtraName)) -> Self {
-        let kind = ConflictKindRef::Extra(extra);
-        ConflictItemRef { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKindRef::Extra(extra),
+        }
     }
 }
 
 impl<'a> From<(&'a PackageName, &'a GroupName)> for ConflictItemRef<'a> {
     fn from((package, group): (&'a PackageName, &'a GroupName)) -> Self {
-        let kind = ConflictKindRef::Group(group);
-        ConflictItemRef { package, kind }
+        Self {
+            package: Some(package),
+            kind: ConflictKindRef::Group(group),
+        }
+    }
+}
+
+impl<'a> From<&'a GroupName> for ConflictItemRef<'a> {
+    fn from(group: &'a GroupName) -> Self {
+        Self {
+            package: None,
+            kind: ConflictKindRef::Group(group),
+        }
     }
 }
 
@@ -519,33 +544,6 @@ impl hashbrown::Equivalent<ConflictKind> for ConflictKindRef<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ConflictEntry {
-    package: Option<PackageName>,
-    extra: Option<ExtraName>,
-    group: Option<GroupName>,
-}
-
-impl fmt::Display for ConflictEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts = vec![];
-        if let Some(package) = &self.package {
-            parts.push(format!("package = \"{package}\""));
-        }
-        if let Some(extra) = &self.extra {
-            parts.push(format!("extra = \"{extra}\""));
-        }
-        if let Some(group) = &self.group {
-            parts.push(format!("group = \"{group}\""));
-        }
-        if parts.is_empty() {
-            write!(f, "{{}}")
-        } else {
-            write!(f, "{{ {} }}", parts.join(", "))
-        }
-    }
-}
-
 /// An error that occurs when the given conflicting set is invalid somehow.
 #[derive(Debug, thiserror::Error)]
 pub enum ConflictError {
@@ -555,101 +553,52 @@ pub enum ConflictError {
     /// An error for when there is one conflicting items.
     #[error("Each set of conflicts must have at least two entries, but found only one")]
     OneItem,
-    /// An error that occurs when the `package` field is missing.
-    ///
-    /// (This is only applicable when deserializing from the lock file.
-    /// When deserializing from `pyproject.toml`, the `package` field is
-    /// optional.)
-    #[error("Expected `package` field in conflicting entry: {0}")]
-    MissingPackage(ConflictEntry),
+    /// An extra needs a package when there is no default project.
+    #[error(r#"Expected `package` field in conflicting entry: {{ extra = "{0}" }}"#)]
+    MissingPackage(ExtraName),
     /// An error that occurs when all of `package`, `extra` and `group` are missing.
     #[error("Expected `package`, `extra` or `group` field in conflicting entry")]
     MissingPackageAndExtraAndGroup,
     /// An error that occurs when both `extra` and `group` are present.
     #[error("Expected one of `extra` or `group` in conflicting entry, but found both")]
     FoundExtraAndGroup,
-    #[error("Expected `ConflictSet` to contain `ConflictItem` to replace")]
-    ReplaceMissingConflictItem,
+    #[error("Dependency group `{0}` includes conflicting groups")]
+    ConflictingIncludes(GroupName),
 }
 
-/// Like [`Conflicts`], but for deserialization in `pyproject.toml`.
+/// Conflicts declared in `pyproject.toml`.
 ///
-/// The schema format is different from the in-memory format. Specifically, the
-/// schema format does not allow specifying the package name (or will make it
-/// optional in the future), where as the in-memory format needs the package
-/// name.
-///
-/// N.B. `Conflicts` is still used for (de)serialization. Specifically, in the
-/// lock file, where the package name is required.
+/// An entry without a package refers to the current project. In a workspace root
+/// without a `[project]` table, only dependency groups can omit the package.
 #[derive(Debug, Default, Clone, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SchemaConflicts(Vec<SchemaConflictSet>);
 
 impl SchemaConflicts {
-    fn to_conflicts_with_default_package(
-        &self,
-        package: Option<&PackageName>,
-    ) -> Result<Conflicts, ConflictError> {
+    /// Resolve entries without an explicit package relative to the declaring project.
+    pub fn to_conflicts(&self, package: Option<&PackageName>) -> Result<Conflicts, ConflictError> {
         let mut conflicting = Conflicts::empty();
         for tool_uv_set in &self.0 {
             let mut set = vec![];
             for item in &tool_uv_set.0 {
-                let package = item
-                    .package
-                    .as_ref()
-                    .or(package)
-                    .ok_or_else(|| ConflictError::MissingPackage(ConflictEntry::from(item)))?
-                    .clone();
-                set.push(ConflictItem {
-                    package,
+                set.push(ConflictItem::try_from(SchemaConflictItem {
+                    package: item.package.as_ref().or(package).cloned(),
                     kind: item.kind.clone(),
-                });
+                })?);
             }
             let set = ConflictSet::try_from(set)?;
             conflicting.push(set);
         }
         Ok(conflicting)
     }
-
-    /// Convert the public schema "conflicting" type to our internal fully
-    /// resolved type.
-    ///
-    /// Every conflict item must define `package` explicitly.
-    pub fn to_conflicts(&self) -> Result<Conflicts, ConflictError> {
-        self.to_conflicts_with_default_package(None)
-    }
-
-    /// Convert the public schema "conflicting" type to our internal fully
-    /// resolved type. Effectively, this pairs the corresponding package name
-    /// with each conflict.
-    ///
-    /// If a conflict has an explicit package name (written by the end user),
-    /// then that takes precedence over the given package name, which is only
-    /// used when there is no explicit package name written.
-    pub fn to_conflicts_with_package_name(
-        &self,
-        package: &PackageName,
-    ) -> Result<Conflicts, ConflictError> {
-        self.to_conflicts_with_default_package(Some(package))
-    }
 }
 
-/// Like [`ConflictSet`], but for deserialization in `pyproject.toml`.
-///
-/// The schema format is different from the in-memory format. Specifically, the
-/// schema format does not allow specifying the package name (or will make it
-/// optional in the future), where as the in-memory format needs the package
-/// name.
+/// A set of mutually exclusive entries in `tool.uv.conflicts`.
 #[derive(Debug, Default, Clone, Eq, PartialEq, serde::Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 struct SchemaConflictSet(Vec<SchemaConflictItem>);
 
-/// Like [`ConflictItem`], but for deserialization in `pyproject.toml`.
-///
-/// The schema format is different from the in-memory format. Specifically, the
-/// schema format does not allow specifying the package name (or will make it
-/// optional in the future), where as the in-memory format needs the package
-/// name.
+/// A conflict entry before resolving the default package.
 #[derive(
     Debug, Clone, Eq, Hash, PartialEq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
 )]
@@ -713,72 +662,27 @@ struct ConflictItemWire {
     group: Option<GroupName>,
 }
 
-impl From<&SchemaConflictItem> for ConflictEntry {
-    fn from(item: &SchemaConflictItem) -> Self {
-        match &item.kind {
-            ConflictKind::Project => Self {
-                package: item.package.clone(),
-                extra: None,
-                group: None,
-            },
-            ConflictKind::Extra(extra) => Self {
-                package: item.package.clone(),
-                extra: Some(extra.clone()),
-                group: None,
-            },
-            ConflictKind::Group(group) => Self {
-                package: item.package.clone(),
-                extra: None,
-                group: Some(group.clone()),
-            },
-        }
-    }
-}
-
-impl From<&ConflictItemWire> for ConflictEntry {
-    fn from(item: &ConflictItemWire) -> Self {
-        Self {
-            package: item.package.clone(),
-            extra: item.extra.clone(),
-            group: item.group.clone(),
-        }
-    }
-}
-
-impl TryFrom<ConflictItemWire> for ConflictItem {
+impl TryFrom<SchemaConflictItem> for ConflictItem {
     type Error = ConflictError;
 
-    fn try_from(wire: ConflictItemWire) -> Result<Self, ConflictError> {
-        let Some(package) = wire.package else {
-            return Err(ConflictError::MissingPackage(ConflictEntry::from(&wire)));
-        };
-        match (wire.extra, wire.group) {
-            (Some(_), Some(_)) => Err(ConflictError::FoundExtraAndGroup),
-            (None, None) => Ok(Self::from(package)),
-            (Some(extra), None) => Ok(Self::from((package, extra))),
-            (None, Some(group)) => Ok(Self::from((package, group))),
+    fn try_from(item: SchemaConflictItem) -> Result<Self, ConflictError> {
+        match (item.package, item.kind) {
+            (Some(package), kind) => Ok(Self {
+                package: Some(package),
+                kind,
+            }),
+            (None, ConflictKind::Group(group)) => Ok(Self::from(group)),
+            (None, ConflictKind::Extra(extra)) => Err(ConflictError::MissingPackage(extra)),
+            (None, ConflictKind::Project) => Err(ConflictError::MissingPackageAndExtraAndGroup),
         }
     }
 }
 
-impl From<ConflictItem> for ConflictItemWire {
+impl From<ConflictItem> for SchemaConflictItem {
     fn from(item: ConflictItem) -> Self {
-        match item.kind {
-            ConflictKind::Extra(extra) => Self {
-                package: Some(item.package),
-                extra: Some(extra),
-                group: None,
-            },
-            ConflictKind::Group(group) => Self {
-                package: Some(item.package),
-                extra: None,
-                group: Some(group),
-            },
-            ConflictKind::Project => Self {
-                package: Some(item.package),
-                extra: None,
-                group: None,
-            },
+        Self {
+            package: item.package,
+            kind: item.kind,
         }
     }
 }
@@ -871,6 +775,51 @@ mod tests {
         ])?)
     }
 
+    /// A group included at the workspace root can share a name with a member's group.
+    #[test]
+    fn expand_workspace_group_includes() -> Result<()> {
+        let mut conflicts: Conflicts = serde_json::from_value(serde_json::json!([
+            [{"package": "member", "group": "test"}, {"package": "member", "group": "docs"}],
+            [{"group": "test"}, {"group": "docs"}],
+        ]))?;
+        let groups: DependencyGroups = serde_json::from_value(serde_json::json!({
+            "test": [],
+            "docs": [],
+            "dev": [{ "include-group": "test" }],
+        }))?;
+
+        conflicts.expand_transitive_group_includes(None, &groups)?;
+
+        let expected: Conflicts = serde_json::from_value(serde_json::json!([
+            [{"package": "member", "group": "test"}, {"package": "member", "group": "docs"}],
+            [{"group": "test"}, {"group": "docs"}],
+            [{"group": "dev"}, {"group": "docs"}],
+        ]))?;
+        assert_eq!(conflicts, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_conflicting_group_includes() -> Result<()> {
+        let mut conflicts: Conflicts = serde_json::from_value(serde_json::json!([
+            [{"group": "a"}, {"group": "b"}],
+        ]))?;
+        let groups: DependencyGroups = serde_json::from_value(serde_json::json!({
+            "a": [],
+            "b": [],
+            "dev": [{ "include-group": "a" }, { "include-group": "b" }],
+        }))?;
+
+        let error = conflicts
+            .expand_transitive_group_includes(None, &groups)
+            .expect_err("a group cannot include both sides of a conflict");
+        assert_eq!(
+            error.to_string(),
+            "Dependency group `dev` includes conflicting groups"
+        );
+        Ok(())
+    }
+
     #[test]
     fn expand_transitive_group_includes_sorts_only_inferred_sets() -> Result<()> {
         let package = PackageName::from_str("example")?;
@@ -885,7 +834,7 @@ mod tests {
             "outer-b": [{ "include-group": "inner-b" }],
         }))?;
 
-        conflicts.expand_transitive_group_includes(&package, &groups);
+        conflicts.expand_transitive_group_includes(Some(&package), &groups)?;
 
         assert_eq!(
             conflicts.0,

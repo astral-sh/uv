@@ -166,14 +166,11 @@ impl<'lock> SelectionGraph<'lock> {
                 .chain(
                     lock.dependency_groups()
                         .iter()
-                        .filter_map(|(group, deps)| {
-                            if includes_group(None, group) {
-                                Some(deps)
-                            } else {
-                                None
-                            }
-                        })
-                        .flatten(),
+                        .filter(|(group, _)| includes_group(None, group))
+                        .flat_map(|(group, deps)| {
+                            activated_items.insert(ConflictItem::from(group.clone()));
+                            deps
+                        }),
                 )
                 .filter(|dep| !prune.contains(&dep.name))
                 .collect::<Vec<_>>();
@@ -555,19 +552,32 @@ impl ConflictResolution {
                 if !applies(left.and(right)) {
                     continue;
                 }
-                if let (Some(extra1), Some(extra2)) = (first.extra(), second.extra()) {
+                if let (Some(package1), Some(extra1), Some(package2), Some(extra2)) = (
+                    first.package(),
+                    first.extra(),
+                    second.package(),
+                    second.extra(),
+                ) {
                     return Err(LockErrorKind::ConflictingExtra {
-                        package1: first.package().clone(),
+                        package1: package1.clone(),
                         extra1: extra1.clone(),
-                        package2: second.package().clone(),
+                        package2: package2.clone(),
                         extra2: extra2.clone(),
                     }
                     .into());
                 }
-                let describe = |item: &ConflictItem| match item.kind() {
-                    ConflictKind::Project => format!("package `{}`", item.package()),
-                    ConflictKind::Extra(extra) => format!("extra `{}[{extra}]`", item.package()),
-                    ConflictKind::Group(group) => format!("group `{}:{group}`", item.package()),
+                let describe = |item: &ConflictItem| {
+                    if let Some(group) = item.workspace_group() {
+                        return format!("workspace group `{group}`");
+                    }
+                    let package = item
+                        .package()
+                        .expect("only workspace groups omit the package");
+                    match item.kind() {
+                        ConflictKind::Project => format!("package `{package}`"),
+                        ConflictKind::Extra(extra) => format!("extra `{package}[{extra}]`"),
+                        ConflictKind::Group(group) => format!("group `{package}:{group}`"),
+                    }
                 };
                 return Err(LockErrorKind::ConflictingItems {
                     first: describe(first),

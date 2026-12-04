@@ -2332,11 +2332,9 @@ fn group_default() -> Result<()> {
     Ok(())
 }
 
-/// This tests conflicting groups in a virtual pyproject.toml
+/// A workspace root without a `[project]` table can declare conflicts between its own groups.
 ///
-/// (One with no `[project]` which is allowed for specifically dependency-groups).
-/// Currently this isn't supported, as we require a `PackageName` when representing
-/// Conflicts internally.
+/// Ref: <https://github.com/astral-sh/uv/issues/23478>
 #[test]
 fn group_virtual() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -2360,10 +2358,7 @@ fn group_virtual() -> Result<()> {
       cause: Because you require sortedcontainers==2.3.0 and sortedcontainers==2.4.0, we can conclude that your requirements are unsatisfiable.
     ");
 
-    // And now with the same group configuration, we tell uv about
-    // the conflicting groups, which forces it to resolve each in
-    // their own fork.
-    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    // Declare the conflict so each group can select its own version.
     pyproject_toml.write_str(
         r#"
         [tool.uv]
@@ -2380,11 +2375,288 @@ fn group_virtual() -> Result<()> {
         "#,
     )?;
 
-    uv_snapshot!(context.filters(), context.lock(), @r#"
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--group=group1"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + sortedcontainers==2.3.0
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--group=group2"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - sortedcontainers==2.3.0
+     + sortedcontainers==2.4.0
+    ");
+
+    uv_snapshot!(context.filters(), context.tree().arg("--frozen").arg("--all-groups"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    sortedcontainers v2.4.0 (group: group2)
+    sortedcontainers v2.3.0 (group: group1)
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--all-groups"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Expected `package` field in conflicting entry: { group = "group1" }
-    "#);
+    error: Groups `group1` and `group2` are incompatible with the conflicts: {`group1`, `group2`}
+    ");
+
+    Ok(())
+}
+
+/// Conflicting workspace groups can select the same package from different explicit indexes.
+#[test]
+fn group_virtual_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        cpu = ["dep"]
+        gpu = ["dep"]
+
+        [tool.uv]
+        conflicts = [[{ group = "cpu" }, { group = "gpu" }]]
+
+        [tool.uv.sources]
+        dep = [
+            { index = "cpu", group = "cpu" },
+            { index = "gpu", group = "gpu" },
+        ]
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "cpu"
+        format = "flat"
+        explicit = true
+
+        [[tool.uv.index]]
+        name = "gpu"
+        url = "gpu"
+        format = "flat"
+        explicit = true
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"dep".parse()?, &"1.0.0".parse()?).build();
+    context
+        .temp_dir
+        .child("cpu")
+        .child(filename)
+        .write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"dep".parse()?, &"2.0.0".parse()?).build();
+    context
+        .temp_dir
+        .child("gpu")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--locked", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--offline", "--group=cpu"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + dep==1.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--offline", "--group=gpu"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - dep==1.0.0
+     + dep==2.0.0
+    ");
+
+    Ok(())
+}
+
+/// A transitive extra can select the version of a direct workspace group requirement.
+#[test]
+fn group_virtual_with_transitive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [tool.uv.workspace]
+        members = ["member", "via"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+        via = { workspace = true }
+
+        [dependency-groups]
+        old = ["via", "sortedcontainers"]
+        conditional = ["via ; sys_platform == 'linux'", "sortedcontainers"]
+        new = ["sortedcontainers==2.4.0"]
+
+        [tool.uv]
+        conflicts = [[{ group = "new" }, { package = "member", extra = "old" }]]
+        "#,
+    )?;
+    context.temp_dir.child("via/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "via"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["member[old]"]
+        "#,
+    )?;
+    context.temp_dir.child("member/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["sortedcontainers==2.3.0"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--only-group=old"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + member==0.1.0 (from file://[TEMP_DIR]/member)
+     + sortedcontainers==2.3.0
+     + via==0.1.0 (from file://[TEMP_DIR]/via)
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--group=old").arg("--group=new"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Found conflicting workspace group `new` and extra `member[old]` enabled simultaneously
+    ");
+
+    uv_snapshot!(context.filters(), context.export().arg("--frozen").arg("--group=old").arg("--group=new"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Found conflicting workspace group `new` and extra `member[old]` enabled simultaneously
+    ");
+
+    // Only Linux requests the extra through `via`, so a universal tree shows both versions.
+    uv_snapshot!(context.filters(), context.tree().arg("--frozen").arg("--universal").arg("--only-group=conditional"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    via v0.1.0 (group: conditional)
+    ├── member[old] v0.1.0
+    │   └── sortedcontainers v2.3.0 (extra: old)
+    └── member v0.1.0
+    sortedcontainers v2.4.0 (group: conditional)
+    sortedcontainers v2.3.0 (group: conditional)
+    via v0.1.0 (*)
+    member v0.1.0 (*)
+    (*) Package tree already displayed
+    ");
+
+    Ok(())
+}
+
+/// The member's production dependencies follow both the workspace and member group selections.
+#[test]
+fn group_virtual_with_member_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [dependency-groups]
+        a = ["idna==3.4"]
+        b = ["idna==3.6"]
+
+        [tool.uv]
+        conflicts = [[{ group = "a" }, { group = "b" }]]
+        "#,
+    )?;
+    context.temp_dir.child("member/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["idna", "sortedcontainers"]
+
+        [dependency-groups]
+        x = ["sortedcontainers==2.3.0"]
+        y = ["sortedcontainers==2.4.0"]
+
+        [tool.uv]
+        conflicts = [[{ group = "x" }, { group = "y" }]]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.tree().arg("--group=a"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    idna v3.4 (group: a)
+    member v0.1.0
+    ├── idna v3.4
+    └── sortedcontainers v2.4.0
+
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.tree().arg("--frozen").arg("--group=a").arg("--group=x"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    idna v3.4 (group: a)
+    member v0.1.0
+    ├── idna v3.4
+    ├── sortedcontainers v2.3.0
+    └── sortedcontainers v2.3.0 (group: x)
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--frozen")
+        .arg("--group=a")
+        .arg("--group=x")
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    idna==3.4
+        # via member
+    sortedcontainers==2.3.0
+        # via member
+    ");
 
     Ok(())
 }

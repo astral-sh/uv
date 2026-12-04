@@ -67,11 +67,13 @@ pub struct Requirement {
     pub origin: Option<RequirementOrigin>,
 }
 
-/// Whether a requirement is global or belongs to a package's dependency group.
+/// Whether a requirement is global or belongs to a dependency group.
 #[derive(Debug, Clone, Default, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub enum RequirementScope {
     #[default]
     Global,
+    /// A group declared in a workspace root without a project.
+    WorkspaceGroup(GroupName),
     Group {
         package: PackageName,
         group: GroupName,
@@ -79,10 +81,19 @@ pub enum RequirementScope {
 }
 
 impl RequirementScope {
+    /// Return the group that supplied this requirement at an unnamed workspace root.
+    pub fn workspace_group(&self) -> Option<&GroupName> {
+        match self {
+            Self::WorkspaceGroup(group) => Some(group),
+            Self::Global | Self::Group { .. } => None,
+        }
+    }
+
     /// Return the conflict item whose activation makes this requirement visible.
     pub fn conflict_item(&self) -> Option<ConflictItem> {
         match self {
             Self::Global => None,
+            Self::WorkspaceGroup(group) => Some(ConflictItem::from(group.clone())),
             Self::Group { package, group } => {
                 Some(ConflictItem::from((package.clone(), group.clone())))
             }

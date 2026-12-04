@@ -884,20 +884,28 @@ impl Workspace {
 
     /// Returns the set of conflicts for the workspace.
     pub fn conflicts(&self) -> Result<Conflicts, WorkspaceError> {
+        let root = self
+            .is_non_project()
+            .then_some((None, &self.pyproject_toml));
+        let projects = root.into_iter().chain(
+            self.packages
+                .iter()
+                .map(|(name, member)| (Some(name), member.pyproject_toml())),
+        );
+
         let mut conflicting = Conflicts::empty();
-        if self.is_non_project()
-            && let Some(root_conflicts) = self
-                .pyproject_toml
-                .tool
-                .as_ref()
-                .and_then(|tool| tool.uv.as_ref())
-                .and_then(|uv| uv.conflicts.as_ref())
-        {
-            let mut root_conflicts = root_conflicts.to_conflicts()?;
-            conflicting.append(&mut root_conflicts);
+        for (name, pyproject) in projects.clone() {
+            if let Some(conflicts) = pyproject.conflicts() {
+                conflicting.append(&mut conflicts.to_conflicts(name)?);
+            }
         }
-        for member in self.packages.values() {
-            conflicting.append(&mut member.pyproject_toml.conflicts()?);
+
+        // A conflict can name a group in another member. Collect all declarations before
+        // expanding them using the group definitions of the project that owns each group.
+        for (name, pyproject) in projects {
+            if let Some(groups) = &pyproject.dependency_groups {
+                conflicting.expand_transitive_group_includes(name, groups)?;
+            }
         }
         Ok(conflicting)
     }

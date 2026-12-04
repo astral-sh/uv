@@ -597,6 +597,10 @@ conflicts = [
 ]
 ```
 
+In a workspace root without a `[project]` table, these entries refer to groups defined at the
+workspace root. To refer to a member's group, include the member's name, e.g.,
+`{ package = "my-member", group = "group1" }`.
+
 See the [resolution documentation](../resolution.md#conflicting-dependencies) for more.
 
 ## Limited resolution environments

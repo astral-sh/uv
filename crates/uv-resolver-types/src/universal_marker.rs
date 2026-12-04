@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
@@ -220,99 +219,18 @@ impl UniversalMarker {
         }
     }
 
-    /// Assumes that a given extra/group for the given package is activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
+    /// Simplify the marker assuming the conflict item is active.
     pub fn assume_conflict_item(&mut self, item: &ConflictItem) {
-        match *item.kind() {
-            ConflictKind::Extra(ref extra) => self.assume_extra(item.package(), extra),
-            ConflictKind::Group(ref group) => self.assume_group(item.package(), group),
-            ConflictKind::Project => self.assume_project(item.package()),
-        }
+        let extra = encode_conflict_item(item);
+        self.marker = self
+            .marker
+            .simplify_extras_with(|candidate| *candidate == extra);
+        self.pep508 = self.marker.without_extras();
     }
 
-    /// Assumes that a given extra/group for the given package is not
-    /// activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
+    /// Simplify the marker assuming the conflict item is inactive.
     pub fn assume_not_conflict_item(&mut self, item: &ConflictItem) {
-        match *item.kind() {
-            ConflictKind::Extra(ref extra) => self.assume_not_extra(item.package(), extra),
-            ConflictKind::Group(ref group) => self.assume_not_group(item.package(), group),
-            ConflictKind::Project => self.assume_not_project(item.package()),
-        }
-    }
-
-    /// Assumes that the "production" dependencies for the given project are
-    /// activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_project(&mut self, package: &PackageName) {
-        let extra = encode_project(package);
-        self.marker = self
-            .marker
-            .simplify_extras_with(|candidate| *candidate == extra);
-        self.pep508 = self.marker.without_extras();
-    }
-
-    /// Assumes that the "production" dependencies for the given project are
-    /// not activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_not_project(&mut self, package: &PackageName) {
-        let extra = encode_project(package);
-        self.marker = self
-            .marker
-            .simplify_not_extras_with(|candidate| *candidate == extra);
-        self.pep508 = self.marker.without_extras();
-    }
-
-    /// Assumes that a given extra for the given package is activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_extra(&mut self, package: &PackageName, extra: &ExtraName) {
-        let extra = encode_package_extra(package, extra);
-        self.marker = self
-            .marker
-            .simplify_extras_with(|candidate| *candidate == extra);
-        self.pep508 = self.marker.without_extras();
-    }
-
-    /// Assumes that a given extra for the given package is not activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_not_extra(&mut self, package: &PackageName, extra: &ExtraName) {
-        let extra = encode_package_extra(package, extra);
-        self.marker = self
-            .marker
-            .simplify_not_extras_with(|candidate| *candidate == extra);
-        self.pep508 = self.marker.without_extras();
-    }
-
-    /// Assumes that a given group for the given package is activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_group(&mut self, package: &PackageName, group: &GroupName) {
-        let extra = encode_package_group(package, group);
-        self.marker = self
-            .marker
-            .simplify_extras_with(|candidate| *candidate == extra);
-        self.pep508 = self.marker.without_extras();
-    }
-
-    /// Assumes that a given group for the given package is not activated.
-    ///
-    /// This may simplify the conflicting marker component of this universal
-    /// marker.
-    fn assume_not_group(&mut self, package: &PackageName, group: &GroupName) {
-        let extra = encode_package_group(package, group);
+        let extra = encode_conflict_item(item);
         self.marker = self
             .marker
             .simplify_not_extras_with(|candidate| *candidate == extra);
@@ -364,21 +282,13 @@ impl UniversalMarker {
         self.marker.evaluate(env, &activated.0)
     }
 
-    /// Returns true if the marker always evaluates to true if the given set of extras is activated.
-    pub(crate) fn evaluate_only_extras<P, E, G>(self, extras: &[(P, E)], groups: &[(P, G)]) -> bool
-    where
-        P: Borrow<PackageName>,
-        E: Borrow<ExtraName>,
-        G: Borrow<GroupName>,
-    {
-        let extras = extras
-            .iter()
-            .map(|(package, extra)| encode_package_extra(package.borrow(), extra.borrow()));
-        let groups = groups
-            .iter()
-            .map(|(package, group)| encode_package_group(package.borrow(), group.borrow()));
-        self.marker
-            .evaluate_only_extras(&extras.chain(groups).collect::<Vec<ExtraName>>())
+    /// Evaluate just the conflict expressions for the given active items.
+    pub(crate) fn evaluate_only_extras<'a>(
+        self,
+        items: impl Iterator<Item = &'a ConflictItem>,
+    ) -> bool {
+        let extras = items.map(encode_conflict_item).collect::<Vec<_>>();
+        self.marker.evaluate_only_extras(&extras)
     }
 
     /// Returns the internal marker that combines both the PEP 508
@@ -523,41 +433,10 @@ impl ConflictMarker {
         marker
     }
 
-    /// Create a conflict marker that is true only when the given extra or
-    /// group (for a specific package) is activated.
+    /// Create a marker that is true only when the given conflict item is active.
     pub fn from_conflict_item(item: &ConflictItem) -> Self {
-        match *item.kind() {
-            ConflictKind::Extra(ref extra) => Self::extra(item.package(), extra),
-            ConflictKind::Group(ref group) => Self::group(item.package(), group),
-            ConflictKind::Project => Self::project(item.package()),
-        }
-    }
-
-    /// Create a conflict marker that is true only when the production
-    /// dependencies for the given package are activated.
-    fn project(package: &PackageName) -> Self {
         let operator = uv_pep508::ExtraOperator::Equal;
-        let name = uv_pep508::MarkerValueExtra::Extra(encode_project(package));
-        let expr = uv_pep508::MarkerExpression::Extra { operator, name };
-        let marker = MarkerTree::expression(expr);
-        Self { marker }
-    }
-
-    /// Create a conflict marker that is true only when the given extra for the
-    /// given package is activated.
-    fn extra(package: &PackageName, extra: &ExtraName) -> Self {
-        let operator = uv_pep508::ExtraOperator::Equal;
-        let name = uv_pep508::MarkerValueExtra::Extra(encode_package_extra(package, extra));
-        let expr = uv_pep508::MarkerExpression::Extra { operator, name };
-        let marker = MarkerTree::expression(expr);
-        Self { marker }
-    }
-
-    /// Create a conflict marker that is true only when the given group for the
-    /// given package is activated.
-    fn group(package: &PackageName, group: &GroupName) -> Self {
-        let operator = uv_pep508::ExtraOperator::Equal;
-        let name = uv_pep508::MarkerValueExtra::Extra(encode_package_group(package, group));
+        let name = uv_pep508::MarkerValueExtra::Extra(encode_conflict_item(item));
         let expr = uv_pep508::MarkerExpression::Extra { operator, name };
         let marker = MarkerTree::expression(expr);
         Self { marker }
@@ -638,9 +517,14 @@ impl std::fmt::Debug for ConflictMarker {
 /// Encodes the given conflict into a valid `extra` value in a PEP 508 marker.
 pub fn encode_conflict_item(conflict: &ConflictItem) -> ExtraName {
     match conflict.kind() {
-        ConflictKind::Extra(extra) => encode_package_extra(conflict.package(), extra),
-        ConflictKind::Group(group) => encode_package_group(conflict.package(), group),
-        ConflictKind::Project => encode_project(conflict.package()),
+        ConflictKind::Extra(extra) => encode_package_extra(
+            conflict.package().expect("extras belong to a package"),
+            extra,
+        ),
+        ConflictKind::Group(group) => encode_group(conflict.package(), group),
+        ConflictKind::Project => {
+            encode_project(conflict.package().expect("projects have a package name"))
+        }
     }
 }
 
@@ -661,12 +545,14 @@ fn encode_package_extra(package: &PackageName, extra: &ExtraName) -> ExtraName {
     ExtraName::from_owned(format!("extra-{package_len}-{package}-{extra}")).unwrap()
 }
 
-/// Encodes the given package name and its corresponding group into a valid
-/// `extra` value in a PEP 508 marker.
-fn encode_package_group(package: &PackageName, group: &GroupName) -> ExtraName {
-    // See `encode_package_extra`, the same considerations apply here.
-    let package_len = package.as_str().len();
-    ExtraName::from_owned(format!("group-{package_len}-{package}-{group}")).unwrap()
+/// A package length of zero identifies a workspace-root group. Omit the empty
+/// package field because extra name normalization collapses consecutive hyphens.
+fn encode_group(package: Option<&PackageName>, group: &GroupName) -> ExtraName {
+    let name = match package {
+        Some(package) => format!("group-{}-{package}-{group}", package.as_str().len()),
+        None => format!("group-0-{group}"),
+    };
+    ExtraName::from_owned(name).expect("package and group names form a valid extra name")
 }
 
 /// Encodes the given project package name into a valid `extra` value in a PEP
@@ -679,9 +565,17 @@ fn encode_project(package: &PackageName) -> ExtraName {
 
 #[derive(Debug)]
 enum ParsedRawExtra<'a> {
-    Project { package: &'a str },
-    Extra { package: &'a str, extra: &'a str },
-    Group { package: &'a str, group: &'a str },
+    Project {
+        package: &'a str,
+    },
+    Extra {
+        package: &'a str,
+        extra: &'a str,
+    },
+    Group {
+        package: Option<&'a str>,
+        group: &'a str,
+    },
 }
 
 impl<'a> ParsedRawExtra<'a> {
@@ -722,6 +616,10 @@ impl<'a> ParsedRawExtra<'a> {
         };
         match kind {
             "project" => Ok(ParsedRawExtra::Project { package }),
+            "group" if len == 0 => Ok(ParsedRawExtra::Group {
+                package: None,
+                group: tail,
+            }),
             "extra" | "group" => {
                 if !tail.starts_with('-') {
                     return Err(mkerr(
@@ -737,7 +635,7 @@ impl<'a> ParsedRawExtra<'a> {
                     })
                 } else {
                     Ok(ParsedRawExtra::Group {
-                        package,
+                        package: Some(package),
                         group: tail,
                     })
                 }
@@ -750,15 +648,18 @@ impl<'a> ParsedRawExtra<'a> {
     }
 
     fn to_conflict_item(&self) -> Result<ConflictItem, ConflictMarkerError> {
-        let package = PackageName::from_str(self.package()).map_err(|name_error| {
-            ConflictMarkerError::InvalidValueInConflictMarker {
-                kind: "package",
-                name_error,
-            }
-        })?;
-        match self {
-            Self::Project { .. } => Ok(ConflictItem::from(package)),
-            Self::Extra { extra, .. } => {
+        let parse_package = |package: &str| {
+            PackageName::from_str(package).map_err(|name_error| {
+                ConflictMarkerError::InvalidValueInConflictMarker {
+                    kind: "package",
+                    name_error,
+                }
+            })
+        };
+        match *self {
+            Self::Project { package } => Ok(ConflictItem::from(parse_package(package)?)),
+            Self::Extra { package, extra } => {
+                let package = parse_package(package)?;
                 let extra = ExtraName::from_str(extra).map_err(|name_error| {
                     ConflictMarkerError::InvalidValueInConflictMarker {
                         kind: "extra",
@@ -767,23 +668,18 @@ impl<'a> ParsedRawExtra<'a> {
                 })?;
                 Ok(ConflictItem::from((package, extra)))
             }
-            Self::Group { group, .. } => {
+            Self::Group { package, group } => {
                 let group = GroupName::from_str(group).map_err(|name_error| {
                     ConflictMarkerError::InvalidValueInConflictMarker {
                         kind: "group",
                         name_error,
                     }
                 })?;
-                Ok(ConflictItem::from((package, group)))
+                Ok(match package {
+                    Some(package) => ConflictItem::from((parse_package(package)?, group)),
+                    None => ConflictItem::from(group),
+                })
             }
-        }
-    }
-
-    fn package(&self) -> &'a str {
-        match self {
-            Self::Project { package, .. } => package,
-            Self::Extra { package, .. } => package,
-            Self::Group { package, .. } => package,
         }
     }
 }
@@ -816,7 +712,7 @@ pub fn resolve_activated_extras(
         known_conflicts
             .iter()
             .filter_map(move |(conflict_item, &condition)| {
-                if conflict_item.package() == package
+                if conflict_item.package() == Some(package)
                     && let Some(extra) = conflict_item.extra()
                 {
                     Some((extra.clone(), condition))
@@ -894,7 +790,7 @@ mod tests {
 
     /// Shortcut for creating a conflict marker from an extra name.
     fn create_extra_marker(name: &str) -> ConflictMarker {
-        ConflictMarker::extra(&create_package("pkg"), &create_extra(name))
+        ConflictMarker::from_conflict_item(&create_extra_item(name))
     }
 
     /// Shortcut for creating a conflict item from an extra name.
@@ -934,23 +830,41 @@ mod tests {
         let package = create_package("project");
         let extra = create_extra("feature");
         let group = GroupName::from_str("dev").expect("valid group name");
-        let marker = UniversalMarker::new(
-            MarkerTree::TRUE,
-            ConflictMarker::project(&package)
-                .and(ConflictMarker::extra(&package, &extra))
-                .and(ConflictMarker::group(&package, &group)),
-        );
-        let env = marker_environment();
-
         let project = ConflictItem::from(package.clone());
         let extra = ConflictItem::from((package.clone(), extra));
         let group = ConflictItem::from((package, group));
+        let marker = UniversalMarker::new(
+            MarkerTree::TRUE,
+            ConflictMarker::from_conflict_item(&project)
+                .and(ConflictMarker::from_conflict_item(&extra))
+                .and(ConflictMarker::from_conflict_item(&group)),
+        );
+        let env = marker_environment();
 
         let activated = [&project, &extra, &group].into_iter().collect();
         assert!(marker.evaluate_activated(&env, &activated));
 
         let without_group = [&project, &extra].into_iter().collect();
         assert!(!marker.evaluate_activated(&env, &without_group));
+    }
+
+    /// A root group and a member group with the same name must round-trip independently.
+    #[test]
+    fn workspace_group_marker() {
+        let group = GroupName::from_str("test-py312").expect("valid group name");
+        let workspace = ConflictItem::from(group.clone());
+        let member = ConflictItem::from((create_package("root"), group));
+        let marker = ConflictMarker::from_conflict_item(&workspace)
+            .and(ConflictMarker::from_conflict_item(&member).negate());
+
+        assert_eq!(
+            encode_conflict_item(&workspace).as_str(),
+            "group-0-test-py312"
+        );
+        assert_eq!(
+            marker.filter_rules().expect("valid marker"),
+            (vec![workspace], vec![member])
+        );
     }
 
     /// This tests the conversion from declared conflicts into a conflict
@@ -1004,11 +918,10 @@ mod tests {
         let marker = ConflictMarker::from_conflicts(&conflicts);
         let extras = extra_names
             .iter()
-            .map(|name| (create_package("pkg"), create_extra(name)))
+            .map(|name| create_extra_item(name))
             .collect::<Vec<_>>();
         assert_eq!(
-            UniversalMarker::new(MarkerTree::TRUE, marker)
-                .evaluate_only_extras::<_, _, GroupName>(&extras, &[]),
+            UniversalMarker::new(MarkerTree::TRUE, marker).evaluate_only_extras(extras.iter()),
             expected
         );
     }

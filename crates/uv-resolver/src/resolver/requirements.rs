@@ -215,6 +215,12 @@ impl<'a> RequirementExpander<'a> {
         'data: 'parameters,
     {
         let extra = context.extra();
+        let dependencies = dependencies.into_iter().filter(|requirement| {
+            requirement
+                .scope
+                .workspace_group()
+                .is_none_or(|group| self.env.included_by_group(group.into()))
+        });
         self.modifiers
             .apply(context.modifier_scope(), dependencies)
             .map(move |mut requirement| {

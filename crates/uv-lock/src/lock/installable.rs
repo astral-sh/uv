@@ -580,7 +580,10 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 }
                 let mut marker = dependency.complexified_marker;
                 for item in self.lock().conflicts().iter().flat_map(ConflictSet::iter) {
-                    if !subgraph_packages.contains(item.package()) {
+                    if item
+                        .package()
+                        .is_none_or(|package| !subgraph_packages.contains(package))
+                    {
                         continue;
                     }
 

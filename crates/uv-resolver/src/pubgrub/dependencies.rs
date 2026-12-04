@@ -36,7 +36,7 @@ impl DependencySource {
     fn from_requirement(requirement: &Requirement) -> Self {
         match &requirement.source {
             RequirementSource::Registry { index, .. }
-                if matches!(requirement.scope, RequirementScope::Group { .. }) =>
+                if !matches!(requirement.scope, RequirementScope::Global) =>
             {
                 index
                     .clone()

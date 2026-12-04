@@ -1,6 +1,7 @@
 //! Given a set of requirements, find a set of compatible packages.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -378,6 +379,32 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
         let mut preferences = self.preferences.clone();
         let mut forked_states = self.env.initial_forked_states(state)?;
+
+        // A named group's PubGrub dependency triggers a fork when we visit its package.
+        // Workspace groups have no parent package, so split before expanding the root
+        // requirements. This also keeps overrides and constraints in the appropriate fork.
+        // Empty groups can still conflict at install time, but have nothing to resolve.
+        let workspace_groups = LazyCell::new(|| {
+            self.requirements
+                .iter()
+                .filter_map(|requirement| requirement.scope.workspace_group())
+                .collect::<FxHashSet<_>>()
+        });
+        for set in self.conflicts.iter().filter(|set| {
+            set.iter()
+                .filter_map(|item| item.workspace_group())
+                .any(|group| workspace_groups.contains(group))
+        }) {
+            let mut next = Vec::new();
+            for state in forked_states {
+                if let Some(environments) = state.env.fork_by_conflict(set, &self.conflicts) {
+                    next.extend(environments.map(|env| state.clone().with_env(env)));
+                } else {
+                    next.push(state);
+                }
+            }
+            forked_states = next;
+        }
 
         // Apply the same Python-bound scheduling used for dependency-created forks. Since states
         // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
@@ -3985,94 +4012,27 @@ impl ForkedDependencies {
         for set in conflicts.iter() {
             let mut new = vec![];
             for fork in std::mem::take(&mut forks) {
-                // Check if this conflict set is relevant to this fork. We need two conditions:
-                //
-                // 1. At least one item has dependencies in this fork (otherwise there's nothing to
-                //    fork on).
-                // 2. At least two items are not already excluded in this fork's environment
-                //    (otherwise the conflict constraint is already satisfied and no fork is
-                //    needed).
-                let mut has_conflicting_dependency = false;
-                for item in set.iter() {
-                    if fork.contains_conflicting_item(item.as_ref()) {
-                        has_conflicting_dependency = true;
-                        diverging_packages.insert(item.package().clone());
-                        break;
-                    }
-                }
-                if !has_conflicting_dependency {
+                let Some(item) = set
+                    .iter()
+                    .find(|item| fork.contains_conflicting_item(item.as_ref()))
+                else {
                     new.push(fork);
                     continue;
-                }
+                };
+                diverging_packages.extend(item.package().cloned());
 
-                // If fewer than two items in this conflict set are still possible (not already
-                // excluded) in this fork, the conflict constraint is already satisfied by prior
-                // forking. We can skip the full N+1 fork split if the single remaining non-excluded
-                // item doesn't appear in any other conflict set (since it would never need its own
-                // "excluded" variant).
-                let non_excluded: Vec<_> = set
-                    .iter()
-                    .filter(|item| fork.env.included_by_group(item.as_ref()))
-                    .collect();
-                if non_excluded.len() < 2 {
-                    // Check if any non-excluded item still has a live conflict in another set —
-                    // i.e., another set where this item AND at least one other non-excluded item
-                    // both appear. If so, we still need to fork to create the "excluded" variant
-                    // for that item.
-                    let dominated = non_excluded.iter().all(|item| {
-                        !conflicts.iter().any(|other_set| {
-                            !std::ptr::eq(set, other_set)
-                                && other_set.contains(item.package(), item.kind().as_ref())
-                                && other_set
-                                    .iter()
-                                    .filter(|other_item| {
-                                        other_item.package() != item.package()
-                                            || other_item.kind() != item.kind()
-                                    })
-                                    .any(|other_item| {
-                                        fork.env.included_by_group(other_item.as_ref())
-                                    })
-                        })
-                    });
-                    if dominated {
-                        // When dependencies are added to forks, we check `included_by_marker` but
-                        // not on whether the dependency's conflict item is included by the fork's
-                        // environment so there may be extraneous dependencies and we need to filter
-                        // the fork to clean up dependencies gated on already-excluded extras.
-                        let rules: Vec<_> = set
-                            .iter()
-                            .filter(|item| !fork.env.included_by_group(item.as_ref()))
-                            .cloned()
-                            .map(Err)
-                            .collect();
-                        if let Some(filtered) = fork.filter(rules) {
-                            new.push(filtered);
-                        }
-                        continue;
-                    }
-                }
-
-                // Create a fork that excludes ALL conflicts.
-                if let Some(fork_none) = fork.clone().filter(set.iter().cloned().map(Err)) {
-                    new.push(fork_none);
-                }
-
-                // Now create a fork for each conflicting group, where
-                // that fork excludes every *other* conflicting group.
-                //
-                // So if we have conflicting extras foo, bar and baz,
-                // then this creates three forks: one that excludes
-                // {foo, bar}, one that excludes {foo, baz} and one
-                // that excludes {bar, baz}.
-                for (i, _) in set.iter().enumerate() {
-                    let fork_allows_group = fork.clone().filter(
-                        set.iter()
-                            .cloned()
-                            .enumerate()
-                            .map(|(j, group)| if i == j { Ok(group) } else { Err(group) }),
-                    );
-                    if let Some(fork_allows_group) = fork_allows_group {
-                        new.push(fork_allows_group);
+                if let Some(environments) = fork.env.fork_by_conflict(set, conflicts) {
+                    new.extend(environments.map(|env| fork.clone().filter(env)));
+                } else {
+                    // Dependencies are added by marker before checking conflicts. Even if we
+                    // don't split, remove dependencies gated on already-excluded extras.
+                    let excluded = set
+                        .iter()
+                        .filter(|item| !fork.env.included_by_group(item.as_ref()))
+                        .cloned()
+                        .map(Err);
+                    if let Some(env) = fork.env.filter_by_group(excluded) {
+                        new.push(fork.filter(env));
                     }
                 }
             }
@@ -4165,17 +4125,9 @@ impl Fork {
         self.conflicts.contains(&item)
     }
 
-    /// Include or Exclude the given groups from this fork.
-    ///
-    /// This removes all dependencies matching the given conflicting groups.
-    ///
-    /// If the exclusion rules would result in a fork with an unsatisfiable
-    /// resolver environment, then this returns `None`.
-    fn filter(
-        mut self,
-        rules: impl IntoIterator<Item = Result<ConflictItem, ConflictItem>>,
-    ) -> Option<Self> {
-        self.env = self.env.filter_by_group(rules)?;
+    /// Remove dependencies excluded by the conflict choices in this environment.
+    fn filter(mut self, env: ResolverEnvironment) -> Self {
+        self.env = env;
         self.dependencies.retain(|dep| {
             let Some(conflicting_item) = dep.conflicting_item() else {
                 return true;
@@ -4197,7 +4149,7 @@ impl Fork {
             self.conflicts.remove(&conflicting_item);
             false
         });
-        Some(self)
+        self
     }
 
     /// Compare forks by their lower `requires-python` bounds.

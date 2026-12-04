@@ -94,7 +94,9 @@ fn write_lock(writer: &mut LockWriter, lock: &Lock) -> Result<(), WriteError> {
                 writer.raw("    ");
                 let mut first = true;
                 writer.start_inline_table();
-                writer.inline_value(&mut first, "package", item.package().as_ref())?;
+                if let Some(package) = item.package() {
+                    writer.inline_value(&mut first, "package", package.as_ref())?;
+                }
                 match item.kind() {
                     ConflictKind::Project => {}
                     ConflictKind::Extra(extra) => {
