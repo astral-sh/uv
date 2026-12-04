@@ -9,11 +9,14 @@
 #![cfg(test)]
 
 mod fulcio;
+mod http_status;
 
-use rcgen::{CertificateSigningRequest, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+use reqwest_middleware::ClientWithMiddleware;
+use rustls_pki_types::CertificateDer;
 use thiserror::Error;
 
-use fulcio::FulcioError;
+use fulcio::{FulcioError, SigstoreToken};
 
 /// Failure to sign a statement or obtain its verification material.
 #[derive(Debug, Error)]
@@ -24,32 +27,84 @@ enum SigningError {
     Fulcio(#[from] FulcioError),
 }
 
-fn sign_with_services() -> Result<(KeyPair, CertificateSigningRequest), SigningError> {
+async fn sign_with_services(
+    client: &ClientWithMiddleware,
+    fulcio_url: &str,
+    token: SigstoreToken,
+) -> Result<(KeyPair, CertificateDer<'static>), SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
-    // This CSR gives Fulcio a proof-of-possession for our private key.
-    let csr = fulcio::create_certificate_signing_request(&key)?;
+    // Send the JWT and CSR to Fulcio, which binds the CI identity to our public key in a
+    // certificate.
+    let certificate = fulcio::request_certificate(client, fulcio_url, token, &key).await?;
 
-    Ok((key, csr))
+    Ok((key, certificate))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
-    use rcgen::{CertificateSigningRequestParams, PublicKeyData as _};
+    use base64::Engine as _;
+    use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
+    use rcgen::PublicKeyData as _;
+    use rcgen::{CertificateParams, CertificateSigningRequestParams, Issuer, KeyPair};
+    use reqwest::Client;
+    use reqwest_middleware::{ClientBuilder, RequestBuilder};
+    use serde_json::{Value, json};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use x509_parser::parse_x509_certificate;
 
-    use crate::sign_with_services;
+    use crate::{SigstoreToken, sign_with_services};
 
-    #[test]
-    fn sign_with_services_signs_a_certificate_request() -> Result<(), Box<dyn Error>> {
-        let (key, csr) = sign_with_services()?;
-        let request = CertificateSigningRequestParams::from_der(csr.der())?;
-        assert_eq!(
-            request.public_key.subject_public_key_info(),
-            key.subject_public_key_info()
-        );
+    #[tokio::test]
+    async fn sign_with_services_obtains_a_certificate() -> Result<(), Box<dyn Error>> {
+        let server = MockServer::start().await;
+        let issuer = Issuer::new(CertificateParams::default(), KeyPair::generate()?);
+        let claims = json!({"aud": "sigstore"});
+        let claims = BASE64_URL_SAFE_NO_PAD.encode(claims.to_string());
+        let token = format!("header.{claims}.signature");
+        Mock::given(method("POST"))
+            .and(header("x-test-client", "signer"))
+            .and(path("/api/v2/signingCert"))
+            .and(header("Authorization", format!("Bearer {token}")))
+            .respond_with(move |request: &Request| {
+                let request: Value = request.body_json().expect("Fulcio request");
+                let csr = BASE64_STANDARD
+                    .decode(
+                        request["certificateSigningRequest"]
+                            .as_str()
+                            .expect("Certificate signing request"),
+                    )
+                    .expect("Base64 CSR");
+                let csr = CertificateSigningRequestParams::from_pem(
+                    std::str::from_utf8(&csr).expect("PEM CSR"),
+                )
+                .expect("Valid signed CSR");
+                let cert = csr.signed_by(&issuer).expect("Issue the test certificate");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "signedCertificateEmbeddedSct": {
+                        "chain": {"certificates": [cert.pem()]}
+                    }
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ClientBuilder::new(Client::new())
+            .with_init(|request: RequestBuilder| request.header("x-test-client", "signer"))
+            .build();
+        let (key, der) = sign_with_services(
+            &client,
+            &format!("{}/api/v2/signingCert", server.uri()),
+            SigstoreToken::parse(&token)?,
+        )
+        .await?;
+
+        let (_, cert) = parse_x509_certificate(&der)?;
+        assert_eq!(cert.public_key().raw, key.subject_public_key_info());
         Ok(())
     }
 }

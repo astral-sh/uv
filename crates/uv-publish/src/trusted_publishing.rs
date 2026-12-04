@@ -1,7 +1,5 @@
 //! Trusted publishing (via OIDC) with GitHub Actions and GitLab CI.
 
-use base64::Engine;
-use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use reqwest::StatusCode;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
@@ -198,16 +196,4 @@ async fn get_oidc_token(
         ) => Err(TrustedPublishingError::GitHubPermissions(err)),
         Err(err) => Err(TrustedPublishingError::Discovery(err)),
     }
-}
-
-/// Parse the JSON Web Token that the OIDC token is.
-///
-/// See: <https://github.com/pypa/gh-action-pypi-publish/blob/db8f07d3871a0a180efa06b95d467625c19d5d5f/oidc-exchange.py#L165-L184>
-fn decode_oidc_token(oidc_token: &str) -> Option<OidcTokenClaims> {
-    let token_segments = oidc_token.splitn(3, '.').collect::<Vec<&str>>();
-    let [_header, payload, _signature] = *token_segments.into_boxed_slice() else {
-        return None;
-    };
-    let decoded = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&decoded).ok()
 }

@@ -222,6 +222,7 @@ owo-colors = { version = "4.1.0", default-features = false }
 papaya = { version = "0.2.5", default-features = false }
 path-slash = { version = "0.2.1", default-features = false }
 pathdiff = { version = "0.2.1", default-features = false }
+pem-rfc7468 = { version = "0.7.0", default-features = false, features = ["std"] }
 percent-encoding = { version = "2.3.1", default-features = false, features = ["std"] }
 petgraph = { version = "0.8.0", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1.0.86", default-features = false, features = ["proc-macro"] }
@@ -292,6 +293,7 @@ rustix = { version = "1.0.0", default-features = false, features = [
 same-file = { version = "1.0.6", default-features = false }
 schemars = { version = "1.0.0", default-features = false, features = ["derive", "std", "url2"] }
 seahash = { version = "4.1.0", default-features = false }
+secrecy = { version = "0.10.3", default-features = false }
 secret-service = { version = "5.0.0", default-features = false, features = [
   "rt-tokio-crypto-rust",
 ] }
@@ -388,6 +390,7 @@ windows = { version = "0.61.0", default-features = false, features = [
 windows-registry = { version = "0.5.0", default-features = false, features = ["std"] }
 windows-version = { version = "0.100.0", default-features = false }
 wiremock = { version = "0.6.4", default-features = false }
+x509-parser = { version = "0.18.0", default-features = false }
 zerocopy = { version = "0.8.56", default-features = false, features = ["derive"] }
 zeroize = { version = "1.8.1", default-features = false, features = ["alloc"] }
 zstd = { version = "0.13.3", default-features = false }
@@ -424,7 +427,6 @@ similar = { version = "3.0.0", default-features = false, features = ["std", "tex
 webpki = { version = "0.103.10", package = "rustls-webpki", default-features = false, features = [
   "std",
 ] }
-x509-parser = { version = "0.18.0", default-features = false }
 temp-env = { version = "0.3.6", default-features = false, features = ["async_closure"] }
 test-case = { version = "3.3.1", default-features = false }
 test-log = { version = "0.2.16", features = [
