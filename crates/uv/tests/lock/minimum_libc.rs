@@ -23,14 +23,7 @@ fn wheel(context: &TestContext, name: &str, version: &str, tag: &str) -> Result<
 /// A libc baseline preserves all wheels and hashes, including wheels for newer hosts.
 #[test]
 fn minimum_libc_retains_locked_wheels() -> Result<()> {
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "minimum-libc-retains-wheels"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.demo.versions."1.0.0"]
         sdist = false
         wheel_tags = ["py3-none-manylinux_2_17_x86_64", "py3-none-manylinux_2_34_x86_64", "py3-none-musllinux_1_2_x86_64", "py3-none-macosx_11_0_arm64", "py3-none-win_amd64"]

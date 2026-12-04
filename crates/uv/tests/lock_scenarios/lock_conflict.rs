@@ -19,16 +19,8 @@ use uv_test::uv_snapshot;
 #[test]
 fn conflicting_extras_with_python_forks() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(
+    let server = PackseServer::from_inline_toml(
         r#"
-        name = "conflicting-extras-with-python-forks"
-
-        [root]
-        requires = ["shared"]
-
-        [expected]
-        satisfiable = true
-
         [packages.shared.versions."1.0.0"]
         requires_python = ">=3.10"
         sdist = false
@@ -8113,16 +8105,8 @@ fn deduplicate_resolution_markers() -> Result<()> {
 #[test]
 fn incorrect_extra_simplification_leads_to_multiple_torch_packages() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(
+    let server = PackseServer::from_inline_toml(
         r#"
-        name = "multiple-torch-packages"
-
-        [root]
-        requires = ["core"]
-
-        [expected]
-        satisfiable = true
-
         [packages.core.versions."1.0.0"]
         requires = ["torchmetrics"]
         sdist = false
@@ -8328,16 +8312,8 @@ fn incorrect_extra_simplification_leads_to_multiple_torch_packages() -> Result<(
 #[test]
 fn duplicate_torch_and_sympy_because_of_wrong_inferences() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(
+    let server = PackseServer::from_inline_toml(
         r#"
-        name = "duplicate-torch-and-sympy"
-
-        [root]
-        requires = ["core"]
-
-        [expected]
-        satisfiable = true
-
         [packages.core.versions."1.0.0"]
         requires = ["e3nn"]
         sdist = false
@@ -11041,14 +11017,7 @@ fn lock_conflicting_workspace_member_transitive_source() -> Result<()> {
 /// A registry release cannot replace a workspace member in a conflict fork.
 #[test]
 fn lock_conflicting_workspace_member_transitive_registry() -> Result<()> {
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "workspace-member-registry-identity"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.foo.versions."2.0"]
         sdist = false
     "#})?;

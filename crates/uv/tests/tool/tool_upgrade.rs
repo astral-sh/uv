@@ -2268,14 +2268,7 @@ fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
 
 /// An index containing earlier synthetic tool releases and their dependencies.
 fn old_tool_index() -> PackseServer {
-    PackseServer::from_toml(indoc! {r#"
-        name = "old-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -2296,14 +2289,7 @@ fn old_tool_index() -> PackseServer {
 
 /// Later synthetic releases change dependencies to exercise upgrade and removal behavior.
 fn new_tool_index() -> PackseServer {
-    PackseServer::from_toml(indoc! {r#"
-        name = "new-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false

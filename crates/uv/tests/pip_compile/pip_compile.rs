@@ -53,7 +53,7 @@ use uv_test::assert_link_target;
 #[cfg(feature = "test-universal")]
 use uv_test::diff_snapshot;
 use uv_test::package_server::PackageServer;
-use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata, Scenario};
+use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata};
 use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{
     DEFAULT_PYTHON_VERSION, TestContext, copy_dir_ignore, download_to_disk, uv_snapshot,
@@ -408,14 +408,14 @@ fn compile_constraints_many_versions() -> Result<()> {
         );
     }
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("package")?,
         Package {
             versions: package_versions,
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("dependency")?,
         Package {
             versions: BTreeMap::from([(
@@ -427,7 +427,7 @@ fn compile_constraints_many_versions() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("package<2")?;
@@ -5498,14 +5498,7 @@ fn generate_hashes_no_binary_preview() -> Result<()> {
 fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
     // The cutoff falls between the 2024-03-23 uploads and the 2024-03-25 uploads.
     let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-24T00:00:00Z");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "exclude-newer-binary-policies"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = { upload_time = "2024-03-23T00:00:00Z" }
         wheel = { upload_time = "2024-03-25T00:00:00Z" }
@@ -5556,14 +5549,7 @@ fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
 #[test]
 fn generate_hashes_binary_package_overrides_preview() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "artifact-hash-filtering"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-any", "py3-none-win_amd64"]
 
@@ -10677,8 +10663,8 @@ fn universal_unnecessary_python() -> Result<()> {
 #[test]
 fn universal_marker_propagation() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("torch")?,
         Package {
             versions: BTreeMap::from([
@@ -10701,7 +10687,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("torchvision")?,
         Package {
             versions: BTreeMap::from([
@@ -10726,7 +10712,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str(indoc::indoc! {r"
@@ -11957,8 +11943,8 @@ fn editable_direct_dependency() -> Result<()> {
 fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("foo")?,
         Package {
             versions: BTreeMap::from([
@@ -11979,7 +11965,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent-b")?,
         Package {
             versions: BTreeMap::from([(
@@ -11992,7 +11978,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12104,8 +12090,8 @@ fn editable_scoped_exclusion_missing_path() -> Result<()> {
 fn scoped_exclusion_recursive_extra() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12121,7 +12107,7 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12162,8 +12148,8 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
 fn shadowed_scoped_override_candidate_policy() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12184,7 +12170,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("existing")?,
         Package {
             versions: BTreeMap::from([(
@@ -12196,7 +12182,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("yanked-target")?,
         Package {
             versions: BTreeMap::from([
@@ -12218,7 +12204,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12235,7 +12221,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12293,8 +12279,8 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
 fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12315,7 +12301,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([
@@ -12338,7 +12324,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -16157,14 +16143,7 @@ fn universal_required_environment() -> Result<()> {
 #[test]
 fn universal_required_environment_find_links_no_build() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "required-environment-find-links-no-build"
-
-        [root]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-manylinux_2_17_x86_64"]
     "#})?;
@@ -18829,21 +18808,13 @@ fn pep_751_compile_url_sdist() -> Result<()> {
 fn pep_751_compile_missing_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "pylock-compile-missing-hashes"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
         [packages.jinja2.versions."3.1.2"]
         requires = ["markupsafe>=2.0"]
         sdist = false
 
         [packages.markupsafe.versions."2.1.5"]
     "#})?;
-    let server = PackseServer::from_scenario_without_hashes(&scenario);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("jinja2<=3.1.2")?;
@@ -19773,15 +19744,7 @@ fn compile_broken_active_venv() -> Result<()> {
 #[test]
 fn pubgrub_incompatible_self_dependency() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "incompatible-self-dependency"
-
-        [root]
-        requires = ["a"]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["a>=2.0.0"]
     "#})?;
