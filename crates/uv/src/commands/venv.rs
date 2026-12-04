@@ -405,7 +405,10 @@ pub(crate) async fn venv(
             "source {}",
             shlex_posix(scripts.join("activate.csh"))
         )),
-        Some(Shell::Powershell) => Some(shlex_windows(scripts.join("activate"), Shell::Powershell)),
+        Some(Shell::Powershell) => Some(shlex_windows(
+            scripts.join("activate.ps1"),
+            Shell::Powershell,
+        )),
         Some(Shell::Cmd) => Some(shlex_windows(scripts.join("activate"), Shell::Cmd)),
     };
     if let Some(act) = activation {

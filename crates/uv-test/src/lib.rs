@@ -1156,11 +1156,11 @@ impl TestContext {
 
         // Make virtual environment activation cross-platform and shell-agnostic
         filters.push((
-            r"Activate with: (.*)\\Scripts\\activate".to_string(),
+            r"Activate with: (.*)\\Scripts\\activate(?:\.ps1)?".to_string(),
             "Activate with: source $1/[BIN]/activate".to_string(),
         ));
         filters.push((
-            r"Activate with: Scripts\\activate".to_string(),
+            r"Activate with: Scripts\\activate(?:\.ps1)?".to_string(),
             "Activate with: source [BIN]/activate".to_string(),
         ));
         filters.push((

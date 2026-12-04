@@ -45,18 +45,22 @@ pub fn quote_nushell(value: &str) -> String {
 
 /// Quote a path, if necessary, for safe use in `PowerShell` and `cmd`.
 pub fn shlex_windows(executable: impl AsRef<Path>, shell: Shell) -> String {
-    // Convert to a display path.
     let executable = executable.as_ref().user_display().to_string();
 
-    // Wrap the executable in quotes (and a `&` invocation on PowerShell), if it contains spaces.
-    if executable.contains(' ') {
-        if shell == Shell::Powershell {
-            // For PowerShell, wrap in a `&` invocation.
-            format!("& \"{executable}\"")
-        } else {
-            // Otherwise, assume `cmd`, which doesn't need the `&`.
-            format!("\"{executable}\"")
+    // PowerShell also recognizes typographic apostrophes as string delimiters.
+    let quotes = ['\'', '‘', '’', '‚', '‛'];
+    if shell == Shell::Powershell && (executable.contains(' ') || executable.contains(quotes)) {
+        let mut command = String::from("& '");
+        for character in executable.chars() {
+            if quotes.contains(&character) {
+                command.push(character);
+            }
+            command.push(character);
         }
+        command.push('\'');
+        command
+    } else if executable.contains(' ') {
+        format!("\"{executable}\"")
     } else {
         executable
     }
@@ -64,7 +68,13 @@ pub fn shlex_windows(executable: impl AsRef<Path>, shell: Shell) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shlex_posix;
+    use super::{shlex_posix, shlex_windows};
+    use crate::Shell;
+
+    #[test]
+    fn powershell_apostrophe() {
+        assert_eq!(shlex_windows("O'Brien", Shell::Powershell), "& 'O''Brien'");
+    }
 
     #[test]
     fn posix_safe_path() {
