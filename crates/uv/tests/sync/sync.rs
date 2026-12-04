@@ -52,7 +52,8 @@ fn sync() -> Result<()> {
     Ok(())
 }
 
-/// Pin the variant metadata even when the index omits its hash.
+/// Pin the variant metadata even when the index omits its hash. Exclude yanked variants
+/// from the lock even when resolving from an sdist.
 #[tokio::test]
 async fn lock_registry_wheel_variants() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -69,7 +70,7 @@ async fn lock_registry_wheel_variants() -> Result<()> {
         wheels.mkl.properties = ["blas :: library :: mkl"]
         wheels.openblas.properties = ["blas :: library :: openblas"]
     "#})?;
-    // Serve the Packse files through an index that omits the metadata hash.
+    // Packse applies the yank to an entire version. Advertise it on just the variant.
     let index = MockServer::start().await;
     let artifacts = files
         .files()
@@ -83,6 +84,7 @@ async fn lock_registry_wheel_variants() -> Result<()> {
                 "filename": filename,
                 "url": files.file_url(filename),
                 "hashes": hashes,
+                "yanked": filename.ends_with("-mkl.whl"),
             })
         })
         .collect::<Vec<_>>();
@@ -129,7 +131,6 @@ async fn lock_registry_wheel_variants() -> Result<()> {
         source = { registry = "http://[LOCALHOST]/simple/" }
         sdist = { url = "http://[LOCALHOST]/files/ok-1.0.0.tar.gz", hash = "sha256:1e5caa41c59b88b932c16a63a5269420e6d47a302a18ae36cbe5f7e59df02a70" }
         wheels = [
-            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-mkl.whl", hash = "sha256:5f325ceed46de0970e0a59135b6abf04fc7ca1825377f75c9a8ae39b7ae14ea3" },
             { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-openblas.whl", hash = "sha256:fa9eeab1253015c07544cbfbac6cc61a5a8d2c5d19d02f110b3e74650886d168" },
             { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any.whl", hash = "sha256:54e4bf9351a98a0200e12f1baa68bf1b559d0f8882ce3b1f0a786b77f8793283" },
         ]

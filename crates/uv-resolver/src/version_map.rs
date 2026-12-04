@@ -884,16 +884,17 @@ impl VersionMapLazy {
             return WheelCompatibility::Incompatible(IncompatibleWheel::ExcludeNewer(upload_time));
         }
 
-        // Check if binaries are disabled
-        if self.no_binary {
-            return WheelCompatibility::Incompatible(IncompatibleWheel::NoBinary);
+        // A lock can retain wheels even with `--no-binary`. Check yanks first so the
+        // lock can exclude disallowed variants even when resolving from an sdist.
+        if let Some(yanked) = yanked
+            && yanked.is_yanked()
+            && !self.allowed_yanks.contains(name, version)
+        {
+            return WheelCompatibility::Incompatible(IncompatibleWheel::Yanked(yanked.clone()));
         }
 
-        // Check if yanked
-        if let Some(yanked) = yanked {
-            if yanked.is_yanked() && !self.allowed_yanks.contains(name, version) {
-                return WheelCompatibility::Incompatible(IncompatibleWheel::Yanked(yanked.clone()));
-            }
+        if self.no_binary {
+            return WheelCompatibility::Incompatible(IncompatibleWheel::NoBinary);
         }
 
         if filename.variant().is_some() && !uv_preview::is_enabled(PreviewFeature::WheelVariants) {
