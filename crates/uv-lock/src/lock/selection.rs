@@ -13,10 +13,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use uv_configuration::{DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults};
 use uv_normalize::{ExtraName, PackageName};
-use uv_pep508::{ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra};
+use uv_pep508::{ExtraOperator, MarkerEnvironment, MarkerExpression, MarkerTree, MarkerValueExtra};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 
-use uv_resolver_types::universal_marker::encode_conflict_item;
+use uv_resolver_types::universal_marker::{ActivatedConflictItems, encode_conflict_item};
 
 use crate::lock::{LockErrorKind, PackageIndex};
 use crate::{Installable, InstallableRootKind, LockError, Package};
@@ -36,6 +36,29 @@ impl<'lock> SelectionGraph<'lock> {
         extras: &ExtrasSpecificationWithDefaults,
         groups: &DependencyGroupsWithDefaults,
     ) -> Result<Self, LockError> {
+        let roots = target
+            .roots()
+            .map(|root| (root, InstallableRootKind::Production))
+            .chain(
+                target
+                    .group_root(groups)
+                    .map(|root| (root, InstallableRootKind::DependencyGroups)),
+            )
+            .filter(|(name, _)| !prune.contains(name))
+            .map(|(name, kind)| Ok((target.lock().find_root(name)?, kind)))
+            .collect::<Result<Vec<_>, LockError>>()?;
+        Ok(Self::from_roots(target, roots, true, prune, extras, groups))
+    }
+
+    /// Include only the given packages when materializing a subgraph of a lock.
+    pub(super) fn from_roots(
+        target: &(impl Installable<'lock> + ?Sized),
+        roots: impl IntoIterator<Item = (&'lock Package, InstallableRootKind)>,
+        include_manifest: bool,
+        prune: &[PackageName],
+        extras: &ExtrasSpecificationWithDefaults,
+        groups: &DependencyGroupsWithDefaults,
+    ) -> Self {
         let size_guess = target.lock().packages.len();
         let mut graph = Graph::<Node<'lock>, Edge<'lock>>::with_capacity(size_guess, size_guess);
         let mut node_by_package = vec![None; size_guess];
@@ -47,29 +70,7 @@ impl<'lock> SelectionGraph<'lock> {
         let root = graph.add_node(Node::Root);
 
         // Add the workspace packages and any additional dependency-group roots to the queue.
-        for (root_name, root_kind) in target
-            .roots()
-            .map(|root| (root, InstallableRootKind::Production))
-            .chain(
-                target
-                    .group_root(groups)
-                    .map(|root| (root, InstallableRootKind::DependencyGroups)),
-            )
-        {
-            if prune.contains(root_name) {
-                continue;
-            }
-
-            let dist = target
-                .lock()
-                .find_by_name(root_name)
-                .map_err(|_| LockErrorKind::MultipleRootPackages {
-                    name: root_name.clone(),
-                })?
-                .ok_or_else(|| LockErrorKind::MissingRootPackage {
-                    name: root_name.clone(),
-                })?;
-
+        for (dist, root_kind) in roots {
             if root_kind == InstallableRootKind::Production && groups.prod() {
                 // Track the activated package in the list of known conflicts.
                 activated_items.insert(ConflictItem::from(dist.id.name.clone()));
@@ -146,78 +147,80 @@ impl<'lock> SelectionGraph<'lock> {
             }
         }
 
-        // Add requirements that are exclusive to the workspace root (e.g., dependency groups in
-        // non-project workspace roots).
-        let root_requirements = target
-            .lock()
-            .requirements()
-            .iter()
-            .chain(
-                target
-                    .lock()
-                    .dependency_groups()
-                    .iter()
-                    .filter_map(|(group, deps)| {
-                        if target.includes_group(None, group, groups) {
-                            Some(deps)
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten(),
-            )
-            .filter(|dep| !prune.contains(&dep.name))
-            .collect::<Vec<_>>();
-
-        // Index the lockfile by package name, to avoid making multiple passes over the lockfile.
-        if !root_requirements.is_empty() {
-            let by_name: FxHashMap<_, Vec<_>> = {
-                let names = root_requirements
-                    .iter()
-                    .map(|dep| &dep.name)
-                    .collect::<FxHashSet<_>>();
-                target.lock().packages().iter().fold(
-                    FxHashMap::with_capacity_and_hasher(size_guess, FxBuildHasher),
-                    |mut map, package| {
-                        if names.contains(&package.id.name) {
-                            map.entry(&package.id.name).or_default().push(package);
-                        }
-                        map
-                    },
+        if include_manifest {
+            // Add requirements that are exclusive to the workspace root (e.g., dependency groups in
+            // non-project workspace roots).
+            let root_requirements = target
+                .lock()
+                .requirements()
+                .iter()
+                .chain(
+                    target
+                        .lock()
+                        .dependency_groups()
+                        .iter()
+                        .filter_map(|(group, deps)| {
+                            if target.includes_group(None, group, groups) {
+                                Some(deps)
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten(),
                 )
-            };
+                .filter(|dep| !prune.contains(&dep.name))
+                .collect::<Vec<_>>();
 
-            for requirement in root_requirements {
-                for dist in by_name.get(&requirement.name).into_iter().flatten() {
-                    // Determine whether this entry is relevant for the requirement by
-                    // intersecting and simplifying the markers.
-                    let Some(marker) = target.lock().root_requirement_marker(requirement, dist)
-                    else {
-                        continue;
-                    };
-                    let package_index = target.lock().by_id[&dist.id];
-
-                    // Add the dependency to the graph and get its index.
-                    let dep_index = *node_by_package[package_index.0]
-                        .get_or_insert_with(|| graph.add_node(Node::Package(dist)));
-
-                    // Add an edge from the root.
-                    graph.add_edge(
-                        root,
-                        dep_index,
-                        Edge::Prod {
-                            marker,
-                            dep_extras: requirement.extras.iter().collect(),
+            // Index the lockfile by package name, to avoid making multiple passes over the lockfile.
+            if !root_requirements.is_empty() {
+                let by_name: FxHashMap<_, Vec<_>> = {
+                    let names = root_requirements
+                        .iter()
+                        .map(|dep| &dep.name)
+                        .collect::<FxHashSet<_>>();
+                    target.lock().packages().iter().fold(
+                        FxHashMap::with_capacity_and_hasher(size_guess, FxBuildHasher),
+                        |mut map, package| {
+                            if names.contains(&package.id.name) {
+                                map.entry(&package.id.name).or_default().push(package);
+                            }
+                            map
                         },
-                    );
+                    )
+                };
 
-                    // Push its dependencies on the queue.
-                    if seen.insert((package_index, None)) {
-                        queue.push_back((package_index, None));
-                    }
-                    for extra in &requirement.extras {
-                        if seen.insert((package_index, Some(extra))) {
-                            queue.push_back((package_index, Some(extra)));
+                for requirement in root_requirements {
+                    for dist in by_name.get(&requirement.name).into_iter().flatten() {
+                        // Determine whether this entry is relevant for the requirement by
+                        // intersecting and simplifying the markers.
+                        let Some(marker) = target.lock().root_requirement_marker(requirement, dist)
+                        else {
+                            continue;
+                        };
+                        let package_index = target.lock().by_id[&dist.id];
+
+                        // Add the dependency to the graph and get its index.
+                        let dep_index = *node_by_package[package_index.0]
+                            .get_or_insert_with(|| graph.add_node(Node::Package(dist)));
+
+                        // Add an edge from the root.
+                        graph.add_edge(
+                            root,
+                            dep_index,
+                            Edge::Prod {
+                                marker,
+                                dep_extras: requirement.extras.iter().collect(),
+                            },
+                        );
+
+                        // Push its dependencies on the queue.
+                        if seen.insert((package_index, None)) {
+                            queue.push_back((package_index, None));
+                        }
+                        for extra in &requirement.extras {
+                            if seen.insert((package_index, Some(extra))) {
+                                queue.push_back((package_index, Some(extra)));
+                            }
                         }
                     }
                 }
@@ -282,11 +285,33 @@ impl<'lock> SelectionGraph<'lock> {
             }
         }
 
-        Ok(Self {
+        Self {
             graph,
             root,
             activated_items,
-        })
+        }
+    }
+
+    /// Resolve all conflict markers in the same environment before installing any dependencies.
+    pub(super) fn activate(
+        &self,
+        conflicts: &Conflicts,
+        environment: &MarkerEnvironment,
+    ) -> Result<ActivatedConflictItems, LockError> {
+        let resolution =
+            ConflictResolution::solve(&self.graph, self.root, &self.activated_items, conflicts);
+        let applies = |marker: MarkerTree| marker.evaluate(environment, &[]);
+        resolution.validate(conflicts, applies)?;
+        let mut activated = Vec::new();
+        for (item, &index) in &resolution.variables.by_item {
+            let (lower, upper) = resolution.bounds[index];
+            if applies(lower) {
+                activated.push(item);
+            } else if applies(upper) {
+                return Err(LockErrorKind::UnresolvedInstallConflict.into());
+            }
+        }
+        Ok(activated.into_iter().collect())
     }
 }
 

@@ -1,13 +1,10 @@
-use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 
 use either::Either;
-use itertools::Itertools;
 use petgraph::Graph;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use uv_configuration::{
     BuildOptions, DependencyGroupsWithDefaults, ExtrasSpecification,
@@ -16,11 +13,11 @@ use uv_configuration::{
 use uv_distribution_types::{Edge, FirstParty, Node, Resolution, ResolvedDist};
 use uv_normalize::{DefaultExtras, ExtraName, GroupName, PackageName};
 use uv_platform_tags::Tags;
-use uv_pypi_types::{ConflictKind, ConflictSet, ResolverMarkerEnvironment};
+use uv_pypi_types::{ConflictItem, ConflictSet, ResolverMarkerEnvironment};
 
-use uv_resolver_types::UniversalMarker;
 use uv_resolver_types::universal_marker::ActivatedConflictItems;
 
+use crate::lock::selection::SelectionGraph;
 use crate::lock::{
     Dependency, DependencySelectionContext, HashedDist, LockErrorKind, Package, PackageIndex,
     SelectedDependency, TagPolicy,
@@ -32,45 +29,6 @@ fn excluded_node(package: &Package) -> Node {
     Node::Excluded {
         name: package.name().clone(),
         version: package.version().cloned(),
-    }
-}
-
-fn newly_activated_extras<'lock>(
-    dep: &'lock Dependency,
-    activated_extras: &[(&'lock PackageName, &'lock ExtraName)],
-) -> Vec<(&'lock PackageName, &'lock ExtraName)> {
-    dep.extra
-        .iter()
-        .filter_map(|extra| {
-            let key = (&dep.package_id.name, extra);
-            (!activated_extras.contains(&key)).then_some(key)
-        })
-        .collect()
-}
-
-/// Record another condition under which a locked package and optional extra are reachable.
-///
-/// Returns `true` when the combined reachability changed.
-fn add_reachability<'lock>(
-    reachability: &mut FxHashMap<(PackageIndex, Option<&'lock ExtraName>), UniversalMarker>,
-    key: (PackageIndex, Option<&'lock ExtraName>),
-    marker: UniversalMarker,
-) -> bool {
-    match reachability.entry(key) {
-        Entry::Occupied(mut entry) => {
-            let mut combined = *entry.get();
-            combined.or(marker);
-            if combined == *entry.get() {
-                false
-            } else {
-                entry.insert(combined);
-                true
-            }
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(marker);
-            true
-        }
     }
 }
 
@@ -141,18 +99,7 @@ pub trait Installable<'lock> {
         build_options: &BuildOptions,
         install_options: &InstallOptions,
     ) -> Result<Resolution, LockError> {
-        let resolve_root = |root_name: &PackageName| {
-            self.lock()
-                .find_by_name(root_name)
-                .map_err(|_| LockErrorKind::MultipleRootPackages {
-                    name: root_name.clone(),
-                })?
-                .ok_or_else(|| {
-                    LockError::from(LockErrorKind::MissingRootPackage {
-                        name: root_name.clone(),
-                    })
-                })
-        };
+        let resolve_root = |name: &PackageName| self.lock().find_root(name);
         let roots = self
             .roots()
             .map(&resolve_root)
@@ -231,8 +178,8 @@ trait InstallableExt<'lock>: Installable<'lock> {
     /// included in addition to `roots`.
     fn to_resolution_from_packages(
         &self,
-        roots: &[&Package],
-        group_root: Option<&Package>,
+        roots: &[&'lock Package],
+        group_root: Option<&'lock Package>,
         include_manifest: bool,
         selection_context: DependencySelectionContext<'lock>,
         marker_env: &ResolverMarkerEnvironment,
@@ -248,78 +195,50 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
         let mut queue: VecDeque<(PackageIndex, Option<&ExtraName>)> = VecDeque::new();
         let mut seen = FxHashSet::default();
-        let mut conflict_reachability = FxHashMap::default();
-        let mut activated_projects: Vec<&PackageName> = vec![];
-        let mut activated_extras: Vec<(&PackageName, &ExtraName)> = vec![];
-        let mut activated_groups: Vec<(&PackageName, &GroupName)> = vec![];
         let has_conflicts = !self.lock().conflicts().is_empty();
         let validate_conflicts = !include_manifest && has_conflicts;
         let mut dependencies_for_conflict_validation = vec![];
 
         let root = petgraph.add_node(Node::Root);
 
-        match selection_context {
-            DependencySelectionContext::None => {}
-            DependencySelectionContext::Production(project) => {
-                activated_projects.push(project);
-            }
-            DependencySelectionContext::Group(project, group) => {
-                activated_groups.push((project, group));
-            }
-        }
-
-        // Determine the set of activated extras and groups, from the root.
-        //
-        // Extras activated by dependency groups (via `pkg[extra]` entries in the group) are
-        // accumulated below, when we process the groups themselves. This ensures that when we
-        // later evaluate conflict markers on transitive dependencies, self-extras enabled by an
-        // active group are treated as enabled.
-        //
-        // TODO(zanieb): For completeness, the group-dep loop below still has two structural
-        // soundness gaps. Neither is reachable through lockfiles the resolver currently
-        // produces — they'd require a group-dep entry with a strict positive conflict marker
-        // referencing an extra *other* than the entry's own self-extra, and the resolver
-        // either emits self-extra markers (handled by `newly_activated_extras` below) or
-        // markers with vacuously-true disjuncts. But the code should still handle them:
-        //
-        // 1. Ordering: an earlier group-dep entry whose marker references an extra activated
-        //    by a later entry is evaluated with an incomplete `activated_extras` set.
-        // 2. Transitive self-extras: a group dep `pkg[a]` where `pkg.optional_dependencies.a`
-        //    includes `pkg[b]` only activates `(pkg, b)` during the first-pass traversal
-        //    below, so any group dep whose marker needs `(pkg, b)` is evaluated too early.
-        //
-        // Fixing these correctly likely means iterating group-dep activation to a fixed point
-        // or interleaving it with the first-pass traversal.
-        if has_conflicts {
-            for dist in roots.iter().copied() {
-                // Track the activated extras.
-                if groups.prod() {
-                    activated_projects.push(&dist.id.name);
-                    for extra in extras.extra_names(dist.optional_dependencies.keys()) {
-                        activated_extras.push((&dist.id.name, extra));
-                    }
-                }
-            }
-
-            for dist in roots.iter().copied().chain(group_root) {
-                for group in dist
-                    .dependency_groups
-                    .keys()
-                    .filter(|group| self.includes_group(Some(&dist.id.name), group, groups))
-                {
-                    activated_groups.push((&dist.id.name, group));
-                }
-            }
-        }
-
-        // Initialize the workspace roots.
-        let mut initialized_roots = vec![];
-        for (dist, root_kind) in roots
+        let roots = roots
             .iter()
             .copied()
             .map(|dist| (dist, InstallableRootKind::Production))
-            .chain(group_root.map(|dist| (dist, InstallableRootKind::DependencyGroups)))
-        {
+            .chain(group_root.map(|dist| (dist, InstallableRootKind::DependencyGroups)));
+
+        // A group dependency can depend on an extra requested by another group, even
+        // transitively. Resolve those requests before selecting any concrete package.
+        let activated = if has_conflicts {
+            let mut selection = SelectionGraph::from_roots(
+                self,
+                roots.clone(),
+                include_manifest,
+                &[],
+                extras,
+                groups,
+            );
+            match selection_context {
+                DependencySelectionContext::None => {}
+                DependencySelectionContext::Production(project) => {
+                    selection
+                        .activated_items
+                        .insert(ConflictItem::from(project.clone()));
+                }
+                DependencySelectionContext::Group(project, group) => {
+                    selection
+                        .activated_items
+                        .insert(ConflictItem::from((project.clone(), group.clone())));
+                }
+            }
+            selection.activate(self.lock().conflicts(), marker_env)?
+        } else {
+            ActivatedConflictItems::default()
+        };
+
+        // Initialize the workspace roots.
+        let mut initialized_roots = vec![];
+        for (dist, root_kind) in roots {
             // Add the workspace package to the graph.
             let package_index = self.lock().by_id[&dist.id];
             let index = petgraph.add_node(
@@ -343,18 +262,8 @@ trait InstallableExt<'lock>: Installable<'lock> {
             if root_kind == InstallableRootKind::Production && groups.prod() {
                 // Push its dependencies onto the queue.
                 queue.push_back((package_index, None));
-                add_reachability(
-                    &mut conflict_reachability,
-                    (package_index, None),
-                    UniversalMarker::TRUE,
-                );
                 for extra in extras.extra_names(dist.optional_dependencies.keys()) {
                     queue.push_back((package_index, Some(extra)));
-                    add_reachability(
-                        &mut conflict_reachability,
-                        (package_index, Some(extra)),
-                        UniversalMarker::TRUE,
-                    );
                 }
             }
 
@@ -374,16 +283,10 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 if validate_conflicts && dep.complexified_marker.has_conflict_marker() {
                     dependencies_for_conflict_validation.push((dist, dep));
                 }
-                let additional_activated_extras = newly_activated_extras(dep, &activated_extras);
-                if !dep.complexified_marker.evaluate(
-                    marker_env,
-                    activated_projects.iter().copied(),
-                    activated_extras
-                        .iter()
-                        .chain(additional_activated_extras.iter())
-                        .copied(),
-                    activated_groups.iter().copied(),
-                ) {
+                if !dep
+                    .complexified_marker
+                    .evaluate_activated(marker_env, &activated)
+                {
                     continue;
                 }
 
@@ -430,29 +333,11 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     Edge::Dev(group.clone()),
                 );
 
-                // Persist any self-extras activated by this group dependency (e.g., a group
-                // that references `pkg[extra]`). Without this, conflict markers on transitive
-                // dependencies gated by the activated extra would not evaluate to `true`
-                // during the graph traversals below.
-                for key in additional_activated_extras {
-                    activated_extras.push(key);
-                }
-
                 // Push its dependencies on the queue.
-                add_reachability(
-                    &mut conflict_reachability,
-                    (dep.index, None),
-                    dep.complexified_marker,
-                );
                 if seen.insert((dep.index, None)) {
                     queue.push_back((dep.index, None));
                 }
                 for extra in &dep.extra {
-                    add_reachability(
-                        &mut conflict_reachability,
-                        (dep.index, Some(extra)),
-                        dep.complexified_marker,
-                    );
                     if seen.insert((dep.index, Some(extra))) {
                         queue.push_back((dep.index, Some(extra)));
                     }
@@ -471,7 +356,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
-                    .find_by_markers(root_name, marker_env)
+                    .find_by_markers(root_name, marker_env, &activated)
                     .map_err(|_| LockErrorKind::MultipleRootPackages {
                         name: root_name.clone(),
                     })?
@@ -504,20 +389,10 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 petgraph.add_edge(root, index, Edge::Prod);
 
                 // Push its dependencies on the queue.
-                add_reachability(
-                    &mut conflict_reachability,
-                    (package_index, None),
-                    UniversalMarker::TRUE,
-                );
                 if seen.insert((package_index, None)) {
                     queue.push_back((package_index, None));
                 }
                 for extra in &dependency.extras {
-                    add_reachability(
-                        &mut conflict_reachability,
-                        (package_index, Some(extra)),
-                        UniversalMarker::TRUE,
-                    );
                     if seen.insert((package_index, Some(extra))) {
                         queue.push_back((package_index, Some(extra)));
                     }
@@ -546,7 +421,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
-                    .find_by_markers(root_name, marker_env)
+                    .find_by_markers(root_name, marker_env, &activated)
                     .map_err(|_| LockErrorKind::MultipleRootPackages {
                         name: root_name.clone(),
                     })?
@@ -589,156 +464,17 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 // Add the edge.
                 petgraph.add_edge(root, index, Edge::Dev(group.clone()));
 
-                // Persist any self-extras activated by this group dependency. Mirrors the
-                // handling in the package-level `dependency_groups` loop above; without this,
-                // conflict markers on transitive dependencies gated by the activated extra
-                // would not evaluate to `true` during the graph traversals below.
-                for extra in &dependency.extras {
-                    let key = (&dist.id.name, extra);
-                    if !activated_extras.contains(&key) {
-                        activated_extras.push(key);
-                    }
-                }
-
                 // Push its dependencies on the queue.
-                add_reachability(
-                    &mut conflict_reachability,
-                    (package_index, None),
-                    UniversalMarker::TRUE,
-                );
                 if seen.insert((package_index, None)) {
                     queue.push_back((package_index, None));
                 }
                 for extra in &dependency.extras {
-                    add_reachability(
-                        &mut conflict_reachability,
-                        (package_index, Some(extra)),
-                        UniversalMarker::TRUE,
-                    );
                     if seen.insert((package_index, Some(extra))) {
                         queue.push_back((package_index, Some(extra)));
                     }
                 }
             }
         }
-
-        // Below, we traverse the dependency graph in a breadth first manner
-        // twice. It's only in the second traversal that we actually build
-        // up our resolution graph. In the first traversal, we accumulate all
-        // activated extras. This includes the extras explicitly enabled on
-        // the CLI (which were gathered above) and the extras enabled via
-        // dependency specifications like `foo[extra]`. We need to do this
-        // to correctly support conflicting extras.
-        //
-        // In particular, the way conflicting extras works is by forking the
-        // resolver based on the extras that are declared as conflicting. But
-        // this forking needs to be made manifest somehow in the lock file to
-        // avoid multiple versions of the same package being installed into the
-        // environment. This is why "conflict markers" were invented. For
-        // example, you might have both `torch` and `torch+cpu` in your
-        // dependency graph, where the latter is only enabled when the `cpu`
-        // extra is enabled, and the former is specifically *not* enabled
-        // when the `cpu` extra is enabled.
-        //
-        // In order to evaluate these conflict markers correctly, we need to
-        // know whether the `cpu` extra is enabled when we visit the `torch`
-        // dependency. If we think it's disabled, then we'll erroneously
-        // include it if the extra is actually enabled. But in order to tell
-        // if it's enabled, we need to traverse the entire dependency graph
-        // first to inspect which extras are enabled!
-        //
-        // Of course, we don't need to do this at all if there aren't any
-        // conflicts. In which case, we skip all of this and just do the one
-        // traversal below.
-        if has_conflicts {
-            let mut activated_extras_set: BTreeSet<(&PackageName, &ExtraName)> =
-                activated_extras.iter().copied().collect();
-            let mut queue = queue.clone();
-            let mut reachability = conflict_reachability;
-            while let Some((package_index, extra)) = queue.pop_front() {
-                let package = self.lock().package(package_index);
-                let Some(parent_reachability) = reachability.get(&(package_index, extra)).copied()
-                else {
-                    continue;
-                };
-                for dep in package_dependencies(package, extra) {
-                    let mut dep_reachability = dep.complexified_marker;
-                    dep_reachability.and(parent_reachability);
-                    let additional_activated_extras =
-                        newly_activated_extras(dep, &activated_extras);
-                    if !dep_reachability.evaluate(
-                        marker_env,
-                        activated_projects.iter().copied(),
-                        activated_extras
-                            .iter()
-                            .chain(additional_activated_extras.iter())
-                            .copied(),
-                        activated_groups.iter().copied(),
-                    ) {
-                        continue;
-                    }
-                    // The dependency can still be visited provisionally before all activated
-                    // extras are known. The second traversal below will exclude it once those
-                    // extras are available. Crucially, `dep_reachability` includes the conditions
-                    // required to reach the parent package: dependency markers may have been
-                    // simplified under those conditions and cannot stand alone during this
-                    // preliminary traversal. Otherwise, an unreachable package could activate an
-                    // extra and cause the conflict check below to report a false positive.
-
-                    for key in additional_activated_extras {
-                        activated_extras_set.insert(key);
-                        activated_extras.push(key);
-                    }
-                    // Push its dependencies on the queue.
-                    if add_reachability(&mut reachability, (dep.index, None), dep_reachability) {
-                        queue.push_back((dep.index, None));
-                    }
-                    for extra in &dep.extra {
-                        if add_reachability(
-                            &mut reachability,
-                            (dep.index, Some(extra)),
-                            dep_reachability,
-                        ) {
-                            queue.push_back((dep.index, Some(extra)));
-                        }
-                    }
-                }
-            }
-            // At time of writing, it's somewhat expected that the set of
-            // conflicting extras is pretty small. With that said, the
-            // time complexity of the following routine is pretty gross.
-            // Namely, `set.contains` is linear in the size of the set,
-            // iteration over all conflicts is also obviously linear in
-            // the number of conflicting sets and then for each of those,
-            // we visit every possible pair of activated extra from above,
-            // which is quadratic in the total number of extras enabled. I
-            // believe the simplest improvement here, if it's necessary, is
-            // to adjust the `Conflicts` internals to own these sorts of
-            // checks. ---AG
-            for set in self.lock().conflicts().iter() {
-                for ((pkg1, extra1), (pkg2, extra2)) in
-                    activated_extras_set.iter().tuple_combinations()
-                {
-                    if set.contains(pkg1, *extra1) && set.contains(pkg2, *extra2) {
-                        return Err(LockErrorKind::ConflictingExtra {
-                            package1: (*pkg1).clone(),
-                            extra1: (*extra1).clone(),
-                            package2: (*pkg2).clone(),
-                            extra2: (*extra2).clone(),
-                        }
-                        .into());
-                    }
-                }
-            }
-        }
-
-        // Unlike the traversals above, this one never activates an extra, so the activated set is
-        // fixed for its duration and can be encoded once instead of once per dependency.
-        let activated = ActivatedConflictItems::new(
-            activated_projects.iter().copied(),
-            activated_extras.iter().copied(),
-            activated_groups.iter().copied(),
-        );
 
         while let Some((package_index, extra)) = queue.pop_front() {
             let package = self.lock().package(package_index);
@@ -833,16 +569,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         continue;
                     }
 
-                    let active = match item.kind() {
-                        ConflictKind::Project => activated_projects.contains(&item.package()),
-                        ConflictKind::Extra(extra) => {
-                            activated_extras.contains(&(item.package(), extra))
-                        }
-                        ConflictKind::Group(group) => {
-                            activated_groups.contains(&(item.package(), group))
-                        }
-                    };
-                    if active {
+                    if activated.contains(item) {
                         marker.assume_conflict_item(item);
                     } else {
                         marker.assume_not_conflict_item(item);
@@ -1019,6 +746,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use indoc::formatdoc;
+    use itertools::Itertools;
     use petgraph::visit::EdgeRef;
     use uv_configuration::{DependencyGroups, ExtrasSpecification};
     use uv_distribution_types::Name;

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -6,7 +7,7 @@ use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 
 use uv_redacted::SafeUrl;
-use uv_test::packse::PackseServer;
+use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::uv_snapshot;
 
 // All of the tests in this file should use `tool.uv.conflicts` in some way.
@@ -3005,6 +3006,122 @@ fn group_activates_self_extra() -> Result<()> {
     Checked 3 packages in [TIME]
     ");
 
+    Ok(())
+}
+
+/// An extra requested only by a discarded version must not conflict with the selected version.
+#[test]
+fn extra_conflict_discards_provisional_activation() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["backend", "frontend[legacy]"]
+
+        [tool.uv]
+        conflicts = [[
+            { package = "frontend", extra = "legacy" },
+            { package = "frontend", extra = "modern" },
+        ]]
+    "#})?;
+
+    // Before seeing frontend[legacy], uv can visit backend 2 and activate frontend[modern].
+    // Once legacy selects backend 1, nothing requests modern.
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"backend".parse()?, &"1.0.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"backend".parse()?, &"2.0.0".parse()?)
+        .requires(&["frontend[modern]".parse()?])
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"frontend".parse()?, &"1.0.0".parse()?)
+        .extras(&BTreeMap::from([
+            ("legacy".parse()?, vec!["backend==1".parse()?]),
+            ("modern".parse()?, vec!["backend==2".parse()?]),
+        ]))
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.sync().args(["--offline", "--no-index", "--find-links", "wheels"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + backend==1.0.0
+     + frontend==1.0.0
+    ");
+
+    Ok(())
+}
+
+/// Resolve extras requested through a workspace group before selecting a member's dependencies.
+#[test]
+fn group_dependency_uses_transitive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["member", "via"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+        via = { workspace = true }
+
+        [dependency-groups]
+        old = ["via"]
+
+        [tool.uv]
+        conflicts = [[{ package = "member", extra = "old" }, { package = "member", group = "new" }]]
+    "#})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        old = ["sortedcontainers==2.3.0"]
+
+        [dependency-groups]
+        common = ["sortedcontainers"]
+        new = ["sortedcontainers==2.4.0"]
+    "#})?;
+    context
+        .temp_dir
+        .child("via/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "via"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member[old]"]
+    "#})?;
+
+    // The common group would select 2.4.0 on its own. Once via requests member[old],
+    // both groups must use 2.3.0.
+    uv_snapshot!(context.filters(), context.sync().arg("--only-group").arg("common").arg("--only-group").arg("old").arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Resolved 4 packages in [TIME]
+    Would create lockfile at: uv.lock
+    Would download 3 packages
+    Would install 3 packages
+     + member @ file://[TEMP_DIR]/member
+     + sortedcontainers==2.3.0
+     + via @ file://[TEMP_DIR]/via
+    ");
     Ok(())
 }
 
