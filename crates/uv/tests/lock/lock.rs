@@ -2954,11 +2954,34 @@ async fn lock_group_source_preserves_archive_hash() -> Result<()> {
     ");
     assert!(!sentinel.exists());
 
-    // A source that replaces the archive itself should not inherit the original digest.
-    pyproject.write_str(&context.read("pyproject.toml").replace(
-        &format!("demo-pkg @ {archive_url}"),
-        "demo-pkg @ https://example.com/demo_pkg-1.0.0.tar.gz",
-    ))?;
+    Ok(())
+}
+
+/// A group source that selects a different archive must discard the original digest.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_group_source_discards_replaced_archive_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let version = "1.0.0".parse()?;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    let server = PackageServer::new(&name).await;
+    let archive_url = server.file_url(filename);
+    let original = generate_source_archive(&name, &version, "", None)?;
+    let digest = hex::encode(Sha256::digest(&original));
+    let replacement = generate_source_archive(&name, &version, "nested/", Some(sentinel.path()))?;
+    server.serve(filename, &replacement, None).await;
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["demo-pkg @ https://example.com/{filename}#sha256={digest}"]
+
+        [tool.uv.sources]
+        demo-pkg = {{ url = "{archive_url}", subdirectory = "nested", group = "dev" }}
+    "#})?;
+
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
