@@ -2908,6 +2908,68 @@ async fn lock_sdist_registry_relock_hash_mismatch() -> Result<()> {
     Ok(())
 }
 
+/// A group source can select a subdirectory without changing the archive's expected digest.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_group_source_preserves_archive_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let version = "1.0.0".parse()?;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    let server = PackageServer::new(&name).await;
+    let archive_url = server.file_url(filename);
+    let trusted = generate_source_archive(&name, &version, "nested/", None)?;
+    let replacement = generate_source_archive(&name, &version, "nested/", Some(sentinel.path()))?;
+    let digest = hex::encode(Sha256::digest(&trusted));
+    let context = context
+        .with_filter((digest.clone(), "[TRUSTED_HASH]"))
+        .with_filter((
+            hex::encode(Sha256::digest(&replacement)),
+            "[REPLACEMENT_HASH]",
+        ));
+    server.serve(filename, &replacement, None).await;
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["demo-pkg @ {archive_url}#sha256={digest}"]
+
+        [tool.uv.sources]
+        demo-pkg = {{ url = "{archive_url}", subdirectory = "nested", group = "dev" }}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#subdirectory=nested&sha256=[TRUSTED_HASH]`
+      cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#subdirectory=nested&sha256=[TRUSTED_HASH]`
+
+             Expected:
+               sha256:[TRUSTED_HASH]
+
+             Computed:
+               sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(!sentinel.exists());
+
+    // A source that replaces the archive itself should not inherit the original digest.
+    pyproject.write_str(&context.read("pyproject.toml").replace(
+        &format!("demo-pkg @ {archive_url}"),
+        "demo-pkg @ https://example.com/demo_pkg-1.0.0.tar.gz",
+    ))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+    assert!(sentinel.exists());
+
+    Ok(())
+}
+
 /// Validate a locked source archive before invoking its potentially untrusted build backend.
 #[cfg(feature = "test-universal")]
 #[tokio::test]

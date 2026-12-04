@@ -21,7 +21,7 @@ use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerTree, VerbatimUrl, VersionOrUrl, looks_like_git_repository};
 use uv_pypi_types::{
-    ConflictItem, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
+    ConflictItem, Hashes, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
     VerbatimParsedUrl,
 };
 use uv_redacted::policy::Raw;
@@ -823,11 +823,23 @@ fn url_source(
     if verbatim_url.fragment().is_some() {
         return Err(LoweringError::ForbiddenFragment(url.into_url()));
     }
+    let mut fragments = Vec::new();
     if let Some(subdirectory) = subdirectory.as_ref() {
         let subdirectory = subdirectory
             .to_str()
             .ok_or_else(|| LoweringError::NonUtf8Path(subdirectory.to_path_buf()))?;
-        verbatim_url.set_fragment(Some(&format!("subdirectory={subdirectory}")));
+        fragments.push(format!("subdirectory={subdirectory}"));
+    }
+    // A hash covers the whole archive, even if the source selects a different subdirectory.
+    if let Some(VersionOrUrl::Url(original)) = &requirement.version_or_url
+        && let ParsedUrl::Archive(archive) = &original.parsed_url
+        && let Some(fragment) = original.verbatim.fragment()
+        && archive.url.without_credentials() == url.as_url().without_credentials()
+    {
+        fragments.extend(Hashes::url_hash_parameters(fragment).map(str::to_owned));
+    }
+    if !fragments.is_empty() {
+        verbatim_url.set_fragment(Some(&fragments.join("&")));
     }
 
     let ext = match DistExtension::from_path(url.path()) {
