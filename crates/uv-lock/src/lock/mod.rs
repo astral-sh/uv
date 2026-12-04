@@ -92,6 +92,7 @@ mod inputs;
 mod installable;
 mod map;
 mod requirements;
+mod selection;
 mod serialize;
 mod tree;
 mod versions;
