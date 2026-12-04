@@ -99,6 +99,34 @@ impl<'lock> ExportableRequirements<'lock> {
         install_options: &'lock InstallOptions,
         virtual_packages: VirtualPackages,
     ) -> Result<Self, LockError> {
+        Self::from_lock_with_selection_markers(
+            target,
+            prune,
+            extras,
+            groups,
+            annotate,
+            install_options,
+            virtual_packages,
+            |_| MarkerTree::TRUE,
+            |_, _| MarkerTree::TRUE,
+        )
+    }
+
+    /// Build the export graph with a marker for each selected root extra and dependency group.
+    ///
+    /// The group callback receives the owning package, or `None` for a workspace without a
+    /// root project. Production roots remain unconditional.
+    fn from_lock_with_selection_markers(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        extras: &ExtrasSpecificationWithDefaults,
+        groups: &DependencyGroupsWithDefaults,
+        annotate: bool,
+        install_options: &'lock InstallOptions,
+        virtual_packages: VirtualPackages,
+        extra_selection_marker: impl Fn(&ExtraName) -> MarkerTree,
+        group_selection_marker: impl Fn(Option<&PackageName>, &GroupName) -> MarkerTree,
+    ) -> Result<Self, LockError> {
         let size_guess = target.lock().packages.len();
         let mut graph = Graph::<Node<'lock>, Edge<'lock>>::with_capacity(size_guess, size_guess);
         let mut node_by_package = vec![None; size_guess];
@@ -116,7 +144,7 @@ impl<'lock> ExportableRequirements<'lock> {
         let group_marker = |package: Option<&PackageName>, group: &GroupName| {
             target
                 .includes_group(package, group, groups)
-                .then_some(MarkerTree::TRUE)
+                .then(|| group_selection_marker(package, group))
         };
 
         let root = graph.add_node(Node::Root);
@@ -149,7 +177,7 @@ impl<'lock> ExportableRequirements<'lock> {
                     queue.push_back((package_index, Some(extra)));
                     root_selection_markers.insert(
                         ConflictItem::from((dist.id.name.clone(), extra.clone())),
-                        marker,
+                        extra_selection_marker(extra),
                     );
                 }
             }
