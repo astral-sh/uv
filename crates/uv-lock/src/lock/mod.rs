@@ -3377,6 +3377,32 @@ impl Lock {
         &self.manifest.dependency_groups
     }
 
+    /// Find an explicit workspace group source that a fresh lock would have to add.
+    ///
+    /// Compare declarations in the manifest. A marker can exclude a package from the
+    /// resolution even though the lockfile records its source.
+    pub fn missing_group_source(
+        &self,
+        root: &Path,
+        dependency_groups: &BTreeMap<GroupName, Vec<Requirement>>,
+    ) -> Result<Option<LockSatisfactionError>, LockError> {
+        for (group, requirements) in dependency_groups {
+            let expected = requirements::explicit_sources(requirements, root)?;
+            if expected.is_empty() {
+                continue;
+            }
+            let locked = self.dependency_groups().get(group).into_iter().flatten();
+            let actual = requirements::explicit_sources(locked, root)?;
+            if let Some((package, _)) = expected.difference(&actual).next() {
+                return Ok(Some(LockSatisfactionError::MissingGroupSource {
+                    group: group.clone(),
+                    package: package.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns the environment-specific direct dependency selections for a lock target.
     ///
     /// If `project_name` is provided, dependencies attached to that package are used. Otherwise,
@@ -6404,6 +6430,16 @@ pub enum LockSatisfactionError {
         BTreeSet<NameRequirementSpecification>,
         BTreeSet<NameRequirementSpecification>,
     ),
+    /// A workspace dependency group specifies a new source.
+    #[error(
+        "Dependency group `{group}` uses a new source for `{package}`",
+        group = .group.cyan(),
+        package = .package.cyan(),
+    )]
+    MissingGroupSource {
+        group: GroupName,
+        package: PackageName,
+    },
     /// The lockfile uses a different set of dependency groups.
     #[error("{}", dependency_group_changes(None, .0, .1))]
     MismatchedDependencyGroups(
