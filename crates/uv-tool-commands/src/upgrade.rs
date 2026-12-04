@@ -484,6 +484,7 @@ async fn upgrade_tool(
                 cache,
                 environment.environment(),
                 &tags,
+                settings.resolver.variants_target.as_ref(),
             )?;
             let plan_is_empty = plan.is_empty();
             let changes_tool = plan.cached.iter().any(|dist| dist.name() == name)

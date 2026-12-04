@@ -15,6 +15,7 @@ use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
     Index, IndexLocations, IndexUrl, IndexUrlError, MinimumLibcVersion, Origin,
     PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex, StaticMetadata,
+    SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
@@ -688,6 +689,7 @@ impl From<IndexOptions> for PipOptions {
 /// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
+    pub variants_target: Option<SupportedVariantProperties>,
     pub indexes: IndexOptions,
     pub index_strategy: Option<IndexStrategy>,
     pub keyring_provider: Option<KeyringProviderType>,
@@ -765,6 +767,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             no_binary_package,
         } = value;
         Self {
+            variants_target: None,
             indexes: IndexOptions {
                 index,
                 proxy_index,
@@ -2604,6 +2607,7 @@ impl From<ToolOptions> for ToolOptionsWire {
 impl From<ToolOptions> for ResolverInstallerOptions {
     fn from(value: ToolOptions) -> Self {
         Self {
+            variants_target: None,
             indexes: IndexOptions {
                 index: value.index,
                 proxy_index: None,

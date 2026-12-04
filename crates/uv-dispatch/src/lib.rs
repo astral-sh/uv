@@ -27,7 +27,8 @@ use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
     CachedDist, ConfigSettings, DependencyMetadata, ExtraBuildRequires, ExtraBuildVariables,
     Identifier, IndexCapabilities, IndexLocations, IsBuildBackendError, Name,
-    PackageConfigSettings, Requirement, Resolution, SourceDist, VersionOrUrlRef,
+    PackageConfigSettings, Requirement, Resolution, SourceDist, SupportedVariantProperties,
+    VersionOrUrlRef,
 };
 use uv_git::GitResolver;
 use uv_installer::{InstallationStrategy, Installer, Plan, Planner, Preparer, SitePackages};
@@ -155,6 +156,7 @@ pub struct BuildDispatch<'a> {
     cache: &'a Cache,
     constraints: &'a Constraints,
     interpreter: &'a Interpreter,
+    variants_target: Option<&'a SupportedVariantProperties>,
     index_locations: &'a IndexLocations,
     index_strategy: IndexStrategy,
     flat_index: &'a FlatIndex,
@@ -188,6 +190,7 @@ impl<'a> BuildDispatch<'a> {
         cache: &'a Cache,
         constraints: &'a Constraints,
         interpreter: &'a Interpreter,
+        variants_target: Option<&'a SupportedVariantProperties>,
         index_locations: &'a IndexLocations,
         flat_index: &'a FlatIndex,
         dependency_metadata: &'a DependencyMetadata,
@@ -213,6 +216,7 @@ impl<'a> BuildDispatch<'a> {
             cache,
             constraints,
             interpreter,
+            variants_target,
             index_locations,
             flat_index,
             shared_state,
@@ -302,6 +306,10 @@ impl BuildContext for BuildDispatch<'_> {
 
     fn interpreter(&self) -> impl Future<Output = &Interpreter> + '_ {
         future::ready(self.interpreter)
+    }
+
+    fn variants_target(&self) -> Option<&SupportedVariantProperties> {
+        self.variants_target
     }
 
     fn cache(&self) -> &Cache {
@@ -501,6 +509,7 @@ impl BuildContext for BuildDispatch<'_> {
             self.cache(),
             venv,
             tags,
+            self.variants_target,
         )?;
 
         // Nothing to do.
