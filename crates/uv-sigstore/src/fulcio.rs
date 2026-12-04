@@ -1,8 +1,7 @@
 //! Obtain a Fulcio certificate binding the CI identity to the ephemeral signing key.
 
 use base64::Engine as _;
-use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
-use itertools::Itertools as _;
+use base64::prelude::BASE64_STANDARD;
 use rcgen::{
     CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair, PublicKeyData as _,
 };
@@ -15,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use x509_parser::{error::X509Error, nom, parse_x509_certificate};
 
+use uv_auth::{OidcTokenError, decode_oidc_token};
 use uv_macros::DeserializeUntagged;
 
 use crate::http_status::{HttpStatusError, Service};
@@ -41,19 +41,7 @@ impl SigstoreToken {
         // HTTP trims surrounding whitespace, so use the same token for sending and redaction.
         let token = token.trim();
         // Check the intended audience before sending the token. Fulcio authenticates the identity.
-        let (_, payload, _) = token
-            .split('.')
-            .collect_tuple()
-            .ok_or(FulcioError::TokenFormat)?;
-        let payload = BASE64_URL_SAFE_NO_PAD
-            .decode(payload)
-            .map_err(FulcioError::TokenEncoding)?;
-        // A Serde type error can quote a claim value. Report its location without logging token data.
-        let claims: Claims =
-            serde_json::from_slice(&payload).map_err(|err| FulcioError::TokenClaims {
-                line: err.line(),
-                column: err.column(),
-            })?;
+        let claims: Claims = decode_oidc_token(token)?;
         let for_sigstore = match claims.aud {
             Audience::One(audience) => audience == "sigstore",
             Audience::Many(audiences) => audiences.iter().any(|audience| audience == "sigstore"),
@@ -148,14 +136,8 @@ pub(super) async fn request_certificate(
 /// Failure to obtain a signing certificate from Fulcio for the ephemeral key.
 #[derive(Debug, Error)]
 pub(super) enum FulcioError {
-    #[error("Invalid Sigstore identity token: expected three JWT segments")]
-    TokenFormat,
-    #[error("Invalid base64url payload in Sigstore identity token")]
-    TokenEncoding(#[source] base64::DecodeError),
-    #[error(
-        "Invalid OIDC claims at {line}:{column}: expected a string or array of strings in `aud`"
-    )]
-    TokenClaims { line: usize, column: usize },
+    #[error("Failed to read the `aud` claim from the Sigstore identity token")]
+    Token(#[from] OidcTokenError),
     #[error("The OIDC token must include `sigstore` in its audience")]
     TokenAudience,
     #[error("Failed to construct the Fulcio certificate signing request")]
