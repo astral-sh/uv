@@ -41,7 +41,6 @@ uv-settings = { workspace = true }
 uv-warnings = { workspace = true }
 uv-workspace = { workspace = true }
 
-anstream = { workspace = true }
 anyhow = { workspace = true }
 owo-colors = { workspace = true }
 tracing = { workspace = true }

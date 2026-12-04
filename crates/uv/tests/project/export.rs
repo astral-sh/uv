@@ -8203,6 +8203,107 @@ fn cyclonedx_export_project_extra_with_optional_flag() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cyclonedx_export_preserves_workspace_path_without_color() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_cyclonedx_filters()
+        .with_filter((r"\x7f", "[DEL]"));
+    let member_path = "member\u{7f}path";
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+
+        [tool.uv.workspace]
+        members = ["member\u007fpath"]
+    "#})?;
+    context
+        .temp_dir
+        .child(member_path)
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    let output = uv_snapshot!(context.filters(), context.export()
+        .args(["--format=cyclonedx1.5", "--color=never", "-o", "bom.json"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "bomFormat": "CycloneDX",
+      "specVersion": "1.5",
+      "version": 1,
+      "serialNumber": "[SERIAL_NUMBER]",
+      "metadata": {
+        "timestamp": "[TIMESTAMP]",
+        "tools": [
+          {
+            "vendor": "Astral Software Inc.",
+            "name": "uv",
+            "version": "[VERSION]"
+          }
+        ],
+        "component": {
+          "type": "library",
+          "bom-ref": "root-1@0.1.0",
+          "name": "root",
+          "version": "0.1.0",
+          "properties": [
+            {
+              "name": "uv:package:is_project_root",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "components": [
+        {
+          "type": "library",
+          "bom-ref": "member-2@0.1.0",
+          "name": "member",
+          "version": "0.1.0",
+          "properties": [
+            {
+              "name": "uv:workspace:path",
+              "value": "member[DEL]path"
+            }
+          ]
+        }
+      ],
+      "dependencies": [
+        {
+          "ref": "member-2@0.1.0"
+        },
+        {
+          "ref": "root-1@0.1.0",
+          "dependsOn": [
+            "member-2@0.1.0"
+          ]
+        }
+      ]
+    }
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
+    "#);
+    assert_eq!(
+        output.stdout,
+        fs_err::read(context.temp_dir.join("bom.json"))?
+    );
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn cyclonedx_export_with_workspace_member() -> Result<()> {

@@ -84,7 +84,8 @@ pub async fn sync(
     output_format: SyncFormat,
     malware_settings: MalwareCheckSettings,
 ) -> Result<ExitStatus> {
-    if preview.is_enabled(PreviewFeature::JsonOutput) && matches!(output_format, SyncFormat::Json) {
+    if !preview.is_enabled(PreviewFeature::JsonOutput) && matches!(output_format, SyncFormat::Json)
+    {
         warn_user!(
             "The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features {}` to disable this warning.",
             PreviewFeature::JsonOutput
@@ -1099,15 +1100,6 @@ impl LockReport {
     }
 }
 
-impl Report {
-    fn format(&self, output_format: SyncFormat) -> Option<String> {
-        match output_format {
-            SyncFormat::Json => serde_json::to_string_pretty(self).ok(),
-            SyncFormat::Text => None,
-        }
-    }
-}
-
 fn write_sync_report(
     target: &SyncTarget<'_>,
     environment: &SyncEnvironment,
@@ -1133,8 +1125,9 @@ fn write_sync_report(
         dry_run: dry_run.enabled(),
     };
 
-    if let Some(output) = report.format(output_format) {
-        writeln!(printer.stdout_important(), "{output}")?;
+    match output_format {
+        SyncFormat::Text => {}
+        SyncFormat::Json => printer.write_json(&serde_json::to_string_pretty(&report)?)?,
     }
 
     Ok(())

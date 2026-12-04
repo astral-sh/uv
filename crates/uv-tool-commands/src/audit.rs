@@ -265,19 +265,11 @@ fn render_audits(
         }
         AuditOutputFormat::Json => {
             let report = json::ToolReports::from_audits(audits);
-            writeln!(
-                printer.stdout_important(),
-                "{}",
-                serde_json::to_string_pretty(&report)?
-            )?;
+            printer.write_json(&serde_json::to_string_pretty(&report)?)?;
         }
         AuditOutputFormat::Sarif => {
             let report = sarif::Report::from_audits(audits);
-            writeln!(
-                printer.stdout_important(),
-                "{}",
-                serde_json::to_string_pretty(&report)?
-            )?;
+            printer.write_json(&serde_json::to_string_pretty(&report)?)?;
         }
     }
 

@@ -203,7 +203,7 @@ pub async fn pip_list(
                 })
                 .collect_vec();
             let output = serde_json::to_string(&rows)?;
-            writeln!(printer.stdout_important(), "{output}")?;
+            printer.write_json(&output)?;
         }
         ListFormat::Columns if results.is_empty() => {}
         ListFormat::Columns => {
