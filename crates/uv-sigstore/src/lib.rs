@@ -28,10 +28,7 @@ fn sign_with_services() -> Result<(KeyPair, CertificateSigningRequest), SigningE
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
-    // Put our public key in the Certificate Signing Request (CSR) and sign the request
-    // with our private key.
-    //
-    // Fulcio requires proof that we hold the private key. Signing the CSR provides that proof.
+    // This CSR gives Fulcio a proof-of-possession for our private key.
     let csr = fulcio::create_certificate_signing_request(&key)?;
 
     Ok((key, csr))
