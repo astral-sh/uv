@@ -4385,16 +4385,20 @@ fn remove_preserves_explicit_extras_on_installed_edges() -> Result<()> {
         uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
 
     let pyproject = context.temp_dir.child("pyproject.toml");
-    pyproject.write_str(indoc! {r#"
+    pyproject.write_str(&formatdoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["removed==1.0.0", "bridge==1.0.0"]
-    "#})?;
+        dependencies = ["removed==1.0.0", "bridge @ {}"]
+    "#, server.file_url("bridge-1.0.0-py3-none-any.whl")})?;
 
     context.sync().assert().success();
-    context.pip_install().arg("edge-root").assert().success();
+    context
+        .pip_install()
+        .args(["--no-deps", "edge-root"])
+        .assert()
+        .success();
 
     uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--reinstall-package", "bridge"]), @"
     exit_code: 0 (success)
@@ -4403,7 +4407,7 @@ fn remove_preserves_explicit_extras_on_installed_edges() -> Result<()> {
     Prepared 1 package in [TIME]
     Uninstalled 4 packages in [TIME]
     Installed 1 package in [TIME]
-     ~ bridge==1.0.0
+     ~ bridge==1.0.0 (from http://[LOCALHOST]/files/bridge-1.0.0-py3-none-any.whl)
      - orphan==1.0.0
      - orphan-leaf==1.0.0
      - removed==1.0.0
@@ -4702,7 +4706,8 @@ fn remove_handles_cycles() -> Result<()> {
     Ok(())
 }
 
-/// Overrides can enable a dependency on this interpreter or disable a requested extra.
+/// Overrides activate `other` and disable the extra, and an exclusion drops the remaining
+/// transitive requirement on `candidate`.
 #[test]
 fn remove_uses_effective_declarations() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
@@ -4719,6 +4724,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
             "marker-candidate; python_version < '3.12'",
             "b[foo]==1.0.0",
             "candidate",
+            "external",
             "other; python_version < '3.12'",
         ]
 
@@ -4727,6 +4733,9 @@ fn remove_uses_effective_declarations() -> Result<()> {
             "other",
             "b==1.0.0",
             { package = { name = "project" }, dependencies = ["bridge[foo]==2.0.0"] },
+        ]
+        exclude-dependencies = [
+            { package = { name = "external" }, dependencies = ["candidate"] },
         ]
     "#})?;
 
@@ -4740,7 +4749,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
     uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "marker-candidate", "other", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
+    Resolved 4 packages in [TIME]
     Uninstalled 2 packages in [TIME]
      - candidate==1.0.0
      - other==1.0.0

@@ -4,11 +4,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use uv_configuration::Modifications;
-use uv_distribution_types::{InstalledDist, InstalledDistKind, Name, Resolution, ResolvedDist};
-use uv_installer::{Plan, PlanError, SitePackages};
+use uv_distribution_types::{InstalledDist, Name, Resolution, ResolvedDist};
+use uv_installer::{BuildSettings, Plan, PlanError, SitePackages, satisfies_locked};
 use uv_lock::{Lock, Package};
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::{Requirement, VersionOrUrl};
+use uv_platform_tags::Tags;
 use uv_pypi_types::ResolverMarkerEnvironment;
 
 /// How to handle distributions outside the selected resolution.
@@ -40,6 +41,8 @@ impl RemovalPolicy<'_> {
         self,
         site_packages: SitePackages,
         resolution: &Resolution,
+        tags: &Tags,
+        build_settings: BuildSettings<'_>,
         build: impl FnOnce(SitePackages) -> Result<Plan, PlanError>,
     ) -> Result<Plan, PlanError> {
         let (lock, previous, requirements) = match self {
@@ -78,17 +81,16 @@ impl RemovalPolicy<'_> {
             return Ok(plan);
         }
 
-        // Reinstalling the same registry release can still require extras
-        // requested by other installed packages and absent from the lock.
+        // An unchanged wheel can still provide extras requested by other installed
+        // packages. A rebuilt source tree can change its requirements at the same version.
         let replaced: FxHashSet<_> = plan
             .reinstalls
             .iter()
             .filter(|dist| {
-                !(matches!(dist.kind, InstalledDistKind::Registry(_))
-                    && selected.get(dist.name()).is_some_and(|replacement| {
-                        replacement.index().is_some()
-                            && replacement.version() == Some(dist.version())
-                    }))
+                selected.get(dist.name()).is_none_or(|replacement| {
+                    replacement.source_tree().is_some()
+                        || !satisfies_locked(dist, replacement, tags, build_settings)
+                })
             })
             .map(Name::name)
             .collect();
@@ -108,18 +110,22 @@ impl RemovalPolicy<'_> {
         let workspace = declarations
             .iter()
             .flat_map(|(name, extras)| extras.iter().flat_map(move |extras| states(name, extras)));
-        let selected_roots = selected.keys().map(|&name| (name.clone(), None));
         let unrelated = plan
             .extraneous
             .iter()
             .map(|dist| (dist.name().clone(), None))
             .filter(|state| !candidates.contains(state));
-        let incompatible = installed.incompatible_dependents(|(name, _)| use_installed(name));
+        // The resolution covers base dependencies of every selected package.
+        let needs_edges = |(name, extra): &State| extra.is_some() || !selected.contains_key(name);
+        let incompatible = installed
+            .incompatible_dependents(|state| needs_edges(state) && use_installed(&state.0));
         let roots = workspace
-            .chain(selected_roots)
             .chain(unrelated)
             .filter(|root| !incompatible.contains(root));
         let required = reachable(roots, |state| {
+            if !needs_edges(state) {
+                return None;
+            }
             if use_installed(&state.0) {
                 installed.edges.get(state)
             } else {
@@ -187,6 +193,14 @@ fn locked_edges(
         .flat_map(Lock::packages)
         .filter(|package| include(package))
     {
+        if !package.fork_markers().is_empty()
+            && !package
+                .fork_markers()
+                .iter()
+                .any(|fork| fork.pep508().evaluate(markers, &[]))
+        {
+            continue;
+        }
         for (extra, dependencies) in std::iter::once((None, package.dependencies())).chain(
             package
                 .optional_dependencies()
