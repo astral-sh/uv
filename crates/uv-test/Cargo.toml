@@ -23,7 +23,6 @@ tracing-durations-export = []
 
 [dependencies]
 uv-python-types = { workspace = true }
-uv-python-managed = { workspace = true }
 uv-cache = { workspace = true, features = ["clap"] }
 uv-client = { workspace = true }
 uv-configuration = { workspace = true }
