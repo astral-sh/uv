@@ -207,6 +207,8 @@ jobs:
           # HFS+ RAM disk does not support copy-on-write and is on a different device
           UV_INTERNAL__TEST_NOCOW_FS: ${{ env.HFS_MOUNT }}
           UV_INTERNAL__TEST_ALT_FS: ${{ env.HFS_MOUNT }}
+          # Avoid running `cargo metadata` in each snapshot test.
+          INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
           # Write pending snapshots to a separate directory for artifact upload
           INSTA_UPDATE: new
           INSTA_PENDING_DIR: ${{ github.workspace }}/pending-snapshots
