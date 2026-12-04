@@ -17,6 +17,10 @@ use thiserror::Error;
 use crate::dsse::SignedEnvelope;
 use crate::http_status::{HttpStatusError, Service};
 
+// PyPI verifies Rekor v1 entries with an integrated timestamp.
+// See <https://github.com/pypi/pypi-attestations/issues/147>.
+pub(super) const URL: &str = "https://rekor.sigstore.dev/api/v1/log/entries";
+
 pub(super) async fn submit_envelope(
     client: &ClientWithMiddleware,
     url: &str,
@@ -225,7 +229,7 @@ fn check_field(field: &'static str, expected: &str, actual: &str) -> Result<(), 
 
 /// An error submitting a DSSE envelope to Rekor or processing its receipt.
 #[derive(Debug, Error)]
-pub(super) enum RekorError {
+pub enum RekorError {
     #[error("Failed to encode the Fulcio certificate as PEM for Rekor")]
     CertificateEncoding(#[from] pem_rfc7468::Error),
     #[error("Failed to submit entry to Rekor")]

@@ -2,7 +2,6 @@
 name = "uv-sigstore"
 version = "0.0.102"
 description = "This is an internal component crate of uv"
-# TODO: Revisit crates.io publication once the signing API is complete.
 publish = false
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -11,22 +10,16 @@ repository = { workspace = true }
 authors = { workspace = true }
 license = { workspace = true }
 
-[lib]
-doctest = false
-
-[dev-dependencies]
+[dependencies]
 uv-auth = { workspace = true }
 
-aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
-http = { workspace = true }
-insta = { workspace = true }
 itertools = { workspace = true }
 pem-rfc7468 = { workspace = true }
 # Use the same AWS-LC backend as uv's TLS client. Enabling it here keeps the NASM
 # requirement out of standalone Windows trampoline tests.
-rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true, features = ["json"] }
 rustls-pki-types = { workspace = true }
@@ -35,9 +28,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+aws-lc-rs = { workspace = true }
+http = { workspace = true }
+insta = { workspace = true }
+rcgen = { workspace = true, features = ["x509-parser"] }
 tokio = { workspace = true }
 wiremock = { workspace = true }
-x509-parser = { workspace = true }
 
 [lints]
 workspace = true
