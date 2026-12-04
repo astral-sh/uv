@@ -892,10 +892,10 @@ impl PyProjectToml {
         }
 
         if let Some(scripts) = &self.project.scripts {
-            Self::write_group(&mut writer, "console_scripts", scripts)?;
+            self.write_group(&mut writer, "console_scripts", scripts)?;
         }
         if let Some(gui_scripts) = &self.project.gui_scripts {
-            Self::write_group(&mut writer, "gui_scripts", gui_scripts)?;
+            self.write_group(&mut writer, "gui_scripts", gui_scripts)?;
         }
         for (group, entries) in self.project.entry_points.iter().flatten() {
             if group == "console_scripts" {
@@ -904,13 +904,14 @@ impl PyProjectToml {
             if group == "gui_scripts" {
                 return Err(ValidationError::ReservedGuiScripts);
             }
-            Self::write_group(&mut writer, group, entries)?;
+            self.write_group(&mut writer, group, entries)?;
         }
         Ok(Some(writer))
     }
 
     /// Write a group to `entry_points.txt`.
     fn write_group<'a>(
+        &self,
         writer: &mut String,
         group: &str,
         entries: impl IntoIterator<Item = (&'a String, &'a String)>,
@@ -926,9 +927,16 @@ impl PyProjectToml {
             return Err(ValidationError::InvalidGroup(group.to_string()));
         }
 
+        let validate_script_names = match group {
+            "console_scripts" | "gui_scripts" => true,
+            // Even empty script sections inherit the entries in [DEFAULT].
+            "DEFAULT" => self.project.scripts.is_some() || self.project.gui_scripts.is_some(),
+            _ => false,
+        };
+
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
-            if matches!(group, "console_scripts" | "gui_scripts") {
+            if validate_script_names {
                 // The build backend also rejects names made entirely of dots.
                 if !is_valid_script_name(name) || name.chars().all(|c| c == '.') {
                     return Err(ValidationError::InvalidScriptName(name.clone()));
@@ -2147,12 +2155,14 @@ mod tests {
     }
 
     // Rust considers the combining mark U+0345 alphabetic. Python's word characters exclude it.
-    #[test_case("scripts", "a\u{0345}"; "console script with combining mark")]
-    #[test_case("gui-scripts", "a\u{0345}"; "GUI script with combining mark")]
-    #[test_case("scripts", "..."; "only dots")]
-    fn invalid_script_name(table: &str, name: &str) {
+    #[test_case("[project.scripts]", "a\u{0345}"; "console script with combining mark")]
+    #[test_case("[project.gui-scripts]", "a\u{0345}"; "GUI script with combining mark")]
+    #[test_case("[project.scripts]", "..."; "only dots")]
+    #[test_case("scripts = {}\n[project.entry-points.DEFAULT]", "a\u{0345}"; "inherited console script")]
+    #[test_case("gui-scripts = {}\n[project.entry-points.DEFAULT]", "foo+bar"; "inherited GUI script")]
+    fn invalid_script_name(header: &str, name: &str) {
         let contents = extend_project(&formatdoc! {r#"
-            [project.{table}]
+            {header}
             "{name}" = "pkg:main"
         "#});
         let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
@@ -2160,6 +2170,17 @@ mod tests {
             pyproject.to_entry_points(),
             Err(ValidationError::InvalidScriptName(invalid)) if invalid == name
         ));
+    }
+
+    #[test_case("[project.entry-points.DEFAULT]"; "defaults without scripts")]
+    #[test_case("scripts = {}\n[project.entry-points.default]"; "case-sensitive default group")]
+    fn allows_non_script_entry_point_name(header: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            {header}
+            "foo+bar" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(pyproject.to_entry_points().is_ok());
     }
 
     #[test]
