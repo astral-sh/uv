@@ -12,7 +12,7 @@ use uv_static::EnvVars;
 pub(crate) mod pypi;
 
 /// The OIDC audience Fulcio accepts when issuing signing certificates.
-const SIGSTORE_AUDIENCE: &str = "sigstore";
+pub(crate) const SIGSTORE_AUDIENCE: &str = "sigstore";
 
 #[derive(Debug, Error)]
 pub enum TrustedPublishingError {
@@ -182,7 +182,7 @@ pub(crate) trait TrustedPublishingService {
 }
 
 /// Discover the CI identity for a specific recipient. Only reveal the token to that recipient.
-async fn get_oidc_token(
+pub(crate) async fn get_oidc_token(
     audience: &str,
     client: &ClientWithMiddleware,
 ) -> Result<Option<ambient_id::IdToken>, TrustedPublishingError> {

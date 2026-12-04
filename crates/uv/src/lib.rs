@@ -40,7 +40,7 @@ use uv_cli::{
 };
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, UvError};
-use uv_configuration::{Attestations, PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
+use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
 #[cfg(feature = "self-update")]
@@ -2073,12 +2073,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 index_locations,
             } = args;
 
-            // TODO: Remove this guard when a later PR in the stack wires signing into the upload.
-            // Until then, `always` must not silently upload an unsigned distribution.
-            if attestations == Attestations::Always {
-                bail!("This version of uv cannot generate publish attestations");
-            }
-
             commands::publish(
                 files,
                 publish_url,
@@ -2093,6 +2087,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 index_locations,
                 dry_run,
                 no_attestations,
+                attestations,
                 &cache,
                 printer,
             )
