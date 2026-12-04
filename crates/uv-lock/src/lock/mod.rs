@@ -61,6 +61,7 @@ use uv_pypi_types::{
     ParsedArchiveUrl, ParsedGitDirectoryUrl, ParsedGitPathUrl, PyProjectToml,
 };
 use uv_redacted::{SafeUrl, SafeUrlError};
+use uv_resolver_types::universal_marker::ActivatedConflictItems;
 use uv_resolver_types::{
     AnnotatedDist, ConflictMarker, DistributionMetadataIndex, MetadataResponse, PackageRole,
     ResolutionGraphNode, ResolverOutput, UniversalMarker,
@@ -3429,7 +3430,11 @@ impl Lock {
             // resolved package IDs. Select the environment-specific package once, then preserve
             // every applicable direct edge that selected it.
             let package = if root_applies || group_applies {
-                self.find_by_markers(dependency_name, marker_environment)?
+                self.find_by_markers(
+                    dependency_name,
+                    marker_environment,
+                    &ActivatedConflictItems::default(),
+                )?
             } else {
                 None
             };
@@ -3971,6 +3976,13 @@ impl Lock {
         self.members().contains(&package.id.name) || package.id.source.is_implicit_root()
     }
 
+    /// Resolve a workspace root, which must occur exactly once in the lock.
+    fn find_root(&self, name: &PackageName) -> Result<&Package, LockError> {
+        self.find_by_name(name)
+            .map_err(|_| LockErrorKind::MultipleRootPackages { name: name.clone() })?
+            .ok_or_else(|| LockErrorKind::MissingRootPackage { name: name.clone() }.into())
+    }
+
     /// Returns the package with the given name. If there are multiple
     /// matching packages, then an error is returned. If there are no
     /// matching packages, then `Ok(None)` is returned.
@@ -4000,6 +4012,7 @@ impl Lock {
         &self,
         name: &PackageName,
         marker_env: &MarkerEnvironment,
+        activated: &ActivatedConflictItems,
     ) -> Result<Option<&Package>, String> {
         let mut found_dist = None;
         for dist in &self.packages {
@@ -4008,7 +4021,7 @@ impl Lock {
                     || dist
                         .fork_markers
                         .iter()
-                        .any(|marker| marker.evaluate_no_extras(marker_env))
+                        .any(|marker| marker.evaluate_activated(marker_env, activated))
                 {
                     if found_dist.is_some() {
                         return Err(format!("found multiple packages matching `{name}`"));
@@ -10725,6 +10738,11 @@ enum LockErrorKind {
         /// The ID of the dependency whose inclusion is ambiguous.
         dependency: PackageId,
     },
+    /// Recursive extra conditions leave the active conflict items undetermined.
+    #[error(
+        "Cannot determine which dependencies to install because their markers contain recursive extra conditions"
+    )]
+    UnresolvedInstallConflict,
     /// Recursive extra conditions leave a package's export marker undetermined.
     #[error(
         "Cannot determine whether to export `{package}` because its dependency markers contain recursive extra conditions",

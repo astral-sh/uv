@@ -96,14 +96,25 @@ pub struct UniversalMarker {
 
 /// An activated set of projects, extras, and groups, encoded once for repeated
 /// [`UniversalMarker::evaluate_activated`] calls.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ActivatedConflictItems(Vec<ExtraName>);
 
+impl<'a> FromIterator<&'a ConflictItem> for ActivatedConflictItems {
+    fn from_iter<T: IntoIterator<Item = &'a ConflictItem>>(iter: T) -> Self {
+        Self(iter.into_iter().map(encode_conflict_item).collect())
+    }
+}
+
 impl ActivatedConflictItems {
+    /// Return whether this project, extra, or dependency group is active.
+    pub fn contains(&self, item: &ConflictItem) -> bool {
+        self.0.contains(&encode_conflict_item(item))
+    }
+
     /// Encodes the given activated projects, extras, and groups.
     ///
     /// Each extra and group must be scoped to the particular package that it's enabled for.
-    pub fn new<P, E, G>(
+    fn new<P, E, G>(
         projects: impl Iterator<Item = P>,
         extras: impl Iterator<Item = (P, E)>,
         groups: impl Iterator<Item = (P, G)>,
