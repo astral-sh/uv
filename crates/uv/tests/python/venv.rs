@@ -2127,7 +2127,7 @@ fn create_venv_powershell_unc() -> Result<()> {
     Ok(())
 }
 
-/// Apostrophes in the environment path must survive shell quoting.
+/// Apostrophes in the environment path and prompt must survive shell quoting.
 #[test]
 #[cfg(unix)]
 fn create_venv_apostrophe() -> Result<()> {
@@ -2137,7 +2137,7 @@ fn create_venv_apostrophe() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.venv()
         .arg(&venv_dir)
-        .arg("--no-relocatable")
+        .args(["--no-relocatable", "--prompt", "O'Brien"])
         .arg("--python")
         .arg("3.12"), @"
     exit_code: 0 (success)
@@ -2159,6 +2159,10 @@ fn create_venv_apostrophe() -> Result<()> {
     let activate_bat = fs_err::read_to_string(venv_dir.join("bin/activate.bat"))?;
     assert!(activate_bat.contains(venv_dir.to_string_lossy().as_ref()));
     assert!(!activate_bat.contains("'\"'\"'"));
+
+    let activate_nu = fs_err::read_to_string(venv_dir.join("bin/activate.nu"))?;
+    assert!(activate_nu.contains(&format!(r#"const virtual_env = "{}""#, venv_dir.display())));
+    assert!(activate_nu.contains(r#""O'Brien""#));
 
     Ok(())
 }

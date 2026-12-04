@@ -31,7 +31,7 @@ use uv_python_types::{
 };
 use uv_resolver::{ExcludeNewer, FlatIndex};
 use uv_settings::PythonInstallMirrors;
-use uv_shell::{Shell, shlex_posix, shlex_windows};
+use uv_shell::{Shell, quote_nushell, shlex_posix, shlex_windows};
 use uv_types::{
     AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, HashStrategy, SourceTreeEditablePolicy,
 };
@@ -399,7 +399,7 @@ pub(crate) async fn venv(
         )),
         Some(Shell::Nushell) => Some(format!(
             "overlay use {}",
-            shlex_posix(scripts.join("activate.nu"))
+            quote_nushell(&scripts.join("activate.nu").portable_display().to_string())
         )),
         Some(Shell::Csh) => Some(format!(
             "source {}",

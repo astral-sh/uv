@@ -37,6 +37,12 @@ pub fn escape_posix_for_single_quotes(string: &str) -> Cow<'_, str> {
     }
 }
 
+/// Nushell does not concatenate adjacent quoted strings. Only strings prefixed
+/// with a dollar sign interpolate expressions.
+pub fn quote_nushell(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// Quote a path, if necessary, for safe use in `PowerShell` and `cmd`.
 pub fn shlex_windows(executable: impl AsRef<Path>, shell: Shell) -> String {
     // Convert to a display path.
