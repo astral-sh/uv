@@ -15,6 +15,15 @@ the established formatting of references in `CHANGELOG.md`.
 Apply these rules:
 
 - Preserve the release version and date.
+- The list at the end of this prompt identifies pull requests that maintainers labeled `callout` for
+  this release. Immediately after the release date, write one short paragraph per distinct
+  highlighted change, before any subsection heading. Group pull requests for the same change in one
+  paragraph. When the list is empty, go straight to the usual subsections.
+- For each callout, read the local diff and any accompanying documentation. In one or two short
+  sentences, give a concrete example of what users can now do or how their workflow changes.
+  Identify preview features as such. Mention a flag or setting only if users need it to act on the
+  change. End the paragraph with the source pull request links in the same format as the bullets.
+  Keep the corresponding entry in its usual subsection as well.
 - For every retained entry, preserve its pull request number and exact URL. Never modify a URL.
 - Keep each Markdown paragraph and list item on a single physical line, including its pull request
   links. Avoid overlong lines by shortening prose or splitting independent changes, not by
