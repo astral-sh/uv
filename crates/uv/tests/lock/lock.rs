@@ -29496,6 +29496,92 @@ fn lock_non_project_sources() -> Result<()> {
     Ok(())
 }
 
+/// Honor sources scoped to a dependency group at a non-project workspace root.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_non_project_group_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        dev = ["local", "remote"]
+
+        [tool.uv.sources]
+        local = { path = "local", group = "dev" }
+        remote = { index = "private", group = "dev" }
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "wheels"
+        format = "flat"
+        explicit = true
+    "#})?;
+    context
+        .temp_dir
+        .child("local/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "local"
+        version = "1.0.0"
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"remote".parse()?, &"1.0.0".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [manifest.dependency-groups]
+        dev = [
+            { name = "local", directory = "local" },
+            { name = "remote", index = "file://[TEMP_DIR]/wheels" },
+        ]
+
+        [[package]]
+        name = "local"
+        version = "1.0.0"
+        source = { directory = "local" }
+
+        [[package]]
+        name = "remote"
+        version = "1.0.0"
+        source = { registry = "wheels" }
+        wheels = [
+            { path = "remote-1.0.0-py3-none-any.whl" },
+        ]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.lock().args(["--locked", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Lock a non-project workspace root with conflicts declared between members.
 #[cfg(feature = "test-universal")]
 #[test]
