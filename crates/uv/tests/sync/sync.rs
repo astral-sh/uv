@@ -14,6 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_cache::CacheBucket;
 use uv_fs::Simplified;
+use uv_lock::Lock;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_test::package_server::PackageServer;
@@ -48,6 +49,113 @@ fn sync() -> Result<()> {
 
     assert!(context.temp_dir.child("uv.lock").exists());
 
+    Ok(())
+}
+
+/// Pin the variant metadata even when the index omits its hash.
+#[tokio::test]
+async fn lock_registry_wheel_variants() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let files = PackseServer::from_toml(indoc! {r#"
+        name = "registry-variants"
+        root = {}
+
+        [expected]
+        satisfiable = true
+
+        [packages.ok.versions."1.0.0".variants]
+        namespaces = ["blas"]
+        providers.blas.static-properties.library = ["mkl", "openblas"]
+        wheels.mkl.properties = ["blas :: library :: mkl"]
+        wheels.openblas.properties = ["blas :: library :: openblas"]
+    "#})?;
+    // Serve the Packse files through an index that omits the metadata hash.
+    let index = MockServer::start().await;
+    let artifacts = files
+        .files()
+        .map(|(filename, hash)| {
+            let hashes = if filename.ends_with("-variants.json") {
+                json!({})
+            } else {
+                json!({"sha256": hash})
+            };
+            json!({
+                "filename": filename,
+                "url": files.file_url(filename),
+                "hashes": hashes,
+            })
+        })
+        .collect::<Vec<_>>();
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            json!({"meta": {"api-version": "1.0"}, "name": "ok", "files": artifacts}).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&index)
+        .await;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-binary-package", "ok"])
+        .args(["--preview-features", "wheel-variants", "--default-index"])
+        .arg(format!("{}/simple/", index.uri()))
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    assert_eq!(Lock::from_canonical_toml(&lock)?.to_toml()?, lock);
+    insta::with_settings!({filters => context.filters()}, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        requires-preview-features = ["wheel-variants"]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        sdist = { url = "http://[LOCALHOST]/files/ok-1.0.0.tar.gz", hash = "sha256:1e5caa41c59b88b932c16a63a5269420e6d47a302a18ae36cbe5f7e59df02a70" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-mkl.whl", hash = "sha256:5f325ceed46de0970e0a59135b6abf04fc7ca1825377f75c9a8ae39b7ae14ea3" },
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any-openblas.whl", hash = "sha256:fa9eeab1253015c07544cbfbac6cc61a5a8d2c5d19d02f110b3e74650886d168" },
+            { url = "http://[LOCALHOST]/files/ok-1.0.0-py3-none-any.whl", hash = "sha256:54e4bf9351a98a0200e12f1baa68bf1b559d0f8882ce3b1f0a786b77f8793283" },
+        ]
+        variant-metadata = { url = "http://[LOCALHOST]/files/ok-1.0.0-variants.json", hash = "sha256:7049c22d59394cac5104d8cfc60186dd4bcfc1c5438049aac2fc6c6fd0073441" }
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "ok" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "ok" }]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--preview-features", "wheel-variants"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
     Ok(())
 }
 
