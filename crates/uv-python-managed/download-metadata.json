@@ -114630,6 +114630,108 @@
     "variant": "debug",
     "build": "20200418"
   },
+  "pypy-3.12.16-darwin-aarch64-none": {
+    "name": "pypy",
+    "arch": {
+      "family": "aarch64",
+      "variant": null
+    },
+    "os": "darwin",
+    "libc": "none",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-macos_arm64.tar.gz",
+    "sha256": "4c736b9d1e72084da2ccbd2c2bc934c808d40968fef79ef6638f4aa52472acdd",
+    "variant": null,
+    "build": "8.1.1"
+  },
+  "pypy-3.12.16-darwin-x86_64-none": {
+    "name": "pypy",
+    "arch": {
+      "family": "x86_64",
+      "variant": null
+    },
+    "os": "darwin",
+    "libc": "none",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-macos_x86_64.tar.gz",
+    "sha256": "970be853cbafa76d7218a929ef8e7997a1852ab8578ee0f2d9cacbe01cc4015e",
+    "variant": null,
+    "build": "8.1.1"
+  },
+  "pypy-3.12.16-linux-aarch64-gnu": {
+    "name": "pypy",
+    "arch": {
+      "family": "aarch64",
+      "variant": null
+    },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-aarch64.tar.gz",
+    "sha256": "f1841c126cc6c55eac52832c59c54afd62960f8672fc7a25b872ee1756fdf5d7",
+    "variant": null,
+    "build": "8.1.1"
+  },
+  "pypy-3.12.16-linux-i686-gnu": {
+    "name": "pypy",
+    "arch": {
+      "family": "i686",
+      "variant": null
+    },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-linux32.tar.gz",
+    "sha256": "ed9106da2db85832a7b8ddbf9d164178f4f5b2da1b909616b8641be3bf7e6b9b",
+    "variant": null,
+    "build": "8.1.1"
+  },
+  "pypy-3.12.16-linux-x86_64-gnu": {
+    "name": "pypy",
+    "arch": {
+      "family": "x86_64",
+      "variant": null
+    },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-linux64.tar.gz",
+    "sha256": "19c877d8afcdf15bd7a05cb757ed7a8ad78a2f974cbbef942c3fc7b1c8586b99",
+    "variant": null,
+    "build": "8.1.1"
+  },
+  "pypy-3.12.16-windows-x86_64-none": {
+    "name": "pypy",
+    "arch": {
+      "family": "x86_64",
+      "variant": null
+    },
+    "os": "windows",
+    "libc": "none",
+    "major": 3,
+    "minor": 12,
+    "patch": 16,
+    "prerelease": "",
+    "url": "https://downloads.python.org/pypy/pypy3.12-v8.1.1-win64.zip",
+    "sha256": "39b99a9d44966eb7e3daddb62263667d36015d8a6cb781f66a98e9e5c6791db7",
+    "variant": null,
+    "build": "8.1.1"
+  },
   "pypy-3.12.15-darwin-aarch64-none": {
     "name": "pypy",
     "arch": {
