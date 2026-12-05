@@ -18,6 +18,10 @@ To lock dependencies declared in a `pyproject.toml`:
 $ uv pip compile pyproject.toml -o requirements.txt
 ```
 
+This command resolves dependencies independently of the project's `uv.lock`. To write the versions
+from an up-to-date `uv.lock` to `requirements.txt`, use
+[`uv export --locked -o requirements.txt`](../concepts/projects/export.md).
+
 By default, `uv pip compile` displays its output. Use the `--output-file` / `-o` argument to write
 it to a file.
 
