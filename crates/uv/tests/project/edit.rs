@@ -2714,7 +2714,7 @@ fn add_path_implicit_workspace() -> Result<()> {
 
 /// `uv add` points users at `uv init` when there is no `pyproject.toml` in the directory tree.
 #[test]
-fn add_missing_pyproject_toml() -> Result<()> {
+fn add_missing_pyproject_toml() {
     let context = uv_test::test_context!("3.12");
 
     uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
@@ -2724,8 +2724,6 @@ fn add_missing_pyproject_toml() -> Result<()> {
 
     hint: To create a project, run `uv init`.
     ");
-
-    Ok(())
 }
 
 /// Add a path dependency with `--no-workspace`, which should not be added to the workspace.
