@@ -84,7 +84,7 @@ impl ProblemDetails {
     /// Returns `None` if the content type is not `application/problem+json`
     /// or if parsing fails. Only consumes the response body if the content
     /// type matches.
-    pub(crate) async fn try_from_response(response: Response) -> Option<Self> {
+    pub async fn try_from_response(response: Response) -> Option<Self> {
         let is_problem = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -582,7 +582,7 @@ impl ErrorKind {
     }
 
     /// Create an [`ErrorKind`] from a [`reqwest::Error`] with problem details.
-    pub(crate) fn from_reqwest_with_problem_details(
+    pub fn from_reqwest_with_problem_details(
         url: SafeUrl,
         error: reqwest::Error,
         problem_details: Option<ProblemDetails>,
