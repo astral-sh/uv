@@ -16,7 +16,7 @@ use uv_redacted::SafeUrl;
 
 use crate::GitHttpSettings;
 use crate::credentials::GIT_STORE;
-use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote};
+use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote, PROMISOR_REMOTE};
 
 const PARTIAL_CACHE: &str = "partial";
 
@@ -80,12 +80,12 @@ impl GitSource {
             && remote.query_pairs().next().is_none();
         let settings = self.settings.with_partial_fetches(partial);
         let (db_path, checkouts) = if partial {
-            // A build can fetch missing objects from the checkout's saved origin.
-            // URLs with the same normalized upstream can identify independently controlled repositories.
+            // Cache by exact URL and promisor name. Normalized URLs can identify different
+            // repositories, and the checkout needs a separate local `origin` for Git LFS.
             let cache = self
                 .cache
                 .join(PARTIAL_CACHE)
-                .join(cache_digest(remote.as_ref()));
+                .join(cache_digest(&(PROMISOR_REMOTE, remote.as_ref())));
             let checkouts = if lfs_requested {
                 "checkouts-lfs"
             } else {

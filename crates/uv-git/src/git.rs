@@ -25,7 +25,7 @@ const CHECKOUT_READY_EXTENSION: &str = "ok";
 /// Protocol v0 can reject requests for unadvertised tree and blob IDs.
 const PARTIAL_CLONE_PROTOCOL: &str = "protocol.version=2";
 const PARTIAL_CLONE_FILTER: &str = "tree:0";
-const CHECKOUT_REMOTE: &str = "origin";
+pub(crate) const PROMISOR_REMOTE: &str = "uv-promisor";
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -181,13 +181,13 @@ impl GitRepository {
         result.with_context(|| format!("failed to find {} `{reference}`", reference.kind_str()))
     }
 
-    fn set_remote_url(&self, url: &SafeUrl) -> Result<()> {
+    fn set_promisor_url(&self, url: &SafeUrl) -> Result<()> {
         GIT.as_ref()
             .cloned()?
             .arg("--git-dir=.git")
             .arg("config")
             .arg("--local")
-            .arg(format!("remote.{CHECKOUT_REMOTE}.url"))
+            .arg(format!("remote.{PROMISOR_REMOTE}.url"))
             .arg(url.without_credentials().as_str())
             .cwd(&self.path)
             .exec_with_output()?;
@@ -409,7 +409,7 @@ impl GitDatabase {
                 "--no-recurse-submodules",
                 filter,
                 "--stdin",
-                CHECKOUT_REMOTE,
+                PROMISOR_REMOTE,
             ])
             .stdin(ids.join("\n"))
             .exec_with_output();
@@ -514,15 +514,22 @@ impl GitCheckout {
             clone.arg("--no-checkout");
             // Cache this revision's trees and blobs for local clones, including offline reuse.
             database.fetch_checkout_objects(&revision)?;
-            // Persist protocol v2 for lazy fetches launched by build tools.
+            // Keep `origin` at the local database so LFS smudge filters can read
+            // cached payloads with the default endpoint. Fetch missing Git objects
+            // through a separate upstream promisor remote.
             clone
                 .arg("--config")
                 .arg(PARTIAL_CLONE_PROTOCOL)
                 .arg("--config")
-                .arg(format!("remote.{CHECKOUT_REMOTE}.promisor=true"))
+                .arg(format!(
+                    "remote.{PROMISOR_REMOTE}.url={}",
+                    database.remote.url().without_credentials().as_str()
+                ))
+                .arg("--config")
+                .arg(format!("remote.{PROMISOR_REMOTE}.promisor=true"))
                 .arg("--config")
                 .arg(format!(
-                    "remote.{CHECKOUT_REMOTE}.partialclonefilter={PARTIAL_CLONE_FILTER}"
+                    "remote.{PROMISOR_REMOTE}.partialclonefilter={PARTIAL_CLONE_FILTER}"
                 ));
         }
         let res = clone
@@ -608,13 +615,6 @@ impl GitCheckout {
             .env(EnvVars::GIT_LFS_SKIP_SMUDGE, lfs_skip_smudge)
             .cwd(&self.repo.path)
             .exec_with_output()?;
-
-        // A local clone leaves the LFS payloads in the database. With the default LFS
-        // endpoint, `reset` retrieves them from the database via `origin`. Once the files
-        // are in place, Git needs the upstream URL to fetch objects from other revisions.
-        if database.repo.settings.partial_fetches {
-            self.repo.set_remote_url(original_remote_url)?;
-        }
 
         // Resolve relative submodule URLs against the upstream even when the checkout's origin
         // is the local database. Git persists the resolved URLs, so keep credentials transient.
@@ -874,7 +874,7 @@ fn fetch_with_cli(
     let settings = repo.settings;
     if settings.partial_fetches {
         // A named remote lets Git record the promisor and default filter.
-        repo.set_remote_url(url)?;
+        repo.set_promisor_url(url)?;
     }
     let mut cmd = fetch_command(settings)?;
 
@@ -887,7 +887,7 @@ fn fetch_with_cli(
     if settings.partial_fetches {
         // Build tools can require full commit history, while trees and blobs are fetched as needed.
         cmd.arg(format!("--filter={PARTIAL_CLONE_FILTER}"))
-            .arg(CHECKOUT_REMOTE);
+            .arg(PROMISOR_REMOTE);
     } else {
         cmd.arg(url.as_str());
     }
@@ -960,7 +960,7 @@ fn fetch_objects_with_args(mut fetch: ProcessBuilder, ids: &[&str]) -> Result<()
         "--no-recurse-submodules",
         "--negotiation-tip=refs/*..*",
         "--no-filter",
-        CHECKOUT_REMOTE,
+        PROMISOR_REMOTE,
     ]);
     for chunk in ids.chunks(256) {
         fetch.clone().args(chunk).exec_with_output()?;

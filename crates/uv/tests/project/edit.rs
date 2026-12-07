@@ -960,7 +960,7 @@ fn partial_cache(context: &TestContext, url: &SafeUrl) -> ChildPath {
     context
         .cache_bucket(CacheBucket::Git)
         .child("partial")
-        .child(cache_digest(url))
+        .child(cache_digest(&("uv-promisor", url)))
 }
 
 /// Create a filter-capable repository with a file that exists only in the parent commit.
@@ -1097,10 +1097,10 @@ fn git_partial_fetches_preview() -> Result<()> {
     Ok(())
 }
 
-/// A cached checkout can fetch historical objects from its original URL even during a later build.
+/// Each checkout fetches historical objects from its own upstream URL.
 #[test]
 #[cfg(feature = "test-git")]
-fn git_partial_fetches_distinct_origins() -> Result<()> {
+fn git_partial_fetches_distinct_remotes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     // Emulate Git 2.28's default protocol. The checkout needs v2 when it lazily fetches
     // the historical tree below.
@@ -1163,11 +1163,19 @@ fn git_partial_fetches_distinct_origins() -> Result<()> {
         .child("checkouts")
         .child(short_revision);
     assert_eq!(
-        git(&context, first.path(), &["remote", "get-url", "origin"])?,
+        git(
+            &context,
+            first.path(),
+            &["remote", "get-url", "uv-promisor"]
+        )?,
         url.as_str()
     );
     assert_eq!(
-        git(&context, second.path(), &["remote", "get-url", "origin"])?,
+        git(
+            &context,
+            second.path(),
+            &["remote", "get-url", "uv-promisor"]
+        )?,
         moved_url.as_str()
     );
     assert_eq!(
@@ -1330,7 +1338,7 @@ async fn git_partial_fetches_offline_revision_probe() -> Result<()> {
     // for the subsequent explicit fetch.
     context
         .external_command("git")
-        .args(["remote", "set-url", "origin", &server.uri()])
+        .args(["remote", "set-url", "uv-promisor", &server.uri()])
         .current_dir(database.path())
         .output()?
         .assert()
@@ -1463,7 +1471,7 @@ async fn git_partial_fetches_offline_build() -> Result<()> {
     // missing historical blob exposes any network attempt by the build.
     context
         .external_command("git")
-        .args(["remote", "set-url", "origin", &server.uri()])
+        .args(["remote", "set-url", "uv-promisor", &server.uri()])
         .current_dir(checkout.path())
         .output()?
         .assert()
@@ -1766,9 +1774,15 @@ fn git_partial_fetches_lfs() -> Result<()> {
         "selected file\n"
     );
 
-    // Later Git reads can fetch missing objects from upstream.
+    // With the default LFS endpoint, smudge filters read from the local database.
     let origin = git(&context, checkout.path(), &["remote", "get-url", "origin"])?;
-    assert_eq!(origin, url.as_str());
+    assert_eq!(Path::new(&origin).simplified(), db.path().simplified());
+    let promisor = git(
+        &context,
+        checkout.path(),
+        &["remote", "get-url", "uv-promisor"],
+    )?;
+    assert_eq!(promisor, url.as_str());
     Ok(())
 }
 
