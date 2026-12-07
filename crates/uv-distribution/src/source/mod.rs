@@ -2769,7 +2769,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             source,
             ext,
             self.build_context.cache(),
-            self.build_context.tar_backend(),
             ArchiveValidation {
                 extra_algorithms: &HTTP_DEFAULT_HASH_ALGORITHMS,
                 hash_policy,
@@ -2801,7 +2800,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             source,
             archive.ext(),
             self.build_context.cache(),
-            self.build_context.tar_backend(),
             ArchiveValidation {
                 extra_algorithms: self.output_hash.as_slice(),
                 hash_policy: ArtifactHashPolicy::required(hash_policy),
