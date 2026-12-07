@@ -29,8 +29,9 @@ use uv_distribution_filename::{
     DistFilename, SourceDistExtension, SourceDistFilename, WheelFilename,
 };
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations, IsBuildBackendError,
-    NameRequirementSpecification, PackageConfigSettings, Requirement, SourceDist,
+    BuildableSource, ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
+    IsBuildBackendError, NameRequirementSpecification, PackageConfigSettings, Requirement,
+    SourceDist,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{Simplified, normalize_path, relative_to};
@@ -1208,7 +1209,7 @@ async fn build_sdist(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     sources,
                     BuildKind::Sdist,
                     build_output,
@@ -1321,7 +1322,7 @@ async fn build_wheel(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     &sources,
                     BuildKind::Wheel,
                     build_output,
