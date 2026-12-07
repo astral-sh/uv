@@ -166,9 +166,10 @@ pub async fn publish(
     )
     .with_credentials_prompt(credentials_prompt.clone());
     if let Some(index_url) = check_url {
+        // Check the upstream directly because a proxy can hide recently published files.
         let registry_client_builder =
             RegistryClientBuilder::new(client_builder.clone(), cache.clone())
-                .index_locations(index_locations)
+                .index_locations(index_locations.without_proxies())
                 .keyring(keyring_provider);
         session = session.with_check_url(index_url, registry_client_builder, cache);
     }
