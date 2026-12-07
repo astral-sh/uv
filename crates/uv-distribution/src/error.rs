@@ -154,6 +154,8 @@ pub enum Error {
     PyprojectToml(#[source] uv_pypi_types::MetadataError),
     #[error(transparent)]
     MetadataLowering(#[from] MetadataError),
+    #[error("Failed to inspect source distribution")]
+    SourceRead(#[source] std::io::Error),
     #[error("Distribution not found at: {0}")]
     NotFound(SafeUrl),
     #[error("Attempted to re-extract the source distribution for `{}`, but the {} hash didn't match. Run `{}` to clear the cache.", _0, _1, "uv cache clean".green())]
@@ -343,7 +345,8 @@ impl Error {
             Self::Reqwest(error) => error.is_user_failure(),
             Self::Client(error) => error.is_user_failure(),
             Self::ClientBuild(error) => error.is_user_failure(),
-            Self::CacheRead(_)
+            Self::SourceRead(_)
+            | Self::CacheRead(_)
             | Self::CacheWrite(_)
             | Self::CacheLock(_)
             | Self::CacheDecode(_)
