@@ -21,7 +21,10 @@ pub enum RemovalPolicy<'a> {
     /// Prune dependencies of the removed requirements.
     Prune {
         lock: &'a Lock,
+        /// Lock on disk before the edit.
         previous: Option<&'a Lock>,
+        /// Re-resolution of the original project when its lock was stale or missing.
+        refreshed: Option<&'a Lock>,
         requirements: &'a [Requirement],
     },
 }
@@ -42,14 +45,15 @@ impl RemovalPolicy<'_> {
         resolution: &Resolution,
         build: impl FnOnce(SitePackages) -> Result<Plan, PlanError>,
     ) -> Result<Plan, PlanError> {
-        let (lock, previous, requirements) = match self {
+        let (lock, previous, refreshed, requirements) = match self {
             Self::Exact => return build(site_packages),
             Self::Sufficient => return Ok(keep_installed(build(site_packages)?, |_| true)),
             Self::Prune {
                 lock,
                 previous,
+                refreshed,
                 requirements,
-            } => (lock, previous, requirements),
+            } => (lock, previous, refreshed, requirements),
         };
         let markers = site_packages.interpreter().to_resolver_marker_environment();
         let selected = resolution
@@ -68,7 +72,7 @@ impl RemovalPolicy<'_> {
                             .iter()
                             .any(|dist| package.version() == Some(dist.version())))
             });
-            let roots = removed_roots(requirements, previous, &markers);
+            let roots = removed_roots(requirements, refreshed.or(previous), &markers);
             reachable(roots, |state| {
                 installed.edges.get(state).or_else(|| fallback.get(state))
             })

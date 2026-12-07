@@ -4,13 +4,15 @@ use std::path::Path;
 use anyhow::Result;
 use itertools::Itertools;
 use owo_colors::OwoColorize;
+use tracing::instrument::WithSubscriber;
 use tracing::warn;
 
 use uv_cache::Cache;
-use uv_client::BaseClientBuilder;
+use uv_client::{BaseClientBuilder, Connectivity};
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
-    ActiveEnvironment, Concurrency, DependencyGroups, DryRun, ExtrasSpecification, InstallOptions,
+    ActiveEnvironment, BuildOptions, Concurrency, DependencyGroups, DryRun, ExtrasSpecification,
+    InstallOptions, NoBinary, NoBuild, Upgrade,
 };
 use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
@@ -34,6 +36,7 @@ use uv_resolve_operations::loggers::DefaultResolveLogger;
 use uv_scripts::Pep723Script;
 use uv_settings::{
     FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
+    ResolverSettings,
 };
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::DependencyType;
@@ -158,6 +161,56 @@ pub async fn remove(
             .into_iter()
             .chain(frozen.is_none().then(|| lock_target.lock_path())),
     )?;
+
+    // Pruning needs the original project's effective declarations. Use local metadata
+    // to avoid fetching or building a dependency just to remove it.
+    let refreshed = if remove_subset
+        && !no_sync
+        && frozen.is_none()
+        && matches!(lock_check, LockCheck::Disabled)
+        && settings.resolver.build_options.no_binary().is_none()
+        && let LockTarget::Workspace(workspace) = lock_target
+        && let Ok(Some(environment)) = ProjectInterpreter::discover_existing(
+            workspace.install_path(),
+            active.without_warning(),
+            cache,
+        ) {
+        let resolver = ResolverSettings {
+            upgrade: Upgrade::default(),
+            build_options: BuildOptions::new(NoBinary::None, NoBuild::All),
+            ..settings.resolver.clone()
+        };
+        let client = client_builder.clone().connectivity(Connectivity::Offline);
+        let result = Box::pin(
+            LockOperation::new(
+                LockMode::DryRun(environment.interpreter()),
+                &resolver,
+                &client,
+                &UniversalState::without_git_fetches(),
+                Box::new(DefaultResolveLogger),
+                &concurrency,
+                cache,
+                &WorkspaceCache::default(),
+                Printer::Silent,
+                preview,
+            )
+            .with_first_party_exclusions(workspace.packages().keys().cloned().collect())
+            .execute(lock_target),
+        )
+        // Resolution diagnostics can include the URL of the removed requirement.
+        .with_subscriber(tracing::Dispatch::none())
+        .await;
+        match result {
+            Ok(
+                LockResult::Created(lock)
+                | LockResult::Replaced(lock)
+                | LockResult::Updated(_, lock),
+            ) => Some(lock),
+            Ok(LockResult::Unchanged(_)) | Err(_) => None,
+        }
+    } else {
+        None
+    };
 
     // Save the modified `pyproject.toml` or script.
     target.write(&content)?;
@@ -330,6 +383,7 @@ pub async fn remove(
         RemovalPolicy::Prune {
             lock: &lock,
             previous: previous.as_ref(),
+            refreshed: refreshed.as_ref(),
             requirements: &removed_requirements,
         }
     } else {
