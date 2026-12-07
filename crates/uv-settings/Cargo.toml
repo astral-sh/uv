@@ -48,6 +48,7 @@ serde_ignored = { workspace = true }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+toml_writer = { workspace = true }
 tracing = { workspace = true }
 
 [features]
