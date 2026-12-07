@@ -145,6 +145,11 @@ impl PublishPrepareError {
 fn is_archive_validation_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
     loop {
         if let Some(err) = error.downcast_ref::<io::Error>() {
+            // `Take::seek` returns a bare `InvalidInput` for out-of-bounds offsets.
+            // A seek error from `fs_err::File` carries the underlying filesystem error.
+            if err.kind() == io::ErrorKind::InvalidInput {
+                return err.raw_os_error().is_none() && err.get_ref().is_none();
+            }
             // The tar and DEFLATE decoders also use `Other` for malformed data.
             if err.raw_os_error().is_some()
                 || !matches!(
@@ -1203,7 +1208,10 @@ async fn metadata(
             let file = file.to_path_buf();
             let wheel = wheel.clone();
             return tokio::task::spawn_blocking(move || {
-                let reader = io::BufReader::new(fs_err::File::open(file)?);
+                let file = fs_err::File::open(file)?;
+                let size = file.metadata()?.len();
+                // Reject invalid ZIP offsets before seeking on the underlying file.
+                let reader = io::BufReader::new(file).take(size);
                 let contents = read_archive_metadata(&wheel, reader)?;
                 Ok(Metadata23::parse(&contents)?)
             })
@@ -1548,6 +1556,27 @@ mod tests {
         let err = read_archive_metadata(&filename, io::BufReader::new(write_only))
             .expect_err("reading a write-only file should fail");
         assert!(!PublishPrepareError::from(err).is_validation_failure());
+        Ok(())
+    }
+
+    /// A corrupt ZIP64 locator can request a seek beyond the filesystem's offset range.
+    #[tokio::test]
+    async fn wheel_invalid_zip64_offset() -> io::Result<()> {
+        // A 20-byte ZIP64 locator followed by a 22-byte end-of-central-directory record.
+        let mut archive = [0u8; 42];
+        archive[..4].copy_from_slice(b"PK\x06\x07");
+        archive[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        archive[16..20].copy_from_slice(&1u32.to_le_bytes());
+        archive[20..24].copy_from_slice(b"PK\x05\x06");
+
+        let file = NamedTempFile::new()?;
+        fs_err::write(file.path(), archive)?;
+        let filename =
+            DistFilename::try_from_normalized_filename("example-1.0-py3-none-any.whl").unwrap();
+        let err = super::metadata(file.path(), &filename, TarBackend::default())
+            .await
+            .expect_err("the ZIP64 offset is outside the archive");
+        assert!(err.is_validation_failure(), "{err:?}");
         Ok(())
     }
 
