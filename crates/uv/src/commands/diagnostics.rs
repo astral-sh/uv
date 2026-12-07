@@ -6,6 +6,7 @@ use crate::commands::project::run::RecursionLimitError;
 use crate::commands::python::install::InvalidUpgradeRequestError;
 use crate::commands::tool::NoExecutablesError;
 use crate::commands::tool::run::{ToolRunScriptError, ToolRunUsageError};
+use crate::commands::tool::upgrade::ToolUpgradeError;
 use uv_build_commands::Error as BuildError;
 use uv_command_support::Printer;
 
@@ -29,6 +30,7 @@ pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
     for cause in err.chain() {
         collect_hint::<AddDependencyError>(cause, &mut hints);
         collect_hint::<ToolRunUsageError>(cause, &mut hints);
+        collect_hint::<ToolUpgradeError>(cause, &mut hints);
         collect_hint::<Box<uv_resolver::NoSolutionError>>(cause, &mut hints);
         collect_hint::<uv_resolver::NoSolutionError>(cause, &mut hints);
         collect_hint::<uv_resolver::ResolveError>(cause, &mut hints);

@@ -16,6 +16,7 @@ use uv_configuration::{
 use uv_dispatch::PlatformState;
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{ExtraBuildRequires, Index, Name, Requirement, RequirementSource};
+use uv_errors::{Hinted, Hints};
 use uv_fs::{CWD, Simplified};
 use uv_installer::{InstallationStrategy, Planner, SitePackages};
 use uv_normalize::PackageName;
@@ -267,6 +268,32 @@ struct UpgradeReport {
     constraint: Option<UpgradeConstraint>,
 }
 
+/// An error loading an installed tool for upgrade.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolUpgradeError {
+    #[error("`{name}` is not installed", name = .0.cyan())]
+    NotInstalled(PackageName),
+    #[error("`{name}` is missing a valid receipt", name = .0.cyan())]
+    InvalidReceipt(PackageName),
+    #[error("`{name}` is missing a valid environment", name = .0.cyan())]
+    InvalidEnvironment(PackageName),
+}
+
+impl Hinted for ToolUpgradeError {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(match self {
+            Self::NotInstalled(name) => format!(
+                "To install the tool, run `{}`.",
+                format!("uv tool install {name}").green()
+            ),
+            Self::InvalidReceipt(name) | Self::InvalidEnvironment(name) => format!(
+                "To reinstall the tool, run `{}`.",
+                format!("uv tool install --force {name}").green()
+            ),
+        })
+    }
+}
+
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -286,45 +313,15 @@ async fn upgrade_tool(
 ) -> Result<UpgradeReport> {
     let tool_locks = preview.is_enabled(PreviewFeature::ToolInstallLocks);
     // Ensure the tool is installed.
-    let existing_tool_receipt = match installed_tools.get_tool_receipt(name) {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid receipt; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let existing_tool_receipt = installed_tools
+        .get_tool_receipt(name)
+        .map_err(|_| ToolUpgradeError::InvalidReceipt(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
-    let environment = match installed_tools.get_environment(name, cache) {
-        Ok(Some(environment)) => environment,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid environment; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let environment = installed_tools
+        .get_environment(name, cache)
+        .map_err(|_| ToolUpgradeError::InvalidEnvironment(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
     // Restore credentials from user configuration when the receipt refers to the same index.
     // Receipts intentionally omit credentials, including usernames needed for keyring lookups.

@@ -927,7 +927,9 @@ fn tool_upgrade_non_existing_package() {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade black
-      cause: `black` is not installed; run `uv tool install black` to install
+      cause: `black` is not installed
+
+    hint: To install the tool, run `uv tool install black`.
     ");
 
     // Attempt to upgrade all.
@@ -1003,7 +1005,9 @@ fn tool_upgrade_not_stop_if_upgrade_fails() -> anyhow::Result<()> {
      - pytz==2018.5
     Installed 1 executable: pybabel
     error: Failed to upgrade python-dotenv
-      cause: `python-dotenv` is missing a valid receipt; run `uv tool install --force python-dotenv` to reinstall
+      cause: `python-dotenv` is missing a valid receipt
+
+    hint: To reinstall the tool, run `uv tool install --force python-dotenv`.
     ");
 
     Ok(())
