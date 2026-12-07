@@ -18,6 +18,7 @@ use uv_test::packse::WheelBuilder;
 use uv_test::{
     DEFAULT_PYTHON_VERSION, TestContext, apply_filters, capture_uv_snapshot, get_bin, uv_snapshot,
 };
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 fn zip_file_names(path: &Path) -> Result<Vec<String>> {
     block_on(async {
@@ -116,7 +117,7 @@ fn build_basic() -> Result<()> {
 
     // Error if there's nothing to build.
     uv_snapshot!(context.filters(), context.build(), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/`
@@ -398,7 +399,7 @@ fn build_sdist_missing_backend_path() -> Result<()> {
         "})?;
 
     uv_snapshot!(context.filters(), context.build().arg(project.path()), @r"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Building wheel from source distribution...
@@ -432,7 +433,7 @@ fn build_backend_path_outside_source_tree() -> Result<()> {
         .write_str("raise RuntimeError('outside backend was executed')\n")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -466,7 +467,7 @@ fn build_backend_path_absolute_inside_source_tree() -> Result<()> {
         .write_str("raise RuntimeError('absolute backend was executed')\n")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -501,7 +502,7 @@ fn build_backend_path_symlink_outside_source_tree() -> Result<()> {
     fs_err::os::unix::fs::symlink(context.temp_dir.child("backend"), project.child("backend"))?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -789,7 +790,7 @@ fn build_fail() -> Result<()> {
 
     // Build the specified path.
     uv_snapshot!(context.filters(), context.build().arg("project"), @r#"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Traceback (most recent call last):
@@ -1105,7 +1106,7 @@ fn build_all_with_failure() -> Result<()> {
             .args(["--all", "--no-build-logs"])
             .current_dir(&project),
     ), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     [member-a] Building source distribution...
     [member-a] Building wheel from source distribution...
@@ -1145,6 +1146,59 @@ fn build_all_with_failure() -> Result<()> {
     Ok(())
 }
 
+/// An index failure takes precedence over a later unsatisfiable build requirement.
+#[tokio::test]
+async fn build_all_mixed_failures() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(path("/simple/unavailable/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "a"
+        version = "1.0"
+
+        [tool.uv.workspace]
+        members = ["b"]
+
+        [build-system]
+        requires = ["unavailable"]
+        build-backend = "unavailable"
+    "#})?;
+    project.child("b/pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "b"
+        version = "1.0"
+
+        [build-system]
+        requires = ["missing"]
+        build-backend = "missing"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .args(["--all", "--quiet", "--default-index"])
+        .arg(format!("{}/simple", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `a @ [TEMP_DIR]/project`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `unavailable`
+      cause: Failed to fetch: http://[LOCALHOST]/simple/unavailable/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/unavailable/)
+    error: Failed to build `b @ [TEMP_DIR]/project/b`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `missing`
+      cause: Because missing was not found in the package registry and you require missing, we can conclude that your requirements are unsatisfiable.
+    ");
+    Ok(())
+}
+
 #[test]
 fn build_constraints() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));
@@ -1177,7 +1231,7 @@ fn build_constraints() -> Result<()> {
     project.child("README").touch()?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1219,7 +1273,7 @@ fn build_dependency_check_missing_declared_requirement() -> Result<()> {
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1289,7 +1343,7 @@ fn build_dependency_check_dynamic_requirements() -> Result<()> {
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--wheel").arg("--offline")
         .arg("-Cdependency=idna>=3.6").env("BUILD_CHECK_ENV", "preserved").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1365,7 +1419,7 @@ fn build_dependency_check_constraints_and_extra_build_dependencies() -> Result<(
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline")
         .arg("--build-constraint").arg(constraints.path()).current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1379,7 +1433,7 @@ fn build_dependency_check_constraints_and_extra_build_dependencies() -> Result<(
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1514,7 +1568,7 @@ fn build_dependency_check_checks_extracted_sdist() -> Result<()> {
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Building wheel from source distribution...
@@ -1552,7 +1606,7 @@ fn build_dependency_check_package_specific_isolation() -> Result<()> {
         "--wheel", "--offline", "--preview-features", "build-dependency-check",
         "--no-build-isolation-package", "project",
     ]).current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1691,7 +1745,7 @@ fn build_all_respects_workspace_build_constraint_dependencies() -> Result<()> {
         "expected `uv build --all` to fail when workspace build constraints make `hatchling` \
          unsatisfiable, but it succeeded:\n{stderr}"
     );
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr.contains("Failed to resolve requirements from `build-system.requires`"),
         "expected build constraint failure in stderr:\n{stderr}"
@@ -1951,7 +2005,7 @@ fn build_sha() -> Result<()> {
     constraints.write_str("hatchling[foo]")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to build `[TEMP_DIR]/project`
       cause: In `--require-hashes` mode, all requirements must have their versions pinned with `==`, but found: hatchling[foo]
@@ -1985,7 +2039,7 @@ fn build_sha() -> Result<()> {
     "})?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2014,7 +2068,7 @@ fn build_sha() -> Result<()> {
 
     // Reject a missing hash with `--requires-hashes`.
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2046,7 +2100,7 @@ fn build_sha() -> Result<()> {
     constraints.write_str("hatchling==1.22.4")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2362,7 +2416,7 @@ fn build_hide_build_output_on_failure() -> Result<()> {
 
     // With `UV_HIDE_BUILD_OUTPUT`, the output is hidden even on failure.
     uv_snapshot!(context.filters(), context.build().arg("project").env(EnvVars::UV_HIDE_BUILD_OUTPUT, "1").env("FOO", "bar"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2444,7 +2498,7 @@ fn build_tool_uv_sources() -> Result<()> {
     // Build restrictions still apply to dependencies. Check before building the backend so a
     // cached wheel cannot make these commands succeed.
     uv_snapshot!(context.filters(), context.build().arg("--no-build").current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2453,7 +2507,7 @@ fn build_tool_uv_sources() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.build().arg("--no-build-package").arg("backend").current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2522,7 +2576,7 @@ fn build_named_index_config_file_hint() -> Result<()> {
     )?;
 
     uv_snapshot!(context.filters(), context.build().current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2799,7 +2853,7 @@ fn build_fast_path_require_hashes() -> Result<()> {
 
     // Installing the backend instead of using the bundled version still requires hashes.
     uv_snapshot!(context.filters(), build().arg("--force-pep517"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[WORKSPACE]/test/packages/built-by-uv`
@@ -2925,7 +2979,7 @@ fn build_fast_path_exact_pin() -> Result<()> {
         .arg("project")
         .arg("--wheel")
         .arg("--no-index"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -3015,7 +3069,7 @@ fn build_fast_path_constraint_exact_pin() -> Result<()> {
         .arg("--no-index")
         .arg("--build-constraint")
         .arg("constraints.txt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -3638,7 +3692,7 @@ fn force_pep517() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.build().arg("--force-pep517").env(EnvVars::RUST_BACKTRACE, "0"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Error: Missing module directory for `does_not_exist` in `src`. Found: `temp`
@@ -4119,7 +4173,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
     uv_snapshot!(context.filters(), context.build()
         .arg("--wheel")
         .arg("--no-cache"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -4144,7 +4198,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .arg("--no-cache")
         .arg("--no-require-hashes")
         .args(["--build-constraint", "constraints.txt"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -4191,7 +4245,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .arg("--wheel")
         .arg("--no-cache")
         .args(["--build-constraint", "constraints.txt"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -4298,7 +4352,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .args(["--build-constraint", "constraints.txt"])
         .env(EnvVars::UV_REQUIRE_BUILD_HASHES, "true")
         .arg("--preview-features=build-dependency-hashes"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
