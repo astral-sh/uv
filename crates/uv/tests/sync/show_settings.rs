@@ -2463,10 +2463,8 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
         version = "0.0.0"
 
         [dependency-groups]
+        dev = ["pytest"]
         mygroup = ["iniconfig"]
-
-        [tool.uv]
-        dev-dependencies = ["pytest"]
 
         [tool.uv.dependency-groups]
         mygroup = {requires-python = ">=3.12"}
@@ -2475,7 +2473,6 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("anyio>3.0.0")?;
 
-    // Resolution should succeed, but warn that the `pip` section in `pyproject.toml` is ignored.
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_compile())
         .arg("--show-settings")
         .arg("requirements.in"), @r#"
@@ -2548,13 +2545,6 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
              config_setting: ConfigSettings(
                  {},
              ),
-    ...
-             reinstall: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     ...
     "#
     );

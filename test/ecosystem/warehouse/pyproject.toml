@@ -88,8 +88,8 @@ deploy = [
   "ddtrace==2.8.5"
 ]
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
   "Sphinx",
   "asyncudp>=0.7",
   "black==24.4.2",

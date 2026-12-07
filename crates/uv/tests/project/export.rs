@@ -3696,8 +3696,8 @@ fn devrequirements_txt_() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
 
         [build-system]
         requires = ["uv_build>=0.7,<10000"]
@@ -3730,7 +3730,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via project
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -3746,7 +3745,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via project
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -3768,7 +3766,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via anyio
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -10738,8 +10735,8 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions==4.10.0"]
 
-        [tool.uv]
-        dev-dependencies = ["urllib3==2.2.1"]
+        [dependency-groups]
+        dev = ["urllib3==2.2.1"]
 
         [build-system]
         requires = ["uv_build>=0.7,<10000"]
@@ -10813,7 +10810,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
@@ -10871,7 +10867,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
@@ -10923,7 +10918,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
