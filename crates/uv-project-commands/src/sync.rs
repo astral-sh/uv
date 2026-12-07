@@ -158,11 +158,11 @@ pub async fn sync(
                 .read_frozen(MissingLockfileSource::from(source))
                 .await
                 .map_err(|err| match (err, *manifest) {
-                    (LockError::MissingLockfile(..), SyncManifest::Script(script)) => anyhow::anyhow!(
+                    (LockError::MissingLockfile(..), SyncManifest::Script(script)) => UvError::user(anyhow::anyhow!(
                         "`uv sync --frozen` requires a script lockfile; run `{}` to lock the script",
                         format!("uv lock --script {}", script.path.user_display()).green(),
-                    ),
-                    (err, _) => UvError::from(err).into(),
+                    )),
+                    (err, _) => UvError::from(err),
                 })?,
         )
     } else {
@@ -315,10 +315,10 @@ pub async fn sync(
         let lockfile = LockTarget::from(script).lock_path();
         if !lockfile.is_file() {
             if let LockCheck::Enabled(lock_check) = lock_check {
-                return Err(anyhow::anyhow!(
+                return Err(UvError::user(anyhow::anyhow!(
                     "`uv sync {lock_check}` requires a script lockfile; run `{}` to lock the script",
                     format!("uv lock --script {}", script.path.user_display()).green(),
-                ));
+                )).into());
             }
 
             // Parse the requirements from the script.
