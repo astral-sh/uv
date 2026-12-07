@@ -129,7 +129,7 @@ impl Error {
     }
 
     /// Return whether this operation failure is an expected user-facing failure.
-    fn is_user_failure(&self) -> bool {
+    pub fn is_user_failure(&self) -> bool {
         match self {
             Self::NoSolution { .. } | Self::Hash(_) => true,
             Self::Resolve(error) => error.is_user_failure(),
