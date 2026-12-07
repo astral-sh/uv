@@ -1182,11 +1182,17 @@ fn run_pep723_script_lock() -> Result<()> {
        "#
     })?;
 
-    // Without a lockfile, running with `--locked` should error.
+    // Both flags require an existing script lockfile.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
+    ");
+
+    uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("main.py"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile for Python script, but `--frozen` was provided. To create a lockfile, run `uv lock --script`.
     ");
 
     // Explicitly lock the script.
