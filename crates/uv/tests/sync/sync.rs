@@ -14138,14 +14138,14 @@ fn sync_script() -> Result<()> {
 
     // `--locked` and `--frozen` should fail with helpful error messages.
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     error: `uv sync --locked` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
@@ -14214,7 +14214,7 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
     // Report the missing lockfile before checking the requested Python.
     uv_snapshot!(context.filters(), context.sync()
         .args(["--script", "script.py", "--frozen", "--python", "3.12", "--offline"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
