@@ -112,6 +112,8 @@ impl GitRepository {
         // Make sure there is a Git repository at the specified path.
         GIT.as_ref()
             .cloned()?
+            // An incomplete cache entry can be inside a project with its own `.git` directory.
+            .arg("--git-dir=.git")
             .arg("rev-parse")
             .cwd(path)
             .exec_with_output()?;
