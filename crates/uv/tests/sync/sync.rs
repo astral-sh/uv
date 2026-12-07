@@ -2649,6 +2649,35 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+/// Creating an environment requires a sync even when there are no packages to install.
+#[test]
+fn check_missing_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.sync().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Would create project environment at: .venv
+    Resolved 1 package in [TIME]
+    Found up-to-date lockfile at: uv.lock
+    Checked in [TIME]
+    Would make no changes
+    error: The environment is outdated; run `uv sync` to update the environment
+    ");
+    assert!(!context.venv.exists());
+    Ok(())
+}
+
 /// Sync development dependencies in a non-project workspace root.
 #[test]
 fn sync_non_project_dev_dependencies() -> Result<()> {

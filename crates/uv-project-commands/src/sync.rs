@@ -26,9 +26,9 @@ use uv_environment_operations::{
     update_environment,
 };
 use uv_fs::{PortablePathBuf, Simplified};
-use uv_install_operations::Changelog;
 use uv_install_operations::loggers::DefaultInstallLogger;
 use uv_install_operations::report::{PackageChangesReport, SchemaReport};
+use uv_install_operations::{Changelog, Error as InstallError};
 use uv_lock::{Installable, Lock, PythonReport};
 use uv_lock_operations::{
     DiscoveredProject, FrozenWorkspace, LockError, LockMismatchReason, LockMode, LockOperation,
@@ -394,7 +394,7 @@ pub async fn sync(
                         output_format,
                         printer,
                     )?;
-                    return Ok(ExitStatus::Success);
+                    return environment.exit_status(dry_run, changelog);
                 }
                 Err(EnvironmentError::Install(error)) => {
                     let error = *error;
@@ -581,7 +581,7 @@ pub async fn sync(
     )?;
 
     match outcome {
-        Outcome::Success(..) | Outcome::Frozen(..) => Ok(ExitStatus::Success),
+        Outcome::Success(..) | Outcome::Frozen(..) => environment.exit_status(dry_run, changelog),
         Outcome::LockMismatch {
             filename,
             lock_source,
@@ -734,6 +734,15 @@ enum SyncEnvironment {
 }
 
 impl SyncEnvironment {
+    fn exit_status(&self, dry_run: DryRun, changelog: Changelog) -> Result<ExitStatus> {
+        if matches!(dry_run, DryRun::Check) && self.dry_run_target().is_some() {
+            return Err(
+                UvError::from(InstallError::OutdatedEnvironment(Box::new(changelog))).into(),
+            );
+        }
+        Ok(ExitStatus::Success)
+    }
+
     fn dry_run_target(&self) -> Option<&Path> {
         match self {
             Self::Project(env) => env.dry_run_target(),
