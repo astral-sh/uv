@@ -283,11 +283,13 @@ impl Hinted for ToolUpgradeError {
     fn hints(&self) -> Hints<'_> {
         Hints::from(match self {
             Self::NotInstalled(name) => format!(
-                "To install the tool, run `{}`.",
+                "To install `{}`, run `{}`.",
+                name.cyan(),
                 format!("uv tool install {name}").green()
             ),
             Self::InvalidReceipt(name) | Self::InvalidEnvironment(name) => format!(
-                "To reinstall the tool, run `{}`.",
+                "To reinstall `{}`, run `{}`.",
+                name.cyan(),
                 format!("uv tool install --force {name}").green()
             ),
         })

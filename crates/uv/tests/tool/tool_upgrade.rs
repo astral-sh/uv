@@ -913,23 +913,28 @@ fn tool_upgrade_all_tool_install_locks() {
 }
 
 #[test]
-fn tool_upgrade_non_existing_package() {
+fn tool_upgrade_missing_tools() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
 
-    // Attempt to upgrade `black`.
+    // Attempt to upgrade `black` and `ruff`.
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("black")
+        .arg("ruff")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade black
       cause: `black` is not installed
 
-    hint: To install the tool, run `uv tool install black`.
+    hint: To install `black`, run `uv tool install black`.
+    error: Failed to upgrade ruff
+      cause: `ruff` is not installed
+
+    hint: To install `ruff`, run `uv tool install ruff`.
     ");
 
     // Attempt to upgrade all.
@@ -1007,7 +1012,7 @@ fn tool_upgrade_not_stop_if_upgrade_fails() -> anyhow::Result<()> {
     error: Failed to upgrade python-dotenv
       cause: `python-dotenv` is missing a valid receipt
 
-    hint: To reinstall the tool, run `uv tool install --force python-dotenv`.
+    hint: To reinstall `python-dotenv`, run `uv tool install --force python-dotenv`.
     ");
 
     Ok(())
