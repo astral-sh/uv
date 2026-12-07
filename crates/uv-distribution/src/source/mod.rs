@@ -35,7 +35,7 @@ use uv_distribution_types::{
     PathSourceUrl, RemoteSource, RequirementSource, RequiresPython, SourceDist, SourceUrl,
 };
 use uv_fs::{Simplified, rename_with_retry, write_atomic};
-use uv_git::{Fetch, GIT_LFS, GitError, GitHttpSettings, GitResolver};
+use uv_git::{Fetch, GitHttpSettings, GitResolver};
 use uv_git_types::{GitHubRepository, GitOid, GitUrl};
 use uv_metadata::read_archive_metadata;
 use uv_normalize::PackageName;
@@ -190,18 +190,9 @@ async fn fetch_git_source_tree(
         return Err(Error::MissingSubdirectory(url, subdirectory.to_path_buf()));
     }
 
-    if git.lfs().enabled() && !fetch.lfs_ready() {
-        if GIT_LFS.is_err() {
-            return Err(Error::MissingSourceDistGitLfsArtifacts(
-                url,
-                GitError::GitLfsNotFound,
-            ));
-        }
-        return Err(Error::MissingSourceDistGitLfsArtifacts(
-            url,
-            GitError::GitLfsNotConfigured,
-        ));
-    }
+    fetch
+        .check_lfs()
+        .map_err(|error| Error::MissingSourceDistGitLfsArtifacts(url, error))?;
 
     Ok(fetch)
 }
@@ -1822,18 +1813,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ExpectedHashes<'_>,
     ) -> Result<RevisionHashes, Error> {
         // Validate that LFS artifacts were fully initialized.
-        if resource.git.lfs().enabled() && !fetch.lfs_ready() {
-            if GIT_LFS.is_err() {
-                return Err(Error::MissingSourceDistGitLfsArtifacts(
-                    resource.url.to_url(),
-                    GitError::GitLfsNotFound,
-                ));
-            }
-            return Err(Error::MissingSourceDistGitLfsArtifacts(
-                resource.url.to_url(),
-                GitError::GitLfsNotConfigured,
-            ));
-        }
+        fetch.check_lfs().map_err(|error| {
+            Error::MissingSourceDistGitLfsArtifacts(resource.url.to_url(), error)
+        })?;
 
         // Verify that the archive exists.
         let install_path = fetch.path().join(&resource.path);

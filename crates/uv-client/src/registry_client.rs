@@ -29,7 +29,7 @@ use uv_distribution_types::{
     IndexStatusCodeStrategy, IndexUrl, Name, RegistryBuiltWheel, VariantsJsonContent, VerbatimFile,
 };
 use uv_extract::hash::Hasher;
-use uv_git::{GIT_LFS, GitError, GitHttpSettings, GitResolver, Reporter};
+use uv_git::{GitHttpSettings, GitResolver, Reporter};
 use uv_metadata::{WheelMetadata, read_archive_metadata, read_metadata_async_stream};
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
@@ -1129,20 +1129,9 @@ impl RegistryClient {
                     .await
                     .map_err(ErrorKind::Git)?;
 
-                if wheel.git.lfs().enabled() && !fetch.lfs_ready() {
-                    if GIT_LFS.is_err() {
-                        return Err(ErrorKind::MissingWheelGitLfsArtifacts(
-                            wheel.url.to_url(),
-                            GitError::GitLfsNotFound,
-                        )
-                        .into());
-                    }
-                    return Err(ErrorKind::MissingWheelGitLfsArtifacts(
-                        wheel.url.to_url(),
-                        GitError::GitLfsNotConfigured,
-                    )
-                    .into());
-                }
+                fetch.check_lfs().map_err(|error| {
+                    ErrorKind::MissingWheelGitLfsArtifacts(wheel.url.to_url(), error)
+                })?;
 
                 // Read the metadata.
                 Self::wheel_metadata_local(
