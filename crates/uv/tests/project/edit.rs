@@ -4717,13 +4717,17 @@ fn remove_uses_effective_declarations() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = [
             "marker-candidate; python_version < '3.12'",
-            "bridge[foo]==1.0.0",
+            "b[foo]==1.0.0",
             "candidate",
             "other; python_version < '3.12'",
         ]
 
         [tool.uv]
-        override-dependencies = ["other", "bridge==1.0.0"]
+        override-dependencies = [
+            "other",
+            "b==1.0.0",
+            { package = { name = "project" }, dependencies = ["bridge[foo]==2.0.0"] },
+        ]
     "#})?;
 
     context.sync().assert().success();
@@ -4736,7 +4740,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
     uv_snapshot!(context.filters(), context.remove().args(["marker-candidate", "other", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 2 packages in [TIME]
+    Resolved 3 packages in [TIME]
     Uninstalled 2 packages in [TIME]
      - candidate==1.0.0
      - other==1.0.0

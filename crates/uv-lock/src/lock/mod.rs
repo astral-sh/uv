@@ -3392,15 +3392,14 @@ impl Lock {
             for (context, declarations) in std::iter::once(production).chain(groups) {
                 let scope = context.modifier_scope(package.name(), package.version());
                 for declaration in declarations {
-                    let Some(extras) = roots.entry(declaration.name.clone()).or_default() else {
-                        continue;
-                    };
-                    for requirement in modifiers.apply(scope, [declaration]) {
-                        if !requirement.extras.is_empty()
-                            && requirement.marker.without_extras().evaluate(markers, &[])
-                        {
-                            extras.extend(requirement.extras.iter().cloned());
-                        }
+                    roots.entry(declaration.name.clone()).or_default();
+                }
+                for requirement in modifiers.apply(scope, declarations) {
+                    if !requirement.extras.is_empty()
+                        && let Some(Some(extras)) = roots.get_mut(&requirement.name)
+                        && requirement.marker.without_extras().evaluate(markers, &[])
+                    {
+                        extras.extend(requirement.extras.iter().cloned());
                     }
                 }
             }
