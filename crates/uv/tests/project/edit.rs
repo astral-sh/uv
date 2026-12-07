@@ -974,11 +974,6 @@ fn repository_with_replaced_module(context: &TestContext) -> Result<ChildPath> {
         repository.path(),
         &["config", "uploadpack.allowFilter", "true"],
     )?;
-    git(
-        context,
-        repository.path(),
-        &["config", "uploadpack.allowAnySHA1InWant", "true"],
-    )?;
     repository.child("pyproject.toml").write_str(indoc! {r#"
         [project]
         name = "dependency"
@@ -1107,6 +1102,12 @@ fn git_partial_fetches_preview() -> Result<()> {
 #[cfg(feature = "test-git")]
 fn git_partial_fetches_distinct_origins() -> Result<()> {
     let context = uv_test::test_context!("3.12");
+    // Emulate Git 2.28's default protocol. The checkout needs v2 when it lazily fetches
+    // the historical tree below.
+    context
+        .home_dir
+        .child(".gitconfig")
+        .write_str("[protocol]\nversion = 0\n")?;
     let repository = repository_with_replaced_module(&context)?;
     let url = SafeUrl::from_file_path(repository.path())
         .map_err(|()| anyhow!("invalid repository path"))?;
@@ -1598,6 +1599,13 @@ fn add_git_cache_compat_upgrade() -> Result<()> {
 fn git_partial_fetches_switch_to_full() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let repository = repository_with_replaced_module(&context)?;
+    // Give the full fetch an advertised ref for the ancestor. Protocol v0 can reject
+    // requests for unadvertised commit IDs.
+    git(
+        &context,
+        repository.path(),
+        &["branch", "initial", "HEAD~1"],
+    )?;
     let first_revision = git(&context, repository.path(), &["rev-parse", "HEAD~1"])?;
     let short_first_revision = git(
         &context,
@@ -1867,8 +1875,14 @@ fn add_git_cache_compat_lfs() -> Result<()> {
     Ok(())
 }
 
+/// In a full checkout, an offline build can read history using the caller's Git settings.
 #[cfg(feature = "test-git")]
-fn project_with_git_history_build_backend() -> Result<TestContext> {
+#[test_case(&["--no-preview"]; "preview disabled")]
+#[test_case(
+    &["--preview-features", "git-partial-fetches", "--allow-insecure-host", "example.invalid"];
+    "insecure host configured"
+)]
+fn git_full_checkout_preserves_build_git_settings(fetch_options: &[&str]) -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let repository = context.temp_dir.child("repository");
     repository.create_dir_all()?;
@@ -1932,43 +1946,13 @@ fn project_with_git_history_build_backend() -> Result<TestContext> {
         dependencies = ["dependency @ git+{url}@{revision}"]
     "#})?;
 
-    Ok(context)
-}
-
-/// With the preview disabled, a backend can read history offline using the caller's Git settings.
-#[test]
-#[cfg(feature = "test-git")]
-fn git_partial_fetches_disabled_build() -> Result<()> {
-    let context = project_with_git_history_build_backend()?;
-    uv_snapshot!(context.filters(), context.lock()
-        .args(["--no-preview", "--offline"])
-        .env(EnvVars::GIT_ALLOW_PROTOCOL, "file:https"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 2 packages in [TIME]
-    ");
-    assert!(
-        !context
-            .cache_bucket(CacheBucket::Git)
-            .child("partial")
-            .exists()
-    );
-    Ok(())
-}
-
-/// An insecure host forces a full checkout, even when the preview is enabled.
-#[test]
-#[cfg(feature = "test-git")]
-fn git_partial_fetches_full_build() -> Result<()> {
-    let context = project_with_git_history_build_backend()?;
-    uv_snapshot!(context.filters(), context.lock()
-        .args(["--preview-features", "git-partial-fetches", "--offline"])
-        .args(["--allow-insecure-host", "example.invalid"])
-        .env(EnvVars::GIT_ALLOW_PROTOCOL, "file:https"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 2 packages in [TIME]
-    ");
+    context
+        .lock()
+        .arg("--offline")
+        .args(fetch_options)
+        .env(EnvVars::GIT_ALLOW_PROTOCOL, "file:https")
+        .assert()
+        .success();
     assert!(
         !context
             .cache_bucket(CacheBucket::Git)
