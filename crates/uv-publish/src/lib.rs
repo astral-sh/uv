@@ -121,6 +121,58 @@ pub enum PublishPrepareError {
     InvalidAttestation(PathBuf, #[source] serde_json::Error),
 }
 
+impl PublishPrepareError {
+    /// Whether preparation failed because the distribution or its attestation is invalid.
+    pub fn is_validation_failure(&self) -> bool {
+        match self {
+            Self::Metadata23(_)
+            | Self::InvalidExtension(_)
+            | Self::MissingPkgInfo
+            | Self::MultiplePkgInfo(_)
+            | Self::InvalidAttestation(..) => true,
+            Self::Metadata(uv_metadata::Error::Io(err))
+            | Self::TokioTar(err)
+            | Self::TokioTarRead(_, err) => is_archive_validation_failure(err),
+            Self::Metadata(err) => is_archive_validation_failure(err),
+            Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
+            Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
+            Self::InvalidHeaderValue(_) => false,
+        }
+    }
+}
+
+/// Archive decoders can wrap both malformed input and failures reading from disk.
+fn is_archive_validation_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(err) = error.downcast_ref::<io::Error>() {
+            // `Take::seek` returns a bare `InvalidInput` for out-of-bounds offsets.
+            // A seek error from `fs_err::File` carries the underlying filesystem error.
+            if err.kind() == io::ErrorKind::InvalidInput {
+                return err.raw_os_error().is_none() && err.get_ref().is_none();
+            }
+            // The tar and DEFLATE decoders also use `Other` for malformed data.
+            if err.raw_os_error().is_some()
+                || !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::Other
+                )
+            {
+                return false;
+            }
+            if let Some(inner) = err.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return true;
+        };
+        error = source;
+    }
+}
+
 /// Failure in or after (HTTP) transport for a specific file.
 #[derive(Error, Debug)]
 pub enum PublishSendError {
@@ -1156,7 +1208,10 @@ async fn metadata(
             let file = file.to_path_buf();
             let wheel = wheel.clone();
             return tokio::task::spawn_blocking(move || {
-                let reader = io::BufReader::new(fs_err::File::open(file)?);
+                let file = fs_err::File::open(file)?;
+                let size = file.metadata()?.len();
+                // Reject invalid ZIP offsets before seeking on the underlying file.
+                let reader = io::BufReader::new(file).take(size);
                 let contents = read_archive_metadata(&wheel, reader)?;
                 Ok(Metadata23::parse(&contents)?)
             })
@@ -1461,6 +1516,7 @@ mod tests {
     use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError};
     use uv_client::{AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy};
     use uv_distribution_filename::DistFilename;
+    use uv_metadata::read_archive_metadata;
     use uv_pypi_types::{HashDigest, Metadata23};
     use uv_redacted::SafeUrl;
     use uv_static::TarBackend;
@@ -1488,6 +1544,40 @@ mod tests {
         }
         fn on_hash_progress(&self, _id: usize, _inc: u64) {}
         fn on_hash_complete(&self, _id: usize) {}
+    }
+
+    /// A write-only file makes the ZIP reader wrap a filesystem error during metadata discovery.
+    #[test]
+    fn wheel_metadata_read_error() -> Result<(), Box<dyn std::error::Error>> {
+        let file = NamedTempFile::new()?;
+        file.as_file().set_len(64)?;
+        let write_only = fs_err::OpenOptions::new().write(true).open(file.path())?;
+        let filename = "example-1.0-py3-none-any.whl".parse()?;
+        let err = read_archive_metadata(&filename, io::BufReader::new(write_only))
+            .expect_err("reading a write-only file should fail");
+        assert!(!PublishPrepareError::from(err).is_validation_failure());
+        Ok(())
+    }
+
+    /// A corrupt ZIP64 locator can request a seek beyond the filesystem's offset range.
+    #[tokio::test]
+    async fn wheel_invalid_zip64_offset() -> io::Result<()> {
+        // A 20-byte ZIP64 locator followed by a 22-byte end-of-central-directory record.
+        let mut archive = [0u8; 42];
+        archive[..4].copy_from_slice(b"PK\x06\x07");
+        archive[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        archive[16..20].copy_from_slice(&1u32.to_le_bytes());
+        archive[20..24].copy_from_slice(b"PK\x05\x06");
+
+        let file = NamedTempFile::new()?;
+        fs_err::write(file.path(), archive)?;
+        let filename =
+            DistFilename::try_from_normalized_filename("example-1.0-py3-none-any.whl").unwrap();
+        let err = super::metadata(file.path(), &filename, TarBackend::default())
+            .await
+            .expect_err("the ZIP64 offset is outside the archive");
+        assert!(err.is_validation_failure(), "{err:?}");
+        Ok(())
     }
 
     async fn source_dist(entries: &[(&str, &[u8])]) -> NamedTempFile {

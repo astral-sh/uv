@@ -451,7 +451,7 @@ async fn trusted_publishing_failure_after_successful_upload() {
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env(EnvVars::UV_CREDENTIALS_DIR, context.temp_dir.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 2 files to http://[LOCALHOST]/upload
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -1286,7 +1286,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
         .arg(wheel.path())
         .env(EnvVars::GITLAB_CI, "true")
         .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 1 file to http://[LOCALHOST]/upload
     Hashing a-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -1309,7 +1309,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
         .arg(later_wheel.path())
         .env(EnvVars::GITLAB_CI, "true")
         .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 2 files to http://[LOCALHOST]/upload
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -1629,6 +1629,45 @@ async fn dry_run_does_not_upload() {
     );
 }
 
+/// An unavailable check URL takes precedence over a later invalid distribution.
+#[tokio::test]
+async fn dry_run_mixed_failures() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let server = MockServer::start().await;
+    Mock::given(path("/simple/ok/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let invalid = context.temp_dir.child("z-1.0.0-py3-none-any.whl");
+    invalid.touch()?;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--dry-run")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg("--check-url")
+        .arg(format!("{}/simple", server.uri()))
+        .arg("--token")
+        .arg("dummy")
+        .arg(dummy_wheel())
+        .arg(invalid.path())
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Checking 2 files against http://[LOCALHOST]/upload
+    error: Failed to query check URL
+      cause: Failed to fetch: http://[LOCALHOST]/simple/ok/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/ok/)
+    Checking z-1.0.0-py3-none-any.whl ([SIZE]B)
+    error: Failed to publish: z-1.0.0-py3-none-any.whl
+      cause: Failed to read metadata
+      cause: Failed to read from zip file
+      cause: unable to locate the end of central directory record
+    Found issues with 2 files
+    ");
+    Ok(())
+}
+
 /// Test that `--dry-run` checks all files and reports all errors instead of
 /// stopping at the first failure.
 #[test]
@@ -1700,7 +1739,7 @@ async fn publish_invalid_attestations() {
         .arg(format!("{}/upload", server.uri()))
         .arg(basic_app_wheel())
         .arg(app_attestation.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 1 file to http://[LOCALHOST]/upload
     Hashing basic_app-0.1.0-py3-none-any.whl ([SIZE]KiB)
