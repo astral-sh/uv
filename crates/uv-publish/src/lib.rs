@@ -125,19 +125,46 @@ impl PublishPrepareError {
     /// Whether preparation failed because the distribution or its attestation is invalid.
     pub fn is_validation_failure(&self) -> bool {
         match self {
-            Self::Metadata(_)
-            | Self::Metadata23(_)
+            Self::Metadata23(_)
             | Self::InvalidExtension(_)
             | Self::MissingPkgInfo
             | Self::MultiplePkgInfo(_)
-            | Self::Decode(_)
-            | Self::Read(..)
-            | Self::TokioTar(_)
-            | Self::TokioTarRead(..)
             | Self::InvalidAttestation(..) => true,
+            Self::Metadata(uv_metadata::Error::Io(err))
+            | Self::TokioTar(err)
+            | Self::TokioTarRead(_, err) => is_archive_validation_failure(err),
+            Self::Metadata(err) => is_archive_validation_failure(err),
+            Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
             Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
             Self::InvalidHeaderValue(_) => false,
         }
+    }
+}
+
+/// Archive decoders can wrap both malformed input and failures reading from disk.
+fn is_archive_validation_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(err) = error.downcast_ref::<io::Error>() {
+            // The tar and DEFLATE decoders also use `Other` for malformed data.
+            if err.raw_os_error().is_some()
+                || !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::Other
+                )
+            {
+                return false;
+            }
+            if let Some(inner) = err.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return true;
+        };
+        error = source;
     }
 }
 
@@ -1481,6 +1508,7 @@ mod tests {
     use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError};
     use uv_client::{AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy};
     use uv_distribution_filename::DistFilename;
+    use uv_metadata::read_archive_metadata;
     use uv_pypi_types::{HashDigest, Metadata23};
     use uv_redacted::SafeUrl;
     use uv_static::TarBackend;
@@ -1508,6 +1536,19 @@ mod tests {
         }
         fn on_hash_progress(&self, _id: usize, _inc: u64) {}
         fn on_hash_complete(&self, _id: usize) {}
+    }
+
+    /// A write-only file makes the ZIP reader wrap a filesystem error during metadata discovery.
+    #[test]
+    fn wheel_metadata_read_error() -> Result<(), Box<dyn std::error::Error>> {
+        let file = NamedTempFile::new()?;
+        file.as_file().set_len(64)?;
+        let write_only = fs_err::OpenOptions::new().write(true).open(file.path())?;
+        let filename = "example-1.0-py3-none-any.whl".parse()?;
+        let err = read_archive_metadata(&filename, io::BufReader::new(write_only))
+            .expect_err("reading a write-only file should fail");
+        assert!(!PublishPrepareError::from(err).is_validation_failure());
+        Ok(())
     }
 
     async fn source_dist(entries: &[(&str, &[u8])]) -> NamedTempFile {
