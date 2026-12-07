@@ -202,10 +202,6 @@ can also fail and `uv lock` can write the mirror URLs back.
 `uv add --default-index <mirror-url>` leaves the mirror out of `pyproject.toml`. Pass the option
 again on subsequent commands or keep `UV_DEFAULT_INDEX` set.
 
-If you switch back to using the mirror as an ordinary index, `uv tool upgrade` can conflict with the
-proxy saved in a tool's receipt. Reinstall the tool with `uv tool install --force` and its original
-arguments.
-
 ## Pinning a package to an index
 
 A package can be pinned to a specific index by specifying the index in its `tool.uv.sources` entry.
