@@ -878,6 +878,33 @@ fn invalid_pyproject_toml_option_schema() -> Result<()> {
 }
 
 #[test]
+fn pyproject_toml_unknown_setting() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv]
+        unknown = "field"
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("pyproject.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Ignoring unknown setting `tool.uv.unknown` in `pyproject.toml`
+    Resolved in [TIME]
+    Checked in [TIME]
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
 fn pyproject_required_version_preempts_unknown_setting_warning() -> Result<()> {
     let context =
         uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));

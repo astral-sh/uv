@@ -45,8 +45,16 @@ impl<'de> Deserialize<'de> for ParsedOptions {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut unknown = Vec::new();
         let options = serde_ignored::deserialize(deserializer, |path| {
-            // An unknown option is skipped directly at the map key. Project fields
-            // consumed as `Option<IgnoredAny>` instead end in `Some`.
+            // We only want to collect unknown settings, but `serde_ignored` also reports
+            // settings we recognize and parse elsewhere. For example, if `[tool.uv]`
+            // contains `unknown` and `sources`, we get these paths.
+            //
+            //     Root → Map("unknown")
+            //     Root → Map("sources") → Some
+            //
+            // Serde skips `unknown` at the map key. We parse `sources` in `uv-workspace`,
+            // so `OptionsWire` declares it as `Option<IgnoredAny>` and Serde skips the
+            // value inside `Some`. Matching on `Map` lets us pick out just `unknown`.
             let IgnoredPath::Map { parent, key } = path else {
                 return;
             };
