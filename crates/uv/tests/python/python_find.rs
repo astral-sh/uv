@@ -1243,7 +1243,7 @@ fn python_find_script_python_not_found() {
         .unwrap();
 
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: No interpreter found in virtual environments or managed installations
 
@@ -1272,7 +1272,7 @@ fn python_find_script_interpreter_error_chain() -> Result<()> {
         .child(".python-version")
         .write_str(python.path().to_str().expect("UTF-8 fixture path"))?;
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py").arg("-q"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to inspect Python interpreter from provided path at `broken-python`
       cause: Querying Python at `[TEMP_DIR]/broken-python` failed with exit status exit status: 42
@@ -1318,7 +1318,7 @@ fn python_find_script_no_such_version() {
         .unwrap();
 
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: No interpreter found for Python >=3.16 in [PYTHON SOURCES]
     ");
