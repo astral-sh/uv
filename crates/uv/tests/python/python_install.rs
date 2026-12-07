@@ -17,9 +17,9 @@ use assert_fs::{
 use indoc::indoc;
 use predicates::prelude::predicate;
 use tracing::debug;
-#[cfg(unix)]
-use uv_test::assert_link_target;
 use uv_test::{LATEST_PYTHON_3_12, assert_path_missing, uv_snapshot};
+#[cfg(unix)]
+use uv_test::{ReadOnlyDirectoryGuard, assert_link_target};
 
 use uv_fs::Simplified;
 use uv_python_managed::platform_key_from_env;
@@ -128,6 +128,29 @@ fn python_install() {
 
     // The executable should be removed
     bin_python.assert(predicate::path::missing());
+}
+
+#[cfg(unix)]
+#[test]
+fn python_uninstall_removal_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    let installation = context
+        .temp_dir
+        .child("managed")
+        .child(format!("cpython-3.12.9-{}", platform_key_from_env()?));
+    installation.create_dir_all()?;
+    installation.child("python").touch()?;
+    let _guard = ReadOnlyDirectoryGuard::new(installation.path())?;
+
+    uv_snapshot!(context.filters(), context.python_uninstall().arg("3.12"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Searching for Python versions matching: Python 3.12
+    Failed to uninstall cpython-3.12.9-[PLATFORM]: failed to remove directory `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]`: Permission denied (os error 13)
+    ");
+    Ok(())
 }
 
 /// Regression test for a panic when `/install` in a sysconfig value is followed by a non-ASCII
