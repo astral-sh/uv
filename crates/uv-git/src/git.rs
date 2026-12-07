@@ -22,6 +22,8 @@ use crate::GitHttpSettings;
 /// See [`GitCheckout::reset`] for why we need this.
 const CHECKOUT_READY_EXTENSION: &str = "ok";
 
+/// Protocol v0 can reject requests for unadvertised tree and blob IDs.
+const PARTIAL_CLONE_PROTOCOL: &str = "protocol.version=2";
 const PARTIAL_CLONE_FILTER: &str = "tree:0";
 const CHECKOUT_REMOTE: &str = "origin";
 
@@ -392,12 +394,14 @@ impl GitDatabase {
             // only the blobs that are missing.
             DatabaseState::Cached => "--filter=blob:none",
         };
-        // Negotiation would tell the server we have commits whose files are still missing.
         let mut fetch = fetch_command(self.repo.settings)?;
-        fetch.cwd(&self.repo.path);
+        fetch
+            .cwd(&self.repo.path)
+            .args(&["-c", PARTIAL_CLONE_PROTOCOL]);
         let ids = objects.iter().map(GitOid::as_str).collect::<Vec<_>>();
         let result = fetch
             .clone()
+            // Negotiation would tell the server we have commits whose files are still missing.
             .args(&["-c", "fetch.negotiationAlgorithm=noop"])
             .args(&[
                 "fetch",
@@ -510,7 +514,10 @@ impl GitCheckout {
             clone.arg("--no-checkout");
             // Cache this revision's trees and blobs for local clones, including offline reuse.
             database.fetch_checkout_objects(&revision)?;
+            // Persist protocol v2 for lazy fetches launched by build tools.
             clone
+                .arg("--config")
+                .arg(PARTIAL_CLONE_PROTOCOL)
                 .arg("--config")
                 .arg(format!("remote.{CHECKOUT_REMOTE}.promisor=true"))
                 .arg("--config")
@@ -945,8 +952,6 @@ fn fetch_stdin_unsupported(error: &anyhow::Error) -> bool {
 }
 
 fn fetch_objects_with_args(mut fetch: ProcessBuilder, ids: &[&str]) -> Result<()> {
-    // Git 2.28 defaults to protocol v0, which can reject requests for individual trees.
-    fetch.args(&["-c", "protocol.version=2"]);
     // Git before 2.29 also lacks the `noop` negotiator. No ref can contain
     // `..`, so this glob prevents Git from advertising any local commits.
     fetch.args(&[
