@@ -16,6 +16,8 @@ use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
 
+use crate::GitHttpSettings;
+
 /// Extension for the marker beside a completed checkout.
 /// See [`GitCheckout::reset`] for why we need this.
 const CHECKOUT_READY_EXTENSION: &str = "ok";
@@ -104,11 +106,12 @@ pub(crate) struct GitCheckout {
 pub(crate) struct GitRepository {
     /// Path to the underlying Git repository on the local filesystem.
     path: PathBuf,
+    settings: GitHttpSettings,
 }
 
 impl GitRepository {
     /// Opens an existing Git repository at `path`.
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, settings: GitHttpSettings) -> Result<Self> {
         // Make sure there is a Git repository at the specified path.
         GIT.as_ref()
             .cloned()?
@@ -120,11 +123,12 @@ impl GitRepository {
 
         Ok(Self {
             path: path.to_path_buf(),
+            settings,
         })
     }
 
     /// Initializes a Git repository at `path`.
-    fn init(path: &Path) -> Result<Self> {
+    fn init(path: &Path, settings: GitHttpSettings) -> Result<Self> {
         // TODO(ibraheem): see if this still necessary now that we no longer use libgit2
         // Skip anything related to templates, they just call all sorts of issues as
         // we really don't want to use them yet they insist on being used. See #6240
@@ -140,6 +144,7 @@ impl GitRepository {
 
         Ok(Self {
             path: path.to_path_buf(),
+            settings,
         })
     }
 
@@ -246,21 +251,20 @@ impl GitRemote {
         db: Option<GitDatabase>,
         reference: &GitReference,
         locked_rev: Option<GitOid>,
-        disable_ssl: bool,
-        offline: bool,
+        settings: GitHttpSettings,
         with_lfs: bool,
     ) -> Result<(GitDatabase, GitOid)> {
         let locked_reference = locked_rev.map(GitReference::Commit);
         let reference = locked_reference.as_ref().unwrap_or(reference);
-        if let Some(mut db) = db {
-            fetch(&mut db.repo, &self.url, reference, disable_ssl, offline)
+        if let Some(db) = db {
+            fetch(&db.repo, &self.url, reference)
                 .with_context(|| format!("failed to fetch into: {}", into.user_display()))?;
 
             if let Ok(rev) = db.repo.resolve(reference) {
                 if with_lfs {
-                    let lfs_ready = fetch_lfs(&mut db.repo, &self.url, &rev, disable_ssl)
+                    let lfs_ready = fetch_lfs(&db.repo, &self.url, &rev)
                         .with_context(|| format!("failed to fetch LFS objects at {rev}"))?;
-                    db = db.with_lfs_ready(Some(lfs_ready));
+                    return Ok((db.with_lfs_ready(Some(lfs_ready)), rev));
                 }
                 return Ok((db, rev));
             }
@@ -276,13 +280,13 @@ impl GitRemote {
         }
 
         fs_err::create_dir_all(into)?;
-        let mut repo = GitRepository::init(into)?;
-        fetch(&mut repo, &self.url, reference, disable_ssl, offline)
+        let repo = GitRepository::init(into, settings)?;
+        fetch(&repo, &self.url, reference)
             .with_context(|| format!("failed to clone into: {}", into.user_display()))?;
         let rev = repo.resolve(reference)?;
         let lfs_ready = with_lfs
             .then(|| {
-                fetch_lfs(&mut repo, &self.url, &rev, disable_ssl)
+                fetch_lfs(&repo, &self.url, &rev)
                     .with_context(|| format!("failed to fetch LFS objects at {rev}"))
             })
             .transpose()?;
@@ -298,8 +302,8 @@ impl GitRemote {
     }
 
     /// Creates a [`GitDatabase`] of this remote at `db_path`.
-    pub(crate) fn db_at(&self, db_path: &Path) -> Result<GitDatabase> {
-        let repo = GitRepository::open(db_path)?;
+    pub(crate) fn db_at(&self, db_path: &Path, settings: GitHttpSettings) -> Result<GitDatabase> {
+        let repo = GitRepository::open(db_path, settings)?;
         Ok(GitDatabase {
             remote: self.clone(),
             repo,
@@ -315,7 +319,7 @@ impl GitDatabase {
         // A non-fresh checkout can happen if the checkout operation was
         // interrupted. In that case, the checkout gets deleted and a new
         // clone is created.
-        let checkout = match GitRepository::open(destination)
+        let checkout = match GitRepository::open(destination, self.repo.settings)
             .ok()
             .map(|repo| GitCheckout::new(rev, repo))
             .filter(GitCheckout::is_fresh)
@@ -425,7 +429,7 @@ impl GitCheckout {
                 .exec_with_output()?;
         }
 
-        let repo = GitRepository::open(into)?;
+        let repo = GitRepository::open(into, database.repo.settings)?;
         let checkout = Self::new(revision, repo);
         let lfs_ready = checkout.reset(database.lfs_ready, original_remote_url)?;
         Ok(checkout.with_lfs_ready(lfs_ready))
@@ -612,13 +616,7 @@ fn remote_url_root(mut url: SafeUrl) -> SafeUrl {
 /// * Dispatches `git fetch` using the git CLI.
 ///
 /// The `remote_url` argument is the git remote URL where we want to fetch from.
-fn fetch(
-    repo: &mut GitRepository,
-    remote_url: &SafeUrl,
-    reference: &GitReference,
-    disable_ssl: bool,
-    offline: bool,
-) -> Result<()> {
+fn fetch(repo: &GitRepository, remote_url: &SafeUrl, reference: &GitReference) -> Result<()> {
     if let GitReference::Commit(commit) = reference
         && repo
             .resolve(reference)
@@ -632,9 +630,7 @@ fn fetch(
     let mut refspecs = Vec::new();
     let mut tags = false;
     let mut refspec_strategy = RefspecStrategy::All;
-    // The `+` symbol on the refspec means to allow a forced (fast-forward)
-    // update which is needed if there is ever a force push that requires a
-    // fast-forward.
+    // The `+` permits non-fast-forward updates after an upstream force push.
     match reference {
         // For branches and tags we can fetch simply one reference and copy it
         // locally, no need to fetch other branches/tags.
@@ -679,27 +675,14 @@ fn fetch(
 
     debug!("Performing a Git fetch for: {remote_url}");
     let result = match refspec_strategy {
-        RefspecStrategy::All => fetch_with_cli(
-            repo,
-            remote_url,
-            refspecs.as_slice(),
-            tags,
-            disable_ssl,
-            offline,
-        ),
+        RefspecStrategy::All => fetch_with_cli(repo, remote_url, refspecs.as_slice(), tags),
         RefspecStrategy::First => {
             // Try each refspec
             let mut errors = refspecs
                 .iter()
                 .map_while(|refspec| {
-                    let fetch_result = fetch_with_cli(
-                        repo,
-                        remote_url,
-                        std::slice::from_ref(refspec),
-                        tags,
-                        disable_ssl,
-                        offline,
-                    );
+                    let fetch_result =
+                        fetch_with_cli(repo, remote_url, std::slice::from_ref(refspec), tags);
 
                     // Stop after the first success and log failures
                     match fetch_result {
@@ -743,32 +726,37 @@ fn fetch(
     }
 }
 
-/// Attempts to use `git` CLI installed on the system to fetch a repository.
-fn fetch_with_cli(
-    repo: &mut GitRepository,
-    url: &SafeUrl,
-    refspecs: &[String],
-    tags: bool,
-    disable_ssl: bool,
-    offline: bool,
-) -> Result<()> {
+/// Prepare a Git command with the transport settings for this fetch.
+fn fetch_command(settings: GitHttpSettings) -> Result<ProcessBuilder> {
     let mut cmd = GIT.as_ref().cloned()?;
     // Disable interactive prompts in the terminal, as they'll be erased by the progress bar
     // animation and the process will "hang". Interactive prompts via the GUI like `SSH_ASKPASS`
     // are still usable.
     cmd.env(EnvVars::GIT_TERMINAL_PROMPT, "0");
 
-    cmd.arg("fetch");
-    if tags {
-        cmd.arg("--tags");
-    }
-    if disable_ssl {
+    if settings.disable_ssl {
         debug!("Disabling SSL verification for Git fetch via `GIT_SSL_NO_VERIFY`");
         cmd.env(EnvVars::GIT_SSL_NO_VERIFY, "true");
     }
-    if offline {
+    if settings.offline {
         debug!("Disabling remote protocols for Git fetch via `GIT_ALLOW_PROTOCOL=file`");
         cmd.env(EnvVars::GIT_ALLOW_PROTOCOL, "file");
+    }
+    Ok(cmd)
+}
+
+/// Attempts to use `git` CLI installed on the system to fetch a repository.
+fn fetch_with_cli(
+    repo: &GitRepository,
+    url: &SafeUrl,
+    refspecs: &[String],
+    tags: bool,
+) -> Result<()> {
+    let settings = repo.settings;
+    let mut cmd = fetch_command(settings)?;
+    cmd.arg("fetch");
+    if tags {
+        cmd.arg("--tags");
     }
     cmd.arg("--force") // handle force pushes
         .arg("--update-head-ok") // see discussion in #2078
@@ -779,15 +767,23 @@ fn fetch_with_cli(
     // We capture the output to avoid streaming it to the user's console during clones.
     // The required `on...line` callbacks currently do nothing.
     // The output appears to be included in error messages by default.
-    cmd.exec_with_output().map_err(|err| {
-        let msg = err.to_string();
-        if msg.contains("transport '") && msg.contains("' not allowed") && offline {
+    cmd.exec_with_output()
+        .map_err(|err| git_fetch_error(err, url, settings))?;
+    Ok(())
+}
+
+fn git_fetch_error(
+    error: anyhow::Error,
+    url: &SafeUrl,
+    settings: GitHttpSettings,
+) -> anyhow::Error {
+    if settings.offline {
+        let message = error.to_string();
+        if message.contains("transport '") && message.contains("' not allowed") {
             return GitError::TransportNotAllowed.into();
         }
-        redact_git_error(err, url)
-    })?;
-
-    Ok(())
+    }
+    redact_git_error(error, url)
 }
 
 /// A global cache of the `git lfs` command.
@@ -814,12 +810,7 @@ pub(crate) static GIT_LFS: LazyLock<Result<ProcessBuilder>> = LazyLock::new(|| {
 });
 
 /// Attempts to use `git-lfs` CLI to fetch required LFS objects for a given revision.
-fn fetch_lfs(
-    repo: &mut GitRepository,
-    url: &SafeUrl,
-    revision: &GitOid,
-    disable_ssl: bool,
-) -> Result<bool> {
+fn fetch_lfs(repo: &GitRepository, url: &SafeUrl, revision: &GitOid) -> Result<bool> {
     let mut cmd = if let Ok(lfs) = GIT_LFS.as_ref() {
         debug!("Fetching Git LFS objects");
         lfs.clone()
@@ -829,7 +820,7 @@ fn fetch_lfs(
         return Ok(false);
     };
 
-    if disable_ssl {
+    if repo.settings.disable_ssl {
         debug!("Disabling SSL verification for Git LFS");
         cmd.env(EnvVars::GIT_SSL_NO_VERIFY, "true");
     }
