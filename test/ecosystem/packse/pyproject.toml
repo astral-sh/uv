@@ -42,8 +42,8 @@ packse = "packse.cli:entrypoint"
 index = ["pypiserver>=2.0.1"]
 serve = ["packse[index]", "watchfiles>=0.21.0"]
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
   "syrupy>=4.6.0",
   "pytest>=7.4.3",
   "psutil>=5.9.7",

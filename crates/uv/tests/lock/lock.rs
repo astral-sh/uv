@@ -10776,15 +10776,14 @@ fn lock_dev() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["iniconfig"]
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions @ https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl"]
+        [dependency-groups]
+        dev = ["typing-extensions @ https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     ");
 
@@ -10845,7 +10844,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     ");
 
@@ -10853,7 +10851,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--no-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + iniconfig==2.0.0
@@ -10863,7 +10860,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Installed 1 package in [TIME]
      + typing-extensions==4.12.2 (from https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl)
     ");
@@ -15128,8 +15124,8 @@ fn lock_dev_transitive() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = []
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
         "#,
     )?;
 
@@ -15174,8 +15170,8 @@ fn lock_dev_transitive() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions>4"]
+        [dependency-groups]
+        dev = ["typing-extensions>4"]
         "#,
     )?;
 
@@ -15185,7 +15181,6 @@ fn lock_dev_transitive() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().current_dir(&bar), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `baz/pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 5 packages in [TIME]
     ");
@@ -16200,8 +16195,8 @@ fn lock_no_sources() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["anyio"]
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions>4"]
+        [dependency-groups]
+        dev = ["typing-extensions>4"]
 
         [tool.uv.sources]
         anyio = { path = "./anyio" }
@@ -16230,7 +16225,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 4 packages in [TIME]
     ");
 
@@ -16303,7 +16297,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 4 packages in [TIME]
     ");
 
@@ -16311,7 +16304,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--no-sources"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Updated anyio v0.1.0 -> v4.3.0
     Added idna v3.6
@@ -16399,7 +16391,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--no-sources").arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -27899,8 +27890,8 @@ fn lock_dev_dependencies_alias() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = []
 
-        [tool.uv]
-        dev-dependencies = ["iniconfig"]
+        [dependency-groups]
+        dev = ["iniconfig"]
         "#,
     )?;
 
@@ -27942,7 +27933,6 @@ fn lock_dev_dependencies_alias() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -27955,15 +27945,14 @@ fn lock_dev_dependencies_alias() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["iniconfig"]
+        [dependency-groups]
+        dev = ["iniconfig"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     Added typing-extensions v4.10.0
     ");
@@ -28965,8 +28954,8 @@ fn lock_non_project_fork() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio < 3 ; python_version >= '3.11'",
             "anyio > 3 ; python_version < '3.11'",
         ]
@@ -29100,8 +29089,8 @@ fn lock_non_project_fork() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio < 3 ; python_version >= '3.11'",
             "anyio > 3 ; python_version < '3.11'",
             "iniconfig"
@@ -29145,8 +29134,8 @@ fn lock_non_project_conditional() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = ["anyio > 3 ; sys_platform == 'linux'"]
+        [dependency-groups]
+        dev = ["anyio > 3 ; sys_platform == 'linux'"]
         "#,
     )?;
 
@@ -29457,8 +29446,8 @@ fn lock_non_project_sources() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = ["idna"]
+        [dependency-groups]
+        dev = ["idna"]
 
         [tool.uv.sources]
         idna = { url = "https://files.pythonhosted.org/packages/d7/77/ff688d1504cdc4db2a938e2b7b9adee5dd52e34efbd2431051efc9984de9/idna-3.2-py3-none-any.whl" }
@@ -29741,15 +29730,14 @@ fn lock_dropped_dev_extra() -> Result<()> {
         version = "0.1.0"
         requires-python = ">=3.12"
 
-        [tool.uv]
-        dev-dependencies = ["coverage[toml]"]
+        [dependency-groups]
+        dev = ["coverage[toml]"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -29807,7 +29795,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -29816,7 +29803,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -29824,7 +29810,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + coverage==7.4.4
@@ -31666,7 +31651,9 @@ fn lock_explicit_virtual_project() -> Result<()> {
 
         [tool.uv]
         package = false
-        dev-dependencies = [
+
+        [dependency-groups]
+        dev = [
             "anyio"
         ]
         "#,
@@ -31675,7 +31662,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -31827,7 +31813,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -31836,7 +31821,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -31844,7 +31828,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 9 packages in [TIME]
     Installed 9 packages in [TIME]
      + anyio==4.3.0
@@ -31876,8 +31859,8 @@ fn lock_implicit_virtual_project() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["black"]
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio"
         ]
         "#,
@@ -31886,7 +31869,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -32038,7 +32020,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -32047,7 +32028,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -32055,7 +32035,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 9 packages in [TIME]
     Installed 9 packages in [TIME]
      + anyio==4.3.0

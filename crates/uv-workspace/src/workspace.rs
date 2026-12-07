@@ -457,8 +457,8 @@ impl Workspace {
     /// [tool.uv.workspace]
     /// members = ["packages/*"]
     ///
-    /// [tool.uv]
-    /// dev-dependencies = ["ruff"]
+    /// [dependency-groups]
+    /// dev = ["ruff"]
     /// ```
     pub async fn discover(
         path: &Path,

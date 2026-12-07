@@ -286,9 +286,6 @@ impl Default for DefaultGroups {
     }
 }
 
-/// The name of the global `dev-dependencies` group.
-///
-/// Internally, we model dependency groups as a generic concept; but externally, we only expose the
-/// `dev-dependencies` group.
+/// The name of the default development dependency group.
 pub static DEV_DEPENDENCIES: LazyLock<GroupName> =
     LazyLock::new(|| GroupName::from_str("dev").unwrap());

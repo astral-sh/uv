@@ -1774,8 +1774,8 @@ fn workspace_unsatisfiable_member_dependencies_conflicting_dev() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
 
-        [tool.uv]
-        dev-dependencies = ["anyio==4.2.0"]
+        [dependency-groups]
+        dev = ["anyio==4.2.0"]
     "#})?;
     bar.child("src/__init__.py").touch()?;
 
@@ -1783,7 +1783,6 @@ fn workspace_unsatisfiable_member_dependencies_conflicting_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().current_dir(&workspace), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `packages/bar/pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: No solution found when resolving dependencies
       cause: Because bar:dev depends on anyio==4.2.0 and foo depends on anyio==4.1.0, we can conclude that foo and bar:dev are incompatible.
