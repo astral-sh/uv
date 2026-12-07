@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use uv_configuration::Modifications;
-use uv_distribution_types::{InstalledDistKind, Name, Resolution, ResolvedDist};
+use uv_distribution_types::{InstalledDist, InstalledDistKind, Name, Resolution, ResolvedDist};
 use uv_installer::{Plan, PlanError, SitePackages};
 use uv_lock::{Lock, Package};
 use uv_normalize::{ExtraName, PackageName};
@@ -44,11 +44,7 @@ impl RemovalPolicy<'_> {
     ) -> Result<Plan, PlanError> {
         let (lock, previous, requirements) = match self {
             Self::Exact => return build(site_packages),
-            Self::Sufficient => {
-                let mut plan = build(site_packages)?;
-                plan.extraneous.clear();
-                return Ok(plan);
-            }
+            Self::Sufficient => return Ok(keep_installed(build(site_packages)?, |_| true)),
             Self::Prune {
                 lock,
                 previous,
@@ -60,52 +56,46 @@ impl RemovalPolicy<'_> {
             .distributions()
             .map(|dist| (dist.name(), dist))
             .collect();
-        let InstalledGraph {
-            mut graph,
-            mut readable,
-            mut incompatible,
-        } = InstalledGraph::new(&site_packages, &selected, &markers);
-
-        // The previous lock describes virtual packages and can fill gaps in installed
-        // metadata, but an absent distribution doesn't own any installed dependencies.
-        if let Some(previous) = previous {
-            add_locked(&mut graph, previous, &markers, |package| {
-                !readable.contains(package.name())
+        let installed = InstalledGraph::new(&site_packages, &selected, &markers);
+        let candidates = {
+            // Virtual packages and distributions with unreadable metadata can use the
+            // previous lock. An absent distribution owns no installed dependencies.
+            let fallback = locked_edges(previous, &markers, |package| {
+                !installed.readable.contains(package.name())
                     && (package.is_virtual()
                         || site_packages
                             .get_packages(package.name())
                             .iter()
                             .any(|dist| package.version() == Some(dist.version())))
             });
-        }
-
-        let roots = removed_roots(requirements, previous, &markers);
-        let candidates = reachable(&graph, roots);
-        let mut plan = build(site_packages)?;
+            let roots = removed_roots(requirements, previous, &markers);
+            reachable(roots, |state| {
+                installed.edges.get(state).or_else(|| fallback.get(state))
+            })
+        };
+        let plan = build(site_packages)?;
         if plan.extraneous.is_empty() {
             return Ok(plan);
         }
 
-        // Keep installed edges for packages that survive the sync. A replacement,
-        // including a rebuild of the project itself, contributes its new locked edges.
-        for dist in &plan.reinstalls {
-            // Reinstalling the same registry release can still require extras
-            // requested by other installed packages and absent from the lock.
-            if matches!(dist.kind, InstalledDistKind::Registry(_))
-                && selected.get(dist.name()).is_some_and(|replacement| {
-                    replacement.index().is_some() && replacement.version() == Some(dist.version())
-                })
-            {
-                continue;
-            }
-            readable.remove(dist.name());
-        }
-        graph.retain(|(name, _), _| readable.contains(name));
-        incompatible.retain(|(name, _)| readable.contains(name));
-        let incompatible = incompatible_dependents(&graph, incompatible);
-
-        add_locked(&mut graph, lock, &markers, |package| {
-            !readable.contains(package.name())
+        // Reinstalling the same registry release can still require extras
+        // requested by other installed packages and absent from the lock.
+        let replaced: FxHashSet<_> = plan
+            .reinstalls
+            .iter()
+            .filter(|dist| {
+                !(matches!(dist.kind, InstalledDistKind::Registry(_))
+                    && selected.get(dist.name()).is_some_and(|replacement| {
+                        replacement.index().is_some()
+                            && replacement.version() == Some(dist.version())
+                    }))
+            })
+            .map(Name::name)
+            .collect();
+        let use_installed =
+            |name: &PackageName| installed.readable.contains(name) && !replaced.contains(name);
+        let fallback = locked_edges(Some(lock), &markers, |package| {
+            !use_installed(package.name())
                 && selected
                     .get(package.name())
                     .and_then(|dist| dist.version())
@@ -114,36 +104,41 @@ impl RemovalPolicy<'_> {
 
         // The environment is shared by all workspace members, with their groups and
         // extras. Packages installed independently contribute their base dependencies.
-        let mut roots = Vec::new();
-        for (name, extras) in lock.workspace_dependencies(&markers) {
-            if let Some(extras) = extras {
-                roots.extend(states(&name, &extras));
+        let declarations = lock.workspace_dependencies(&markers);
+        let workspace = declarations
+            .iter()
+            .flat_map(|(name, extras)| extras.iter().flat_map(move |extras| states(name, extras)));
+        let selected_roots = selected.keys().map(|&name| (name.clone(), None));
+        let unrelated = plan
+            .extraneous
+            .iter()
+            .map(|dist| (dist.name().clone(), None))
+            .filter(|state| !candidates.contains(state));
+        let incompatible = installed.incompatible_dependents(|(name, _)| use_installed(name));
+        let roots = workspace
+            .chain(selected_roots)
+            .chain(unrelated)
+            .filter(|root| !incompatible.contains(root));
+        let required = reachable(roots, |state| {
+            if use_installed(&state.0) {
+                installed.edges.get(state)
+            } else {
+                fallback.get(state)
             }
-        }
-        roots.extend(
-            resolution
-                .distributions()
-                .map(|dist| (dist.name().clone(), None)),
-        );
-        for dist in &plan.extraneous {
-            let state = (dist.name().clone(), None);
-            if !candidates.contains(&state) {
-                roots.push(state);
-            }
-        }
-        let retained = reachable(
-            &graph,
-            roots
-                .into_iter()
-                .filter(|root| !incompatible.contains(root)),
-        );
-        plan.extraneous.retain(|dist| {
-            let state = (dist.name().clone(), None);
-            incompatible.contains(&state)
-                || (candidates.contains(&state) && !retained.contains(&state))
         });
-        Ok(plan)
+
+        Ok(keep_installed(plan, |dist| {
+            let state = (dist.name().clone(), None);
+            !incompatible.contains(&state)
+                && (!candidates.contains(&state) || required.contains(&state))
+        }))
     }
+}
+
+/// Keep distributions matching the predicate installed by excluding them from the uninstall plan.
+fn keep_installed(mut plan: Plan, keep: impl Fn(&InstalledDist) -> bool) -> Plan {
+    plan.extraneous.retain(|dist| !keep(dist));
+    plan
 }
 
 // A dependency on a package with extras activates its base requirements as well as
@@ -162,11 +157,14 @@ fn states<'a>(
     )
 }
 
-fn reachable(graph: &Graph, roots: impl IntoIterator<Item = State>) -> FxHashSet<State> {
+fn reachable<'a>(
+    roots: impl IntoIterator<Item = State>,
+    edges: impl Fn(&State) -> Option<&'a Vec<State>>,
+) -> FxHashSet<State> {
     let mut seen = roots.into_iter().collect::<FxHashSet<_>>();
     let mut stack = seen.iter().cloned().collect::<Vec<_>>();
     while let Some(parent) = stack.pop() {
-        if let Some(dependencies) = graph.get(&parent) {
+        if let Some(dependencies) = edges(&parent) {
             for dependency in dependencies {
                 if seen.insert(dependency.clone()) {
                     stack.push(dependency.clone());
@@ -177,14 +175,18 @@ fn reachable(graph: &Graph, roots: impl IntoIterator<Item = State>) -> FxHashSet
     seen
 }
 
-/// Add locked dependency edges for distributions without applicable installed metadata.
-fn add_locked(
-    graph: &mut Graph,
-    lock: &Lock,
+/// Locked dependency edges for distributions without applicable installed metadata.
+fn locked_edges(
+    lock: Option<&Lock>,
     markers: &ResolverMarkerEnvironment,
     include: impl Fn(&Package) -> bool,
-) {
-    for package in lock.packages().iter().filter(|package| include(package)) {
+) -> Graph {
+    let mut graph = Graph::default();
+    for package in lock
+        .into_iter()
+        .flat_map(Lock::packages)
+        .filter(|package| include(package))
+    {
         for (extra, dependencies) in std::iter::once((None, package.dependencies())).chain(
             package
                 .optional_dependencies()
@@ -201,24 +203,7 @@ fn add_locked(
             }
         }
     }
-}
-
-/// Find packages whose installed requirements would be broken by a version change,
-/// including their installed dependents.
-fn incompatible_dependents(graph: &Graph, incompatible: FxHashSet<State>) -> FxHashSet<State> {
-    if incompatible.is_empty() {
-        return incompatible;
-    }
-    let mut dependents = Graph::default();
-    for (parent, dependencies) in graph {
-        for dependency in dependencies {
-            dependents
-                .entry(dependency.clone())
-                .or_default()
-                .push(parent.clone());
-        }
-    }
-    reachable(&dependents, incompatible)
+    graph
 }
 
 fn removed_roots(
@@ -246,8 +231,9 @@ fn removed_roots(
     roots
 }
 
+#[derive(Default)]
 struct InstalledGraph {
-    graph: Graph,
+    edges: Graph,
     readable: FxHashSet<PackageName>,
     incompatible: FxHashSet<State>,
 }
@@ -258,9 +244,7 @@ impl InstalledGraph {
         selected: &FxHashMap<&PackageName, &ResolvedDist>,
         markers: &ResolverMarkerEnvironment,
     ) -> Self {
-        let mut graph = Graph::default();
-        let mut readable = FxHashSet::default();
-        let mut incompatible = FxHashSet::default();
+        let mut installed = Self::default();
         for distribution in site_packages.iter() {
             let requirements = match distribution.read_requires_dist() {
                 Ok(requirements) => requirements,
@@ -269,7 +253,7 @@ impl InstalledGraph {
                     continue;
                 }
             };
-            readable.insert(distribution.name().clone());
+            installed.readable.insert(distribution.name().clone());
             for dependency in &requirements {
                 let would_break = if let Some(VersionOrUrl::VersionSpecifier(specifier)) =
                     &dependency.version_or_url
@@ -288,9 +272,10 @@ impl InstalledGraph {
                 let mut add = |extra: Option<&ExtraName>| {
                     let parent = (distribution.name().clone(), extra.cloned());
                     if would_break {
-                        incompatible.insert(parent.clone());
+                        installed.incompatible.insert(parent.clone());
                     }
-                    graph
+                    installed
+                        .edges
                         .entry(parent)
                         .or_default()
                         .extend(states(&dependency.name, &dependency.extras));
@@ -309,10 +294,32 @@ impl InstalledGraph {
             }
         }
 
-        Self {
-            graph,
-            readable,
-            incompatible,
+        installed
+    }
+
+    /// Find packages whose installed requirements would be broken by a version
+    /// change, including their dependents in the planned environment.
+    fn incompatible_dependents(&self, include: impl Fn(&State) -> bool) -> FxHashSet<State> {
+        if self.incompatible.is_empty() {
+            return FxHashSet::default();
         }
+        let mut dependents = Graph::default();
+        for (parent, dependencies) in &self.edges {
+            if !include(parent) {
+                continue;
+            }
+            for dependency in dependencies {
+                dependents
+                    .entry(dependency.clone())
+                    .or_default()
+                    .push(parent.clone());
+            }
+        }
+        let roots = self
+            .incompatible
+            .iter()
+            .filter(|state| include(state))
+            .cloned();
+        reachable(roots, |state| dependents.get(state))
     }
 }

@@ -3381,29 +3381,28 @@ impl Lock {
             }
             // A resolved edge can omit a declared extra when it contributes no dependencies
             // in the locked version. The extra can still matter for the installed version.
-            let mut restore_extras =
-                |context: DependencyContext<'_>, declarations: &[Requirement]| {
-                    let scope = context.modifier_scope(package.name(), package.version());
-                    for declaration in declarations {
-                        let Some(extras) = roots.entry(declaration.name.clone()).or_default()
-                        else {
-                            continue;
-                        };
-                        for requirement in modifiers.apply(scope, [declaration]) {
-                            if !requirement.extras.is_empty()
-                                && requirement.marker.without_extras().evaluate(markers, &[])
-                            {
-                                extras.extend(requirement.extras.iter().cloned());
-                            }
-                        }
-                    }
-                };
-            restore_extras(
+            let production = (
                 DependencyContext::Production,
                 &package.metadata.requires_dist,
             );
-            for (group, declarations) in package.dependency_groups() {
-                restore_extras(DependencyContext::Group(group), declarations);
+            let groups = package
+                .dependency_groups()
+                .iter()
+                .map(|(name, declarations)| (DependencyContext::Group(name), declarations));
+            for (context, declarations) in std::iter::once(production).chain(groups) {
+                let scope = context.modifier_scope(package.name(), package.version());
+                for declaration in declarations {
+                    let Some(extras) = roots.entry(declaration.name.clone()).or_default() else {
+                        continue;
+                    };
+                    for requirement in modifiers.apply(scope, [declaration]) {
+                        if !requirement.extras.is_empty()
+                            && requirement.marker.without_extras().evaluate(markers, &[])
+                        {
+                            extras.extend(requirement.extras.iter().cloned());
+                        }
+                    }
+                }
             }
         }
         // Non-project workspace roots declare their groups on the lock manifest.
