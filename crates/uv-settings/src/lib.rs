@@ -5,6 +5,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::ValueEnum;
+use serde::{Deserialize, Deserializer};
+use serde_ignored::Path as IgnoredPath;
 use tracing::info_span;
 use uv_client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD};
 use uv_configuration::{
@@ -31,6 +33,58 @@ mod combine;
 mod index_environment;
 mod resolved;
 mod settings;
+
+/// Settings and unrecognized option names from a single configuration file.
+#[derive(Debug, Clone)]
+struct ParsedOptions {
+    options: Options,
+    unknown: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ParsedOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut unknown = Vec::new();
+        let options = serde_ignored::deserialize(deserializer, |path| {
+            // We only want to collect unknown settings, but `serde_ignored` also reports
+            // settings we recognize and parse elsewhere. For example, if `[tool.uv]`
+            // contains `unknown` and `sources`, we get these paths.
+            //
+            //     Root → Map("unknown")
+            //     Root → Map("sources") → Some
+            //
+            // Serde skips `unknown` at the map key. We parse `sources` in `uv-workspace`,
+            // so `OptionsWire` declares it as `Option<IgnoredAny>` and Serde skips the
+            // value inside `Some`. Matching on `Map` lets us pick out just `unknown`.
+            let IgnoredPath::Map { parent, key } = path else {
+                return;
+            };
+            if let IgnoredPath::Root = parent {
+                unknown.push(key);
+            } else if let IgnoredPath::Some { parent } = parent
+                && let IgnoredPath::Map {
+                    parent: IgnoredPath::Root,
+                    key: group,
+                } = parent
+                && matches!(group.as_str(), "pip" | "audit")
+            {
+                unknown.push(format!("{group}.{key}"));
+            }
+        })?;
+        Ok(Self { options, unknown })
+    }
+}
+
+impl ParsedOptions {
+    fn warn_unknown(&self, path: &Path, prefix: &str) {
+        for key in &self.unknown {
+            warn_user!(
+                "Ignoring unknown setting `{prefix}{}` in `{}`",
+                key.escape_debug(),
+                path.user_display().cyan()
+            );
+        }
+    }
+}
 
 /// The [`Options`] as loaded from a configuration file on disk.
 #[derive(Debug, Clone)]
@@ -67,9 +121,9 @@ impl FilesystemOptions {
 
         tracing::debug!("Searching for user configuration in: {}", file.display());
         match read_file(&file) {
-            Ok(options) => {
+            Ok(parsed) => {
                 tracing::debug!("Found user configuration in: {}", file.display());
-                validate_uv_toml(&file, &options)?;
+                let options = validate_uv_toml(&file, parsed)?;
                 Ok(Some(Self(options.with_origin(Origin::User))))
             }
             Err(Error::Io(err))
@@ -96,8 +150,7 @@ impl FilesystemOptions {
         };
 
         tracing::debug!("Found system configuration in: {}", file.display());
-        let options = read_file(&file)?;
-        validate_uv_toml(&file, &options)?;
+        let options = validate_uv_toml(&file, read_file(&file)?)?;
         Ok(Some(Self(options.with_origin(Origin::System))))
     }
 
@@ -136,39 +189,27 @@ impl FilesystemOptions {
     fn from_directory(dir: &Path) -> Result<Option<Self>, Error> {
         // Read a `uv.toml` file in the current directory.
         let path = dir.join("uv.toml");
-        match fs_err::read_to_string(&path) {
-            Ok(content) => {
-                let options =
-                    info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
-                        .in_scope(|| toml::from_str::<Options>(&content))
-                        .map_err(|err| {
-                            check_uv_toml_required_version(
-                                &path,
-                                &content,
-                                Error::UvToml(path.clone(), Box::new(err)),
-                            )
-                        })?
-                        .relative_to(&std::path::absolute(dir)?)?;
-
+        match read_file(&path) {
+            Ok(parsed) => {
                 // If the directory also contains a `[tool.uv]` table in a `pyproject.toml` file,
                 // warn.
                 let pyproject = dir.join("pyproject.toml");
                 if let Ok(content) = fs_err::read_to_string(&pyproject) {
                     let result = info_span!("toml::from_str filesystem options pyproject.toml", path = %pyproject.display())
                         .in_scope(|| toml::from_str::<PyProjectToml>(&content)).ok();
-                    if let Some(options) =
+                    if let Some(masked) =
                         result.and_then(|pyproject| pyproject.tool.and_then(|tool| tool.uv))
                     {
-                        warn_uv_toml_masked_fields(&options);
+                        warn_uv_toml_masked_fields(&masked.options);
                     }
                 }
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                validate_uv_toml(&path, &options)?;
+                let options = validate_uv_toml(&path, parsed)?;
                 return Ok(Some(Self(options.with_origin(Origin::Project))));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
         // Read a `pyproject.toml` file in the current directory.
@@ -189,7 +230,7 @@ impl FilesystemOptions {
                     );
                     return Ok(None);
                 };
-                let Some(options) = tool.uv else {
+                let Some(parsed) = tool.uv else {
                     tracing::debug!(
                         "Skipping `pyproject.toml` in `{}` (no `[tool.uv]` section)",
                         dir.display()
@@ -197,7 +238,15 @@ impl FilesystemOptions {
                     return Ok(None);
                 };
 
-                let options = options.relative_to(&std::path::absolute(dir)?)?;
+                // A version mismatch takes precedence over warnings about newer settings.
+                if !parsed.unknown.is_empty()
+                    && let Some(err) =
+                        required_version_mismatch(parsed.options.globals.required_version.clone())
+                {
+                    return Err(err);
+                }
+                parsed.warn_unknown(&path, "tool.uv.");
+                let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
                 return Ok(Some(Self(options)));
@@ -214,8 +263,7 @@ impl FilesystemOptions {
         let path = path.as_ref();
         tracing::debug!("Reading user configuration from: {}", path.display());
 
-        let options = read_file(path)?;
-        validate_uv_toml(path, &options)?;
+        let options = validate_uv_toml(path, read_file(path)?)?;
         Ok(Self(options))
     }
 }
@@ -226,24 +274,23 @@ impl From<Options> for FilesystemOptions {
     }
 }
 
-/// Load [`Options`] from a `uv.toml` file.
-fn read_file(path: &Path) -> Result<Options, Error> {
+/// Parse a `uv.toml` file and resolve paths relative to its directory.
+fn read_file(path: &Path) -> Result<ParsedOptions, Error> {
     let content = fs_err::read_to_string(path)?;
-    let options = info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
-        .in_scope(|| toml::from_str::<Options>(&content))
-        .map_err(|err| {
-            check_uv_toml_required_version(
-                path,
-                &content,
-                Error::UvToml(path.to_path_buf(), Box::new(err)),
-            )
-        })?;
-    let options = if let Some(parent) = std::path::absolute(path)?.parent() {
-        options.relative_to(parent)?
-    } else {
-        options
-    };
-    Ok(options)
+    let mut parsed =
+        info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
+            .in_scope(|| toml::from_str::<ParsedOptions>(&content))
+            .map_err(|err| {
+                check_uv_toml_required_version(
+                    path,
+                    &content,
+                    Error::UvToml(path.to_path_buf(), Box::new(err)),
+                )
+            })?;
+    if let Some(parent) = std::path::absolute(path)?.parent() {
+        parsed.options = parsed.options.relative_to(parent)?;
+    }
+    Ok(parsed)
 }
 
 /// If `required_version` is set and incompatible with the running uv, return the corresponding
@@ -295,10 +342,17 @@ fn check_uv_toml_required_version(path: &Path, content: &str, source: Error) -> 
 }
 
 /// Validate that an [`Options`] schema is compatible with `uv.toml`.
-fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
+fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error> {
+    let options = &parsed.options;
     // A `required-version` mismatch takes precedence over a schema error.
     if let Some(err) = required_version_mismatch(options.globals.required_version.clone()) {
         return Err(err);
+    }
+    // Reject `pyproject.toml` tables even if the file has a different name.
+    for field in ["project", "tool", "build-system"] {
+        if parsed.unknown.iter().any(|key| key == field) {
+            return Err(Error::PyprojectOnlyField(path.to_path_buf(), field));
+        }
     }
     let Options {
         globals: _,
@@ -327,8 +381,7 @@ fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
         build_backend,
     } = options;
     // The `uv.toml` format is not allowed to include any of the following, which are
-    // permitted by the schema since they _can_ be included in `pyproject.toml` files
-    // (and we want to use `deny_unknown_fields`).
+    // permitted by the schema since they _can_ be included in `pyproject.toml` files.
     if conflicts.is_some() {
         return Err(Error::PyprojectOnlyField(path.to_path_buf(), "conflicts"));
     }
@@ -386,7 +439,8 @@ fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
             "minimum-libc-version",
         ));
     }
-    Ok(())
+    parsed.warn_unknown(path, "");
+    Ok(parsed.options)
 }
 
 /// Validate that an [`Options`] contains no fields that `uv.toml` would mask

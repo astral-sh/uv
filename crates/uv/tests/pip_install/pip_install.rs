@@ -878,8 +878,8 @@ fn invalid_pyproject_toml_option_schema() -> Result<()> {
 }
 
 #[test]
-fn invalid_pyproject_toml_option_unknown_field() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filtered_config_keys();
+fn pyproject_toml_unknown_setting() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(indoc! {r#"
         [tool.uv]
@@ -890,28 +890,22 @@ fn invalid_pyproject_toml_option_unknown_field() -> Result<()> {
         build-backend = "setuptools.build_meta"
     "#})?;
 
-    uv_snapshot!(context.filters(), context.pip_install()
+    uv_snapshot!(context.pip_install()
         .arg("-r")
-        .arg("pyproject.toml"), @r#"
+        .arg("pyproject.toml"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 1
-        |
-      2 | unknown = "field"
-        | ^^^^^^^
-      unknown field `unknown`, expected one of [...]
-
+    warning: Ignoring unknown setting `tool.uv.unknown` in `pyproject.toml`
     Resolved in [TIME]
     Checked in [TIME]
-    "#
+    "
     );
 
     Ok(())
 }
 
 #[test]
-fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()> {
+fn pyproject_required_version_preempts_unknown_setting_warning() -> Result<()> {
     let context =
         uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -933,13 +927,35 @@ fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()
 }
 
 #[test]
+fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv]
+        required-version = ">=9999"
+        index-url = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Required uv version `>=9999` does not match the running version `[UV_VERSION]`
+    "#
+    );
+
+    Ok(())
+}
+
+#[test]
 fn uv_toml_required_version_preempts_parse_error() -> Result<()> {
     let context =
         uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
     let uv_toml = context.temp_dir.child("uv.toml");
     uv_toml.write_str(indoc! {r#"
         required-version = ">=9999"
-        unknown = "field"
+        index-url = true
     "#})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
@@ -5870,10 +5886,10 @@ fn prerelease_package_combines_with_uv_toml() -> Result<()> {
     Ok(())
 }
 
-/// Package-specific pre-release policies are intentionally not accepted in `[tool.uv.pip]`.
+/// An unsupported `prerelease-package` entry must not disable `prerelease` in `[tool.uv.pip]`.
 #[test]
-fn prerelease_package_rejected_in_pip_configuration() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filtered_config_keys();
+fn prerelease_package_ignored_in_pip_configuration() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
     let server = PackseServer::new("prereleases/package-only-prereleases-in-range.toml");
 
     context
@@ -5882,22 +5898,16 @@ fn prerelease_package_rejected_in_pip_configuration() -> Result<()> {
         .write_str(indoc! {r#"
         [tool.uv.pip]
         prerelease-package = { a = "allow" }
+        prerelease = "disallow"
     "#})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--index-url")
         .arg(server.index_url())
-        .arg("--prerelease=disallow")
         .arg("a>0.1.0"), @r#"
     exit_code: 1 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 1
-        |
-      2 | prerelease-package = { a = "allow" }
-        | ^^^^^^^^^^^^^^^^^^
-      unknown field `prerelease-package`, expected one of [...]
-
+    warning: Ignoring unknown setting `tool.uv.pip.prerelease-package` in `pyproject.toml`
     error: No solution found when resolving dependencies
       cause: Because only a<=0.1.0 is available and you require a>0.1.0, we can conclude that your requirements are unsatisfiable.
 
