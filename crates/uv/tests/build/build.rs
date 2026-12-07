@@ -18,6 +18,7 @@ use uv_test::packse::WheelBuilder;
 use uv_test::{
     DEFAULT_PYTHON_VERSION, TestContext, apply_filters, capture_uv_snapshot, get_bin, uv_snapshot,
 };
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 fn zip_file_names(path: &Path) -> Result<Vec<String>> {
     block_on(async {
@@ -1142,6 +1143,59 @@ fn build_all_with_failure() -> Result<()> {
         .child("member_a-0.1.0-py3-none-any.whl")
         .assert(predicate::path::is_file());
 
+    Ok(())
+}
+
+/// An index failure takes precedence over a later unsatisfiable build requirement.
+#[tokio::test]
+async fn build_all_mixed_failures() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(path("/simple/unavailable/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "a"
+        version = "1.0"
+
+        [tool.uv.workspace]
+        members = ["b"]
+
+        [build-system]
+        requires = ["unavailable"]
+        build-backend = "unavailable"
+    "#})?;
+    project.child("b/pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "b"
+        version = "1.0"
+
+        [build-system]
+        requires = ["missing"]
+        build-backend = "missing"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .args(["--all", "--quiet", "--default-index"])
+        .arg(format!("{}/simple", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `a @ [TEMP_DIR]/project`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `unavailable`
+      cause: Failed to fetch: http://[LOCALHOST]/simple/unavailable/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/unavailable/)
+    error: Failed to build `b @ [TEMP_DIR]/project/b`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `missing`
+      cause: Because missing was not found in the package registry and you require missing, we can conclude that your requirements are unsatisfiable.
+    ");
     Ok(())
 }
 
