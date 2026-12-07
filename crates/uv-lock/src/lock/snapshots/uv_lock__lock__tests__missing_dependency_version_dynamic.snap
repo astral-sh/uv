@@ -61,6 +61,7 @@ Ok(
                         "path/to/a",
                     ),
                 },
+                build: None,
                 sdist: None,
                 wheels: [],
                 fork_markers: [],
@@ -91,6 +92,7 @@ Ok(
                         ),
                     ),
                 },
+                build: None,
                 sdist: Some(
                     Url {
                         url: UrlString(
@@ -138,6 +140,7 @@ Ok(
                         ),
                     ),
                 },
+                build: None,
                 sdist: Some(
                     Url {
                         url: UrlString(
@@ -190,6 +193,7 @@ Ok(
                 },
             },
         ],
+        build: None,
         by_id: {
             PackageId {
                 name: PackageName(
