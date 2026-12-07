@@ -22,7 +22,7 @@ impl<'a> LocalSourceTree<'a> {
     pub(super) fn new(
         source: &'a BuildableSource<'a>,
         resource: &'a DirectorySourceUrl<'a>,
-        hashes: ExpectedHashes<'_>,
+        hashes: &ExpectedHashes<'_>,
     ) -> Result<Self, Error> {
         if !hashes.is_empty() {
             return Err(Error::HashesNotSupportedSourceTree(source.to_string()));

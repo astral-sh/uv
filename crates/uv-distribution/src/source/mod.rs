@@ -380,7 +380,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
                 self.source_tree(
-                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), hashes)?,
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
                     tags,
                 )
                 .boxed_local()
@@ -433,7 +433,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await?
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
-                self.source_tree(LocalSourceTree::new(source, resource, hashes)?, tags)
+                self.source_tree(LocalSourceTree::new(source, resource, &hashes)?, tags)
                     .boxed_local()
                     .await?
             }
@@ -552,7 +552,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
                 self.source_tree_metadata(
-                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), hashes)?,
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
@@ -605,7 +605,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
                 self.source_tree_metadata(
-                    LocalSourceTree::new(source, resource, hashes)?,
+                    LocalSourceTree::new(source, resource, &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
