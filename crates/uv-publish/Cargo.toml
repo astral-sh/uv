@@ -29,10 +29,8 @@ uv-static = { workspace = true }
 uv-warnings = { workspace = true }
 
 ambient-id = { workspace = true }
-astral-tokio-tar = { workspace = true }
 async-compression = { workspace = true }
 fs-err = { workspace = true }
-futures = { workspace = true }
 glob = { workspace = true }
 itertools = { workspace = true }
 reqwest = { workspace = true }
@@ -55,7 +53,6 @@ anstream = { workspace = true }
 fastrand = { workspace = true }
 insta = { workspace = true }
 tempfile = { workspace = true }
-test-case = { workspace = true }
 wiremock = { workspace = true }
 
 [features]
