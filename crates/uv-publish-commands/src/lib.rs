@@ -14,7 +14,7 @@ use uv_cache::Cache;
 use uv_client::{
     AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy, RegistryClientBuilder,
 };
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{KeyringProviderType, TrustedPublishing};
 use uv_distribution_types::{IndexLocations, IndexUrl};
 use uv_errors::{ErrorOptions, Hints, write_error_chain_with_options};
@@ -286,7 +286,15 @@ async fn publish_file(
         return Ok(());
     }
 
-    let uploaded = session.upload(prepared, reporter).await?;
+    let uploaded = session.upload(prepared, reporter).await.map_err(|err| {
+        if let PublishError::PublishPrepare(_, cause) = &err
+            && cause.is_validation_failure()
+        {
+            anyhow::Error::from(UvError::user(err))
+        } else {
+            anyhow::Error::from(err)
+        }
+    })?;
     info!("Upload succeeded");
 
     match uploaded {

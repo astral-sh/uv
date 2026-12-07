@@ -121,6 +121,26 @@ pub enum PublishPrepareError {
     InvalidAttestation(PathBuf, #[source] serde_json::Error),
 }
 
+impl PublishPrepareError {
+    /// Whether preparation failed because the distribution or its attestation is invalid.
+    pub fn is_validation_failure(&self) -> bool {
+        match self {
+            Self::Metadata(_)
+            | Self::Metadata23(_)
+            | Self::InvalidExtension(_)
+            | Self::MissingPkgInfo
+            | Self::MultiplePkgInfo(_)
+            | Self::Decode(_)
+            | Self::Read(..)
+            | Self::TokioTar(_)
+            | Self::TokioTarRead(..)
+            | Self::InvalidAttestation(..) => true,
+            Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
+            Self::InvalidHeaderValue(_) => false,
+        }
+    }
+}
+
 /// Failure in or after (HTTP) transport for a specific file.
 #[derive(Error, Debug)]
 pub enum PublishSendError {
