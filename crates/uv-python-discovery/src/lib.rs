@@ -20,6 +20,8 @@ mod discovery;
 mod installation;
 #[cfg(windows)]
 mod microsoft_store;
+#[cfg(all(test, windows))]
+mod mock_python;
 mod project;
 mod reporter;
 mod script;
@@ -556,8 +558,8 @@ mod tests {
         /// Write a mock interpreter executable which responds with the given output.
         ///
         /// On Unix, the mock is a shell script which echoes the output. On Windows, interpreters
-        /// must be real executables, so we copy the mock executable provided by `uv-test` and write
-        /// the output to the sidecar file it reads.
+        /// must be real executables, so we copy the mock executable built by [`mock_python`] and
+        /// write the output to the sidecar file it reads.
         ///
         /// If `to_stderr` is set, the output is written to stderr instead of stdout.
         fn write_mock_interpreter(path: &Path, output: &str, to_stderr: bool) -> Result<PathBuf> {
@@ -569,7 +571,7 @@ mod tests {
 
             #[cfg(windows)]
             {
-                fs_err::copy(uv_test::mock_python_executable(), &path)?;
+                fs_err::copy(crate::mock_python::executable(), &path)?;
                 let output = if to_stderr {
                     // The mock interpreter writes responses with this prefix to stderr.
                     format!("stderr:{output}")
