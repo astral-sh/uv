@@ -60,6 +60,7 @@ windows-registry = { workspace = true }
 [dev-dependencies]
 uv-preview = { workspace = true, features = ["testing"] }
 uv-state = { workspace = true }
+uv-test = { workspace = true }
 
 assert_fs = { workspace = true }
 indoc = { workspace = true }

@@ -7574,6 +7574,7 @@ dependencies = [
  "uv-settings",
  "uv-state",
  "uv-static",
+ "uv-test",
  "uv-warnings",
  "uv-workspace",
  "which",
