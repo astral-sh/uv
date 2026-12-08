@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
 use uv_cache_info::Timestamp;
+use uv_errors::{Hinted, Hints};
 use uv_fs::cachedir::{ensure_cachedir_tag, is_tagged};
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, directories};
 use uv_normalize::PackageName;
@@ -34,7 +35,7 @@ mod wheel;
 /// Must be kept in-sync with the version in [`CacheBucket::to_str`].
 pub const ARCHIVE_VERSION: u8 = 0;
 
-/// Error locking a cache entry or shard
+/// An error initializing, locking, or cleaning up the cache.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -45,6 +46,19 @@ pub enum Error {
     Absolute(#[source] io::Error),
     #[error("Could not acquire lock")]
     Acquire(#[from] LockedFileError),
+    #[error("The cache at `{}` does not have a valid `CACHEDIR.TAG` file", _0.user_display())]
+    InvalidCacheTag(PathBuf),
+}
+
+impl Hinted for Error {
+    fn hints(&self) -> Hints<'_> {
+        match self {
+            Self::InvalidCacheTag(_) => {
+                Hints::from("Use the `--force` flag to skip the cache tag check")
+            }
+            Self::Io(_) | Self::Init(..) | Self::Absolute(_) | Self::Acquire(_) => Hints::none(),
+        }
+    }
 }
 
 /// A [`CacheEntry`] which may or may not exist yet.
@@ -580,7 +594,7 @@ impl Cache {
     /// Prepare for cleanup after attempting to acquire the exclusive lock.
     ///
     /// With `force`, skip the cache tag check even if the lock was acquired.
-    pub fn into_cleanup(self, force: bool) -> io::Result<CacheCleanup> {
+    pub fn into_cleanup(self, force: bool) -> Result<CacheCleanup, Error> {
         if force || is_tagged(&self.root)? {
             return Ok(CacheCleanup(self));
         }
@@ -592,13 +606,7 @@ impl Cache {
                 || !entry.file_type()?.is_file()
                 || entries.next().transpose()?.is_some())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to remove contents of `{}` without a valid `CACHEDIR.TAG` file",
-                    self.root.user_display(),
-                ),
-            ));
+            return Err(Error::InvalidCacheTag(self.root));
         }
         Ok(CacheCleanup(self))
     }

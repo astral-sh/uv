@@ -22,7 +22,9 @@ fn prune_invalid_tag() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune(), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Refusing to remove contents of `unrelated` without a valid `CACHEDIR.TAG` file
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use the `--force` flag to skip the cache tag check
     ");
     assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
 
