@@ -328,7 +328,11 @@ impl Interpreter {
             return None;
         };
 
-        let Ok(ini) = Options::default().case_sensitive(true).parse(&contents) else {
+        let Ok(ini) = Options::default()
+            .case_sensitive(true)
+            .universal_newlines(true)
+            .parse(&contents)
+        else {
             // If a file exists but is not a valid INI file, we assume the environment is
             // externally managed.
             return Some(ExternallyManaged::default());
