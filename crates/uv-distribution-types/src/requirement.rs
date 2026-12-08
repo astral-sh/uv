@@ -48,6 +48,9 @@ enum RequirementError {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Requirement {
     pub name: PackageName,
+    /// Import name requested by `tool.uv.sources`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub alias: Option<PackageName>,
     #[serde(skip_serializing_if = "<[ExtraName]>::is_empty", default)]
     pub extras: Box<[ExtraName]>,
     #[serde(skip_serializing_if = "<[GroupName]>::is_empty", default)]
@@ -91,6 +94,18 @@ impl RequirementScope {
 }
 
 impl Requirement {
+    /// Return the requested rename if this dependency is active.
+    pub fn package_alias(
+        &self,
+        env: &MarkerEnvironment,
+        extras: &[ExtraName],
+    ) -> Option<(PackageName, PackageName)> {
+        let alias = self.alias.as_ref()?;
+        self.marker
+            .evaluate(env, extras)
+            .then(|| (self.name.clone(), alias.clone()))
+    }
+
     /// Returns whether the markers apply for the given environment.
     ///
     /// When `env` is `None`, this specifically evaluates all marker
@@ -156,6 +171,7 @@ impl std::hash::Hash for Requirement {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         let Self {
             name,
+            alias,
             extras,
             groups,
             marker,
@@ -164,6 +180,7 @@ impl std::hash::Hash for Requirement {
             origin: _,
         } = self;
         name.hash(state);
+        alias.hash(state);
         extras.hash(state);
         groups.hash(state);
         marker.hash(state);
@@ -176,6 +193,7 @@ impl PartialEq for Requirement {
     fn eq(&self, other: &Self) -> bool {
         let Self {
             name,
+            alias,
             extras,
             groups,
             marker,
@@ -185,6 +203,7 @@ impl PartialEq for Requirement {
         } = self;
         let Self {
             name: other_name,
+            alias: other_alias,
             extras: other_extras,
             groups: other_groups,
             marker: other_marker,
@@ -193,6 +212,7 @@ impl PartialEq for Requirement {
             origin: _,
         } = other;
         name == other_name
+            && alias == other_alias
             && extras == other_extras
             && groups == other_groups
             && marker == other_marker
@@ -207,6 +227,7 @@ impl Ord for Requirement {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         let Self {
             name,
+            alias,
             extras,
             groups,
             marker,
@@ -216,6 +237,7 @@ impl Ord for Requirement {
         } = self;
         let Self {
             name: other_name,
+            alias: other_alias,
             extras: other_extras,
             groups: other_groups,
             marker: other_marker,
@@ -224,6 +246,7 @@ impl Ord for Requirement {
             origin: _,
         } = other;
         name.cmp(other_name)
+            .then_with(|| alias.cmp(other_alias))
             .then_with(|| extras.cmp(other_extras))
             .then_with(|| groups.cmp(other_groups))
             .then_with(|| marker.cmp(other_marker))
@@ -365,6 +388,7 @@ impl From<uv_pep508::Requirement<VerbatimParsedUrl>> for Requirement {
             extras: requirement.extras,
             marker: requirement.marker,
             source,
+            alias: None,
             scope: RequirementScope::Global,
             origin: requirement.origin,
         }
@@ -1283,6 +1307,7 @@ mod tests {
                 index: None,
                 conflict: None,
             },
+            alias: None,
             scope: RequirementScope::Global,
             origin: None,
         };
@@ -1307,6 +1332,7 @@ mod tests {
                 r#virtual: Some(false),
                 url: VerbatimUrl::from_absolute_path(path).unwrap(),
             },
+            alias: None,
             scope: RequirementScope::Global,
             origin: None,
         };
@@ -1349,6 +1375,7 @@ mod tests {
             groups: Box::new([]),
             marker: MarkerTree::TRUE,
             source,
+            alias: None,
             scope: RequirementScope::Global,
             origin: None,
         };

@@ -364,6 +364,13 @@ impl<'a> Planner<'a> {
             } else {
                 match installed_dists.as_slice() {
                     [] => {}
+                    [installed]
+                        if matches!(dist, ResolvedDist::Installable { .. })
+                            && !installed
+                                .matches_alias(self.resolution.package_alias(dist.name())) =>
+                    {
+                        reinstalls.extend(installed_dists);
+                    }
                     [installed] => {
                         let source = RequirementSource::from(dist);
                         match RequirementSatisfaction::check(

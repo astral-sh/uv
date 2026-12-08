@@ -1238,6 +1238,16 @@ impl TryFrom<SourcesWire> for Sources {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case", untagged, deny_unknown_fields)]
 pub enum Source {
+    /// A dependency imported under a different name.
+    Alias {
+        package: PackageName,
+        #[serde(
+            skip_serializing_if = "uv_pep508::marker::ser::is_empty",
+            serialize_with = "uv_pep508::marker::ser::serialize",
+            default
+        )]
+        marker: MarkerTree,
+    },
     /// A remote Git repository, available over HTTPS or SSH.
     ///
     /// Example:
@@ -1361,7 +1371,15 @@ impl<'de> Deserialize<'de> for Source {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize, Debug, Clone)]
+        #[derive(DeserializeUntagged, PartialEq)]
+        enum Package {
+            #[untagged(bool)]
+            Build(bool),
+            #[untagged(string)]
+            Alias(PackageName),
+        }
+
+        #[derive(Deserialize, Default, PartialEq)]
         #[serde(rename_all = "kebab-case", deny_unknown_fields)]
         struct CatchAll {
             git: Option<SafeUrl>,
@@ -1373,7 +1391,7 @@ impl<'de> Deserialize<'de> for Source {
             url: Option<SafeUrl>,
             path: Option<PortablePathBuf>,
             editable: Option<bool>,
-            package: Option<bool>,
+            package: Option<Package>,
             index: Option<IndexName>,
             workspace: Option<WorkspaceReference>,
             #[serde(default, deserialize_with = "MarkerTree::deserialize_environment")]
@@ -1382,7 +1400,21 @@ impl<'de> Deserialize<'de> for Source {
             group: Option<GroupName>,
         }
 
-        // Attempt to deserialize as `CatchAll`.
+        let mut source = CatchAll::deserialize(deserializer)?;
+        let package = match source.package.take() {
+            Some(Package::Alias(package)) => {
+                let marker = std::mem::take(&mut source.marker);
+                if source != CatchAll::default() {
+                    return Err(serde::de::Error::custom(
+                        "a package alias cannot be combined with other source fields",
+                    ));
+                }
+                return Ok(Self::Alias { package, marker });
+            }
+            Some(Package::Build(build)) => Some(build),
+            None => None,
+        };
+
         let CatchAll {
             git,
             subdirectory,
@@ -1393,13 +1425,13 @@ impl<'de> Deserialize<'de> for Source {
             url,
             path,
             editable,
-            package,
+            package: _,
             index,
             workspace,
             marker,
             extra,
             group,
-        } = CatchAll::deserialize(deserializer)?;
+        } = source;
 
         // If both `extra` and `group` are set, return an error.
         if extra.is_some() && group.is_some() {
@@ -1986,7 +2018,7 @@ impl Source {
     /// Return the [`MarkerTree`] for the source.
     pub fn marker(&self) -> MarkerTree {
         match self {
-            Self::Git { marker, .. } => *marker,
+            Self::Alias { marker, .. } | Self::Git { marker, .. } => *marker,
             Self::Url { marker, .. } => *marker,
             Self::Path { marker, .. } => *marker,
             Self::Registry { marker, .. } => *marker,
@@ -1997,6 +2029,7 @@ impl Source {
     /// Return the extra name for the source.
     pub fn extra(&self) -> Option<&ExtraName> {
         match self {
+            Self::Alias { .. } => None,
             Self::Git { extra, .. } => extra.as_ref(),
             Self::Url { extra, .. } => extra.as_ref(),
             Self::Path { extra, .. } => extra.as_ref(),
@@ -2008,6 +2041,7 @@ impl Source {
     /// Return the dependency group name for the source.
     pub fn group(&self) -> Option<&GroupName> {
         match self {
+            Self::Alias { .. } => None,
             Self::Git { group, .. } => group.as_ref(),
             Self::Url { group, .. } => group.as_ref(),
             Self::Path { group, .. } => group.as_ref(),

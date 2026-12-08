@@ -921,6 +921,7 @@ async fn get_or_create_environment(
                             index: None,
                             conflict: None,
                         },
+                        alias: None,
                         scope: RequirementScope::Global,
                         origin: None,
                     };
@@ -942,6 +943,7 @@ async fn get_or_create_environment(
                             index: None,
                             conflict: None,
                         },
+                        alias: None,
                         scope: RequirementScope::Global,
                         origin: None,
                     };
@@ -1010,6 +1012,7 @@ async fn get_or_create_environment(
                     index: None,
                     conflict: None,
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             })

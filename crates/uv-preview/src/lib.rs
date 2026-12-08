@@ -482,6 +482,11 @@ pub enum PreviewFeature {
     Http2KeepAlive,
     /// Allows using [proxy indexes](./indexes.md#proxy-indexes).
     ProxyIndex,
+    /// A dependency declared as `foo = { package = "bar" }` in `tool.uv.sources` resolves
+    /// `bar` and installs its module as `foo`. The distribution must provide a single top-level
+    /// module whose normalized name matches the distribution name. Absolute imports of `bar`
+    /// inside the package are not rewritten.
+    PackageAliases,
 }
 
 impl Display for PreviewFeature {

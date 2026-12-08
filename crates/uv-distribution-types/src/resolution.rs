@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use uv_distribution_filename::DistExtension;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
@@ -16,6 +18,8 @@ use crate::{
 pub struct Resolution {
     graph: petgraph::graph::DiGraph<Node, Edge>,
     diagnostics: Vec<ResolutionDiagnostic>,
+    /// Distribution and import names requested by active dependencies.
+    pub package_aliases: BTreeSet<(PackageName, PackageName)>,
 }
 
 impl Resolution {
@@ -23,8 +27,14 @@ impl Resolution {
     pub fn new(graph: petgraph::graph::DiGraph<Node, Edge>) -> Self {
         Self {
             graph,
-            diagnostics: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn package_alias(&self, package: &PackageName) -> Option<&PackageName> {
+        self.package_aliases
+            .iter()
+            .find_map(|(name, alias)| (name == package).then_some(alias))
     }
 
     /// Return the underlying graph of the resolution.

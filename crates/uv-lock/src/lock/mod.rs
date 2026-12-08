@@ -2887,6 +2887,17 @@ impl Lock {
             }
         }
 
+        if manifest
+            .requirements
+            .iter()
+            .chain(manifest.dependency_groups.values().flatten())
+            .any(|requirement| requirement.alias.is_some())
+            || packages
+                .iter()
+                .any(|package| package.metadata.has_aliases())
+        {
+            requires_preview_features.insert(PreviewFeature::PackageAliases.to_string());
+        }
         if packages
             .iter()
             .flat_map(|package| &package.wheels)
@@ -2987,7 +2998,9 @@ impl Lock {
         let workspace_root = self.root().map(|package| package.id.clone());
         let mut omitted_metadata = false;
         for package in &mut self.packages {
-            if matches!(package.id.source, Source::Direct(..) | Source::Git(..)) {
+            if package.metadata.has_aliases()
+                || matches!(package.id.source, Source::Direct(..) | Source::Git(..))
+            {
                 continue;
             }
             for extra in &package.metadata.provides_extra {
@@ -8050,6 +8063,13 @@ impl From<PackageMetadataWire> for PackageMetadata {
 }
 
 impl PackageMetadata {
+    fn has_aliases(&self) -> bool {
+        self.requires_dist
+            .iter()
+            .chain(self.dependency_groups.values().flatten())
+            .any(|requirement| requirement.alias.is_some())
+    }
+
     fn from_distribution(
         metadata: &DistributionMetadata,
         root: &Path,

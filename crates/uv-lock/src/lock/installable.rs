@@ -313,6 +313,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         }
 
         // Initialize the workspace roots.
+        let mut aliases = BTreeSet::new();
         let mut initialized_roots = vec![];
         for (dist, root_kind) in roots
             .iter()
@@ -355,6 +356,14 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         (package_index, Some(extra)),
                         UniversalMarker::TRUE,
                     );
+                }
+            }
+
+            for (group, requirements) in &dist.metadata.dependency_groups {
+                if self.includes_group(Some(&dist.id.name), group, groups) {
+                    for requirement in requirements {
+                        aliases.extend(requirement.package_alias(marker_env.markers(), &[]));
+                    }
                 }
             }
 
@@ -468,6 +477,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     continue;
                 }
 
+                aliases.extend(dependency.package_alias(marker_env.markers(), &[]));
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
@@ -543,6 +553,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     continue;
                 }
 
+                aliases.extend(dependency.package_alias(marker_env.markers(), &[]));
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
@@ -742,6 +753,16 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
         while let Some((package_index, extra)) = queue.pop_front() {
             let package = self.lock().package(package_index);
+            let extras = extra.map_or(&[][..], std::slice::from_ref);
+            aliases.extend(
+                package
+                    .metadata
+                    .requires_dist
+                    .iter()
+                    .filter_map(|requirement| {
+                        requirement.package_alias(marker_env.markers(), extras)
+                    }),
+            );
             for dep in package_dependencies(package, extra) {
                 if validate_conflicts && dep.complexified_marker.has_conflict_marker() {
                     dependencies_for_conflict_validation.push((package, dep));
@@ -862,7 +883,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
             }
         }
 
-        Ok(Resolution::new(petgraph))
+        let mut resolution = Resolution::new(petgraph);
+        resolution.package_aliases = aliases;
+        Ok(resolution)
     }
 }
 

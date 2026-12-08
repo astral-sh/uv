@@ -14,7 +14,8 @@ use uv_pypi_types::{DirectUrl, Metadata10};
 use crate::linker::{InstallState, LinkMode, link_wheel_files};
 use crate::wheel::{
     LibKind, ValidatedWheel, WheelFile, dist_info_metadata, find_dist_info, install_data,
-    parse_scripts, read_record, write_installer_metadata, write_record, write_script_entrypoints,
+    parse_scripts, read_record, write_file_recorded, write_installer_metadata, write_record,
+    write_script_entrypoints,
 };
 use crate::{Error, Layout};
 
@@ -97,8 +98,29 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     let mut record_file = File::open(wheel.join(format!("{dist_info_prefix}.dist-info/RECORD")))?;
     let mut record = read_record(&mut record_file)?;
 
-    let (console_scripts, gui_scripts) =
+    let (mut console_scripts, mut gui_scripts) =
         parse_scripts(wheel, &dist_info_prefix, layout.python_version.1)?;
+
+    if let Some(rename) = state.renames.get(&filename.name) {
+        for entry in &mut record {
+            if let Some(destination) = rename.destination(&entry.path) {
+                entry.path = destination;
+            }
+        }
+        for script in console_scripts.iter_mut().chain(&mut gui_scripts) {
+            if let Some(suffix) = script.module.strip_prefix(rename.module.as_ref())
+                && (suffix.is_empty() || suffix.starts_with('.'))
+            {
+                script.module = format!("{}{suffix}", rename.alias.as_dist_info_name());
+            }
+        }
+        write_file_recorded(
+            site_packages,
+            &PathBuf::from(format!("{dist_info_prefix}.dist-info/uv_alias")),
+            rename.alias.as_str(),
+            &mut record,
+        )?;
+    }
 
     if console_scripts.is_empty() && gui_scripts.is_empty() {
         trace!(?name, "No entrypoints");

@@ -51,6 +51,181 @@ fn sync() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn package_alias() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"real-package".parse()?, &"1.0.0".parse()?)
+        .files(&[("real_package/child.py", "value = 42")])
+        .build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"other-package".parse()?, &"1.0.0".parse()?).build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    let manifest = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["my-alias==1.0.0"]
+
+        [project.optional-dependencies]
+        extra = ["unused"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["."]
+        preview-features = ["package-aliases"]
+
+        [tool.uv.sources]
+        my-alias = [
+            { package = "Real.Package", marker = "python_version < '3.13'" },
+            { package = "other-package", marker = "python_version >= '3.13'" },
+        ]
+        unused = { package = "real-package" }
+    "#};
+    pyproject.write_str(manifest)?;
+    context.lock().assert().success();
+    fs_err::remove_file(pyproject.path())?;
+    fs_err::write(context.site_packages().join("my_alias.pyi"), "")?;
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--preview-features", "frozen-lockfile,package-aliases"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + real-package==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.python_command().arg("-c").arg(indoc! {"
+        from importlib.util import find_spec
+        from my_alias.child import value
+        assert find_spec('real_package') is None
+        print(value)
+    "}), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    42
+    ");
+
+    assert!(context.site_packages().join("my_alias/child.py").is_file());
+    assert!(!context.site_packages().join("real_package").exists());
+
+    // Changing just the alias must reinstall the cached wheel under the new name.
+    pyproject.write_str(&manifest.replace("my-alias", "other"))?;
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ real-package==1.0.0
+    ");
+    assert!(context.site_packages().join("other/child.py").is_file());
+    assert!(!context.site_packages().join("my_alias").exists());
+    assert!(context.site_packages().join("my_alias.pyi").is_file());
+
+    context
+        .pip_uninstall()
+        .arg("real-package")
+        .assert()
+        .success();
+    assert!(!context.site_packages().join("other").exists());
+    Ok(())
+}
+
+#[test]
+fn package_alias_requires_preview() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["foo"]
+
+        [tool.uv.sources]
+        foo = { package = "bar" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to parse entry: `foo`
+      cause: Package aliases require `--preview-features package-aliases`
+    ");
+    Ok(())
+}
+
+#[test]
+fn package_alias_multiple_modules() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"bar".parse()?, &"1.0.0".parse()?)
+        .files(&[("another.py", "")])
+        .build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["foo"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["."]
+
+        [tool.uv.sources]
+        foo = { package = "bar" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync().args(["--preview-features", "package-aliases"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    error: Cannot alias `bar` as `foo`: expected exactly one top-level module
+    ");
+    Ok(())
+}
+
+#[test]
+fn package_alias_collision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"bar".parse()?, &"1.0.0".parse()?).build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["second"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["."]
+        preview-features = ["package-aliases"]
+
+        [tool.uv.sources]
+        second = { package = "bar" }
+    "#})?;
+    let existing = context.site_packages().join("second.py");
+    fs_err::write(&existing, "value = 42")?;
+
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    error: Cannot alias `bar` as `second`: module `second` already exists
+    ");
+    assert_eq!(fs_err::read_to_string(existing)?, "value = 42");
+    assert!(!context.site_packages().join("bar").exists());
+    Ok(())
+}
+
 /// Regenerating an unreadable preview lock discards all package hashes and needs a full upgrade.
 #[test]
 fn lockfile_unknown_preview_with_unreadable_packages() -> Result<()> {

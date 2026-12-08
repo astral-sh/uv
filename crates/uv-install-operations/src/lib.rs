@@ -1,12 +1,13 @@
 //! Installation workflows used by uv commands.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
+use itertools::Itertools;
 use owo_colors::OwoColorize;
 use tracing::debug;
 use uv_cache::Cache;
@@ -21,7 +22,9 @@ use uv_distribution_types::{
     InstalledVersion, LocalDist, Name, PackageConfigSettings, Resolution, VersionOrUrlRef,
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
-use uv_install_wheel::{LinkMode, installed_dist_info_path, read_record_into_iter};
+use uv_install_wheel::{
+    LinkMode, ModuleRename, find_dist_info, installed_dist_info_path, read_record_into_iter,
+};
 use uv_installer::{InstallationStrategy, Plan, Planner, Preparer, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -238,6 +241,13 @@ impl InstallationPlan {
         tags: &Tags,
     ) -> Result<Self, Error> {
         let start = Instant::now();
+        let aliases = &resolution.package_aliases;
+        if let Some(package) = aliases.iter().map(|(name, _)| name).duplicates().next() {
+            return Err(anyhow!("Cannot rename `{package}` to multiple import names").into());
+        }
+        if let Some(alias) = aliases.iter().map(|(_, alias)| alias).duplicates().next() {
+            return Err(anyhow!("Cannot rename multiple packages to `{alias}`").into());
+        }
         let plan = Planner::new(resolution)
             .build(
                 site_packages,
@@ -729,6 +739,10 @@ async fn execute_plan(
         wheels
     };
 
+    let mut installs = wheels.into_iter().chain(cached).collect::<Vec<_>>();
+    let suffixes = venv.interpreter().extension_suffixes();
+    let renames = module_renames(&installs, resolution, suffixes)?;
+
     // Remove any upgraded or extraneous installations.
     let uninstalls = extraneous.into_iter().chain(reinstalls).collect::<Vec<_>>();
     if !uninstalls.is_empty() {
@@ -770,8 +784,14 @@ async fn execute_plan(
         logger.on_uninstall(uninstalls.len(), start, printer, DryRun::Disabled)?;
     }
 
+    // A previous installation of the same wheel may have owned the destination.
+    for (package, rename) in &renames {
+        for root in venv.site_packages() {
+            check_alias_destination(package, &rename.alias, rename.has_stub, &root, suffixes)?;
+        }
+    }
+
     // Install the resolved distributions.
-    let mut installs = wheels.into_iter().chain(cached).collect::<Vec<_>>();
     if !installs.is_empty() {
         let start = std::time::Instant::now();
         installs = uv_installer::Installer::new(venv, preview)
@@ -784,12 +804,92 @@ async fn execute_plan(
             // This technically can block the runtime, but we are on the main thread and
             // have no other running tasks at this point, so this lets us avoid spawning a blocking
             // task.
-            .install_blocking(installs)?;
+            .install_blocking(installs, renames)?;
 
         logger.on_install(installs.len(), start, printer, DryRun::Disabled)?;
     }
 
     Ok((installs, uninstalls))
+}
+
+/// Check the unpacked wheels before uninstalling anything or linking files in parallel.
+fn module_renames(
+    wheels: &[CachedDist],
+    resolution: &Resolution,
+    suffixes: &[Box<str>],
+) -> anyhow::Result<BTreeMap<PackageName, ModuleRename>> {
+    let mut renames = BTreeMap::new();
+    for (package, alias) in &resolution.package_aliases {
+        let Some(wheel) = wheels.iter().find(|wheel| wheel.name() == package) else {
+            continue;
+        };
+        let prefix = find_dist_info(wheel.path())?;
+        let info = wheel.path().join(format!("{prefix}.dist-info"));
+        let modules = InstalledDist::read_wheel_modules(&info, suffixes)?;
+        let Ok(module) = modules
+            .into_iter()
+            .filter(|module| !module.as_ref().contains('.'))
+            .exactly_one()
+        else {
+            bail!("Cannot alias `{package}` as `{alias}`: expected exactly one top-level module");
+        };
+        if module.as_ref().parse::<PackageName>().as_ref() != Ok(package) {
+            bail!(
+                "Cannot alias `{package}` as `{alias}`: module `{module}` does not match its name"
+            );
+        }
+        let root = wheel.path().join(module.as_ref());
+        let data = wheel.path().join(format!("{prefix}.data"));
+        if !is_python_module(&root)
+            || data.join("purelib").exists()
+            || data.join("platlib").exists()
+        {
+            bail!(
+                "Cannot alias `{package}` as `{alias}`: expected a Python module at the wheel root"
+            );
+        }
+        let rename = ModuleRename {
+            module,
+            alias: alias.clone(),
+            has_stub: root.with_extension("pyi").is_file(),
+        };
+        renames.insert(package.clone(), rename);
+    }
+    // Incoming wheels can also shadow an alias that is already installed.
+    for (package, alias) in &resolution.package_aliases {
+        let has_stub = renames.get(package).is_some_and(|rename| rename.has_stub);
+        for wheel in wheels {
+            check_alias_destination(package, alias, has_stub, wheel.path(), suffixes)?;
+        }
+    }
+    Ok(renames)
+}
+
+/// Python packages, source modules and sourceless bytecode can be moved. A native
+/// module's initialization symbol depends on the original import name.
+fn is_python_module(path: &Path) -> bool {
+    path.is_dir() || path.with_extension("py").is_file() || path.with_extension("pyc").is_file()
+}
+
+/// Check for import conflicts and for type stubs that the rename would overwrite.
+fn check_alias_destination(
+    package: &PackageName,
+    alias: &PackageName,
+    has_stub: bool,
+    root: &Path,
+    extension_suffixes: &[Box<str>],
+) -> anyhow::Result<()> {
+    let name = alias.as_dist_info_name();
+    let path = root.join(name.as_ref());
+    if is_python_module(&path)
+        || extension_suffixes
+            .iter()
+            .any(|suffix| root.join(format!("{name}{suffix}")).exists())
+        || (has_stub && path.with_extension("pyi").exists())
+    {
+        bail!("Cannot alias `{package}` as `{alias}`: module `{name}` already exists");
+    }
+    Ok(())
 }
 
 /// Report on the results of a dry-run installation.
