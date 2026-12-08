@@ -125,9 +125,7 @@ impl PublishPrepareError {
             | Self::MissingPkgInfo
             | Self::MultiplePkgInfo(_)
             | Self::InvalidAttestation(..) => true,
-            Self::Metadata(uv_metadata::Error::Io(err))
-            | Self::TokioTar(err)
-            | Self::TokioTarRead(_, err) => is_archive_validation_failure(err),
+            Self::Metadata(uv_metadata::Error::Io(err)) => is_archive_validation_failure(err),
             Self::Metadata(err) => is_archive_validation_failure(err),
             Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
             Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
@@ -1500,7 +1498,7 @@ mod tests {
         fs_err::write(file.path(), archive)?;
         let filename =
             DistFilename::try_from_normalized_filename("example-1.0-py3-none-any.whl").unwrap();
-        let err = super::metadata(file.path(), &filename, TarBackend::default())
+        let err = super::metadata(file.path(), &filename)
             .await
             .expect_err("the ZIP64 offset is outside the archive");
         assert!(err.is_validation_failure(), "{err:?}");
