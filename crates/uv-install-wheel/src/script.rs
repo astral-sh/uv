@@ -148,7 +148,6 @@ mod test {
     #[test_case("Tool_2"; "mixed case with underscore and digit")]
     #[test_case(".tool"; "leading dot")]
     #[test_case("tool."; "trailing dot")]
-    #[test_case("..."; "three dots")]
     #[test_case("a-b"; "hyphen")]
     #[test_case("café"; "precomposed accent")]
     #[test_case("cmd²"; "superscript number")]
@@ -168,6 +167,7 @@ mod test {
 
     #[test_case("."; "dot")]
     #[test_case(".."; "double dot")]
+    #[test_case("..."; "three dots")]
     #[test_case("foo+bar"; "plus")]
     #[test_case("two words"; "space")]
     #[test_case("tool[extra]"; "brackets")]

@@ -928,8 +928,7 @@ impl PyProjectToml {
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
             if validate_script_names {
-                // The build backend also rejects names made entirely of dots.
-                if !is_valid_script_name(name) || name.chars().all(|c| c == '.') {
+                if !is_valid_script_name(name) {
                     return Err(ValidationError::InvalidScriptName(name.clone()));
                 }
             } else if !name

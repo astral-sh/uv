@@ -1,15 +1,16 @@
 use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 
-/// Whether PyPI accepts this console or GUI script name in a wheel.
+/// Whether uv accepts this console or GUI script name.
 ///
-/// Warehouse requires a full match against Python's `[\w.-]+` and excludes
-/// the two special directory names. Python's Unicode word characters are
-/// letters, numbers and underscore, which differ from Rust regex's `\w`.
+/// Warehouse requires a full match against Python's `[\w.-]+` and rejects
+/// `.` and `..`. uv rejects any name made entirely of dots.
 pub fn is_valid_script_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && name.chars().all(valid_script_char)
+    name.chars().any(|c| c != '.') && name.chars().all(valid_script_char)
 }
 
+/// Python's Unicode word characters are letters, numbers and underscore,
+/// which differ from Rust regex's `\w`.
 fn valid_script_char(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
