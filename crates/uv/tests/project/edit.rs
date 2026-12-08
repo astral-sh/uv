@@ -12204,6 +12204,51 @@ fn add_preserves_end_of_line_comment_on_updated_optional_dependency() -> Result<
     Ok(())
 }
 
+/// Appending after a final item that has an end-of-line comment and no trailing comma should
+/// leave the comment on that item rather than moving it to the item above.
+#[test]
+fn add_preserves_end_of_line_comment_when_appending_without_trailing_comma() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "idna",
+            "iniconfig"  # needed for config
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add().arg("sniffio").arg("--frozen"), @"
+    exit_code: 0 (success)
+    ");
+
+    let pyproject_toml = context.read("pyproject.toml");
+
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(
+            pyproject_toml, @r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "idna",
+            "iniconfig",  # needed for config
+            "sniffio",
+        ]
+        "#
+        );
+    });
+
+    Ok(())
+}
+
 #[test]
 fn add_direct_url_subdirectory() -> Result<()> {
     let context = uv_test::test_context!("3.12");
