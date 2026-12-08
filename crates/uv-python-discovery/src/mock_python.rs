@@ -111,5 +111,21 @@ pub(crate) fn executable() -> &'static Path {
 
 /// The `rustc` used to build the mock interpreter.
 fn rustc() -> std::ffi::OsString {
-    std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())
+    // Prefer an explicit `RUSTC`, but only if it points at a real file: some CI environments
+    // leave it unset.
+    if let Some(rustc) = std::env::var_os("RUSTC").filter(|rustc| Path::new(rustc).is_file()) {
+        return rustc;
+    }
+
+    // Cargo sets `CARGO` when it runs the tests. With rustup, `rustc` is a sibling of `cargo` in
+    // `$CARGO_HOME/bin`, which is not necessarily on `PATH` for the test process.
+    if let Some(cargo) = std::env::var_os("CARGO") {
+        let rustc =
+            Path::new(&cargo).with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+        if rustc.is_file() {
+            return rustc.into_os_string();
+        }
+    }
+
+    "rustc".into()
 }
