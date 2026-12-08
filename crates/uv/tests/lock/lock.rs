@@ -9501,14 +9501,7 @@ fn lock_requires_python_fork() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "disjoint-dependency-after-python-fork"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.shared.versions."1.0"]
         requires_python = ">=3.10"
         sdist = false
