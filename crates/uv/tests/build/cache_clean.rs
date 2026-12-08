@@ -13,13 +13,63 @@ use std::process::Command;
 
 use uv_cache::Cache;
 use uv_cache::CacheBucket;
+#[cfg(windows)]
+use uv_fs::cachedir::ensure_cachedir_tag;
+use uv_fs::cachedir::has_cachedir_tag;
 #[cfg(unix)]
 use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 use uv_static::EnvVars;
 
+use uv_test::{assert_path_missing, uv_snapshot};
+
+/// An unrelated nonempty directory can be selected by mistake via `UV_CACHE_DIR`.
+#[test]
+fn clean_untagged_directory() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+
+    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: unrelated
+    Removed 1 file ([SIZE])
+    ");
+    assert_path_missing(sentinel);
+    Ok(())
+}
+
+/// A symlink to another cache's valid tag must not authorize cleanup.
 #[cfg(unix)]
-use uv_test::assert_path_missing;
-use uv_test::uv_snapshot;
+#[test]
+fn clean_symlinked_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    assert!(has_cachedir_tag(&context.cache_dir)?);
+    let tag = context.cache_dir.child("CACHEDIR.TAG");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    fs_err::os::unix::fs::symlink(&tag, context.cache_dir.child("CACHEDIR.TAG"))?;
+
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
 
 /// `cache clean` should remove all packages.
 #[test]
@@ -51,6 +101,7 @@ fn clean_all() -> Result<()> {
     ");
 
     assert!(context.cache_dir.child(".lock").is_file());
+    assert!(has_cachedir_tag(&context.cache_dir)?);
 
     Ok(())
 }
@@ -601,6 +652,7 @@ fn clean_handles_verbatim_paths() -> Result<()> {
 
     // Attempt to create a file with a trailing dot (we need to make it verbatim to do so)
     uwsgi_shard.create_dir_all()?;
+    ensure_cachedir_tag(&context.cache_dir)?;
     let invalid_path = uwsgi_shard.child("logging.").to_path_buf();
     let invalid_file = uv_fs::verbatim_path(invalid_path.as_path());
     fs_err::write(&invalid_file, b"")?;

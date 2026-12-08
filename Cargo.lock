@@ -6117,6 +6117,7 @@ dependencies = [
  "uv-cache-key",
  "uv-dirs",
  "uv-distribution-types",
+ "uv-errors",
  "uv-fastid",
  "uv-fs",
  "uv-normalize",
