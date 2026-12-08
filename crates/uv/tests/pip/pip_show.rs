@@ -55,6 +55,11 @@ fn show_requires_multiple() -> Result<()> {
     ----- stdout -----
     Name: requests
     Version: 2.31.0
+    Summary: Python HTTP for Humans.
+    Home-page: https://requests.readthedocs.io
+    Author: Kenneth Reitz
+    Author-email: me@kennethreitz.org
+    License: Apache 2.0
     Location: [SITE_PACKAGES]/
     Requires: certifi, charset-normalizer, idna, urllib3
     Required-by:
@@ -101,6 +106,11 @@ fn show_python_version_marker() -> Result<()> {
     ----- stdout -----
     Name: click
     Version: 8.1.7
+    Summary: Composable command line interface toolkit
+    Home-page: https://palletsprojects.com/p/click/
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by:
@@ -140,6 +150,11 @@ fn show_found_single_package() -> Result<()> {
     ----- stdout -----
     Name: markupsafe
     Version: 2.1.3
+    Summary: Safely add untrusted strings to HTML/XML markup.
+    Home-page:
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by:
@@ -185,12 +200,22 @@ fn show_found_multiple_packages() -> Result<()> {
     ----- stdout -----
     Name: markupsafe
     Version: 2.1.3
+    Summary: Safely add untrusted strings to HTML/XML markup.
+    Home-page:
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by:
     ---
     Name: pip
     Version: 21.3.1
+    Summary: The PyPA recommended tool for installing Python packages.
+    Home-page: https://pip.pypa.io/
+    Author: The pip developers
+    Author-email: distutils-sig@python.org
+    License: MIT
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by:
@@ -237,6 +262,11 @@ fn show_found_one_out_of_three() -> Result<()> {
     ----- stdout -----
     Name: markupsafe
     Version: 2.1.3
+    Summary: Safely add untrusted strings to HTML/XML markup.
+    Home-page:
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by:
@@ -355,6 +385,11 @@ fn show_editable() -> Result<()> {
     ----- stdout -----
     Name: poetry-editable
     Version: 0.1.0
+    Summary:
+    Home-page:
+    Author: Astral Software Inc.
+    Author-email: hey@astral.sh
+    License:
     Location: [SITE_PACKAGES]/
     Editable project location: [TEMP_DIR]/poetry_editable
     Requires: anyio
@@ -406,6 +441,11 @@ fn show_required_by_multiple() -> Result<()> {
     ----- stdout -----
     Name: idna
     Version: 3.6
+    Summary: Internationalized Domain Names in Applications (IDNA)
+    Home-page:
+    Author:
+    Author-email: Kim Davies <kim+pypi@gumleaf.org>
+    License:
     Location: [SITE_PACKAGES]/
     Requires:
     Required-by: anyio, requests
@@ -444,6 +484,11 @@ fn show_files() {
     ----- stdout -----
     Name: requests
     Version: 2.31.0
+    Summary: Python HTTP for Humans.
+    Home-page: https://requests.readthedocs.io
+    Author: Kenneth Reitz
+    Author-email: me@kennethreitz.org
+    License: Apache 2.0
     Location: [SITE_PACKAGES]/
     Requires: certifi, charset-normalizer, idna, urllib3
     Required-by:
@@ -505,6 +550,11 @@ fn show_target() -> Result<()> {
     ----- stdout -----
     Name: markupsafe
     Version: 2.1.3
+    Summary: Safely add untrusted strings to HTML/XML markup.
+    Home-page:
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [TEMP_DIR]/target
     Requires:
     Required-by:
@@ -551,6 +601,11 @@ fn show_prefix() -> Result<()> {
     ----- stdout -----
     Name: markupsafe
     Version: 2.1.3
+    Summary: Safely add untrusted strings to HTML/XML markup.
+    Home-page:
+    Author:
+    Author-email:
+    License: BSD-3-Clause
     Location: [TEMP_DIR]/prefix/[PYTHON-LIB]/site-packages
     Requires:
     Required-by:

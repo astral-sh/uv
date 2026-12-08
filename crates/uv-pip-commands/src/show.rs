@@ -161,9 +161,46 @@ pub fn pip_show(
             writeln!(printer.stdout(), "---")?;
         }
 
-        // Print the name, version, and location (e.g., the `site-packages` directory).
+        // Print the name and version.
         writeln!(printer.stdout(), "Name: {}", distribution.name())?;
         writeln!(printer.stdout(), "Version: {}", distribution.version())?;
+
+        // Print the descriptive fields, which are parsed from the full `METADATA` file rather than
+        // the subset of fields needed for dependency resolution. If the metadata can't be parsed,
+        // print empty values rather than failing the command.
+        let metadata = distribution.read_metadata23().ok();
+        let metadata = metadata.as_ref();
+        let fields = [
+            (
+                "Summary",
+                metadata.and_then(|metadata| metadata.summary.as_deref()),
+            ),
+            (
+                "Home-page",
+                metadata.and_then(|metadata| metadata.home_page.as_deref()),
+            ),
+            (
+                "Author",
+                metadata.and_then(|metadata| metadata.author.as_deref()),
+            ),
+            (
+                "Author-email",
+                metadata.and_then(|metadata| metadata.author_email.as_deref()),
+            ),
+            (
+                "License",
+                metadata.and_then(|metadata| metadata.license.as_deref()),
+            ),
+        ];
+        for (name, value) in fields {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                writeln!(printer.stdout(), "{name}: {value}")?;
+            } else {
+                writeln!(printer.stdout(), "{name}:")?;
+            }
+        }
+
+        // Print the location (e.g., the `site-packages` directory).
         writeln!(
             printer.stdout(),
             "Location: {}",

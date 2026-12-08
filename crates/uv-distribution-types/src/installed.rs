@@ -408,49 +408,61 @@ impl InstalledDist {
         Ok(Some(build_info))
     }
 
-    /// Read the `METADATA` file from a `.dist-info` directory.
+    /// Read the `METADATA` or `PKG-INFO` file from an installed distribution.
     pub fn read_metadata(&self) -> Result<&uv_pypi_types::ResolutionMetadata, InstalledDistError> {
         if let Some(metadata) = self.metadata_cache.get() {
             return Ok(metadata);
         }
 
-        let metadata = match &self.kind {
-            InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {
-                let path = self.install_path().join("METADATA");
-                let contents = fs::read(&path)?;
-                // TODO(zanieb): Update this to use thiserror so we can unpack parse errors downstream
-                uv_pypi_types::ResolutionMetadata::parse_metadata(&contents).map_err(|err| {
-                    InstalledDistError::MetadataParse {
-                        path: path.clone(),
-                        err: Box::new(err),
-                    }
-                })?
-            }
-            InstalledDistKind::EggInfoFile(_)
-            | InstalledDistKind::EggInfoDirectory(_)
-            | InstalledDistKind::LegacyEditable(_) => {
-                let path = match &self.kind {
-                    InstalledDistKind::EggInfoFile(dist) => Cow::Borrowed(&*dist.path),
-                    InstalledDistKind::EggInfoDirectory(dist) => {
-                        Cow::Owned(dist.path.join("PKG-INFO"))
-                    }
-                    InstalledDistKind::LegacyEditable(dist) => {
-                        Cow::Owned(dist.egg_info.join("PKG-INFO"))
-                    }
-                    _ => unreachable!(),
-                };
-                let contents = fs::read(path.as_ref())?;
-                uv_pypi_types::ResolutionMetadata::parse_metadata(&contents).map_err(|err| {
-                    InstalledDistError::PkgInfoParse {
-                        path: path.to_path_buf(),
-                        err: Box::new(err),
-                    }
-                })?
-            }
-        };
+        let path = self.metadata_file();
+        let contents = fs::read(path.as_ref())?;
+        // TODO(zanieb): Update this to use thiserror so we can unpack parse errors downstream
+        let metadata = uv_pypi_types::ResolutionMetadata::parse_metadata(&contents)
+            .map_err(|err| self.metadata_parse_error(path.into_owned(), err))?;
 
         let _ = self.metadata_cache.set(metadata);
         Ok(self.metadata_cache.get().expect("metadata should be set"))
+    }
+
+    /// Read the full core metadata from an installed distribution's `METADATA` or `PKG-INFO` file.
+    ///
+    /// Unlike [`InstalledDist::read_metadata`], which parses only the fields required for
+    /// dependency resolution, this includes descriptive fields, like `Summary` and `Author`.
+    pub fn read_metadata23(&self) -> Result<uv_pypi_types::Metadata23, InstalledDistError> {
+        let path = self.metadata_file();
+        let contents = fs::read(path.as_ref())?;
+        uv_pypi_types::Metadata23::parse(&contents)
+            .map_err(|err| self.metadata_parse_error(path.into_owned(), err))
+    }
+
+    /// Return the path to the distribution's metadata file.
+    fn metadata_file(&self) -> Cow<'_, Path> {
+        match &self.kind {
+            InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {
+                Cow::Owned(self.install_path().join("METADATA"))
+            }
+            InstalledDistKind::EggInfoFile(dist) => Cow::Borrowed(dist.path.as_ref()),
+            InstalledDistKind::EggInfoDirectory(dist) => Cow::Owned(dist.path.join("PKG-INFO")),
+            InstalledDistKind::LegacyEditable(dist) => Cow::Owned(dist.egg_info.join("PKG-INFO")),
+        }
+    }
+
+    /// Convert a metadata parse error into the variant matching the distribution's metadata file.
+    fn metadata_parse_error(&self, path: PathBuf, err: MetadataError) -> InstalledDistError {
+        match &self.kind {
+            InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {
+                InstalledDistError::MetadataParse {
+                    path,
+                    err: Box::new(err),
+                }
+            }
+            InstalledDistKind::EggInfoFile(_)
+            | InstalledDistKind::EggInfoDirectory(_)
+            | InstalledDistKind::LegacyEditable(_) => InstalledDistError::PkgInfoParse {
+                path,
+                err: Box::new(err),
+            },
+        }
     }
 
     /// Return the supported wheel tags for the distribution from the `WHEEL` file, if available.
