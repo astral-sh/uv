@@ -51,7 +51,7 @@ pub enum LockResult {
     Created(Lock),
     /// An existing lockfile was discarded and replaced.
     Replaced(Lock),
-    /// An existing lockfile was updated. Both locks are available for comparison.
+    /// An existing lockfile was updated.
     Updated(Lock, Lock),
 }
 
@@ -86,11 +86,10 @@ impl LockResult {
     }
 }
 
-#[expect(clippy::large_enum_variant)]
 enum LockInput {
     Missing,
     Discarded,
-    Parsed(Lock),
+    Parsed(Box<Lock>),
 }
 
 /// The validation and persistence policy for a lock operation.
@@ -231,7 +230,7 @@ impl<'env> LockOperation<'env> {
                 let (result, reason) = Box::pin(do_lock(
                     target,
                     interpreter,
-                    LockInput::Parsed(existing),
+                    LockInput::Parsed(Box::new(existing)),
                     self.mode,
                     check_lockfile_contents,
                     self.constraints,
@@ -267,9 +266,10 @@ impl<'env> LockOperation<'env> {
                     .read_with_contents(self.allow_preview_downgrade)
                     .await;
                 let (existing, existing_contents) = match existing {
-                    Ok(Some((existing, existing_contents))) => {
-                        (LockInput::Parsed(existing), Some(existing_contents))
-                    }
+                    Ok(Some((existing, existing_contents))) => (
+                        LockInput::Parsed(Box::new(existing)),
+                        Some(existing_contents),
+                    ),
                     Ok(None) => (LockInput::Missing, None),
                     Err(LockError::Preview(err))
                         if self.allow_preview_downgrade && self.settings.upgrade.is_all() =>
@@ -702,10 +702,10 @@ async fn do_lock(
         .artifact_environments(artifact_environments.clone())
         .minimum_libc_version(minimum_libc_version)
         .build();
-    let missing = matches!(input, LockInput::Missing);
-    let existing_lock = match input {
-        LockInput::Parsed(lock) => Some(lock),
-        LockInput::Missing | LockInput::Discarded => None,
+    let (existing_lock, missing) = match input {
+        LockInput::Parsed(lock) => (Some(lock), false),
+        LockInput::Discarded => (None, false),
+        LockInput::Missing => (None, true),
     };
 
     // Checking an existing lockfile may build metadata and install build dependencies. Verify any
@@ -829,7 +829,7 @@ async fn do_lock(
         )
         .with_first_party_packages(&first_party_packages);
         match Box::pin(ValidatedLock::validate(
-            existing_lock,
+            *existing_lock,
             target.install_path(),
             packages,
             &members,
