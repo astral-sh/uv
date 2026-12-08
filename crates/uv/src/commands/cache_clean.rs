@@ -51,7 +51,9 @@ pub(crate) async fn cache_clean(
     } else {
         RemovalAccounting::Coarse
     };
-    let cache = cache.with_removal_accounting(removal_accounting);
+    let cache = cache
+        .with_removal_accounting(removal_accounting)
+        .into_cleanup(force)?;
 
     let summary = if packages.is_empty() {
         writeln!(

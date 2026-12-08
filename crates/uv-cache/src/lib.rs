@@ -10,7 +10,9 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
 use uv_cache_info::Timestamp;
-use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, cachedir, directories};
+use uv_errors::{Hinted, Hints};
+use uv_fs::cachedir::{ensure_cachedir_tag, has_cachedir_tag};
+use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, directories};
 use uv_normalize::PackageName;
 use uv_pypi_types::ResolutionMetadata;
 
@@ -33,7 +35,6 @@ mod wheel;
 /// Must be kept in-sync with the version in [`CacheBucket::to_str`].
 pub const ARCHIVE_VERSION: u8 = 0;
 
-/// Error locking a cache entry or shard
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -44,6 +45,17 @@ pub enum Error {
     Absolute(#[source] io::Error),
     #[error("Could not acquire lock")]
     Acquire(#[from] LockedFileError),
+    #[error("The cache at `{}` does not have a valid `CACHEDIR.TAG` file", _0.user_display())]
+    InvalidCacheTag(PathBuf),
+}
+
+impl Hinted for Error {
+    fn hints(&self) -> Hints<'_> {
+        match self {
+            Self::InvalidCacheTag(_) => Hints::from("Use `--force` to skip the cache tag check"),
+            Self::Io(_) | Self::Init(..) | Self::Absolute(_) | Self::Acquire(_) => Hints::none(),
+        }
+    }
 }
 
 /// A [`CacheEntry`] which may or may not exist yet.
@@ -191,6 +203,7 @@ impl Cache {
     /// Create a temporary cache directory.
     pub fn temp() -> Result<Self, io::Error> {
         let temp_dir = tempfile::tempdir()?;
+        ensure_cachedir_tag(temp_dir.path())?;
         Ok(Self {
             root: temp_dir.path().to_path_buf(),
             refresh: Refresh::None(Timestamp::now()),
@@ -460,7 +473,7 @@ impl Cache {
     /// Populate the cache scaffold.
     fn create_base_files(root: &PathBuf) -> io::Result<()> {
         // Add the CACHEDIR.TAG.
-        cachedir::ensure_tag(root)?;
+        ensure_cachedir_tag(root)?;
 
         // Add the .gitignore.
         match fs_err::OpenOptions::new()
@@ -576,6 +589,42 @@ impl Cache {
         }))
     }
 
+    /// Prepare for cleanup after attempting to acquire the exclusive lock.
+    ///
+    /// With `force`, skip the cache tag check even if the lock was acquired.
+    pub fn into_cleanup(self, force: bool) -> Result<CacheCleanup, Error> {
+        if force || has_cachedir_tag(&self.root)? {
+            return Ok(CacheCleanup(self));
+        }
+
+        // An empty cache may contain only the lock acquired by the current command.
+        let mut entries = fs_err::read_dir(&self.root)?;
+        let Some(entry) = entries.next().transpose()? else {
+            return Ok(CacheCleanup(self));
+        };
+        if entry.file_name() == ".lock"
+            && entry.file_type()?.is_file()
+            && entries.next().transpose()?.is_none()
+        {
+            return Ok(CacheCleanup(self));
+        }
+
+        Err(Error::InvalidCacheTag(self.root))
+    }
+}
+
+/// A cache prepared for cleanup by [`Cache::into_cleanup`].
+pub struct CacheCleanup(Cache);
+
+impl Deref for CacheCleanup {
+    type Target = Cache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl CacheCleanup {
     /// Clear the cache, removing all entries.
     pub fn clear(self, reporter: Box<dyn CleanReporter>) -> Result<Removal, io::Error> {
         // Waiters may have already opened the lock. Retain its path and directory so they acquire
@@ -588,7 +637,7 @@ impl Cache {
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Cache::prune_archive_files`].
+    /// Unreferenced file objects are removed separately by [`Self::prune_archive_files`].
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -832,7 +881,9 @@ impl Cache {
             .with_removal_accounting(self.removal_accounting)
             .rm_rf(path, false)
     }
+}
 
+impl Cache {
     /// Find all references to entries in the archive bucket.
     ///
     /// Archive entries are often referenced by symlinks in other cache buckets. This method
@@ -1315,7 +1366,7 @@ impl CacheBucket {
     /// Remove a package from the cache bucket.
     ///
     /// Returns the number of entries removed from the cache.
-    fn remove(self, cache: &Cache, name: &PackageName) -> Result<Removal, io::Error> {
+    fn remove(self, cache: &CacheCleanup, name: &PackageName) -> Result<Removal, io::Error> {
         /// Returns `true` if the [`Path`] represents a built wheel for the given package.
         fn is_match(path: &Path, name: &PackageName) -> bool {
             // The metadata can be in the revision itself or one shard down, if build settings
@@ -1554,6 +1605,8 @@ mod tests {
 
     use crate::ArchiveId;
 
+    #[cfg(unix)]
+    use super::CacheBucket;
     use super::{Cache, Link};
 
     #[test]
@@ -1592,11 +1645,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_environment_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let environments = cache_root.path().join(CacheBucket::Environments.to_str());
+        let environments = cache.bucket(CacheBucket::Environments);
         let victim_dir = victim_root.path().join("victim-dir");
 
         fs_err::create_dir_all(&environments).unwrap();
@@ -1604,7 +1655,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape")).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1616,14 +1668,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_ci_does_not_follow_wheel_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let wheels = cache_root.path().join(CacheBucket::Wheels.to_str());
-        let source_distributions = cache_root
-            .path()
-            .join(CacheBucket::SourceDistributions.to_str());
+        let wheels = cache.bucket(CacheBucket::Wheels);
+        let source_distributions = cache.bucket(CacheBucket::SourceDistributions);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = wheels.join("escape");
 
@@ -1633,7 +1681,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(true).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(true).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1645,11 +1694,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_archive_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let archives = cache_root.path().join(CacheBucket::Archive.to_str());
+        let archives = cache.bucket(CacheBucket::Archive);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = archives.join("escape");
 
@@ -1658,7 +1705,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
