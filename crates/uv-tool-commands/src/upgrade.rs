@@ -5,7 +5,7 @@ use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::str::FromStr;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use uv_cache::Cache;
 use uv_cache_key::CanonicalUrl;
@@ -172,7 +172,6 @@ pub async fn upgrade(
                 }
             }
             Err(err) => {
-                trace!("Error trace: {err:?}");
                 errors.push(
                     UvError::from(err).context(format!("Failed to upgrade {}", name.green())),
                 );
