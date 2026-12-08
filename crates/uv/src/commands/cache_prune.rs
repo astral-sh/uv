@@ -48,7 +48,9 @@ pub(crate) async fn cache_prune(
     } else {
         RemovalAccounting::Coarse
     };
-    let cache = cache.with_removal_accounting(removal_accounting);
+    let cache = cache
+        .with_removal_accounting(removal_accounting)
+        .into_cleanup(force)?;
 
     writeln!(
         printer.stderr(),
