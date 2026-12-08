@@ -6900,6 +6900,7 @@ dependencies = [
  "futures",
  "indoc",
  "insta",
+ "itertools 0.14.0",
  "owo-colors",
  "petgraph",
  "rayon",

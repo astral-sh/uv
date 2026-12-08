@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use itertools::Itertools;
 use petgraph::algo::kosaraju_scc;
 use petgraph::visit::{EdgeFiltered, EdgeRef, IntoEdgeReferences, IntoNeighbors};
 use rayon::Scope;
@@ -34,8 +35,8 @@ impl InstallOrder {
             return Ok(None);
         };
         let graph = resolution.graph();
-        // Dependency groups add installation roots. Treating them as requirements of the
-        // project could introduce a cycle when a group member depends on the project.
+        // The synthetic root and dependency groups select packages to install. Only a
+        // package's runtime requirements, including selected extras, constrain its order.
         let runtime = EdgeFiltered::from_fn(graph, |edge| match edge.weight() {
             Edge::Prod | Edge::Optional(_) => !matches!(graph[edge.source()], Node::Root),
             Edge::Dev(_) => false,
@@ -55,26 +56,23 @@ impl InstallOrder {
         // first. An edge within the current component has no entry in `component_by_node` yet.
         let mut order = Self::default();
         let mut component_by_node = vec![None; graph.node_count()];
-        let mut dependencies = Vec::new();
         for nodes in kosaraju_scc(&runtime) {
-            let mut members = Vec::new();
-            dependencies.clear();
-            for &node in &nodes {
-                if let Node::Dist { dist, .. } = &graph[node]
-                    && let Some(wheel) = prepared.remove(dist.name())
-                {
-                    members.push(wheel);
-                }
-                dependencies.extend(
-                    runtime
-                        .neighbors(node)
-                        .filter_map(|dependency| component_by_node[dependency.index()]),
-                );
-            }
+            let members = nodes
+                .iter()
+                .filter_map(|&node| match &graph[node] {
+                    Node::Dist { dist, .. } => prepared.remove(dist.name()),
+                    Node::Root | Node::Excluded { .. } => None,
+                })
+                .sorted_unstable_by_key(|&wheel| wheels[wheel].name())
+                .collect::<Vec<_>>();
+            let dependencies = nodes
+                .iter()
+                .flat_map(|&node| runtime.neighbors(node))
+                .filter_map(|dependency| component_by_node[dependency.index()])
+                .sorted_unstable()
+                .dedup()
+                .collect::<Vec<_>>();
 
-            members.sort_unstable_by_key(|&wheel| wheels[wheel].name());
-            dependencies.sort_unstable();
-            dependencies.dedup();
             // Preserve paths through installed and excluded packages. An empty component only
             // needs a task when it joins multiple dependencies.
             let component = if members.is_empty() && dependencies.len() <= 1 {
@@ -179,30 +177,32 @@ mod tests {
     /// A frozen lockfile can have a long dependency path with only its endpoints to install.
     #[test]
     fn deep_dependency_path() -> anyhow::Result<()> {
-        let mut graph = DiGraph::new();
-        let mut wheels = Vec::new();
-        let mut add_wheel = |name: &str| -> anyhow::Result<_> {
+        fn wheel(name: &str) -> anyhow::Result<(CachedDist, Node)> {
             let filename = format!("{name}-1.0-py3-none-any.whl");
             let url = format!("https://example.org/{filename}");
             let dist = Dist::from_url(name.parse()?, VerbatimParsedUrl::parse_url(&url, None)?)?;
-            wheels.push(CachedDist::from_remote(
+            let wheel = CachedDist::from_remote(
                 dist.clone(),
                 WheelFilename::from_str(&filename)?,
                 HashDigests::empty(),
                 CacheInfo::default(),
                 None,
                 PathBuf::new().into_boxed_path(),
-            ));
-            Ok(graph.add_node(Node::Dist {
+            );
+            let node = Node::Dist {
                 dist: ResolvedDist::Installable {
                     dist: Arc::new(dist),
                     version: None,
                 },
                 hashes: HashDigests::empty(),
-            }))
-        };
-        let mut parent = add_wheel("app")?;
-        let base = add_wheel("base")?;
+            };
+            Ok((wheel, node))
+        }
+
+        let (app, app_node) = wheel("app")?;
+        let (base, base_node) = wheel("base")?;
+        let mut graph = DiGraph::new();
+        let mut parent = graph.add_node(app_node);
         for index in 0..16_000 {
             let node = graph.add_node(Node::Excluded {
                 name: format!("bridge-{index}").parse()?,
@@ -211,9 +211,10 @@ mod tests {
             graph.add_edge(parent, node, Edge::Prod);
             parent = node;
         }
-        graph.add_edge(parent, base, Edge::Prod);
+        let dependency = graph.add_node(base_node);
+        graph.add_edge(parent, dependency, Edge::Prod);
 
-        let order = InstallOrder::new(&wheels, Some(&Resolution::new(graph)))?
+        let order = InstallOrder::new(&[app, base], Some(&Resolution::new(graph)))?
             .expect("the wheels have a dependency path");
         assert_eq!(order.components.len(), 2);
         let installed = Mutex::new(Vec::new());
