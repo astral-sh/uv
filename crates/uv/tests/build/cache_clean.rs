@@ -20,39 +20,29 @@ use uv_fs::cachedir::is_tagged;
 use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 use uv_static::EnvVars;
 
-#[cfg(unix)]
-use uv_test::assert_path_missing;
-use uv_test::uv_snapshot;
+use uv_test::{assert_path_missing, uv_snapshot};
 
 /// An unrelated nonempty directory can be selected by mistake via `UV_CACHE_DIR`.
 #[test]
 fn clean_untagged_directory() -> Result<()> {
-    let mut context = uv_test::test_context!("3.12");
+    let mut context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
     context.cache_dir = context.temp_dir.child("unrelated");
     let sentinel = context.cache_dir.child("keep.txt");
     sentinel.write_str("keep")?;
-    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    uv_snapshot!(context.filters(), context.clean(), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: Refusing to remove contents of `unrelated` without a valid `CACHEDIR.TAG` file
     ");
     assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
-    Ok(())
-}
 
-/// With `--force`, a directory named `.lock` must not count as an empty cache.
-#[test]
-fn clean_lock_directory() -> Result<()> {
-    let mut context = uv_test::test_context!("3.12");
-    context.cache_dir = context.temp_dir.child("unrelated");
-    let sentinel = context.cache_dir.child(".lock").child("keep.txt");
-    sentinel.write_str("keep")?;
     uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
-    exit_code: 2 (failure)
+    exit_code: 0 (success)
     ----- stderr -----
-    error: Refusing to remove contents of `unrelated` without a valid `CACHEDIR.TAG` file
+    Clearing cache at: unrelated
+    Removed 1 file ([SIZE])
     ");
-    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    assert_path_missing(sentinel);
     Ok(())
 }
 

@@ -578,8 +578,10 @@ impl Cache {
     }
 
     /// Prepare for cleanup after attempting to acquire the exclusive lock.
-    pub fn into_cleanup(self) -> io::Result<CacheCleanup> {
-        if is_tagged(&self.root)? {
+    ///
+    /// With `force`, skip the cache tag check even if the lock was acquired.
+    pub fn into_cleanup(self, force: bool) -> io::Result<CacheCleanup> {
+        if force || is_tagged(&self.root)? {
             return Ok(CacheCleanup(self));
         }
 
@@ -602,7 +604,7 @@ impl Cache {
     }
 }
 
-/// A cache whose root has been checked for cleanup by [`Cache::into_cleanup`].
+/// A cache prepared for cleanup by [`Cache::into_cleanup`].
 pub struct CacheCleanup(Cache);
 
 impl Deref for CacheCleanup {
@@ -1649,7 +1651,7 @@ mod tests {
         fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape")).unwrap();
 
         let summary = Cache::from_path(cache_root.path())
-            .into_cleanup()
+            .into_cleanup(false)
             .unwrap()
             .prune(false)
             .unwrap();
@@ -1683,7 +1685,7 @@ mod tests {
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
         let summary = Cache::from_path(cache_root.path())
-            .into_cleanup()
+            .into_cleanup(false)
             .unwrap()
             .prune(true)
             .unwrap();
@@ -1713,7 +1715,7 @@ mod tests {
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
         let summary = Cache::from_path(cache_root.path())
-            .into_cleanup()
+            .into_cleanup(false)
             .unwrap()
             .prune(false)
             .unwrap();

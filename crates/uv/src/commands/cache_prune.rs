@@ -50,7 +50,7 @@ pub(crate) async fn cache_prune(
     };
     let cache = cache
         .with_removal_accounting(removal_accounting)
-        .into_cleanup()?;
+        .into_cleanup(force)?;
 
     writeln!(
         printer.stderr(),

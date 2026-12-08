@@ -53,7 +53,7 @@ pub(crate) async fn cache_clean(
     };
     let cache = cache
         .with_removal_accounting(removal_accounting)
-        .into_cleanup()?;
+        .into_cleanup(force)?;
 
     let summary = if packages.is_empty() {
         writeln!(
