@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -6,7 +7,8 @@ use tracing::{instrument, warn};
 
 use uv_cache::Cache;
 use uv_distribution_types::CachedDist;
-use uv_install_wheel::{Layout, LinkMode};
+use uv_install_wheel::{InstallState, Layout, LinkMode, ModuleRename};
+use uv_normalize::PackageName;
 use uv_preview::Preview;
 use uv_python_interpreter::PythonEnvironment;
 use uv_threads::initialize_rayon_once;
@@ -131,7 +133,7 @@ impl<'a> Installer<'a> {
                 reporter.as_ref(),
                 relocatable,
                 installer_metadata,
-                preview,
+                InstallState::new(preview),
             );
 
             // This may fail if the main task was cancelled.
@@ -146,6 +148,7 @@ impl<'a> Installer<'a> {
     pub fn install_blocking(
         self,
         wheels: Vec<CachedDist>,
+        renames: BTreeMap<PackageName, ModuleRename>,
     ) -> Result<Vec<CachedDist>, InstallError> {
         if self.cache.is_some_and(Cache::is_temporary) {
             if self.link_mode.is_symlink() {
@@ -161,7 +164,7 @@ impl<'a> Installer<'a> {
             self.reporter.as_ref(),
             self.venv.relocatable(),
             self.metadata,
-            self.preview,
+            InstallState::new(self.preview).with_renames(renames),
         )
     }
 }
@@ -176,11 +179,10 @@ fn install(
     reporter: Option<&Arc<dyn Reporter>>,
     relocatable: bool,
     installer_metadata: bool,
-    preview: Preview,
+    state: InstallState,
 ) -> Result<Vec<CachedDist>, InstallError> {
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
-    let state = uv_install_wheel::InstallState::new(preview);
     wheels.par_iter().try_for_each(|wheel| {
         uv_install_wheel::install_wheel(
             layout,

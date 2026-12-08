@@ -13,11 +13,21 @@ use std::path::{Component, Path};
 use fs_err::File;
 use uv_fs::normalize_path;
 use uv_install_wheel::read_record;
+use uv_normalize::PackageName;
 use uv_pypi_types::ModuleName;
 
 use crate::installed::{InstalledDist, InstalledDistError};
 
 impl InstalledDist {
+    /// Whether this wheel was installed with the requested import name.
+    pub fn matches_alias(&self, alias: Option<&PackageName>) -> bool {
+        let path = self.install_path().join("uv_alias");
+        match alias {
+            Some(alias) => fs_err::read_to_string(path).ok().as_deref() == Some(alias.as_str()),
+            None => !path.exists(),
+        }
+    }
+
     /// Read the modules provided by this installed distribution.
     pub fn read_modules(
         &self,
@@ -28,6 +38,14 @@ impl InstalledDist {
             return Ok(BTreeSet::new());
         }
 
+        Self::read_wheel_modules(dist_info, extension_suffixes)
+    }
+
+    /// Read importable modules from an unpacked wheel's metadata directory.
+    pub fn read_wheel_modules(
+        dist_info: &Path,
+        extension_suffixes: &[Box<str>],
+    ) -> Result<BTreeSet<ModuleName>, InstalledDistError> {
         let record_path = dist_info.join("RECORD");
         let record = read_record(File::open(&record_path)?)?;
 

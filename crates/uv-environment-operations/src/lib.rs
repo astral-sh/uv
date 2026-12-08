@@ -1,6 +1,6 @@
 //! Shared project, script, and tool environment workflows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,9 @@ use uv_configuration::{
 };
 use uv_dispatch::{BuildDispatch, PlatformState, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
-use uv_distribution_types::{ExtraBuildRequires, HashOutput, Index, RequiresPython, Resolution};
+use uv_distribution_types::{
+    ExtraBuildRequires, HashOutput, Index, RequiresPython, Resolution, UnresolvedRequirement,
+};
 use uv_fs::{
     LockedFile, LockedFileError, LockedFileMode, Simplified, read_venv_redirect, verbatim_path,
 };
@@ -1966,7 +1968,17 @@ pub async fn update_environment(
 
     // Check if the current environment satisfies the requirements
     let site_packages = SitePackages::from_environment(&venv)?;
-    if reinstall.is_none()
+    let mut aliases = BTreeSet::new();
+    for spec in &requirements {
+        if let UnresolvedRequirement::Named(requirement) = &spec.requirement {
+            aliases.extend(requirement.package_alias(marker_env.markers(), &[]));
+        }
+    }
+    // A changed import name needs an installable wheel even if the version still matches.
+    let has_aliases =
+        !aliases.is_empty() || site_packages.iter().any(|dist| !dist.matches_alias(None));
+    if !has_aliases
+        && reinstall.is_none()
         && upgrade.is_none()
         && source_trees.is_empty()
         && matches!(modifications, Modifications::Sufficient)
@@ -2103,7 +2115,7 @@ pub async fn update_environment(
     );
 
     // Resolve the requirements.
-    let (resolution, hasher) = match uv_resolve_operations::resolve(
+    let (mut resolution, hasher) = match uv_resolve_operations::resolve(
         requirements,
         constraints,
         overrides,
@@ -2115,7 +2127,7 @@ pub async fn update_environment(
         &extras,
         &groups,
         preferences,
-        Some(site_packages.clone()),
+        (!has_aliases).then(|| site_packages.clone()),
         &hasher,
         reinstall,
         upgrade,
@@ -2139,6 +2151,7 @@ pub async fn update_environment(
         Ok((resolution, hasher)) => (Resolution::from(resolution), hasher),
         Err(err) => return Err(err.into()),
     };
+    resolution.package_aliases = aliases;
     // Sync the environment.
     let changelog = uv_install_operations::install(
         &resolution,

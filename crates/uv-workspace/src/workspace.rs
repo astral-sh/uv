@@ -724,6 +724,7 @@ impl Workspace {
                         url,
                     }
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             })
@@ -860,6 +861,7 @@ impl Workspace {
                         url,
                     }
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             })

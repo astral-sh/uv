@@ -19,8 +19,9 @@ use uv_macros::DebugNoInline;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerTree, VerbatimUrl, VersionOrUrl, looks_like_git_repository};
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{
-    ConflictItem, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
+    ConflictItem, Identifier, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
     VerbatimParsedUrl,
 };
 use uv_redacted::policy::Raw;
@@ -44,6 +45,26 @@ enum RequirementOrigin {
 }
 
 impl LoweredRequirement {
+    fn alias(
+        requirement: &uv_pep508::Requirement<VerbatimParsedUrl>,
+        package: PackageName,
+        marker: MarkerTree,
+    ) -> Result<Self, LoweringError> {
+        let alias = &requirement.name;
+        if !uv_preview::is_enabled(PreviewFeature::PackageAliases) {
+            return Err(LoweringError::PackageAliases);
+        }
+        if alias == &package || alias.as_dist_info_name().parse::<Identifier>().is_err() {
+            return Err(LoweringError::InvalidPackageAlias(alias.clone(), package));
+        }
+        Ok(Self(Requirement {
+            name: package,
+            alias: Some(alias.clone()),
+            marker: marker.and(requirement.marker),
+            ..Requirement::from(requirement.clone())
+        }))
+    }
+
     /// Combine `project.dependencies` or `project.optional-dependencies` with `tool.uv.sources`.
     pub(crate) async fn from_requirement<'data>(
         requirement: uv_pep508::Requirement<VerbatimParsedUrl>,
@@ -132,7 +153,7 @@ impl LoweredRequirement {
                                 ),
                             )));
                         }
-                        Source::Registry { .. } => {
+                        Source::Alias { .. } | Source::Registry { .. } => {
                             return Either::Left(std::iter::once(Err(
                                 LoweringError::NonWorkspaceSource(
                                     requirement.name.clone(),
@@ -187,6 +208,9 @@ impl LoweredRequirement {
                 let requirement = &requirement;
                 async move {
                     let (source, mut marker) = match source {
+                        Source::Alias { package, marker } => {
+                            return Self::alias(requirement, package, marker);
+                        }
                         Source::Git {
                             git,
                             subdirectory,
@@ -304,6 +328,7 @@ impl LoweredRequirement {
                         groups: Box::new([]),
                         marker,
                         source,
+                        alias: None,
                         scope: RequirementScope::Global,
                         origin: requirement.origin.clone(),
                     }))
@@ -375,6 +400,9 @@ impl LoweredRequirement {
                 let requirement = &requirement;
                 async move {
                     let (source, mut marker) = match source {
+                        Source::Alias { package, marker } => {
+                            return Self::alias(requirement, package, marker);
+                        }
                         Source::Git {
                             git,
                             subdirectory,
@@ -471,6 +499,7 @@ impl LoweredRequirement {
                         groups: Box::new([]),
                         marker,
                         source,
+                        alias: None,
                         scope: RequirementScope::Global,
                         origin: requirement.origin.clone(),
                     }))
@@ -522,6 +551,7 @@ impl LoweredRequirement {
             } else {
                 git_directory_source_from_path(&install_path, git_member)?
             },
+            alias: None,
             scope: RequirementScope::Global,
             origin: requirement.origin,
         }))
@@ -537,6 +567,10 @@ impl LoweredRequirement {
 /// `project.{dependencies,optional-dependencies}`.
 #[derive(DebugNoInline, Error)]
 pub enum LoweringError {
+    #[error("Package aliases require `--preview-features package-aliases`")]
+    PackageAliases,
+    #[error("Invalid import alias `{0}` for `{1}`")]
+    InvalidPackageAlias(PackageName, PackageName),
     #[error(
         "`{0}` is included as a workspace member, but is missing an entry in `tool.uv.sources` (e.g., `{0} = {{ workspace = true }}`)"
     )]

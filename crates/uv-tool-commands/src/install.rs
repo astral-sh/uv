@@ -247,6 +247,7 @@ pub async fn install(
                     index: None,
                     conflict: None,
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             }
@@ -270,6 +271,7 @@ pub async fn install(
                     index: None,
                     conflict: None,
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             }
@@ -337,6 +339,7 @@ pub async fn install(
                     index: None,
                     conflict: None,
                 },
+                alias: None,
                 scope: RequirementScope::Global,
                 origin: None,
             })

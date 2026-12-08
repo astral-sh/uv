@@ -737,6 +737,7 @@ mod tests {
                 ext: DistExtension::Wheel,
                 url: url.parse().unwrap(),
             },
+            alias: None,
             scope: RequirementScope::Global,
             origin: None,
         }

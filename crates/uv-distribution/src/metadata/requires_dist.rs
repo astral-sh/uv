@@ -394,13 +394,8 @@ impl FlatRequiresDist {
                     continue;
                 }
                 let requirement = Requirement {
-                    name: requirement.name.clone(),
-                    extras: requirement.extras.clone(),
-                    groups: requirement.groups.clone(),
-                    source: requirement.source.clone(),
-                    scope: requirement.scope.clone(),
-                    origin: requirement.origin.clone(),
                     marker,
+                    ..requirement.clone()
                 };
                 if requirement.name == *name {
                     // Add each transitively included extra.
@@ -425,13 +420,8 @@ impl FlatRequiresDist {
         for req in &flattened {
             if req.name == *name && !req.source.is_empty() {
                 self_constraints.push(Requirement {
-                    name: req.name.clone(),
                     extras: Box::new([]),
-                    groups: req.groups.clone(),
-                    source: req.source.clone(),
-                    scope: req.scope.clone(),
-                    origin: req.origin.clone(),
-                    marker: req.marker,
+                    ..req.clone()
                 });
             }
         }

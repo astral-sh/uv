@@ -151,6 +151,7 @@ mod tests {
                 r#virtual: None,
                 url: VerbatimUrl::parse_url("file:///tmp/demo").unwrap(),
             },
+            alias: None,
             scope: RequirementScope::Group {
                 package: project_name,
                 group,

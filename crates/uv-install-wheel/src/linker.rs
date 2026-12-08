@@ -12,7 +12,9 @@ use tracing::{debug, instrument};
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
 use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir};
+use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
+use uv_pypi_types::ModuleName;
 use uv_warnings::warn_user;
 
 use crate::Error;
@@ -20,9 +22,27 @@ use crate::wheel::ValidatedWheel;
 
 pub use uv_fs::link::LinkMode;
 
+/// A wheel's original top-level module and its installation name.
+#[derive(Debug)]
+pub struct ModuleRename {
+    pub module: ModuleName,
+    pub alias: PackageName,
+    pub has_stub: bool,
+}
+
+impl ModuleRename {
+    /// Match the entire first component, including single-file modules and their type stubs.
+    pub(crate) fn destination(&self, path: &str) -> Option<String> {
+        let suffix = path.strip_prefix(self.module.as_ref())?;
+        (suffix.is_empty() || suffix.starts_with('/') || matches!(suffix, ".py" | ".pyi" | ".pyc"))
+            .then(|| format!("{}{suffix}", self.alias.as_dist_info_name()))
+    }
+}
+
 /// Shared state for concurrent wheel installations.
 #[derive(Debug, Default)]
 pub struct InstallState {
+    pub(crate) renames: BTreeMap<PackageName, ModuleRename>,
     /// Directory-level locks to prevent concurrent write corruption.
     locks: CopyLocks,
     /// Top level files and directories in site-packages, stored as relative path, and wheels they
@@ -36,10 +56,15 @@ impl InstallState {
     /// Create a new `InstallState` with the given preview settings.
     pub fn new(preview: Preview) -> Self {
         Self {
-            locks: CopyLocks::default(),
-            site_packages_paths: Mutex::new(FxHashMap::default()),
             preview,
+            ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_renames(mut self, renames: BTreeMap<PackageName, ModuleRename>) -> Self {
+        self.renames = renames;
+        self
     }
 
     /// Get the underlying copy locks for use with [`uv_fs::link::link_dir`] functions.
@@ -259,7 +284,6 @@ pub(crate) fn link_wheel_files(
 ) -> Result<(), Error> {
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
-    register_installed_paths(wheel, state, filename)?;
 
     // The `RECORD` file is modified during installation, so it needs a real
     // copy rather than a link back to the cache.
@@ -267,7 +291,31 @@ pub(crate) fn link_wheel_files(
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
-    let used_link_mode = link_dir(wheel, site_packages, &options)?;
+    let used_link_mode = if let Some(rename) = state.renames.get(&filename.name) {
+        // Link the module directly to its new directory. Never move a shared directory out of
+        // site-packages or modify the cached wheel.
+        fs::create_dir_all(site_packages)?;
+        for entry in fs::read_dir(wheel)? {
+            let entry = entry?;
+            let source = entry.path();
+            let name = entry.file_name();
+            let relative = name
+                .to_str()
+                .and_then(|name| rename.destination(name))
+                .map_or_else(|| PathBuf::from(name), PathBuf::from);
+            state.register_installed_path(&relative, &source, filename);
+            let target = site_packages.join(relative);
+            if entry.file_type()?.is_dir() {
+                link_dir(&source, &target, &options)?;
+            } else {
+                uv_fs::copy_atomic_sync(&source, &target)?;
+            }
+        }
+        link_mode
+    } else {
+        register_installed_paths(wheel, state, filename)?;
+        link_dir(wheel, site_packages, &options)?
+    };
 
     if used_link_mode == LinkMode::Clone {
         // The directory mtime is not updated when cloning and the mtime is

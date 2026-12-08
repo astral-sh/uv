@@ -2281,7 +2281,8 @@
             "build-dependency-hashes",
             "wheel-variants",
             "http2-keep-alive",
-            "proxy-index"
+            "proxy-index",
+            "package-aliases"
           ]
         },
         {
@@ -2521,6 +2522,22 @@
     "Source": {
       "description": "A `tool.uv.sources` value.",
       "anyOf": [
+        {
+          "description": "A dependency imported under a different name.",
+          "type": "object",
+          "properties": {
+            "marker": {
+              "$ref": "#/definitions/MarkerTree"
+            },
+            "package": {
+              "$ref": "#/definitions/PackageName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "package"
+          ]
+        },
         {
           "description": "A remote Git repository, available over HTTPS or SSH.\n\nExample:\n```toml\nflask = { git = \"https://github.com/pallets/flask\", tag = \"3.0.0\" }\n```",
           "type": "object",

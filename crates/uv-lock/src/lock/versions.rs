@@ -279,6 +279,7 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
                         index: None,
                         conflict: None,
                     },
+                    alias: None,
                     scope: RequirementScope::Global,
                     origin: None,
                 })
