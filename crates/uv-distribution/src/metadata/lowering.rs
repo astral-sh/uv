@@ -43,17 +43,48 @@ enum RequirementOrigin {
     Script,
 }
 
+/// Indexes available to named sources in a project.
+pub(super) struct ProjectIndexes<'a> {
+    /// Indexes and proxies configured for the entire command.
+    global: &'a IndexLocations,
+    project: &'a [Index],
+    workspace: &'a [Index],
+}
+
+impl<'a> ProjectIndexes<'a> {
+    pub(super) fn new(
+        pyproject: &'a PyProjectToml,
+        workspace: &'a Workspace,
+        global: &'a IndexLocations,
+    ) -> Self {
+        let project = pyproject
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.uv.as_ref())
+            .and_then(|uv| uv.index.as_deref())
+            .unwrap_or_default();
+        Self {
+            global,
+            project,
+            workspace: workspace.indexes(),
+        }
+    }
+
+    fn declared(&self) -> impl Iterator<Item = &'a Index> {
+        self.project.iter().chain(self.workspace)
+    }
+}
+
 impl LoweredRequirement {
     /// Combine `project.dependencies` or `project.optional-dependencies` with `tool.uv.sources`.
-    pub(crate) async fn from_requirement<'data>(
+    pub(super) async fn from_requirement<'data>(
         requirement: uv_pep508::Requirement<VerbatimParsedUrl>,
         project_name: Option<&'data PackageName>,
         project_dir: &'data Path,
         project_sources: &'data BTreeMap<PackageName, Sources>,
-        project_indexes: &'data [Index],
+        indexes: &'data ProjectIndexes<'data>,
         extra: Option<&ExtraName>,
         group: Option<&GroupName>,
-        locations: &'data IndexLocations,
         workspace: &'data Workspace,
         git_member: Option<&'data GitWorkspaceMember<'data>>,
         editable: bool,
@@ -264,9 +295,9 @@ impl LoweredRequirement {
                                 requirement,
                                 index,
                                 origin,
-                                project_indexes.iter().chain(workspace.indexes()),
+                                indexes.declared(),
                                 project_proxies,
-                                locations,
+                                indexes.global,
                                 conflict,
                                 credentials_cache,
                             )?;
