@@ -47,9 +47,13 @@ impl Remover {
 
     /// Remove a file or directory and all its contents, returning a [`Removal`] with
     /// the number of files and directories removed, along with a total byte count.
-    pub(crate) fn rm_rf(&self, path: impl AsRef<Path>, keep_root: bool) -> io::Result<Removal> {
+    pub(crate) fn rm_rf(
+        &self,
+        path: impl AsRef<Path>,
+        preserve_cache_root: bool,
+    ) -> io::Result<Removal> {
         let mut removal = Removal::new(self.removal_accounting);
-        removal.rm_rf(path.as_ref(), self.reporter.as_deref(), keep_root)?;
+        removal.rm_rf(path.as_ref(), self.reporter.as_deref(), preserve_cache_root)?;
         Ok(removal)
     }
 }
@@ -162,7 +166,7 @@ impl Removal {
         &mut self,
         path: &Path,
         reporter: Option<&dyn CleanReporter>,
-        keep_root: bool,
+        preserve_cache_root: bool,
     ) -> io::Result<()> {
         let path = uv_fs::verbatim_path(path);
 
@@ -212,7 +216,7 @@ impl Removal {
                         if set_readable(dir).unwrap_or(false) {
                             // Retry the operation; if we _just_ `self.rm_rf(dir)` and continue,
                             // `walkdir` may give us duplicate entries for the directory.
-                            return self.rm_rf(&path, reporter, keep_root);
+                            return self.rm_rf(&path, reporter, preserve_cache_root);
                         }
                     }
                 }
@@ -221,7 +225,7 @@ impl Removal {
             let entry = entry?;
 
             // Waiters need the same lock, and future clean operations need the cache tag.
-            if keep_root
+            if preserve_cache_root
                 && entry.depth() == 1
                 && (entry.file_name() == ".lock" || entry.file_name() == "CACHEDIR.TAG")
             {
@@ -243,7 +247,7 @@ impl Removal {
                 remove_dir(entry.path())?;
             } else if entry.file_type().is_dir() {
                 // Keep the root directory containing the lock, too.
-                if keep_root && entry.path() == path.as_ref() {
+                if preserve_cache_root && entry.path() == path.as_ref() {
                     continue;
                 }
 
