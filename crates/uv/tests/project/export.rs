@@ -7042,6 +7042,8 @@ fn pep_751_synthetic_default_group_marker_respects_ownership() -> Result<()> {
 
 /// The app always needs `renderer`, but only `app[pdf]` requests `renderer[fonts]`.
 /// The marker on `font-files` must refer to the app's public `pdf` extra.
+/// When syncing the same pylock, selecting `pdf` keeps the default `dev` group,
+/// while selecting `docs` replaces it.
 #[test]
 fn pep_751_multi_use() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -7060,14 +7062,16 @@ fn pep_751_multi_use() -> Result<()> {
 
             [dependency-groups]
             dev = ["linter"]
+            docs = ["doc-builder"]
 
             [tool.uv.workspace]
-            members = ["renderer", "font-files", "linter"]
+            members = ["renderer", "font-files", "linter", "doc-builder"]
 
             [tool.uv.sources]
             renderer = { workspace = true }
             font-files = { workspace = true }
             linter = { workspace = true }
+            doc-builder = { workspace = true }
         "#})?;
     context
         .temp_dir
@@ -7096,6 +7100,14 @@ fn pep_751_multi_use() -> Result<()> {
             name = "linter"
             version = "1.0"
         "#})?;
+    context
+        .temp_dir
+        .child("doc-builder/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "doc-builder"
+            version = "1.0"
+        "#})?;
 
     uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
     exit_code: 0 (success)
@@ -7108,10 +7120,16 @@ fn pep_751_multi_use() -> Result<()> {
     ]
     dependency-groups = [
         "dev",
+        "docs",
     ]
     default-groups = [
         "uv-default",
     ]
+
+    [[packages]]
+    name = "doc-builder"
+    marker = "'docs' in dependency_groups"
+    directory = { path = "doc-builder", editable = true }
 
     [[packages]]
     name = "font-files"
@@ -7128,8 +7146,39 @@ fn pep_751_multi_use() -> Result<()> {
     directory = { path = "renderer", editable = true }
 
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "#);
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 2 packages
+    Would install 2 packages
+     + linter @ file://[TEMP_DIR]/linter
+     + renderer @ file://[TEMP_DIR]/renderer
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "pylock.toml", "--extra", "pdf"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 3 packages
+    Would install 3 packages
+     + font-files @ file://[TEMP_DIR]/font-files
+     + linter @ file://[TEMP_DIR]/linter
+     + renderer @ file://[TEMP_DIR]/renderer
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "pylock.toml", "--group", "docs"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 2 packages
+    Would install 2 packages
+     + doc-builder @ file://[TEMP_DIR]/doc-builder
+     + renderer @ file://[TEMP_DIR]/renderer
+    ");
 
     Ok(())
 }
