@@ -111,7 +111,7 @@ pub struct LockOperation<'env> {
     constraints: Vec<NameRequirementSpecification>,
     first_party_exclusions: BTreeSet<PackageName>,
     refresh: Option<&'env Refresh>,
-    allow_preview_downgrade: bool,
+    allow_lockfile_downgrade: bool,
     check_lockfile_contents: bool,
     settings: &'env ResolverSettings,
     client_builder: &'env BaseClientBuilder<'env>,
@@ -143,7 +143,7 @@ impl<'env> LockOperation<'env> {
             constraints: vec![],
             first_party_exclusions: BTreeSet::new(),
             refresh: None,
-            allow_preview_downgrade: false,
+            allow_lockfile_downgrade: false,
             check_lockfile_contents: false,
             settings,
             client_builder,
@@ -175,13 +175,13 @@ impl<'env> LockOperation<'env> {
     #[must_use]
     pub fn with_refresh(mut self, refresh: &'env Refresh) -> Self {
         self.refresh = Some(refresh);
-        self.with_preview_downgrade(matches!(refresh, Refresh::All(_)))
+        self.with_lockfile_downgrade(matches!(refresh, Refresh::All(_)))
     }
 
-    /// Only an explicit, full refresh can discard a lockfile that requires disabled previews.
+    /// Only an explicit, full refresh can downgrade the revision or drop required preview features.
     #[must_use]
-    pub fn with_preview_downgrade(mut self, enabled: bool) -> Self {
-        self.allow_preview_downgrade = enabled;
+    pub fn with_lockfile_downgrade(mut self, enabled: bool) -> Self {
+        self.allow_lockfile_downgrade = enabled;
         self
     }
 
@@ -263,7 +263,7 @@ impl<'env> LockOperation<'env> {
             LockMode::Write(interpreter) | LockMode::DryRun(interpreter) => {
                 // Read the existing lockfile.
                 let existing = target
-                    .read_with_contents(self.allow_preview_downgrade)
+                    .read_with_contents(self.allow_lockfile_downgrade)
                     .await;
                 let (existing, existing_contents) = match existing {
                     Ok(Some((existing, existing_contents))) => (
@@ -272,7 +272,7 @@ impl<'env> LockOperation<'env> {
                     ),
                     Ok(None) => (LockInput::Missing, None),
                     Err(LockError::Preview(err))
-                        if self.allow_preview_downgrade && self.settings.upgrade.is_all() =>
+                        if self.allow_lockfile_downgrade && self.settings.upgrade.is_all() =>
                     {
                         warn_user!("{err}. Regenerating the lockfile without locked hashes.");
                         (LockInput::Discarded, None)
@@ -286,6 +286,11 @@ impl<'env> LockOperation<'env> {
                     Err(err) => return Err(err),
                 };
 
+                // Keep the revision even if validation discards the existing lock.
+                let existing_revision = match &existing {
+                    LockInput::Parsed(lock) => Some(lock.revision()),
+                    LockInput::Missing | LockInput::Discarded => None,
+                };
                 let check_lockfile_contents = if self.check_lockfile_contents {
                     existing_contents
                 } else {
@@ -315,10 +320,20 @@ impl<'env> LockOperation<'env> {
                 .await?;
 
                 // If the lockfile changed, write it to disk.
-                if !matches!(self.mode, LockMode::DryRun(_)) {
-                    if let Some((_, lock)) = result.changes() {
-                        target.commit(lock).await?;
+                if let LockMode::Write(_) = self.mode
+                    && let Some((_, lock)) = result.changes()
+                {
+                    if !self.allow_lockfile_downgrade
+                        && let Some(existing) = existing_revision
+                        && existing > lock.revision()
+                    {
+                        return Err(LockError::RevisionDowngrade {
+                            filename: target.lock_filename(),
+                            existing,
+                            resolved: lock.revision(),
+                        });
                     }
+                    target.commit(lock).await?;
                 }
 
                 Ok(result)

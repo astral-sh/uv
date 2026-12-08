@@ -149,6 +149,15 @@ pub enum LockError {
     )]
     UnsupportedLockVersion(u32, u32),
 
+    #[error(
+        "The lockfile change would downgrade `{filename}` from revision {existing} to revision {resolved}"
+    )]
+    RevisionDowngrade {
+        filename: PathBuf,
+        existing: u32,
+        resolved: u32,
+    },
+
     #[error(transparent)]
     Preview(#[from] LockPreviewError),
 
@@ -259,6 +268,7 @@ impl From<LockError> for UvError {
     fn from(error: LockError) -> Self {
         match error {
             error @ (LockError::LockMismatch { .. }
+            | LockError::RevisionDowngrade { .. }
             | LockError::Preview(_)
             | LockError::LockFormat(..)
             | LockError::MissingLockfile(..)
@@ -303,6 +313,9 @@ impl Hinted for LockError {
             }
             Self::LockFormat(..) => Hints::from(
                 "To regenerate the lockfile, run `uv lock --refresh --preview-features lockfile-format-check`.",
+            ),
+            Self::RevisionDowngrade { .. } => Hints::from(
+                "Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.",
             ),
             Self::OverlappingMarkers(_, rhs, replacement) => {
                 Hints::from(format!("replace `{rhs}` with `{replacement}`"))

@@ -33823,6 +33823,75 @@ fn lock_unsupported_version() -> Result<()> {
     Ok(())
 }
 
+/// A newer revision can be reused, but rewriting it would discard fields uv doesn't understand.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let locked = indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.12"
+        future-field = true
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+
+    context.lock().assert().success();
+    assert_eq!(context.read("uv.lock"), locked);
+
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.2.0"
+        requires-python = ">=3.12"
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: The lockfile change would downgrade `uv.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+
+    uv_snapshot!(context.filters(), context.lock().arg("--refresh"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Updated project v0.1.0 -> v0.2.0
+    ");
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [[package]]
+    name = "project"
+    version = "0.2.0"
+    source = { virtual = "." }
+    "#);
+    Ok(())
+}
+
 /// See: <https://github.com/astral-sh/uv/issues/7618>
 #[cfg(feature = "test-universal")]
 #[test]
