@@ -599,14 +599,17 @@ impl Cache {
 
         // An empty cache may contain only the lock acquired by the current command.
         let mut entries = fs_err::read_dir(&self.root)?;
-        if let Some(entry) = entries.next().transpose()?
-            && (entry.file_name() != ".lock"
-                || !entry.file_type()?.is_file()
-                || entries.next().transpose()?.is_some())
+        let Some(entry) = entries.next().transpose()? else {
+            return Ok(CacheCleanup(self));
+        };
+        if entry.file_name() == ".lock"
+            && entry.file_type()?.is_file()
+            && entries.next().transpose()?.is_none()
         {
-            return Err(Error::InvalidCacheTag(self.root));
+            return Ok(CacheCleanup(self));
         }
-        Ok(CacheCleanup(self))
+
+        Err(Error::InvalidCacheTag(self.root))
     }
 }
 
