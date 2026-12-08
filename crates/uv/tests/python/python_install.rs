@@ -658,6 +658,90 @@ fn python_install_multiple_patch() {
     // }
 }
 
+/// An executable conflict is a warning by default. With `--bin`, it is a
+/// user error and takes precedence over the bytecode compilation failure.
+#[cfg(unix)]
+#[test]
+fn python_install_executable_conflict_and_bytecode_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    context
+        .python_install()
+        .args(["3.12.9", "--no-bin"])
+        .assert()
+        .success();
+
+    // An installation with a non-executable interpreter fails bytecode compilation.
+    let interpreter = context
+        .temp_dir
+        .child("managed")
+        .child(format!("cpython-3.12.9-{}", platform_key_from_env()?))
+        .child("bin/python3.12");
+    fs_err::remove_file(interpreter.path())?;
+    interpreter.touch()?;
+    let bin_dir = context.temp_dir.child("conflict");
+    bin_dir.create_dir_all()?;
+    bin_dir.child("python3.12").touch()?;
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .args(["3.12.9", "--compile-bytecode"])
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    warning: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Executable already exists at `[TEMP_DIR]/conflict/python3.12` but is not managed by uv; use `--force` to replace it
+    error: Failed to bytecode-compile Python standard library for: cpython-3.12.9-[PLATFORM]
+      cause: Couldn't locate the interpreter
+      cause: Failed to query Python interpreter at `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]/bin/python3.12`
+      cause: Permission denied (os error 13)
+    ");
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .args(["3.12.9", "--bin", "--compile-bytecode", "--quiet"])
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Executable already exists at `[TEMP_DIR]/conflict/python3.12` but is not managed by uv; use `--force` to replace it
+    error: Failed to bytecode-compile Python standard library for: cpython-3.12.9-[PLATFORM]
+      cause: Couldn't locate the interpreter
+      cause: Failed to query Python interpreter at `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]/bin/python3.12`
+      cause: Permission denied (os error 13)
+    ");
+    Ok(())
+}
+
+/// `--bin` exits with code `2` if uv cannot create the executable directory.
+#[cfg(unix)]
+#[test]
+fn python_install_bin_directory_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    context
+        .python_install()
+        .arg("3.12.9")
+        .arg("--no-bin")
+        .assert()
+        .success();
+
+    let bin_dir = context.temp_dir.child("blocked");
+    bin_dir.touch()?;
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .arg("3.12.9")
+        .arg("--bin")
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Failed to create directory for Python executable link
+      cause: failed to create directory `[TEMP_DIR]/blocked`: File exists (os error 17)
+    ");
+    Ok(())
+}
+
 #[test]
 fn python_install_preview() {
     let context = uv_test::test_context_with_versions!(&[])
@@ -2727,7 +2811,7 @@ fn python_install_cached() {
         .arg("3.12")
         .arg("--offline")
         .env(EnvVars::UV_PYTHON_CACHE_DIR, python_cache.as_ref()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.12.[LATEST]-[PLATFORM]
       cause: An offline Python installation was requested, but `cpython-3.12.[LATEST]-[PLATFORM]` (from `[PYTHON_DOWNLOAD_URL]`) is missing in `python-cache`
@@ -2818,7 +2902,7 @@ fn python_install_no_cache() {
         .python_install()
         .arg("3.12")
         .arg("--offline"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.12.[LATEST]-[PLATFORM]
       cause: Failed to download `https://github.com/astral-sh/python-build-standalone/releases/download/[DATE]/cpython-3.12.[PATCH]-[DATE]-[PLATFORM].tar.gz`
