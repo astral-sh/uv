@@ -192,9 +192,9 @@ pub async fn lock(
 
             if dry_run.enabled() {
                 // In `--dry-run` mode, show all changes.
-                if let LockResult::Changed(previous, lock) = &lock {
+                if let Some((previous, lock)) = lock.changes() {
                     let mut changed = false;
-                    for event in LockEvent::detect_changes(previous.as_ref(), lock, dry_run) {
+                    for event in LockEvent::detect_changes(previous, lock, dry_run) {
                         changed = true;
                         writeln!(printer.stderr(), "{event}")?;
                     }
@@ -211,7 +211,7 @@ pub async fn lock(
                     )?;
                 }
             } else {
-                if let LockResult::Changed(Some(previous), lock) = &lock {
+                if let LockResult::Updated(previous, lock) = &lock {
                     for event in LockEvent::detect_changes(Some(previous), lock, dry_run) {
                         writeln!(printer.stderr(), "{event}")?;
                     }

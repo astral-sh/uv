@@ -2066,6 +2066,126 @@ fn sync_json_check_outdated_environment() -> Result<()> {
     Ok(())
 }
 
+/// A discarded lock still counts as an update, including when planning the write.
+#[test]
+fn sync_json_replaces_unusable_lockfile() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let lock = context.temp_dir.child("uv.lock");
+    let unusable = indoc! {r#"
+        version = 1
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { registry = "https://[invalid/simple" }
+    "#};
+    lock.write_str(unusable)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json", "--dry-run"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    "#);
+    assert_eq!(fs_err::read_to_string(&lock)?, unusable);
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    assert_ne!(fs_err::read_to_string(&lock)?, unusable);
+    Ok(())
+}
+
 /// Test --dry json output
 #[test]
 fn sync_dry_json() -> Result<()> {

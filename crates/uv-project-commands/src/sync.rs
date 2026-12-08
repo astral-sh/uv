@@ -619,10 +619,7 @@ impl Outcome<'_> {
     /// Return the [`Lock`] associated with this outcome.
     fn lock(&self) -> &Lock {
         match self {
-            Self::Success(lock) => match lock {
-                LockResult::Changed(_, lock) => lock,
-                LockResult::Unchanged(lock) => lock,
-            },
+            Self::Success(result) => result.lock(),
             Self::Frozen(lock) => lock,
             Self::LockMismatch { resolved, .. } => resolved,
         }
@@ -1067,8 +1064,8 @@ impl From<(&LockTarget<'_>, &LockMode<'_>, &Outcome<'_>)> for LockReport {
                                 LockAction::Check
                             }
                         },
-                        LockResult::Changed(None, ..) => LockAction::Create,
-                        LockResult::Changed(Some(_), ..) => LockAction::Update,
+                        LockResult::Created(_) => LockAction::Create,
+                        LockResult::Replaced(_) | LockResult::Updated(..) => LockAction::Update,
                     }
                 }
                 Outcome::Frozen(_) => LockAction::Use,
