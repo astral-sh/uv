@@ -34,7 +34,7 @@ fn clean_untagged_directory() -> Result<()> {
     ----- stderr -----
     error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
 
-    hint: Use the `--force` flag to skip the cache tag check
+    hint: Use `--force` to skip the cache tag check
     ");
     assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
 

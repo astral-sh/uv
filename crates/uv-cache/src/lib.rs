@@ -53,9 +53,7 @@ pub enum Error {
 impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         match self {
-            Self::InvalidCacheTag(_) => {
-                Hints::from("Use the `--force` flag to skip the cache tag check")
-            }
+            Self::InvalidCacheTag(_) => Hints::from("Use `--force` to skip the cache tag check"),
             Self::Io(_) | Self::Init(..) | Self::Absolute(_) | Self::Acquire(_) => Hints::none(),
         }
     }
