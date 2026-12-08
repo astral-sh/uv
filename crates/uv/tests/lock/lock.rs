@@ -40986,6 +40986,66 @@ fn lock_script() -> Result<()> {
     Ok(())
 }
 
+/// Refreshing a script lockfile must not downgrade the enclosing project's lockfile.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_script_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let script = context.temp_dir.child("tools/script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    let locked = indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.11"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+    context
+        .temp_dir
+        .child("tools/script.py.lock")
+        .write_str(locked)?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--script", "tools/script.py"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved in [TIME]
+    error: The lockfile change would downgrade `script.py.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --script tools/script.py --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("tools/script.py.lock"), locked);
+
+    context
+        .lock()
+        .args(["--script", "tools/script.py", "--refresh"])
+        .assert()
+        .success();
+    assert_snapshot!(context.read("tools/script.py.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+    "#);
+    assert_eq!(context.read("uv.lock"), locked);
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_script_index_config_file_hint() -> Result<()> {

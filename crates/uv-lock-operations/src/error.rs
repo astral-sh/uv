@@ -26,6 +26,7 @@ use uv_python_discovery::PythonSelectionError;
 use uv_requirements::ScriptRequirementsError;
 use uv_resolve_operations::Error as ResolveError;
 use uv_settings::{FrozenSource, LockedSource};
+use uv_shell::shlex_posix;
 use uv_types::HashStrategyError;
 use uv_workspace::dependency_groups::DependencyGroupError;
 use uv_workspace::{DefaultGroupsError, WorkspaceError};
@@ -154,6 +155,7 @@ pub enum LockError {
     )]
     RevisionDowngrade {
         filename: PathBuf,
+        script: Option<PathBuf>,
         existing: u32,
         resolved: u32,
     },
@@ -314,9 +316,15 @@ impl Hinted for LockError {
             Self::LockFormat(..) => Hints::from(
                 "To regenerate the lockfile, run `uv lock --refresh --preview-features lockfile-format-check`.",
             ),
-            Self::RevisionDowngrade { .. } => Hints::from(
-                "Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.",
-            ),
+            Self::RevisionDowngrade { script, .. } => {
+                let script = script
+                    .as_ref()
+                    .map_or_default(|path| format!(" --script {}", shlex_posix(path)));
+                Hints::from(format!(
+                    "Update uv to a newer version, or run `uv lock{script} --refresh` \
+                     to allow the downgrade."
+                ))
+            }
             Self::OverlappingMarkers(_, rhs, replacement) => {
                 Hints::from(format!("replace `{rhs}` with `{replacement}`"))
             }

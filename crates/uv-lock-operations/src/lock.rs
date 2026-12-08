@@ -329,6 +329,10 @@ impl<'env> LockOperation<'env> {
                     {
                         return Err(LockError::RevisionDowngrade {
                             filename: target.lock_filename(),
+                            script: match target {
+                                LockTarget::Workspace(_) => None,
+                                LockTarget::Script(script) => Some(script.path.clone()),
+                            },
                             existing,
                             resolved: lock.revision(),
                         });
