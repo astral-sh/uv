@@ -1192,33 +1192,36 @@ impl TryFrom<SourcesWire> for Sources {
         match wire {
             SourcesWire::One(source) => Ok(Self(vec![source])),
             SourcesWire::Many(sources) => {
-                for [lhs, rhs] in sources.array_windows() {
-                    if lhs.extra() != rhs.extra() {
-                        continue;
-                    }
-                    if lhs.group() != rhs.group() {
-                        continue;
-                    }
+                for (index, lhs) in sources.iter().enumerate() {
+                    for rhs in sources.iter().skip(index + 1) {
+                        if lhs.extra() != rhs.extra() {
+                            continue;
+                        }
+                        if lhs.group() != rhs.group() {
+                            continue;
+                        }
 
-                    let lhs = lhs.marker();
-                    let rhs = rhs.marker();
-                    if !lhs.is_disjoint(rhs) {
-                        let Some(left) = lhs.contents().map(|contents| contents.to_string()) else {
-                            return Err(SourceError::MissingMarkers);
-                        };
+                        let lhs = lhs.marker();
+                        let rhs = rhs.marker();
+                        if !lhs.is_disjoint(rhs) {
+                            let Some(left) = lhs.contents().map(|contents| contents.to_string())
+                            else {
+                                return Err(SourceError::MissingMarkers);
+                            };
 
-                        let Some(right) = rhs.contents().map(|contents| contents.to_string())
-                        else {
-                            return Err(SourceError::MissingMarkers);
-                        };
+                            let Some(right) = rhs.contents().map(|contents| contents.to_string())
+                            else {
+                                return Err(SourceError::MissingMarkers);
+                            };
 
-                        let hint = lhs.negate().and(rhs);
-                        let hint = hint
-                            .contents()
-                            .map(|contents| contents.to_string())
-                            .unwrap_or_else(|| "true".to_string());
+                            let hint = lhs.negate().and(rhs);
+                            let hint = hint
+                                .contents()
+                                .map(|contents| contents.to_string())
+                                .unwrap_or_else(|| "true".to_string());
 
-                        return Err(SourceError::OverlappingMarkers(left, right, hint));
+                            return Err(SourceError::OverlappingMarkers(left, right, hint));
+                        }
                     }
                 }
 
