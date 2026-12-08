@@ -1823,7 +1823,7 @@ fn sync_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -1996,6 +1996,120 @@ fn sync_json() -> Result<()> {
     Ok(())
 }
 
+/// Planned actions describe the same replacements that a full sync performs.
+#[test]
+fn sync_json_planned_replacement() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_keys()
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let project = context.temp_dir.child("pyproject.toml");
+    let marker = context.temp_dir.child(".venv").child("marker");
+    project.write_str("[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.11'\n")?;
+    context
+        .sync()
+        .args(["--offline", "--python", "3.11"])
+        .assert()
+        .success();
+    marker.write_str("original")?;
+    let previous = context.read("uv.lock");
+    project.write_str("[project]\nname = 'demo'\nversion = '2'\nrequires-python = '>=3.12'\n")?;
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--dry-run", "--locked", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 1 (failure)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Python requirement changed from `>=3.11` to `>=3.12`
+
+    hint: To update the lockfile, run `uv lock`.
+    "#);
+    marker.assert("original");
+    assert_eq!(context.read("uv.lock"), previous);
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Removed virtual environment at: .venv
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    marker.assert(predicate::path::missing());
+    assert_ne!(context.read("uv.lock"), previous);
+    Ok(())
+}
+
 #[test]
 fn sync_json_check_outdated_environment() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -2038,7 +2152,7 @@ fn sync_json_check_outdated_environment() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -9365,7 +9479,7 @@ fn sync_active_script_environment() -> Result<()> {
         .arg("3.12"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: foo
+    Replacing script environment at: foo
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -9588,7 +9702,7 @@ fn sync_active_script_environment_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "update",
+        "action": "replace",
         "changes": [
           {
             "name": "anyio",
@@ -14255,7 +14369,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 5 packages in [TIME]
     Prepared 2 packages in [TIME]
     Installed 5 packages in [TIME]
@@ -14586,7 +14700,7 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version >= '3.11'` vs `python_full_version >= '3.8' and python_full_version < '3.11'`
     Resolved 6 packages in [TIME]
     error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
