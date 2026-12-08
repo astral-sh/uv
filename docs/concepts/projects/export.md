@@ -68,13 +68,85 @@ dependencies. uv can export your project's dependency lockfile to this format.
 
 ### Basic usage
 
+To write a `pylock.toml`, use `-o`. uv infers the format from the filename.
+
 ```console
-$ uv export --format pylock.toml
+$ uv export -o pylock.toml
 ```
 
 Relative local paths are written relative to the output file's directory. When writing to stdout,
 they are relative to the current working directory. Use `--output-file` when writing a `pylock.toml`
 in another directory.
+
+### Selecting extras and groups at install time
+
+By default, uv exports a **multi-use** `pylock.toml`. You can install different combinations of
+extras and dependency groups from the same file.
+
+The following project has a `pdf` extra and two dependency groups. Only `dev` is enabled by default.
+
+```toml title="pyproject.toml"
+[project]
+name = "example"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["click"]
+
+[project.optional-dependencies]
+pdf = ["pypdf"]
+
+[dependency-groups]
+dev = ["pytest"]
+docs = ["mkdocs"]
+```
+
+Run `uv export -o pylock.toml` once. Each of the following commands installs `click` along with the
+dependencies of the selected extras and groups.
+
+| Command                                | Extras | Groups |
+| -------------------------------------- | ------ | ------ |
+| `uv pip sync pylock.toml`              | None   | `dev`  |
+| `uv pip sync pylock.toml --extra pdf`  | `pdf`  | `dev`  |
+| `uv pip sync pylock.toml --group docs` | None   | `docs` |
+
+With `uv pip sync`, `--group` replaces the lockfile's default groups. To include both `dev` and
+`docs`, pass `--group dev --group docs`.
+
+Installing from `pylock.toml` with uv is in [preview](../preview.md).
+
+### Selecting extras and groups at export time
+
+Use `--single-use` to fix the selection at export time. On its own, it includes the project's
+[default groups](./dependencies.md#default-groups) and no extras. Options that include or exclude
+extras or groups imply `--single-use`. The resulting file has no selectable extras or groups.
+
+With `uv export`, `--group` adds to the project's default groups. To include `docs` without `dev`,
+also pass `--no-default-groups`.
+
+| Command                                                          | Extras | Groups        |
+| ---------------------------------------------------------------- | ------ | ------------- |
+| `uv export --single-use -o pylock.toml`                          | None   | `dev`         |
+| `uv export --extra pdf -o pylock.pdf.toml`                       | `pdf`  | `dev`         |
+| `uv export --group docs -o pylock.docs.toml`                     | None   | `dev`, `docs` |
+| `uv export --no-default-groups --group docs -o pylock.docs.toml` | None   | `docs`        |
+
+Install the resulting file without selection flags, for example, `uv pip sync pylock.docs.toml`.
+
+### When to use multi-use versus single-use?
+
+Use a single-use lockfile when every installation should use the same extras and dependency groups.
+uv also rejects multi-use exports in the following cases because the lockfile cannot enforce the
+project's constraints at install time.
+
+- Two selections declared as conflicting could be active in the same environment.
+- A selectable group excludes a Python version that the lockfile supports. For example, the lockfile
+  allows Python 3.12, but the `docs` group requires Python 3.13 or later.
+
+In either case, choose a compatible set of extras and groups at export time. The single-use
+lockfile's top-level `requires-python` includes the Python requirements of all selected groups.
+
+Otherwise, we recommend exporting a multi-use lockfile so users can choose extras and groups at
+install time.
 
 ## CycloneDX SBOM format
 
