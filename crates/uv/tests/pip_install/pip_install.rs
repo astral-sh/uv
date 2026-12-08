@@ -16749,7 +16749,10 @@ fn wheel_with_entrypoint(
     section: &str,
     entrypoint_name: &str,
 ) -> Result<PathBuf> {
-    let entry_points = format!("[{section}]\n{entrypoint_name} = foo:main\n");
+    let entry_points = formatdoc! {"
+        [{section}]
+        {entrypoint_name} = foo:main
+    "};
     let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .requires_python(Some(&">=3.12".parse()?))
         .files(&[("foo-0.1.0.dist-info/entry_points.txt", &entry_points)])
