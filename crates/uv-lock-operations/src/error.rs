@@ -11,7 +11,8 @@ use uv_command_support::UvError;
 use uv_configuration::{ExcludeNewerChange, ForkStrategy, ResolutionMode};
 use uv_distribution::{LoweringError, MetadataError};
 use uv_distribution_types::{
-    ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError, RequiresPython,
+    ExtraBuildRequiresError, IndexCredentialsError, IndexNameConflict, IndexUrlError,
+    RequiresPython,
 };
 use uv_errors::{Hinted, Hints};
 use uv_lock::{
@@ -202,6 +203,9 @@ pub enum LockError {
     IndexCredentials(#[from] IndexCredentialsError),
 
     #[error(transparent)]
+    IndexNameConflict(#[from] IndexNameConflict),
+
+    #[error(transparent)]
     IndexUrl(#[from] IndexUrlError),
 
     #[error(transparent)]
@@ -280,6 +284,7 @@ impl From<LockError> for UvError {
             | LockError::Metadata(_)
             | LockError::ExtraBuildRequires(_)
             | LockError::IndexCredentials(_)
+            | LockError::IndexNameConflict(_)
             | LockError::IndexUrl(_)
             | LockError::Lock(_)
             | LockError::Tags(_)
@@ -327,6 +332,7 @@ impl Hinted for LockError {
             | Self::FlatIndex(_)
             | Self::ExtraBuildRequires(_)
             | Self::IndexCredentials(_)
+            | Self::IndexNameConflict(_)
             | Self::IndexUrl(_)
             | Self::Tags(_)
             | Self::HashStrategy(_)

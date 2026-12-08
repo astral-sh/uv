@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use uv_audit::osv;
 use uv_auth::CredentialsFromUrlError;
 use uv_command_support::UvError;
-use uv_distribution_types::{IndexCredentialsError, IndexUrlError, RequiresPython};
+use uv_distribution_types::{
+    IndexCredentialsError, IndexNameConflict, IndexUrlError, RequiresPython,
+};
 use uv_macros::DebugNoInline;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
@@ -90,6 +92,9 @@ pub enum EnvironmentError {
 
     #[error(transparent)]
     IndexCredentials(#[from] IndexCredentialsError),
+
+    #[error(transparent)]
+    IndexNameConflict(#[from] IndexNameConflict),
 
     #[error(transparent)]
     IndexUrl(#[from] IndexUrlError),
@@ -237,6 +242,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::ClientBuild(..)
             | EnvironmentError::Credentials(..)
             | EnvironmentError::IndexCredentials(..)
+            | EnvironmentError::IndexNameConflict(..)
             | EnvironmentError::IndexUrl(..)
             | EnvironmentError::Python(..)
             | EnvironmentError::PythonSelection(..)
@@ -293,6 +299,7 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::ClientBuild(..)
             | Self::Credentials(..)
             | Self::IndexCredentials(..)
+            | Self::IndexNameConflict(..)
             | Self::IndexUrl(..)
             | Self::Virtualenv(..)
             | Self::HashStrategy(..)

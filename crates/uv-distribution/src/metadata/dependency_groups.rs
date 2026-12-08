@@ -116,7 +116,12 @@ impl SourcedDependencyGroups {
             });
         }
 
-        let indexes = ProjectIndexes::new(project.pyproject_toml(), project.workspace(), locations);
+        let indexes = ProjectIndexes::new(
+            project.pyproject_toml(),
+            project.workspace(),
+            locations,
+            &no_sources,
+        )?;
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();

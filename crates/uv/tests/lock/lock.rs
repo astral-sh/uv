@@ -31259,6 +31259,54 @@ fn lock_multiple_default_indexes() -> Result<()> {
     Ok(())
 }
 
+/// uv reads credentials for member indexes even when no dependency pins the index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_rejects_ambiguous_index_names_in_workspace_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [tool.uv.workspace]
+            members = ["child"]
+        "#})?;
+    context
+        .temp_dir
+        .child("child/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "child"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+
+            [[tool.uv.index]]
+            name = "my_index"
+            url = "https://two.example.com/simple/"
+        "#})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index")
+        .arg("my-index=https://one.example.com/simple/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Index names `my-index` and `my_index` use the same environment variable prefix `UV_INDEX_MY_INDEX_`
+    ");
+
+    // Frozen sync loads member credentials without locking.
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--index")
+        .arg("my-index=https://one.example.com/simple/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Index names `my-index` and `my_index` use the same environment variable prefix `UV_INDEX_MY_INDEX_`
+    ");
+    Ok(())
+}
+
 /// If a name is defined in both the workspace root and the member, prefer the index in the member.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -45836,6 +45884,18 @@ async fn lock_path_dependency_explicit_index() -> Result<()> {
         explicit = true
         "#,
     )?;
+
+    // The path dependency declares its index outside the root workspace.
+    uv_snapshot!(context.filters(), context.lock()
+        .current_dir(&pkg_b)
+        .arg("--index")
+        .arg("inner_index=https://example.com/simple"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: Failed to build `pkg-a @ file://[TEMP_DIR]/pkg_a`
+      cause: Index names `inner_index` and `inner-index` use the same environment variable prefix `UV_INDEX_INNER_INDEX_`
+    ");
 
     uv_snapshot!(context.filters(), context.lock().current_dir(&pkg_b), @"
     exit_code: 0 (success)
