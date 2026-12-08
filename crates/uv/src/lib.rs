@@ -17,7 +17,7 @@ use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
 use owo_colors::OwoColorize;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
 #[cfg(not(feature = "self-update"))]
 use crate::install_source::InstallSource;
@@ -59,7 +59,7 @@ use uv_threads::{RAYON_PARALLELISM, min_stack_size};
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
 
-use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath};
+use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath, diagnostics};
 
 mod commands;
 #[cfg(not(feature = "self-update"))]
@@ -1363,7 +1363,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
+                |err, printer| diagnostics::write_error_chain(err, printer.stderr_important()),
             )
             .await
         }
@@ -1821,7 +1821,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
+                |err, printer| diagnostics::write_error_chain(err, printer.stderr_important()),
             ))
             .await
         }
@@ -3147,7 +3147,8 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            write_command_error(&error, printer).expect("writing to stderr should not fail");
+            diagnostics::write_command_error(&error, &mut printer.stderr_important())
+                .expect("writing to stderr should not fail");
             if error.has_user_error() {
                 ExitStatus::Failure.into()
             } else {
@@ -3155,28 +3156,4 @@ where
             }
         }
     }
-}
-
-/// Render the diagnostic and hints for each independent failure.
-fn write_command_error(error: &UvError, printer: Printer) -> std::fmt::Result {
-    let err = match error {
-        UvError::User(err) | UvError::Argument(err) => err,
-        UvError::Unexpected(err) => {
-            trace!(
-                "Error chain:\n{}",
-                uv_errors::debug_error_chain(err.as_ref())
-            );
-            if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                trace!("Error backtrace:\n{}", err.backtrace());
-            }
-            err
-        }
-        UvError::Batch(errors) => {
-            for error in errors {
-                write_command_error(error, printer)?;
-            }
-            return Ok(());
-        }
-    };
-    commands::diagnostics::write_error_chain(err, printer)
 }

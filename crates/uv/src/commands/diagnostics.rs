@@ -1,3 +1,7 @@
+use std::fmt;
+
+use tracing::trace;
+
 use crate::commands::pip::install::ExternallyManagedError;
 use crate::commands::project::ProjectError;
 use crate::commands::project::add::AddDependencyError;
@@ -8,15 +12,39 @@ use crate::commands::tool::NoExecutablesError;
 use crate::commands::tool::run::{ToolRunScriptError, ToolRunUsageError};
 use crate::commands::tool::upgrade::ToolUpgradeError;
 use uv_build_commands::Error as BuildError;
-use uv_command_support::Printer;
-
+use uv_command_support::UvError;
 use uv_errors::{Hinted, Hints};
+
+/// Render the diagnostic and hints for each independent failure.
+pub(crate) fn write_command_error(error: &UvError, stream: &mut impl fmt::Write) -> fmt::Result {
+    let err = match error {
+        UvError::User(err) | UvError::Argument(err) => err,
+        UvError::Unexpected(err) => {
+            trace!(
+                "Error chain:\n{}",
+                uv_errors::debug_error_chain(err.as_ref())
+            );
+            if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
+                trace!("Error backtrace:\n{}", err.backtrace());
+            }
+            err
+        }
+        UvError::Batch(errors) => {
+            for error in errors {
+                write_command_error(error, stream)?;
+            }
+            return Ok(());
+        }
+    };
+    write_error_chain(err, stream)
+}
+
 /// Format an error chain with the default user-facing hints and output settings.
-pub(crate) fn write_error_chain(err: &anyhow::Error, printer: Printer) -> std::fmt::Result {
+pub(crate) fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Result {
     uv_errors::write_error_chain_with_options(
         err.as_ref(),
         &hints_for_error(err),
-        uv_errors::ErrorOptions::default().with_stream(printer.stderr_important()),
+        uv_errors::ErrorOptions::default().with_stream(stream),
     )
 }
 
@@ -83,14 +111,43 @@ fn collect_hint<T: Hinted + std::error::Error + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use insta::assert_debug_snapshot;
+    use insta::{assert_debug_snapshot, assert_snapshot};
 
+    use uv_command_support::UvError;
     use uv_lock_operations::LockError;
     use uv_project_commands::ProjectError;
     use uv_settings::{LockedFlag, LockedSource};
     use uv_workspace::pyproject::{PyprojectTomlError, SourceError};
 
-    use super::hints_for_error;
+    use super::{ToolUpgradeError, hints_for_error, write_command_error};
+
+    #[test]
+    fn reports_nested_failures_with_context_and_hints_in_order() -> anyhow::Result<()> {
+        let error = UvError::Batch(vec![
+            UvError::user(ToolUpgradeError::NotInstalled("ruff".parse()?)),
+            UvError::Batch(vec![
+                UvError::unexpected(anyhow::anyhow!("index unavailable")),
+                UvError::user(ToolUpgradeError::InvalidReceipt("black".parse()?)),
+            ]),
+        ])
+        .context("Failed to upgrade tools".to_string());
+
+        let mut output = String::new();
+        write_command_error(&error, &mut output)?;
+        assert_snapshot!(anstream::adapter::strip_str(&output), @"
+        error: Failed to upgrade tools
+          cause: `ruff` is not installed
+
+        hint: To install `ruff`, run `uv tool install ruff`.
+        error: Failed to upgrade tools
+          cause: index unavailable
+        error: Failed to upgrade tools
+          cause: `black` is missing a valid receipt
+
+        hint: To reinstall `black`, run `uv tool install --force black`.
+        ");
+        Ok(())
+    }
 
     #[test]
     fn collects_source_hints_through_pyproject_errors() {
