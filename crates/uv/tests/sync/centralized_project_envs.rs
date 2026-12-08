@@ -10,6 +10,7 @@ use std::process::Command;
 use uv_cache::Cache;
 use uv_cache::CacheBucket;
 use uv_fs::Simplified;
+use uv_fs::cachedir::ensure_cachedir_tag;
 #[cfg(unix)]
 use uv_python_discovery::ProjectEnvironmentCache;
 use uv_python_interpreter::virtualenv_python_executable;
@@ -516,7 +517,7 @@ fn sync_recovers_incomplete_centralized_environment() -> Result<()> {
     uv_fs::remove_virtualenv(link.path())?;
     uv_fs::remove_virtualenv(&target)?;
     fs_err::create_dir(&target)?;
-    uv_fs::cachedir::ensure_tag(&target)?;
+    ensure_cachedir_tag(&target)?;
     fs_err::write(target.join(".gitignore"), "*")?;
 
     context
