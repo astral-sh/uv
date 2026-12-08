@@ -35,7 +35,6 @@ mod wheel;
 /// Must be kept in-sync with the version in [`CacheBucket::to_str`].
 pub const ARCHIVE_VERSION: u8 = 0;
 
-/// An error initializing, locking, or cleaning up the cache.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
