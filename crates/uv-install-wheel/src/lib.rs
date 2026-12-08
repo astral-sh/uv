@@ -44,27 +44,14 @@ pub struct Layout {
 #[derive(Error, DebugNoInline)]
 pub enum Error {
     #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error(transparent)]
     Io(#[from] io::Error),
-    /// The wheel is broken
-    #[error("The wheel is invalid: {0}")]
-    InvalidWheel(String),
     /// Doesn't follow file name schema
     #[error("Failed to move data files")]
     WalkDir(#[from] walkdir::Error),
-    // This shouldn't be possible anymore, we keep it for better error reporting.
-    #[error(
-        "`RECORD` file doesn't match wheel contents, could not find entry for `{}` (`{}`)",
-        relative.simplified_display(),
-        absolute.simplified_display()
-    )]
-    RecordFile {
-        relative: PathBuf,
-        absolute: PathBuf,
-    },
     #[error("`RECORD` file is invalid")]
     RecordCsv(#[from] csv::Error),
-    #[error("Non-UTF8 path in {0}: {1:?}")]
-    NonUtf8WheelPath(String, PathBuf),
     #[error("Broken virtual environment: {0}")]
     BrokenVenv(String),
     #[error(
@@ -75,6 +62,48 @@ pub enum Error {
     NotWindows,
     #[error("Invalid `direct_url.json`")]
     DirectUrlJson(#[from] serde_json::Error),
+    #[error(transparent)]
+    LauncherError(#[from] uv_trampoline_builder::Error),
+    #[error(transparent)]
+    Copy(#[from] uv_fs::link::LinkError),
+}
+
+impl Error {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::Format(_)
+            | Self::RecordCsv(_)
+            | Self::UnsupportedWindowsArch(_)
+            | Self::DirectUrlJson(_) => true,
+            Self::Io(_)
+            | Self::WalkDir(_)
+            | Self::BrokenVenv(_)
+            | Self::NotWindows
+            | Self::LauncherError(_)
+            | Self::Copy(_) => false,
+        }
+    }
+}
+
+/// An error in the format of a wheel or an installed distribution.
+#[derive(Error, DebugNoInline)]
+pub enum FormatError {
+    /// The wheel is broken
+    #[error("The wheel is invalid: {0}")]
+    InvalidWheel(String),
+    // This shouldn't be possible anymore, we keep it for better error reporting.
+    #[error(
+        "`RECORD` file doesn't match wheel contents, could not find entry for `{}` (`{}`)",
+        relative.simplified_display(),
+        absolute.simplified_display()
+    )]
+    RecordFile {
+        relative: PathBuf,
+        absolute: PathBuf,
+    },
+    #[error("Non-UTF8 path in {0}: {1:?}")]
+    NonUtf8WheelPath(String, PathBuf),
     #[error("Cannot uninstall package; `RECORD` file not found at: {}", _0.user_display())]
     MissingRecord(PathBuf),
     #[error("Cannot uninstall package; `top_level.txt` file not found at: {}", _0.user_display())]
@@ -87,37 +116,6 @@ pub enum Error {
     MismatchedVersion(Version, Version),
     #[error("Invalid egg-link")]
     InvalidEggLink(PathBuf),
-    #[error(transparent)]
-    LauncherError(#[from] uv_trampoline_builder::Error),
     #[error("Scripts must not use the reserved name `{reserved}`, got: `{declared}`")]
     ReservedScriptName { reserved: String, declared: String },
-    #[error(transparent)]
-    Copy(#[from] uv_fs::link::LinkError),
-}
-
-impl Error {
-    /// Return whether this is an expected user-facing failure.
-    pub fn is_user_failure(&self) -> bool {
-        match self {
-            Self::InvalidWheel(_)
-            | Self::RecordFile { .. }
-            | Self::RecordCsv(_)
-            | Self::NonUtf8WheelPath(..)
-            | Self::UnsupportedWindowsArch(_)
-            | Self::DirectUrlJson(_)
-            | Self::MissingRecord(_)
-            | Self::MissingTopLevel(_)
-            | Self::InvalidVersion(_)
-            | Self::MismatchedName(..)
-            | Self::MismatchedVersion(..)
-            | Self::InvalidEggLink(_)
-            | Self::ReservedScriptName { .. } => true,
-            Self::Io(_)
-            | Self::WalkDir(_)
-            | Self::BrokenVenv(_)
-            | Self::NotWindows
-            | Self::LauncherError(_)
-            | Self::Copy(_) => false,
-        }
-    }
 }

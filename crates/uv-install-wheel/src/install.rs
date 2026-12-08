@@ -16,7 +16,7 @@ use crate::wheel::{
     LibKind, ValidatedWheel, WheelFile, dist_info_metadata, find_dist_info, install_data,
     parse_scripts, read_record, write_installer_metadata, write_record, write_script_entrypoints,
 };
-use crate::{Error, Layout};
+use crate::{Error, FormatError, Layout};
 
 /// Return the path at which the wheel's `.dist-info` directory will be installed.
 pub fn installed_dist_info_path(
@@ -67,18 +67,18 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     let (dist_info_prefix, site_packages) = wheel_destination(layout, wheel)?;
     let metadata = dist_info_metadata(&dist_info_prefix, wheel)?;
     let Metadata10 { name, version } = Metadata10::parse_pkg_info(&metadata)
-        .map_err(|err| Error::InvalidWheel(err.to_string()))?;
+        .map_err(|err| FormatError::InvalidWheel(err.to_string()))?;
 
-    let version = Version::from_str(&version)?;
+    let version = Version::from_str(&version).map_err(FormatError::InvalidVersion)?;
 
     // Validate the wheel name and version.
     if !uv_flags::contains(uv_flags::EnvironmentFlags::SKIP_WHEEL_FILENAME_CHECK) {
         if name != filename.name {
-            return Err(Error::MismatchedName(name, filename.name.clone()));
+            return Err(FormatError::MismatchedName(name, filename.name.clone()).into());
         }
 
         if version != filename.version && version != filename.version.clone().without_local() {
-            return Err(Error::MismatchedVersion(version, filename.version.clone()));
+            return Err(FormatError::MismatchedVersion(version, filename.version.clone()).into());
         }
     }
 

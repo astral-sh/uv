@@ -27,7 +27,7 @@ use uv_warnings::warn_user_once;
 
 use crate::record::RecordEntry;
 use crate::script::{EntryPoints, Script};
-use crate::{Error, Layout};
+use crate::{Error, FormatError, Layout};
 
 const SHELL_SHEBANG: &str = "#!/bin/sh\n";
 
@@ -262,7 +262,7 @@ impl<'wheel> ValidatedWheel<'wheel> {
     }
 }
 
-fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), Error> {
+fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), FormatError> {
     let Some(name) = target
         .strip_prefix(scripts)
         .ok()
@@ -277,7 +277,7 @@ fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(),
         .strip_suffix(".exe")
         .unwrap_or(&normalized_name);
     if let Some(reserved) = reserved_script_name(normalized_name) {
-        return Err(Error::ReservedScriptName {
+        return Err(FormatError::ReservedScriptName {
             reserved: reserved.to_string(),
             declared: name.to_string(),
         });
@@ -299,10 +299,11 @@ impl<'script> ValidatedScript<'script> {
             layout.scheme.scripts.join(&script.name),
             &layout.scheme.scripts,
         ) else {
-            return Err(Error::InvalidWheel(format!(
+            return Err(FormatError::InvalidWheel(format!(
                 "Script path must resolve to a file within the scripts directory: {}",
                 script.name
-            )));
+            ))
+            .into());
         };
 
         let name = relative_to(&path, &layout.scheme.scripts)?
@@ -320,10 +321,11 @@ impl<'script> ValidatedScript<'script> {
         // Normalize casing before checking so wheel validity is portable.
         let lowercase_name = name.to_ascii_lowercase();
         if let Some(reserved) = reserved_script_name(&lowercase_name) {
-            return Err(Error::ReservedScriptName {
+            return Err(FormatError::ReservedScriptName {
                 reserved: reserved.to_string(),
                 declared: script.name.clone(),
-            });
+            }
+            .into());
         }
 
         let path = if cfg!(windows) {
@@ -438,7 +440,7 @@ impl WheelFile {
         let wheel_version = wheel_version
             .and_then(|wheel_version| wheel_version.split_once('.'))
             .ok_or_else(|| {
-                Error::InvalidWheel(format!(
+                FormatError::InvalidWheel(format!(
                     "Invalid Wheel-Version in `WHEEL` file: {wheel_version:?}"
                 ))
             })?;
@@ -451,10 +453,11 @@ impl WheelFile {
         // Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
         // Wheel-Version: 1.0
         if wheel_version.0 != "1" {
-            return Err(Error::InvalidWheel(format!(
+            return Err(FormatError::InvalidWheel(format!(
                 "Unsupported wheel major version (expected {}, got {})",
                 1, wheel_version.0
-            )));
+            ))
+            .into());
         }
         if wheel_version.1 > "0" {
             warn!(
@@ -528,7 +531,7 @@ fn move_folder_recorded(
             let entry = record
                 .iter_mut()
                 .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
-                .ok_or_else(|| Error::RecordFile {
+                .ok_or_else(|| FormatError::RecordFile {
                     relative: relative_to_site_packages.to_path_buf(),
                     absolute: src.to_path_buf(),
                 })?;
@@ -554,25 +557,27 @@ fn install_script(
     let file_type = file.file_type()?;
 
     if file_type.is_dir() {
-        return Err(Error::InvalidWheel(format!(
+        return Err(FormatError::InvalidWheel(format!(
             "Wheel contains an invalid entry (directory) in the `scripts` directory: {}",
             file.path().simplified_display()
-        )));
+        ))
+        .into());
     }
 
     if file_type.is_symlink() {
         let Ok(target) = file.path().canonicalize() else {
-            return Err(Error::InvalidWheel(format!(
+            return Err(FormatError::InvalidWheel(format!(
                 "Wheel contains an invalid entry (broken symlink) in the `scripts` directory: {}",
                 file.path().simplified_display(),
-            )));
+            ))
+            .into());
         };
         if target.is_dir() {
-            return Err(Error::InvalidWheel(format!(
+            return Err(FormatError::InvalidWheel(format!(
                 "Wheel contains an invalid entry (directory symlink) in the `scripts` directory: {} ({})",
                 file.path().simplified_display(),
                 target.simplified_display()
-            )));
+            )).into());
         }
     }
 
@@ -748,7 +753,7 @@ fn install_script(
         .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
         .ok_or_else(|| {
             // It should not be possible to error at this point, but filesystems and such.
-            Error::RecordFile {
+            FormatError::RecordFile {
                 relative: relative_to_site_packages.to_path_buf(),
                 absolute: path.clone(),
             }
@@ -882,10 +887,11 @@ pub(crate) fn install_data(
                 )?;
             }
             _ => {
-                return Err(Error::InvalidWheel(format!(
+                return Err(FormatError::InvalidWheel(format!(
                     "Unknown wheel data type: {}",
                     entry.file_name().display()
-                )));
+                ))
+                .into());
             }
         }
     }
@@ -1137,7 +1143,9 @@ fn parse_email_message_file(
         let mut value = header
             .decoded_value()
             .map_err(|err| {
-                Error::InvalidWheel(format!("Failed to decode `{debug_filename}` file: {err}"))
+                FormatError::InvalidWheel(format!(
+                    "Failed to decode `{debug_filename}` file: {err}"
+                ))
             })?
             .into_owned();
 
@@ -1178,27 +1186,26 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<String, Error> {
 
     let dist_info = match dist_info.as_slice() {
         [] => {
-            return Err(Error::InvalidWheel(
-                "Missing .dist-info directory".to_string(),
-            ));
+            return Err(
+                FormatError::InvalidWheel("Missing .dist-info directory".to_string()).into(),
+            );
         }
         [dist_info] => dist_info,
         _ => {
-            return Err(Error::InvalidWheel(format!(
+            return Err(FormatError::InvalidWheel(format!(
                 "Multiple .dist-info directories found: {}",
                 dist_info
                     .iter()
                     .filter_map(|path| path.file_stem())
                     .map(|prefix| prefix.to_string_lossy())
                     .join(", ")
-            )));
+            ))
+            .into());
         }
     };
 
     let Some(dist_info_prefix) = dist_info.file_stem() else {
-        return Err(Error::InvalidWheel(
-            "Missing .dist-info directory".to_string(),
-        ));
+        return Err(FormatError::InvalidWheel("Missing .dist-info directory".to_string()).into());
     };
 
     Ok(dist_info_prefix.to_string_lossy().to_string())
