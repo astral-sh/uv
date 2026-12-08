@@ -17,7 +17,7 @@ use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
 use owo_colors::OwoColorize;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
 #[cfg(not(feature = "self-update"))]
 use crate::install_source::InstallSource;
@@ -59,7 +59,7 @@ use uv_threads::{RAYON_PARALLELISM, min_stack_size};
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
 
-use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath};
+use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath, diagnostics};
 
 mod commands;
 #[cfg(not(feature = "self-update"))]
@@ -1363,7 +1363,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
+                |err, printer| diagnostics::write_error_chain(err, printer.stderr_important()),
             )
             .await
         }
@@ -1821,7 +1821,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
+                |err, printer| diagnostics::write_error_chain(err, printer.stderr_important()),
             ))
             .await
         }
@@ -3147,29 +3147,12 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            match error {
-                UvError::User(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Failure.into()
-                }
-                UvError::Argument(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
-                UvError::Unexpected(err) => {
-                    trace!(
-                        "Error chain:\n{}",
-                        uv_errors::debug_error_chain(err.as_ref())
-                    );
-                    if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                        trace!("Error backtrace:\n{}", err.backtrace());
-                    }
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
+            diagnostics::write_command_error(&error, &mut printer.stderr_important())
+                .expect("writing to stderr should not fail");
+            if error.has_user_error() {
+                ExitStatus::Failure.into()
+            } else {
+                ExitStatus::Error.into()
             }
         }
     }
