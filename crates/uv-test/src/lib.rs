@@ -96,6 +96,16 @@ macro_rules! get_bin {
     };
 }
 
+/// Return the path to the mock Python interpreter executable used by tests on Windows.
+///
+/// The executable is built from `src/mock_python.rs` by the crate's build script. It prints the
+/// contents of a sidecar file named after the executable (e.g. `python3.12.exe.json`) to stdout,
+/// substituting its own path for the `{PATH}` placeholder.
+#[cfg(windows)]
+pub fn mock_python_executable() -> &'static Path {
+    Path::new(env!("UV_TEST_MOCK_PYTHON"))
+}
+
 #[doc(hidden)] // Macro and test context only, don't use directly.
 pub const INSTA_FILTERS: &[(&str, &str)] = &[
     (r"--cache-dir [^\s]+", "--cache-dir [CACHE_DIR]"),
