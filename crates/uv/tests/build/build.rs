@@ -1115,13 +1115,13 @@ fn build_all_with_failure() -> Result<()> {
     [project] Building wheel from source distribution...
     Successfully built dist/member_a-0.1.0.tar.gz
     Successfully built dist/member_a-0.1.0-py3-none-any.whl
+    Successfully built dist/project-0.1.0.tar.gz
+    Successfully built dist/project-0.1.0-py3-none-any.whl
     error: Failed to build `member-b @ [TEMP_DIR]/project/packages/member_b`
       cause: The build backend returned an error
       cause: Call to `setuptools.build_meta.get_requires_for_build_sdist` failed (exit status: 1)
 
     hint: Build failures usually indicate a problem with the package or the build environment
-    Successfully built dist/project-0.1.0.tar.gz
-    Successfully built dist/project-0.1.0-py3-none-any.whl
     ");
 
     // project and member_a should be built, regardless of member_b build failure
@@ -1146,7 +1146,7 @@ fn build_all_with_failure() -> Result<()> {
     Ok(())
 }
 
-/// An index failure takes precedence over a later unsatisfiable build requirement.
+/// A workspace with an unsatisfiable build requirement still needs a fix after an index recovers.
 #[tokio::test]
 async fn build_all_mixed_failures() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -1184,7 +1184,7 @@ async fn build_all_mixed_failures() -> Result<()> {
         .args(["--all", "--quiet", "--default-index"])
         .arg(format!("{}/simple", server.uri()))
         .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to build `a @ [TEMP_DIR]/project`
       cause: Failed to resolve requirements from `build-system.requires`
