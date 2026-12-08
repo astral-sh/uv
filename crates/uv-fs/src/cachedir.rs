@@ -6,16 +6,21 @@ use std::{io, path};
 /// The `CACHEDIR.TAG` file header as defined by the [specification](https://bford.info/cachedir/).
 const HEADER: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-/// Check whether `CACHEDIR.TAG` begins with the cache directory signature.
+/// Check whether `CACHEDIR.TAG` is a regular file with the cache directory signature.
 pub fn has_cachedir_tag(directory: &path::Path) -> io::Result<bool> {
-    let mut tag = match fs_err::File::open(directory.join("CACHEDIR.TAG")) {
-        Ok(tag) => tag,
+    let tag = directory.join("CACHEDIR.TAG");
+    // The specification requires an ordinary file and explicitly excludes symbolic links.
+    // Check before opening the tag since opening a FIFO can block indefinitely.
+    // https://bford.info/cachedir/
+    match fs_err::symlink_metadata(&tag) {
+        Ok(metadata) if !metadata.is_file() => return Ok(false),
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
-    };
+    }
 
     let mut header = [0; HEADER.len()];
-    match tag.read_exact(&mut header) {
+    match fs_err::File::open(tag)?.read_exact(&mut header) {
         Ok(()) => Ok(&header == HEADER),
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(err) => Err(err),

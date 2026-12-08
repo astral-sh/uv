@@ -48,6 +48,29 @@ fn clean_untagged_directory() -> Result<()> {
     Ok(())
 }
 
+/// A symlink to another cache's valid tag must not authorize cleanup.
+#[cfg(unix)]
+#[test]
+fn clean_symlinked_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    assert!(has_cachedir_tag(&context.cache_dir)?);
+    let tag = context.cache_dir.child("CACHEDIR.TAG");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    fs_err::os::unix::fs::symlink(&tag, context.cache_dir.child("CACHEDIR.TAG"))?;
+
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
+
 /// `cache clean` should remove all packages.
 #[test]
 fn clean_all() -> Result<()> {
