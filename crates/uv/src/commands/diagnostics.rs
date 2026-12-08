@@ -40,7 +40,7 @@ pub(crate) fn write_command_error(error: &UvError, stream: &mut impl fmt::Write)
 }
 
 /// Format an error chain with the default user-facing hints and output settings.
-pub(crate) fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Result {
+fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Result {
     uv_errors::write_error_chain_with_options(
         err.as_ref(),
         &hints_for_error(err),
