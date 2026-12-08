@@ -37,6 +37,22 @@ fn clean_untagged_directory() -> Result<()> {
     Ok(())
 }
 
+/// With `--force`, a directory named `.lock` must not count as an empty cache.
+#[test]
+fn clean_lock_directory() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child(".lock").child("keep.txt");
+    sentinel.write_str("keep")?;
+    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Refusing to remove contents of `unrelated` without a valid `CACHEDIR.TAG` file
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
+
 /// `cache clean` should remove all packages.
 #[test]
 fn clean_all() -> Result<()> {
@@ -67,6 +83,7 @@ fn clean_all() -> Result<()> {
     ");
 
     assert!(context.cache_dir.child(".lock").is_file());
+    assert!(uv_fs::cachedir::is_tagged(&context.cache_dir)?);
 
     Ok(())
 }

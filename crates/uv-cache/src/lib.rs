@@ -576,31 +576,43 @@ impl Cache {
         }))
     }
 
-    /// Check that a destructive cache operation is targeting a tagged cache or an empty directory.
-    pub fn validate_removal_root(&self) -> io::Result<()> {
+    /// Prepare for cleanup after attempting to acquire the exclusive lock.
+    pub fn into_cleanup(self) -> io::Result<CacheCleanup> {
         if cachedir::is_tagged(&self.root)? {
-            return Ok(());
+            return Ok(CacheCleanup(self));
         }
+
         // An empty cache may contain only the lock acquired by the current command.
         let mut entries = fs_err::read_dir(&self.root)?;
-        match entries.next().transpose()? {
-            None => return Ok(()),
-            Some(entry)
-                if entry.file_name() == ".lock" && entries.next().transpose()?.is_none() =>
-            {
-                return Ok(());
-            }
-            Some(_) => {}
+        if let Some(entry) = entries.next().transpose()?
+            && (entry.file_name() != ".lock"
+                || !entry.file_type()?.is_file()
+                || entries.next().transpose()?.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to remove contents of `{}` without a valid `CACHEDIR.TAG` file",
+                    self.root.user_display(),
+                ),
+            ));
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Refusing to remove contents of `{}` without a valid `CACHEDIR.TAG` file",
-                self.root.user_display(),
-            ),
-        ))
+        Ok(CacheCleanup(self))
     }
+}
 
+/// A cache whose root has been checked for cleanup by [`Cache::into_cleanup`].
+pub struct CacheCleanup(Cache);
+
+impl Deref for CacheCleanup {
+    type Target = Cache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl CacheCleanup {
     /// Clear the cache, removing all entries.
     pub fn clear(self, reporter: Box<dyn CleanReporter>) -> Result<Removal, io::Error> {
         // Waiters may have already opened the lock. Retain its path and directory so they acquire
@@ -613,7 +625,7 @@ impl Cache {
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Cache::prune_archive_files`].
+    /// Unreferenced file objects are removed separately by [`Self::prune_archive_files`].
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -857,7 +869,9 @@ impl Cache {
             .with_removal_accounting(self.removal_accounting)
             .rm_rf(path, false)
     }
+}
 
+impl Cache {
     /// Find all references to entries in the archive bucket.
     ///
     /// Archive entries are often referenced by symlinks in other cache buckets. This method
@@ -1340,7 +1354,7 @@ impl CacheBucket {
     /// Remove a package from the cache bucket.
     ///
     /// Returns the number of entries removed from the cache.
-    fn remove(self, cache: &Cache, name: &PackageName) -> Result<Removal, io::Error> {
+    fn remove(self, cache: &CacheCleanup, name: &PackageName) -> Result<Removal, io::Error> {
         /// Returns `true` if the [`Path`] represents a built wheel for the given package.
         fn is_match(path: &Path, name: &PackageName) -> bool {
             // The metadata can be in the revision itself or one shard down, if build settings
@@ -1616,35 +1630,40 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn prune_does_not_follow_environment_symlinks() {
+    fn prune_does_not_follow_environment_symlinks() -> std::io::Result<()> {
         use super::{Cache, CacheBucket};
 
-        let cache_root = tempfile::tempdir().unwrap();
-        let victim_root = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir()?;
+        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        let victim_root = tempfile::tempdir()?;
         let environments = cache_root.path().join(CacheBucket::Environments.to_str());
         let victim_dir = victim_root.path().join("victim-dir");
 
-        fs_err::create_dir_all(&environments).unwrap();
-        fs_err::create_dir_all(&victim_dir).unwrap();
-        fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
-        fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape")).unwrap();
+        fs_err::create_dir_all(&environments)?;
+        fs_err::create_dir_all(&victim_dir)?;
+        fs_err::write(victim_dir.join("payload.txt"), "payload")?;
+        fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape"))?;
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let summary = Cache::from_path(cache_root.path())
+            .into_cleanup()?
+            .prune(false)?;
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
         assert!(victim_dir.is_dir());
         assert!(victim_dir.join("payload.txt").is_file());
         assert!(fs_err::symlink_metadata(environments.join("escape")).is_err());
+        Ok(())
     }
 
     #[test]
     #[cfg(unix)]
-    fn prune_ci_does_not_follow_wheel_symlinks() {
+    fn prune_ci_does_not_follow_wheel_symlinks() -> std::io::Result<()> {
         use super::{Cache, CacheBucket};
 
-        let cache_root = tempfile::tempdir().unwrap();
-        let victim_root = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir()?;
+        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        let victim_root = tempfile::tempdir()?;
         let wheels = cache_root.path().join(CacheBucket::Wheels.to_str());
         let source_distributions = cache_root
             .path()
@@ -1652,43 +1671,50 @@ mod tests {
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = wheels.join("escape");
 
-        fs_err::create_dir_all(&wheels).unwrap();
-        fs_err::create_dir_all(&source_distributions).unwrap();
-        fs_err::create_dir_all(&victim_dir).unwrap();
-        fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
-        fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
+        fs_err::create_dir_all(&wheels)?;
+        fs_err::create_dir_all(&source_distributions)?;
+        fs_err::create_dir_all(&victim_dir)?;
+        fs_err::write(victim_dir.join("payload.txt"), "payload")?;
+        fs_err::os::unix::fs::symlink(&victim_dir, &symlink)?;
 
-        let summary = Cache::from_path(cache_root.path()).prune(true).unwrap();
+        let summary = Cache::from_path(cache_root.path())
+            .into_cleanup()?
+            .prune(true)?;
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
         assert!(victim_dir.is_dir());
         assert!(victim_dir.join("payload.txt").is_file());
         assert!(fs_err::symlink_metadata(symlink).is_err());
+        Ok(())
     }
 
     #[test]
     #[cfg(unix)]
-    fn prune_does_not_follow_archive_symlinks() {
+    fn prune_does_not_follow_archive_symlinks() -> std::io::Result<()> {
         use super::{Cache, CacheBucket};
 
-        let cache_root = tempfile::tempdir().unwrap();
-        let victim_root = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir()?;
+        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        let victim_root = tempfile::tempdir()?;
         let archives = cache_root.path().join(CacheBucket::Archive.to_str());
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = archives.join("escape");
 
-        fs_err::create_dir_all(&archives).unwrap();
-        fs_err::create_dir_all(&victim_dir).unwrap();
-        fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
-        fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
+        fs_err::create_dir_all(&archives)?;
+        fs_err::create_dir_all(&victim_dir)?;
+        fs_err::write(victim_dir.join("payload.txt"), "payload")?;
+        fs_err::os::unix::fs::symlink(&victim_dir, &symlink)?;
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let summary = Cache::from_path(cache_root.path())
+            .into_cleanup()?
+            .prune(false)?;
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
         assert!(victim_dir.is_dir());
         assert!(victim_dir.join("payload.txt").is_file());
         assert!(fs_err::symlink_metadata(symlink).is_err());
+        Ok(())
     }
 }
