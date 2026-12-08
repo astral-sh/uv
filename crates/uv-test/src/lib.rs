@@ -37,6 +37,7 @@ use walkdir::WalkDir;
 
 use uv_cache::{Cache, CacheBucket};
 use uv_fs::Simplified;
+use uv_fs::cachedir::ensure_cachedir_tag;
 use uv_python_discovery::PythonInstallation;
 use uv_python_types::{EnvironmentPreference, PythonPreference, PythonRequest, PythonVersion};
 use uv_static::EnvVars;
@@ -895,6 +896,7 @@ impl TestContext {
         let tmp = tempfile::TempDir::new_in(dir)?;
         self.cache_dir = ChildPath::new(tmp.path()).child("cache");
         fs_err::create_dir_all(&self.cache_dir)?;
+        ensure_cachedir_tag(&self.cache_dir)?;
         let replacement = format!("[{name}]/[CACHE_DIR]/");
         for pattern in Self::path_patterns(&self.cache_dir) {
             self.filters.insert(0, (pattern, replacement.clone()));
