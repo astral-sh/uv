@@ -722,10 +722,10 @@ pub struct CleanArgs {
     #[arg(value_hint = ValueHint::Other)]
     pub package: Vec<PackageName>,
 
-    /// Force removal of the cache, ignoring in-use checks.
+    /// Proceed without waiting for the cache lock or checking `CACHEDIR.TAG`.
     ///
-    /// By default, `uv cache clean` will block until no process is reading the cache. When
-    /// `--force` is used, `uv cache clean` will proceed without taking a lock.
+    /// By default, `uv cache clean` waits for other processes to finish using the cache and
+    /// requires a valid `CACHEDIR.TAG` file before removing contents from a nonempty directory.
     #[arg(long)]
     pub force: bool,
 }
@@ -748,10 +748,10 @@ pub struct PruneArgs {
     #[arg(long)]
     pub ci: bool,
 
-    /// Force removal of the cache, ignoring in-use checks.
+    /// Proceed without waiting for the cache lock or checking `CACHEDIR.TAG`.
     ///
-    /// By default, `uv cache prune` will block until no process is reading the cache. When
-    /// `--force` is used, `uv cache prune` will proceed without taking a lock.
+    /// By default, `uv cache prune` waits for other processes to finish using the cache and
+    /// requires a valid `CACHEDIR.TAG` file before removing contents from a nonempty directory.
     #[arg(long)]
     pub force: bool,
 }
