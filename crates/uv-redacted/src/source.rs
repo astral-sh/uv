@@ -68,7 +68,7 @@ fn collect_normalized_ranges(text: &str, ranges: &mut Vec<Range<usize>>) {
                     scanned += 2;
                     continue;
                 }
-                let Some((length, character)) = url_escape(&text[start + 1..]) else {
+                let Some((length, character)) = url_escape(&text[start + 1..], context) else {
                     continue;
                 };
                 (length + 1, character)
@@ -109,13 +109,14 @@ fn collect_normalized_ranges(text: &str, ranges: &mut Vec<Range<usize>>) {
 
 /// Decode one source escape after the backslash for URL recognition. Literal source quotes
 /// must keep their role as token boundaries, so leave escape spellings for quotes intact.
-fn url_escape(text: &str) -> Option<(usize, Option<char>)> {
+fn url_escape(text: &str, context: SourceContext) -> Option<(usize, Option<char>)> {
     let digits = match text.as_bytes().first()? {
         b'x' => 2,
         b'u' => 4,
         b'U' => 8,
         b'n' | b't' | b'r' => return Some((1, None)),
-        b' ' | b'\t' | b'\r' | b'\n' => {
+        // A physical newline ends a comment even when preceded by a backslash.
+        b' ' | b'\t' | b'\r' | b'\n' if context.quote().is_some() => {
             let length = text.len() - text.trim_start_matches([' ', '\t', '\r', '\n']).len();
             return text[..length].contains('\n').then_some((length, None));
         }
@@ -739,6 +740,15 @@ mod tests {
         ] {
             assert_eq!(components(input), [r#"pa"ss"#]);
         }
+    }
+
+    #[test]
+    fn comment_backslash_does_not_continue_the_line() {
+        let text = concat!(
+            "# https\\u003a//user:pass@example.invalid/ \\\n",
+            r#"no-build = "https\u003a//user:pa ss@example.invalid/""#
+        );
+        assert_eq!(components(text), ["pass", "pa ss"]);
     }
 
     #[test]
