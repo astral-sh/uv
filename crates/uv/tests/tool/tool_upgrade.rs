@@ -1678,7 +1678,7 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("executable-application")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade executable-application
       cause: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/executable-application/
@@ -1985,7 +1985,7 @@ async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
         .env_remove(EnvVars::index_username("MIRROR"))
         .env_remove(EnvVars::index_password("MIRROR"))
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade python-dotenv
       cause: Failed to fetch: http://[LOCALHOST]/simple/python-dotenv/
@@ -2032,6 +2032,52 @@ async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tool_upgrade_mixed_failures() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let server = MockServer::start().await;
+    let index = format!("{}/simple", server.uri());
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("--index-url")
+        .arg(&index)
+        .assert()
+        .success();
+
+    Mock::given(method("GET"))
+        .and(path("/simple/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("uninstalled")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    error: Failed to upgrade uninstalled
+      cause: `uninstalled` is not installed
+
+    hint: To install `uninstalled`, run `uv tool install uninstalled`.
+    ");
+}
+
+#[tokio::test]
 async fn tool_upgrade_resolution_hints() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
@@ -2073,6 +2119,7 @@ async fn tool_upgrade_resolution_hints() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade simple-launcher
+      cause: No solution found when resolving dependencies
       cause: Because simple-launcher was not found in the package registry and you require simple-launcher>0.1.0, we can conclude that your requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)

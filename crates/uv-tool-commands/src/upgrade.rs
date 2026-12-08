@@ -1,6 +1,6 @@
 use crate::common::finalize_tool_install;
+use crate::error::ToolError;
 use anyhow::{Context, Result};
-use itertools::Itertools;
 use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -34,7 +34,7 @@ use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
 use crate::common::{ToolLock, remove_entrypoints, tool_environment_spec};
-use uv_command_support::{ExitStatus, Printer, conjunction};
+use uv_command_support::{ExitStatus, Printer, UvError, conjunction};
 use uv_environment_operations::{
     EnvironmentResolution, EnvironmentUpdate, resolve_environment, sync_environment,
     update_environment,
@@ -63,7 +63,6 @@ pub async fn upgrade(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     let installed_tools = InstalledTools::from_settings()?.init()?;
     let _lock = installed_tools.lock().await?;
@@ -173,24 +172,15 @@ pub async fn upgrade(
                 }
             }
             Err(err) => {
-                errors.push((name, err));
+                trace!("Error trace: {err:?}");
+                errors.push(
+                    UvError::from(err).context(format!("Failed to upgrade {}", name.green())),
+                );
             }
         }
     }
 
-    if !errors.is_empty() {
-        for (name, err) in errors
-            .into_iter()
-            .sorted_unstable_by(|(name_a, _), (name_b, _)| name_a.cmp(name_b))
-        {
-            trace!("Error trace: {err:?}");
-            render_error(
-                &err.context(format!("Failed to upgrade {}", name.green())),
-                printer,
-            )?;
-        }
-        return Ok(ExitStatus::Failure);
-    }
+    UvError::batch(errors)?;
 
     if did_upgrade_tool.is_empty() && did_upgrade_environment.is_empty() {
         writeln!(printer.stderr(), "Nothing to upgrade")?;
@@ -312,7 +302,7 @@ async fn upgrade_tool(
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
-) -> Result<UpgradeReport> {
+) -> Result<UpgradeReport, ToolError> {
     let tool_locks = preview.is_enabled(PreviewFeature::ToolInstallLocks);
     // Ensure the tool is installed.
     let existing_tool_receipt = installed_tools
