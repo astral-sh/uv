@@ -15,7 +15,7 @@ use uv_cache::Cache;
 use uv_cache::CacheBucket;
 #[cfg(windows)]
 use uv_fs::cachedir::ensure_cachedir_tag;
-use uv_fs::cachedir::is_tagged;
+use uv_fs::cachedir::has_cachedir_tag;
 #[cfg(unix)]
 use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 use uv_static::EnvVars;
@@ -78,7 +78,7 @@ fn clean_all() -> Result<()> {
     ");
 
     assert!(context.cache_dir.child(".lock").is_file());
-    assert!(is_tagged(&context.cache_dir)?);
+    assert!(has_cachedir_tag(&context.cache_dir)?);
 
     Ok(())
 }

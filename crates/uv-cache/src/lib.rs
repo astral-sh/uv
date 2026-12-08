@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 
 use uv_cache_info::Timestamp;
 use uv_errors::{Hinted, Hints};
-use uv_fs::cachedir::{ensure_cachedir_tag, is_tagged};
+use uv_fs::cachedir::{ensure_cachedir_tag, has_cachedir_tag};
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, directories};
 use uv_normalize::PackageName;
 use uv_pypi_types::ResolutionMetadata;
@@ -593,7 +593,7 @@ impl Cache {
     ///
     /// With `force`, skip the cache tag check even if the lock was acquired.
     pub fn into_cleanup(self, force: bool) -> Result<CacheCleanup, Error> {
-        if force || is_tagged(&self.root)? {
+        if force || has_cachedir_tag(&self.root)? {
             return Ok(CacheCleanup(self));
         }
 

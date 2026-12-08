@@ -7,7 +7,7 @@ use std::{io, path};
 const HEADER: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// Check whether `CACHEDIR.TAG` begins with the cache directory signature.
-pub fn is_tagged(directory: &path::Path) -> io::Result<bool> {
+pub fn has_cachedir_tag(directory: &path::Path) -> io::Result<bool> {
     let mut tag = match fs_err::File::open(directory.join("CACHEDIR.TAG")) {
         Ok(tag) => tag,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
