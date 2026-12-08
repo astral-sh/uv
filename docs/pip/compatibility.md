@@ -16,18 +16,24 @@ workarounds, and a statement of intent for compatibility in the future.
 
 ## Installation order
 
-Within a batch of prepared wheels, uv finishes installing runtime dependencies before installing
-their dependents. This includes dependencies from selected extras. Independent packages can install
-concurrently. Packages in a dependency cycle install in alphabetical order by normalized name.
+Within each batch of wheels, uv installs a package's runtime dependencies before the package
+itself. This includes dependencies from selected extras. Dependency groups select additional
+packages to install. Group membership alone imposes no order between a package and the project.
 
-The order follows the dependency relationships recorded in the resolution. Inputs such as
-`uv pip sync` with a requirements file, `uv pip install --no-deps`, and `pylock.toml` can omit
-these relationships. When disabling build isolation for specific packages, uv installs those
-packages in a separate stage after the packages with build isolation.
+For example, if `app` depends on `lib` and both provide the same console script, uv installs `lib`
+first and the script from `app` takes precedence. The same applies to shared files. Unrelated
+packages can install concurrently, so either package can overwrite the other's files or scripts.
+Uninstalling a package can also remove files shared with another package. Use
+`--preview-features detect-module-conflicts` to help identify overlapping modules.
 
-When unrelated wheels contain the same file, either wheel can overwrite the other. Uninstalling one
-can remove files shared with the other. The `--preview-features detect-module-conflicts` option can
-help identify overlapping modules.
+When packages form a cycle, uv installs their dependencies outside the cycle first, then installs
+the packages in the cycle in alphabetical order by normalized name. By comparison, `pip`
+[documents installing the first package it encounters in a cycle last](https://pip.pypa.io/en/stable/cli/pip_install/#installation-order).
+
+uv can only order packages by the dependencies recorded in the resolution. Those relationships may
+be missing with `uv pip sync` from a requirements file, `uv pip install --no-deps`, or
+`pylock.toml`. When you disable build isolation for specific packages with
+`--no-build-isolation-package`, uv installs them in a separate batch after the other packages.
 
 ## Configuration files and environment variables
 
