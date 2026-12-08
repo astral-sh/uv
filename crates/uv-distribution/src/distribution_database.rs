@@ -21,7 +21,7 @@ use uv_cache::{ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCa
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
-    ErrorKind as ClientErrorKind, RegistryClient, RequestBuilder, RetryState,
+    ErrorKind as ClientErrorKind, ProblemDetails, RegistryClient, RequestBuilder, RetryState,
 };
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
@@ -1372,7 +1372,17 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 debug!("Range not satisfiable while resuming `{url}`; abandoning resumed download");
                 return Err(err);
             }
-            resumed_response.error_for_status_ref()?;
+            if let Err(status_error) = resumed_response.error_for_status_ref() {
+                let problem_details = ProblemDetails::try_from_response(resumed_response).await;
+                return Err(Error::Client(
+                    ClientErrorKind::from_reqwest_with_problem_details(
+                        url.clone(),
+                        status_error,
+                        problem_details,
+                    )
+                    .into(),
+                ));
+            }
 
             response_kind = if resumed_response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                 let Some(range) = content_range(&resumed_response, offset, download_size) else {

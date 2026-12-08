@@ -9,7 +9,7 @@ use anyhow::Result;
 use assert_fs::fixture::{ChildPath, FileWriteStr, PathChild};
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -1214,6 +1214,7 @@ enum RangeResponse {
     InvalidContentRange,
     ShortBody,
     Unsatisfiable,
+    Forbidden,
 }
 
 #[derive(Default)]
@@ -1292,6 +1293,14 @@ fn wheel_response(
                 }
                 RangeResponse::InvalidContentRange => content_range_start = 0,
                 RangeResponse::ShortBody => body_end = Some(end - 1),
+                RangeResponse::Forbidden => {
+                    let problem_json = r#"{"status": 403, "title": "Forbidden", "detail": "This file is blocked by policy."}"#;
+                    return response
+                        .status(StatusCode::FORBIDDEN)
+                        .header(CONTENT_TYPE, "application/problem+json")
+                        .header(CONTENT_LENGTH, problem_json.len())
+                        .body(http_body_util::Full::new(Bytes::from(problem_json)).boxed());
+                }
                 RangeResponse::Unsatisfiable => {
                     assert_eq!(start, size);
                     return response
@@ -1596,6 +1605,33 @@ fn direct_url_range_size_mismatch() {
     ");
     // Two streaming attempts precede the download fallback; the range mismatch ends the attempt.
     assert_eq!(requests.full.load(Ordering::Relaxed), 3);
+}
+
+/// A failed resumed download shows the RFC 9457 Problem Details from the range response.
+#[test]
+fn direct_url_range_resume_problem_details() {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard, requests, _) = wheel_server(&context, RangeResponse::Forbidden, 1);
+
+    let wheel_url = format!("{server}/build_tag-1.0.0-1-py2.py3-none-any.whl");
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("build-tag @ {wheel_url}"))
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
+        .env(EnvVars::RUST_LOG, "warn"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
+    error: Failed to download `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`
+      cause: Failed to fetch: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Server message: Forbidden, This file is blocked by policy.
+      cause: HTTP status client error (403 Forbidden) for url (http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 3);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 1);
 }
 
 #[test]
