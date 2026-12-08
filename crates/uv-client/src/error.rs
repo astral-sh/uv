@@ -23,6 +23,18 @@ use uv_normalize::PackageName;
 use uv_pypi_types::HashDigest;
 use uv_redacted::SafeUrl;
 
+/// Returns `true` if a `Content-Type` header value has the given media type, e.g.,
+/// `application/json`.
+///
+/// Media type parameters (e.g., `charset=utf-8`) are ignored and the type is compared
+/// case-insensitively, per [RFC 9110 §8.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1).
+pub fn is_media_type(content_type: &str, media_type: &str) -> bool {
+    let essence = content_type
+        .split_once(';')
+        .map_or(content_type, |(essence, _parameters)| essence);
+    essence.trim().eq_ignore_ascii_case(media_type)
+}
+
 /// RFC 9457 Problem Details for HTTP APIs
 ///
 /// This structure represents the standard format for machine-readable details
@@ -68,7 +80,8 @@ impl ProblemDetails {
     /// Try to parse a response body as RFC 9457 Problem Details.
     ///
     /// Returns `None` if parsing fails. The caller is responsible for checking
-    /// that the content type is `application/problem+json` before calling this.
+    /// that the content type is `application/problem+json` (see [`is_media_type`])
+    /// before calling this.
     pub fn try_from_response_body(body: &[u8]) -> Option<Self> {
         match serde_json::from_slice(body) {
             Ok(details) => Some(details),
@@ -89,7 +102,7 @@ impl ProblemDetails {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
-            .is_some_and(|ct| ct == Self::CONTENT_TYPE);
+            .is_some_and(|content_type| is_media_type(content_type, Self::CONTENT_TYPE));
         if !is_problem {
             return None;
         }
@@ -800,6 +813,8 @@ impl std::error::Error for WrappedReqwestError {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -830,6 +845,20 @@ mod tests {
             problem_details.instance,
             Some("/account/12345/msgs/abc".to_string())
         );
+    }
+
+    #[test_case("application/problem+json", "application/problem+json", true; "exact")]
+    #[test_case("application/problem+json; charset=utf-8", "application/problem+json", true; "with parameter")]
+    #[test_case("application/problem+json;charset=utf-8", "application/problem+json", true; "with parameter without whitespace")]
+    #[test_case("application/problem+json ; charset=utf-8", "application/problem+json", true; "whitespace before parameter")]
+    #[test_case("Application/Problem+JSON", "application/problem+json", true; "mixed case")]
+    #[test_case("application/json; charset=utf-8", "application/json", true; "json with parameter")]
+    #[test_case("application/json", "application/problem+json", false; "different subtype")]
+    #[test_case("application/problem+json", "application/json", false; "structured syntax suffix")]
+    #[test_case("application/problem+jsonx; charset=utf-8", "application/problem+json", false; "longer subtype")]
+    #[test_case("text/html; charset=utf-8", "application/json", false; "html")]
+    fn test_is_media_type(content_type: &str, media_type: &str, expected: bool) {
+        assert_eq!(is_media_type(content_type, media_type), expected);
     }
 
     #[test]

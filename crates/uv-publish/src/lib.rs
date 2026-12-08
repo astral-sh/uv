@@ -33,6 +33,7 @@ use uv_cache::{Cache, Refresh};
 use uv_client::{
     BaseClient, ClientBuildError, DEFAULT_MAX_REDIRECTS, MetadataFormat, OwnedArchive,
     ProblemDetails, RegistryClientBuilder, RequestBuilder, RetryParsingError, RetryState,
+    is_media_type,
 };
 use uv_configuration::{KeyringProviderType, TrustedPublishing};
 use uv_distribution_filename::{DistFilename, SourceDistExtension, SourceDistFilename};
@@ -465,7 +466,8 @@ impl PublishSendError {
     ///       instead. See https://test.pypi.org/help/#apitoken and https://test.pypi.org/help/#trusted-publishers
     /// ```
     fn extract_error_message(body: String, content_type: Option<&str>) -> String {
-        if content_type == Some("application/json") {
+        if content_type.is_some_and(|content_type| is_media_type(content_type, "application/json"))
+        {
             #[derive(Deserialize)]
             struct ErrorBody {
                 code: String,
@@ -1477,7 +1479,9 @@ impl PublishSession<'_> {
         }
 
         // Try to parse as RFC 9457 Problem Details.
-        if content_type.as_deref() == Some(ProblemDetails::CONTENT_TYPE)
+        if content_type
+            .as_deref()
+            .is_some_and(|content_type| is_media_type(content_type, ProblemDetails::CONTENT_TYPE))
             && let Some(problem) = ProblemDetails::try_from_response_body(upload_error.as_bytes())
             && let Some(description) = problem.description()
         {
