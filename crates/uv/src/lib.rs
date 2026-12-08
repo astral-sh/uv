@@ -3147,30 +3147,36 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            match error {
-                UvError::User(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Failure.into()
-                }
-                UvError::Argument(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
-                UvError::Unexpected(err) => {
-                    trace!(
-                        "Error chain:\n{}",
-                        uv_errors::debug_error_chain(err.as_ref())
-                    );
-                    if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                        trace!("Error backtrace:\n{}", err.backtrace());
-                    }
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
+            write_command_error(&error, printer).expect("writing to stderr should not fail");
+            if error.has_user_error() {
+                ExitStatus::Failure.into()
+            } else {
+                ExitStatus::Error.into()
             }
         }
     }
+}
+
+/// Render the diagnostic and hints for each independent failure.
+fn write_command_error(error: &UvError, printer: Printer) -> std::fmt::Result {
+    let err = match error {
+        UvError::User(err) | UvError::Argument(err) => err,
+        UvError::Unexpected(err) => {
+            trace!(
+                "Error chain:\n{}",
+                uv_errors::debug_error_chain(err.as_ref())
+            );
+            if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
+                trace!("Error backtrace:\n{}", err.backtrace());
+            }
+            err
+        }
+        UvError::Batch(errors) => {
+            for error in errors {
+                write_command_error(error, printer)?;
+            }
+            return Ok(());
+        }
+    };
+    commands::diagnostics::write_error_chain(err, printer)
 }

@@ -46,9 +46,35 @@ pub enum UvError {
     /// An unexpected internal or environmental error.
     #[error(transparent)]
     Unexpected(anyhow::Error),
+
+    /// Independent command failures, in diagnostic order.
+    #[error("Multiple operations failed")]
+    Batch(Vec<Self>),
 }
 
 impl UvError {
+    /// Propagate the failures collected while running independent operations.
+    pub fn batch_result(mut errors: Vec<Self>) -> Result<(), Self> {
+        if errors.len() > 1 {
+            return Err(Self::Batch(errors));
+        }
+        match errors.pop() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether any operation failed due to invalid or unsatisfiable user input.
+    ///
+    /// Retrying an unexpected failure still leaves that part of the request unsatisfied.
+    pub fn has_user_error(&self) -> bool {
+        match self {
+            Self::User(_) => true,
+            Self::Argument(_) | Self::Unexpected(_) => false,
+            Self::Batch(errors) => errors.iter().any(Self::has_user_error),
+        }
+    }
+
     /// Create a user-facing error.
     pub fn user(error: impl Into<anyhow::Error>) -> Self {
         Self::User(error.into())
@@ -64,13 +90,30 @@ impl UvError {
         Self::Unexpected(error)
     }
 
-    /// Add command-specific context to a user error without changing unexpected errors.
+    /// Attach diagnostic context to a classified command error.
+    #[must_use]
+    pub fn context(self, context: String) -> Self {
+        match self {
+            Self::User(error) => Self::User(error.context(context)),
+            Self::Argument(error) => Self::Argument(error.context(context)),
+            Self::Unexpected(error) => Self::Unexpected(error.context(context)),
+            Self::Batch(errors) => Self::Batch(
+                errors
+                    .into_iter()
+                    .map(|error| error.context(context.clone()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Add command-specific context to a single user error.
     #[must_use]
     pub fn map_user(self, context: impl FnOnce(anyhow::Error) -> anyhow::Error) -> Self {
         match self {
             Self::User(error) => Self::User(context(error)),
             Self::Argument(error) => Self::Argument(error),
             Self::Unexpected(error) => Self::Unexpected(error),
+            Self::Batch(errors) => Self::Batch(errors),
         }
     }
 }
