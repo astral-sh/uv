@@ -15734,3 +15734,109 @@ async fn add_malware_detected() {
     error: Malware detected in one or more dependencies that would be installed; aborting sync. Set `UV_MALWARE_CHECK=0` to bypass this check.
     ");
 }
+
+/// Removing one dependency that shares a top-level module with another installed dependency must
+/// not delete module files still owned by the remaining dependency.
+#[test]
+fn remove_preserves_shared_module_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let app_dir = context.temp_dir.child("app");
+    app_dir.create_dir_all()?;
+
+    let pkg_a = context.temp_dir.child("pkg-a");
+    pkg_a.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "pkg-a"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv.build-backend]
+        module-name = "sharedmod"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    pkg_a
+        .child("src/sharedmod/__init__.py")
+        .write_str("VERSION = 'a'\n")?;
+    pkg_a
+        .child("src/sharedmod/only_a.py")
+        .write_str("VALUE = 'a'\n")?;
+
+    let pkg_b = context.temp_dir.child("pkg-b");
+    pkg_b.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "pkg-b"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv.build-backend]
+        module-name = "sharedmod"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    pkg_b
+        .child("src/sharedmod/__init__.py")
+        .write_str("VERSION = 'b'\n")?;
+    pkg_b
+        .child("src/sharedmod/only_b.py")
+        .write_str("VALUE = 'b'\n")?;
+
+    context
+        .init()
+        .arg("--app")
+        .current_dir(&app_dir)
+        .assert()
+        .success();
+
+    context
+        .add()
+        .arg(pkg_a.path())
+        .current_dir(&app_dir)
+        .assert()
+        .success();
+    context
+        .add()
+        .arg(pkg_b.path())
+        .current_dir(&app_dir)
+        .assert()
+        .success();
+
+    context
+        .run()
+        .arg("python")
+        .arg("-c")
+        .arg("import sharedmod; assert sharedmod.VERSION == 'b'")
+        .current_dir(&app_dir)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove()
+        .arg("pkg-a")
+        .current_dir(&app_dir), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 2 packages in [TIME]
+    Installed 1 package in [TIME]
+     ~ app==0.1.0 (from file://[TEMP_DIR]/app)
+     - pkg-a==0.1.0 (from file://[TEMP_DIR]/pkg-a)
+    "
+    );
+
+    context
+        .run()
+        .arg("python")
+        .arg("-c")
+        .arg("import importlib.util, sharedmod, sharedmod.only_b; assert sharedmod.VERSION == 'b'; assert importlib.util.find_spec('sharedmod.only_a') is None")
+        .current_dir(&app_dir)
+        .assert()
+        .success();
+
+    Ok(())
+}

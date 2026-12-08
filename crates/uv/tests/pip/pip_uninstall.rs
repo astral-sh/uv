@@ -732,3 +732,75 @@ fn yes_short_flag() {
     "
     );
 }
+
+/// Uninstalling one distribution must not delete module files still owned by another remaining
+/// distribution (e.g., `xgboost` and `xgboost-cpu` both providing `xgboost`).
+#[test]
+fn uninstall_preserves_shared_module_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pkg_a = context.temp_dir.child("pkg-a");
+    pkg_a.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "pkg-a"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv.build-backend]
+        module-name = "sharedmod"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    pkg_a
+        .child("src/sharedmod/__init__.py")
+        .write_str("VERSION = 'a'\n")?;
+    pkg_a
+        .child("src/sharedmod/only_a.py")
+        .write_str("VALUE = 'a'\n")?;
+
+    let pkg_b = context.temp_dir.child("pkg-b");
+    pkg_b.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "pkg-b"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv.build-backend]
+        module-name = "sharedmod"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    pkg_b
+        .child("src/sharedmod/__init__.py")
+        .write_str("VERSION = 'b'\n")?;
+    pkg_b
+        .child("src/sharedmod/only_b.py")
+        .write_str("VALUE = 'b'\n")?;
+
+    context.pip_install().arg("./pkg-a").assert().success();
+    context.pip_install().arg("./pkg-b").assert().success();
+
+    context
+        .assert_command("import sharedmod; assert sharedmod.VERSION == 'b'")
+        .success();
+
+    uv_snapshot!(context.filters(), context.pip_uninstall()
+        .arg("pkg-a"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Uninstalled 1 package in [TIME]
+     - pkg-a==0.1.0 (from file://[TEMP_DIR]/pkg-a)
+    "
+    );
+
+    context
+        .assert_command("import sharedmod, sharedmod.only_b; assert sharedmod.VERSION == 'b'")
+        .success();
+    assert!(!context.site_packages().join("sharedmod/only_a.py").exists());
+
+    Ok(())
+}

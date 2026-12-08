@@ -1,16 +1,18 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Display;
+use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use rustc_hash::FxHashSet;
 use tracing::trace;
 
 use uv_fs::write_atomic_sync;
 use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
-use crate::wheel::read_record;
+use crate::wheel::{read_record, read_record_into_iter};
 use crate::{Error, Layout};
 
 /// Uninstall the wheel represented by the given `.dist-info` directory.
@@ -44,12 +46,37 @@ pub fn uninstall_wheel(
     #[cfg(windows)]
     let itself = std::env::current_exe().ok();
 
+    let normalized_dist_info = normalize_path(dist_info);
+    let entries = record
+        .iter()
+        .filter(|entry| is_path_in_scheme(&entry.path, site_packages, &distribution, layout))
+        .map(|entry| {
+            let path = site_packages.join(&entry.path);
+            let normalized = normalize_path(&path);
+            (path, normalized)
+        })
+        .collect::<Vec<_>>();
+
+    let candidate_paths: FxHashSet<PathBuf> = entries
+        .iter()
+        .filter(|(_, normalized)| !normalized.starts_with(&normalized_dist_info))
+        .map(|(_, normalized)| normalized.clone())
+        .collect();
+
+    let protected = if candidate_paths.is_empty() {
+        FxHashSet::default()
+    } else {
+        collect_protected_paths(dist_info, site_packages, layout, &candidate_paths)
+    };
+
     // Uninstall the files, keeping track of any directories that are left empty.
     let mut visited = BTreeSet::new();
-    for entry in &record {
-        let path = site_packages.join(&entry.path);
-
-        if !is_path_in_scheme(&entry.path, site_packages, &distribution, layout) {
+    for (path, normalized) in entries {
+        if protected.contains(&normalized) {
+            trace!(
+                "Skipping file owned by another distribution: {}",
+                path.display()
+            );
             continue;
         }
 
@@ -116,30 +143,47 @@ pub fn uninstall_wheel(
                 break;
             }
 
-            // If the directory contains a `__pycache__` directory, always remove it. `__pycache__`
-            // may or may not be listed in the RECORD, but installers are expected to be smart
-            // enough to remove it either way.
-            let pycache = path.join("__pycache__");
-            match fs_err::remove_dir_all(&pycache) {
-                Ok(()) => {
-                    trace!("Removed directory: {}", pycache.display());
-                    dir_count += 1;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-
             // Try to read from the directory. If it doesn't exist, assume we deleted it in a
             // previous iteration.
-            let mut read_dir = match fs_err::read_dir(path) {
+            let read_dir = match fs_err::read_dir(path) {
                 Ok(read_dir) => read_dir,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
                 Err(err) => return Err(err.into()),
             };
 
-            // If the directory is not empty, we're done.
-            if read_dir.next().is_some() {
+            let mut has_pycache = false;
+            let mut has_other_entries = false;
+            for entry in read_dir {
+                let entry = entry?;
+                if entry.file_name() == "__pycache__"
+                    && entry.file_type().is_ok_and(|file_type| file_type.is_dir())
+                {
+                    has_pycache = true;
+                } else {
+                    has_other_entries = true;
+                    break;
+                }
+            }
+
+            // If the directory still has entries besides `__pycache__` (for example, files owned
+            // by another distribution), keep both the directory and its `__pycache__`.
+            if has_other_entries {
                 break;
+            }
+
+            // If the directory only contains `__pycache__`, remove it too. `__pycache__` may or
+            // may not be listed in the RECORD, but installers are expected to be smart enough to
+            // remove it either way when the parent directory has no remaining module files.
+            if has_pycache {
+                let pycache = path.join("__pycache__");
+                match fs_err::remove_dir_all(&pycache) {
+                    Ok(()) => {
+                        trace!("Removed directory: {}", pycache.display());
+                        dir_count += 1;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
 
             fs_err::remove_dir(path)?;
@@ -159,6 +203,63 @@ pub fn uninstall_wheel(
         file_count,
         dir_count,
     })
+}
+
+/// Collect normalized paths from `candidate_paths` that are also listed in another installed
+/// distribution's `RECORD` file.
+fn collect_protected_paths(
+    dist_info: &Path,
+    site_packages: &Path,
+    layout: &Layout,
+    candidate_paths: &FxHashSet<PathBuf>,
+) -> FxHashSet<PathBuf> {
+    let mut search_dirs = Vec::with_capacity(3);
+    search_dirs.push(normalize_path(site_packages));
+    for directory in [&layout.scheme.purelib, &layout.scheme.platlib] {
+        let normalized = normalize_path(directory);
+        if !search_dirs.contains(&normalized) {
+            search_dirs.push(normalized);
+        }
+    }
+
+    let normalized_dist_info = normalize_path(dist_info);
+    let mut protected = FxHashSet::default();
+
+    for search_dir in search_dirs {
+        let Ok(entries) = fs_err::read_dir(&search_dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let entry_path = entry.path();
+            if entry_path
+                .extension()
+                .is_none_or(|extension| extension != "dist-info")
+                || !entry_path.is_dir()
+            {
+                continue;
+            }
+            if normalize_path(&entry_path) == normalized_dist_info {
+                continue;
+            }
+            let Ok(record_file) = fs_err::File::open(entry_path.join("RECORD")) else {
+                continue;
+            };
+            for record_entry in read_record_into_iter(BufReader::new(record_file)) {
+                let Ok(record_entry) = record_entry else {
+                    break;
+                };
+                let normalized = normalize_path(&search_dir.join(&record_entry.path));
+                if candidate_paths.contains(&normalized) {
+                    protected.insert(normalized);
+                }
+            }
+        }
+    }
+
+    protected
 }
 
 static WARNED_FOR_RECORD_ENTRY_PACKAGE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -666,5 +767,163 @@ mod tests {
             "uninstall must not remove site-packages itself"
         );
         assert!(sibling_init.exists(), "sibling package must not be removed");
+    }
+
+    /// Regression test for <https://github.com/astral-sh/uv/issues/22186>.
+    ///
+    /// When two differently named distributions share files in `site-packages` or `scripts`
+    /// (such as `xgboost` and `xgboost-cpu` both providing `xgboost`), uninstalling one must
+    /// not delete files still listed in the remaining distribution's `RECORD` or remove its
+    /// `__pycache__` directory.
+    #[test]
+    fn test_uninstall_wheel_preserves_shared_files() {
+        let venv = assert_fs::TempDir::new().unwrap();
+        let site_packages = venv.child("lib/python3.12/site-packages");
+        let bin_dir = venv.child("bin");
+        site_packages.create_dir_all().unwrap();
+        bin_dir.create_dir_all().unwrap();
+
+        let shared_init = site_packages.child("sharedpkg/__init__.py");
+        shared_init.write_str("VERSION = 'b'\n").unwrap();
+        let shared_core = site_packages.child("sharedpkg/core.py");
+        shared_core.touch().unwrap();
+        let only_a = site_packages.child("sharedpkg/only_a.py");
+        only_a.touch().unwrap();
+        let only_b = site_packages.child("sharedpkg/only_b.py");
+        only_b.touch().unwrap();
+        let pycache_file = site_packages.child("sharedpkg/__pycache__/__init__.cpython-312.pyc");
+        pycache_file.touch().unwrap();
+        let shared_cli = bin_dir.child("shared-cli");
+        shared_cli.touch().unwrap();
+
+        let pkg_a_dist_info = site_packages.child("pkg_a-1.0.0.dist-info");
+        pkg_a_dist_info.create_dir_all().unwrap();
+        pkg_a_dist_info.child("METADATA").touch().unwrap();
+        pkg_a_dist_info
+            .child("RECORD")
+            .write_str(&indoc::indoc! {"
+                sharedpkg/__init__.py,,0
+                sharedpkg/core.py,,0
+                sharedpkg/only_a.py,,0
+                ../../../bin/shared-cli,,0
+                pkg_a-1.0.0.dist-info/METADATA,,0
+                pkg_a-1.0.0.dist-info/RECORD,,0
+            "})
+            .unwrap();
+
+        let pkg_b_dist_info = site_packages.child("pkg_b-1.0.0.dist-info");
+        pkg_b_dist_info.create_dir_all().unwrap();
+        pkg_b_dist_info.child("METADATA").touch().unwrap();
+        pkg_b_dist_info
+            .child("RECORD")
+            .write_str(&indoc::indoc! {"
+                sharedpkg/__init__.py,,0
+                sharedpkg/core.py,,0
+                sharedpkg/only_b.py,,0
+                ../../../bin/shared-cli,,0
+                pkg_b-1.0.0.dist-info/METADATA,,0
+                pkg_b-1.0.0.dist-info/RECORD,,0
+            "})
+            .unwrap();
+
+        let layout = Layout {
+            sys_executable: venv.path().join("bin/python"),
+            python_version: (3, 12),
+            os_name: "posix".to_string(),
+            scheme: Scheme {
+                purelib: site_packages.to_path_buf(),
+                platlib: site_packages.to_path_buf(),
+                scripts: bin_dir.to_path_buf(),
+                data: venv.path().to_path_buf(),
+                include: venv.path().join("include/python3.12"),
+            },
+        };
+
+        uninstall_wheel(pkg_a_dist_info.path(), "pkg-a 1.0.0", &layout).unwrap();
+
+        assert!(
+            !pkg_a_dist_info.exists(),
+            "uninstalled dist-info must be removed"
+        );
+        assert!(!only_a.exists(), "file unique to pkg-a must be removed");
+        assert!(
+            shared_init.exists(),
+            "shared __init__.py owned by pkg-b must be preserved"
+        );
+        assert!(
+            shared_core.exists(),
+            "shared core.py owned by pkg-b must be preserved"
+        );
+        assert!(only_b.exists(), "file unique to pkg-b must be preserved");
+        assert!(
+            shared_cli.exists(),
+            "shared script owned by pkg-b must be preserved"
+        );
+        assert!(
+            pycache_file.exists(),
+            "__pycache__ in shared module directory must be preserved"
+        );
+        assert!(pkg_b_dist_info.exists(), "pkg-b dist-info must remain");
+
+        uninstall_wheel(pkg_b_dist_info.path(), "pkg-b 1.0.0", &layout).unwrap();
+
+        assert!(
+            !pkg_b_dist_info.exists(),
+            "pkg-b dist-info must be removed on final uninstall"
+        );
+        assert!(
+            !site_packages.child("sharedpkg").exists(),
+            "shared module directory must be removed once no distribution owns it"
+        );
+        assert!(
+            !shared_cli.exists(),
+            "shared script must be removed once no distribution owns it"
+        );
+    }
+
+    /// A sibling `.dist-info` directory without a `RECORD` file must not prevent uninstalling
+    /// another distribution.
+    #[test]
+    fn test_uninstall_wheel_ignores_sibling_without_record() {
+        let venv = assert_fs::TempDir::new().unwrap();
+        let site_packages = venv.child("lib/python3.12/site-packages");
+        site_packages.create_dir_all().unwrap();
+
+        let init_py = site_packages.child("mypkg/__init__.py");
+        init_py.touch().unwrap();
+
+        let dist_info = site_packages.child("mypkg-1.0.0.dist-info");
+        dist_info.create_dir_all().unwrap();
+        dist_info.child("METADATA").touch().unwrap();
+        dist_info
+            .child("RECORD")
+            .write_str(&indoc::indoc! {"
+                mypkg/__init__.py,,0
+                mypkg-1.0.0.dist-info/METADATA,,0
+                mypkg-1.0.0.dist-info/RECORD,,0
+            "})
+            .unwrap();
+
+        let broken_sibling = site_packages.child("broken-1.0.0.dist-info");
+        broken_sibling.create_dir_all().unwrap();
+
+        let layout = Layout {
+            sys_executable: venv.path().join("bin/python"),
+            python_version: (3, 12),
+            os_name: "posix".to_string(),
+            scheme: Scheme {
+                purelib: site_packages.to_path_buf(),
+                platlib: site_packages.to_path_buf(),
+                scripts: venv.path().join("bin"),
+                data: venv.path().to_path_buf(),
+                include: venv.path().join("include/python3.12"),
+            },
+        };
+
+        uninstall_wheel(dist_info.path(), "mypkg 1.0.0", &layout).unwrap();
+
+        assert!(!dist_info.exists());
+        assert!(!init_py.exists());
+        assert!(broken_sibling.exists());
     }
 }
