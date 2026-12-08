@@ -92,11 +92,11 @@ mod error_tests {
 
     #[test]
     fn empty_and_single_error_batches() -> anyhow::Result<()> {
-        UvError::batch_result(Vec::new())?;
+        UvError::batch(Vec::new())?;
 
         let error = UvError::user(anyhow::anyhow!("missing requirement"))
             .context("Failed to resolve".to_string());
-        let Err(UvError::User(error)) = UvError::batch_result(vec![error]) else {
+        let Err(UvError::User(error)) = UvError::batch(vec![error]) else {
             bail!("expected the individual user error");
         };
         assert_snapshot!(format!("{error:#}"), @"Failed to resolve: missing requirement");
@@ -105,14 +105,14 @@ mod error_tests {
 
     #[test]
     fn user_failure_takes_precedence_in_a_mixed_batch() {
-        let errors = UvError::batch_result(vec![
+        let errors = UvError::batch(vec![
             UvError::unexpected(anyhow::anyhow!("index unavailable")),
             UvError::argument(anyhow::anyhow!("invalid argument")),
         ])
         .expect_err("both operations failed");
         assert!(!errors.has_user_error());
 
-        let mixed = UvError::batch_result(vec![
+        let mixed = UvError::batch(vec![
             errors,
             UvError::user(anyhow::anyhow!("missing requirement")),
         ])

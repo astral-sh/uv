@@ -47,14 +47,21 @@ pub enum UvError {
     #[error(transparent)]
     Unexpected(anyhow::Error),
 
-    /// Independent command failures, in diagnostic order.
+    /// Independent failures in the order the CLI should report them.
     #[error("Multiple operations failed")]
     Batch(Vec<Self>),
 }
 
 impl UvError {
-    /// Propagate the failures collected while running independent operations.
-    pub fn batch_result(mut errors: Vec<Self>) -> Result<(), Self> {
+    /// Combine errors from independent operations into a single result.
+    ///
+    /// Returns `Ok(())` if there are no errors and `Err(error)` for a single error.
+    /// Multiple errors are grouped in [`Self::Batch`] and reported by the CLI in
+    /// the order supplied.
+    ///
+    /// Use `UvError::batch(errors)?` after trying all operations to propagate any
+    /// failures and continue only if every operation succeeded.
+    pub fn batch(mut errors: Vec<Self>) -> Result<(), Self> {
         if errors.len() > 1 {
             return Err(Self::Batch(errors));
         }
@@ -64,9 +71,10 @@ impl UvError {
         }
     }
 
-    /// Whether any operation failed due to invalid or unsatisfiable user input.
+    /// Whether this error is a [`Self::User`] error or contains one in a batch.
     ///
-    /// Retrying an unexpected failure still leaves that part of the request unsatisfied.
+    /// A user error determines the exit status even if other operations failed
+    /// unexpectedly. Retrying those operations cannot resolve the user error.
     pub fn has_user_error(&self) -> bool {
         match self {
             Self::User(_) => true,
