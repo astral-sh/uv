@@ -16,9 +16,15 @@ use uv_command_support::UvError;
 use uv_errors::{Hinted, Hints};
 
 /// Render the diagnostic and hints for each independent failure.
-pub(crate) fn write_command_error(error: &UvError, stream: &mut impl fmt::Write) -> fmt::Result {
+/// Argument errors remain visible in silent mode.
+pub(crate) fn write_command_error(
+    error: &UvError,
+    stream: &mut impl fmt::Write,
+    silent: bool,
+) -> fmt::Result {
     let err = match error {
-        UvError::User(err) | UvError::Argument(err) => err,
+        UvError::User(err) => err,
+        UvError::Argument(err) => return write_error_chain(err, stream),
         UvError::Unexpected(err) => {
             trace!(
                 "Error chain:\n{}",
@@ -31,12 +37,15 @@ pub(crate) fn write_command_error(error: &UvError, stream: &mut impl fmt::Write)
         }
         UvError::Batch(errors) => {
             for error in errors {
-                write_command_error(error, stream)?;
+                write_command_error(error, stream, silent)?;
             }
             return Ok(());
         }
     };
-    write_error_chain(err, stream)
+    if !silent {
+        write_error_chain(err, stream)?;
+    }
+    Ok(())
 }
 
 /// Format an error chain with the default user-facing hints and output settings.
@@ -133,7 +142,7 @@ mod tests {
         .context("Failed to upgrade tools".to_string());
 
         let mut output = String::new();
-        write_command_error(&error, &mut output)?;
+        write_command_error(&error, &mut output, false)?;
         assert_snapshot!(anstream::adapter::strip_str(&output), @"
         error: Failed to upgrade tools
           cause: `ruff` is not installed
@@ -146,6 +155,22 @@ mod tests {
 
         hint: To reinstall `black`, run `uv tool install --force black`.
         ");
+        Ok(())
+    }
+
+    #[test]
+    fn reports_only_argument_errors_in_silent_batches() -> anyhow::Result<()> {
+        let error = UvError::Batch(vec![
+            UvError::user(anyhow::anyhow!("invalid input")),
+            UvError::Batch(vec![
+                UvError::argument(anyhow::anyhow!("invalid argument")),
+                UvError::unexpected(anyhow::anyhow!("index unavailable")),
+            ]),
+        ]);
+
+        let mut output = String::new();
+        write_command_error(&error, &mut output, true)?;
+        assert_snapshot!(anstream::adapter::strip_str(&output), @"error: invalid argument");
         Ok(())
     }
 

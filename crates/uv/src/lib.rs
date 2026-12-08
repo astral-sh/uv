@@ -39,7 +39,7 @@ use uv_cli::{
     TopLevelArgs, WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
 };
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer, UvError};
+use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
 use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
@@ -3145,8 +3145,12 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            diagnostics::write_command_error(&error, &mut printer.stderr_important())
-                .expect("writing to stderr should not fail");
+            diagnostics::write_command_error(
+                &error,
+                &mut Stderr::Enabled,
+                printer == Printer::Silent,
+            )
+            .expect("writing to stderr should not fail");
             if error.has_user_error() {
                 ExitStatus::Failure.into()
             } else {
