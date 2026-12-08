@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::path::Path;
 
 use anstream::print;
@@ -387,18 +386,15 @@ pub async fn tree(
 
     match format {
         TreeFormat::Text => print!("{tree}"),
-        TreeFormat::Json => writeln!(
-            printer.stdout_important(),
-            "{}",
-            tree.to_json(match source {
-                TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
-                    TreeJsonTarget::Workspace(workspace.install_path())
-                }
-                TreeSource::Manifest(LockTarget::Script(script)) =>
-                    TreeJsonTarget::Script(&script.path),
-                TreeSource::Lockfile(workspace) => TreeJsonTarget::Workspace(workspace.root()),
-            })?
-        )?,
+        TreeFormat::Json => printer.write_json(&tree.to_json(match source {
+            TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
+                TreeJsonTarget::Workspace(workspace.install_path())
+            }
+            TreeSource::Manifest(LockTarget::Script(script)) => {
+                TreeJsonTarget::Script(&script.path)
+            }
+            TreeSource::Lockfile(workspace) => TreeJsonTarget::Workspace(workspace.root()),
+        })?)?,
     }
 
     Ok(ExitStatus::Success)

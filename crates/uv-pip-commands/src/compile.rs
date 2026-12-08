@@ -55,7 +55,7 @@ use uv_workspace::WorkspaceCache;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
 use uv_command_support::Printer;
-use uv_command_support::{ExitStatus, OutputWriter, UvError};
+use uv_command_support::{ExitStatus, OutputStyle, OutputWriter, UvError};
 use uv_python_discovery::PythonDownloadReporter;
 use uv_resolve_operations::locked_requirements::{
     LockedRequirements, read_pylock_toml_requirements, read_requirements_txt,
@@ -601,7 +601,11 @@ pub async fn pip_compile(
     }
 
     // Write the resolved dependencies to the output channel.
-    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file);
+    let mut writer = OutputWriter::new(
+        !quiet || output_file.is_none(),
+        output_file,
+        OutputStyle::Styled,
+    );
 
     if include_header {
         writeln!(

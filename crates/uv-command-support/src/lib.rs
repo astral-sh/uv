@@ -153,18 +153,30 @@ pub fn elapsed(duration: Duration) -> String {
     }
 }
 
+/// Whether the output contains terminal styling or already serialized data.
+#[derive(Clone, Copy)]
+pub enum OutputStyle {
+    Styled,
+    Raw,
+}
+
 /// A multicasting writer that writes to both the standard output and an output file, if present.
 pub struct OutputWriter<'a> {
     stdout: Option<Either<anstream::Stdout, BufWriter<anstream::Stdout>>>,
     output_file: Option<&'a Path>,
     buffer: Vec<u8>,
+    style: OutputStyle,
 }
 
 impl<'a> OutputWriter<'a> {
     /// Create a new output writer.
-    pub fn new(include_stdout: bool, output_file: Option<&'a Path>) -> Self {
+    pub fn new(include_stdout: bool, output_file: Option<&'a Path>, style: OutputStyle) -> Self {
         let stdout = include_stdout.then(|| {
-            let stdout = anstream::stdout();
+            let stdout = match style {
+                OutputStyle::Styled => anstream::stdout(),
+                // Pass serialized bytes through without interpreting control characters.
+                OutputStyle::Raw => anstream::AutoStream::always_ansi(std::io::stdout()),
+            };
             if stdout.is_terminal() {
                 Either::Left(stdout)
             } else {
@@ -175,6 +187,7 @@ impl<'a> OutputWriter<'a> {
             stdout,
             output_file,
             buffer: Vec::new(),
+            style,
         }
     }
 
@@ -183,7 +196,10 @@ impl<'a> OutputWriter<'a> {
         self.flush()?;
 
         if let Some(output_file) = self.output_file {
-            let stream = anstream::adapter::strip_bytes(&self.buffer).into_vec();
+            let stream = match self.style {
+                OutputStyle::Styled => anstream::adapter::strip_bytes(&self.buffer).into_vec(),
+                OutputStyle::Raw => self.buffer,
+            };
 
             // Devices and pipes must be opened directly: an atomic rename would replace them
             // with a regular file. Follow symlinks when checking the destination's file type.
