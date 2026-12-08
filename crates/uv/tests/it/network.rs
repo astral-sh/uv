@@ -595,11 +595,12 @@ async fn python_install_http_500() {
 
     uv_snapshot!(context.filters(), context
         .python_install()
+        .arg("--quiet")
         .arg("cpython-3.10.0-darwin-aarch64-none")
         .arg("--python-downloads-json-url")
         .arg(python_downloads_json.path())
         .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.10.0-[PLATFORM]
       cause: Request failed after 3 retries in [TIME]
@@ -627,7 +628,7 @@ async fn python_install_io_error() {
         .arg("--python-downloads-json-url")
         .arg(python_downloads_json.path())
         .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.10.0-[PLATFORM]
       cause: Request failed after 3 retries in [TIME]
