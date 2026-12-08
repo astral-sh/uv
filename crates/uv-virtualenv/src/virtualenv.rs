@@ -16,7 +16,8 @@ use regex::{Captures, regex};
 use tracing::{debug, trace};
 
 use crate::{Error, Prompt};
-use uv_fs::{CWD, PythonExt, Simplified, cachedir};
+use uv_fs::cachedir::ensure_cachedir_tag;
+use uv_fs::{CWD, PythonExt, Simplified};
 use uv_platform_tags::Os;
 use uv_pypi_types::Scheme;
 use uv_python_interpreter::{Interpreter, VirtualEnvironment};
@@ -221,7 +222,7 @@ pub(crate) fn create(
     let scripts = location.join(&interpreter.virtualenv().scripts);
 
     // Add the CACHEDIR.TAG.
-    cachedir::ensure_tag(&location)?;
+    ensure_cachedir_tag(&location)?;
 
     // Create a `.gitignore` file to ignore all files in the venv.
     fs_err::write(location.join(".gitignore"), "*")?;
