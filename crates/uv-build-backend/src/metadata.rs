@@ -25,7 +25,7 @@ use uv_pep508::{
 };
 use uv_pypi_types::{
     BuildKind, Identifier, IdentifierParseError, Keywords, Metadata23, ProjectUrls,
-    VerbatimParsedUrl,
+    VerbatimParsedUrl, is_valid_script_name,
 };
 use uv_toml::deserialize_unique_map;
 
@@ -882,38 +882,37 @@ impl PyProjectToml {
     ///
     /// Returns `None` if no entrypoints were defined.
     pub(crate) fn to_entry_points(&self) -> Result<Option<String>, ValidationError> {
-        let mut writer = String::new();
-
-        if self.project.scripts.is_none()
-            && self.project.gui_scripts.is_none()
-            && self.project.entry_points.is_none()
-        {
+        let has_scripts = self.project.scripts.is_some() || self.project.gui_scripts.is_some();
+        if !has_scripts && self.project.entry_points.is_none() {
             return Ok(None);
         }
 
+        let mut writer = String::new();
         if let Some(scripts) = &self.project.scripts {
-            Self::write_group(&mut writer, "console_scripts", scripts)?;
+            Self::write_group(&mut writer, "console_scripts", scripts, true)?;
         }
         if let Some(gui_scripts) = &self.project.gui_scripts {
-            Self::write_group(&mut writer, "gui_scripts", gui_scripts)?;
+            Self::write_group(&mut writer, "gui_scripts", gui_scripts, true)?;
         }
         for (group, entries) in self.project.entry_points.iter().flatten() {
-            if group == "console_scripts" {
-                return Err(ValidationError::ReservedScripts);
-            }
-            if group == "gui_scripts" {
-                return Err(ValidationError::ReservedGuiScripts);
-            }
-            Self::write_group(&mut writer, group, entries)?;
+            let inherited_by_scripts = match group.as_str() {
+                "console_scripts" => return Err(ValidationError::ReservedScripts),
+                "gui_scripts" => return Err(ValidationError::ReservedGuiScripts),
+                // Even empty script sections inherit the entries in [DEFAULT].
+                "DEFAULT" => has_scripts,
+                _ => false,
+            };
+            Self::write_group(&mut writer, group, entries, inherited_by_scripts)?;
         }
         Ok(Some(writer))
     }
 
     /// Write a group to `entry_points.txt`.
-    fn write_group<'a>(
+    fn write_group(
         writer: &mut String,
         group: &str,
-        entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+        entries: &BTreeMap<String, String>,
+        validate_script_names: bool,
     ) -> Result<(), ValidationError> {
         if !group
             .chars()
@@ -928,18 +927,14 @@ impl PyProjectToml {
 
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
-            let compliant_name = name.chars().all(|character| {
-                character.is_alphanumeric() || matches!(character, '.' | '-' | '_')
-            });
-            let dot_only_name = name.chars().all(|character| character == '.');
-
-            if matches!(group, "console_scripts" | "gui_scripts")
-                && (name.is_empty() || dot_only_name || !compliant_name)
+            if validate_script_names {
+                if !is_valid_script_name(name) {
+                    return Err(ValidationError::InvalidScriptName(name.clone()));
+                }
+            } else if !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
             {
-                return Err(ValidationError::InvalidScriptName(name.clone()));
-            }
-
-            if !compliant_name {
                 warn!(
                     "Entrypoint names should consist of letters, numbers, dots, underscores and \
                     dashes; non-compliant name: {name}"
@@ -2147,6 +2142,35 @@ mod tests {
             .to_entry_points()
             .unwrap_err();
         format_err(err)
+    }
+
+    // Rust considers the combining mark U+0345 alphabetic. Python's word characters exclude it.
+    #[test_case("[project.scripts]", "a\u{0345}"; "console script with combining mark")]
+    #[test_case("[project.gui-scripts]", "a\u{0345}"; "GUI script with combining mark")]
+    #[test_case("[project.scripts]", "..."; "only dots")]
+    #[test_case("scripts = {}\n[project.entry-points.DEFAULT]", "a\u{0345}"; "inherited console script")]
+    #[test_case("gui-scripts = {}\n[project.entry-points.DEFAULT]", "foo+bar"; "inherited GUI script")]
+    fn invalid_script_name(header: &str, name: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            {header}
+            "{name}" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(matches!(
+            pyproject.to_entry_points(),
+            Err(ValidationError::InvalidScriptName(invalid)) if invalid == name
+        ));
+    }
+
+    #[test_case("[project.entry-points.DEFAULT]"; "defaults without scripts")]
+    #[test_case("scripts = {}\n[project.entry-points.default]"; "case-sensitive default group")]
+    fn allows_non_script_entry_point_name(header: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            {header}
+            "foo+bar" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(pyproject.to_entry_points().is_ok());
     }
 
     #[test]
