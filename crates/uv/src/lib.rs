@@ -1363,7 +1363,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                |err, printer| diagnostics::write_error_chain(err, printer.stderr_important()),
             )
             .await
         }

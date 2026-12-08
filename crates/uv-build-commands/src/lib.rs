@@ -17,7 +17,7 @@ use uv_build_backend::check_direct_build;
 use uv_build_frontend::SourceBuild;
 use uv_cache::{Cache, CacheBucket};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     BuildIsolation, BuildKind, BuildOptions, BuildOutput, Concurrency, Constraints,
     DependencyGroupsWithDefaults, DependencyMode, DependencyModifiers, HashCheckingMode,
@@ -165,6 +165,16 @@ impl Error {
     }
 }
 
+impl From<Error> for UvError {
+    fn from(error: Error) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
+        }
+    }
+}
+
 impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         match self {
@@ -277,7 +287,6 @@ pub async fn build_frontend(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     // Extract the resolver settings.
     let ResolverSettings {
@@ -526,7 +535,7 @@ pub async fn build_frontend(
     }))
     .await;
 
-    let mut status = ExitStatus::Success;
+    let mut errors = Vec::new();
     for (source, result) in results {
         match result {
             Ok(messages) => {
@@ -535,18 +544,13 @@ pub async fn build_frontend(
                 }
             }
             Err(err) => {
-                if !err.is_user_failure() {
-                    status = ExitStatus::Error;
-                } else if matches!(status, ExitStatus::Success) {
-                    status = ExitStatus::Failure;
-                }
-                let err = anyhow::Error::from(err).context(format!("Failed to build `{source}`"));
-                render_error(&err, printer)?;
+                errors.push(UvError::from(err).context(format!("Failed to build `{source}`")));
             }
         }
     }
 
-    Ok(status)
+    UvError::batch(errors)?;
+    Ok(ExitStatus::Success)
 }
 
 #[expect(clippy::fn_params_excessive_bools)]
