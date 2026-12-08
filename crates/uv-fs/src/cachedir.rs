@@ -50,7 +50,7 @@ fn add_tag<P: AsRef<path::Path>>(directory: P) -> io::Result<()> {
 ///
 /// Will return an error if The tag file doesn't exist and can't be created for any reason
 /// (the `directory` doesn't exist, permission error, can't write to the file etc.).
-pub fn ensure_tag<P: AsRef<path::Path>>(directory: P) -> io::Result<()> {
+pub fn ensure_cachedir_tag<P: AsRef<path::Path>>(directory: P) -> io::Result<()> {
     match add_tag(&directory) {
         Err(e) => match e.kind() {
             io::ErrorKind::AlreadyExists => Ok(()),

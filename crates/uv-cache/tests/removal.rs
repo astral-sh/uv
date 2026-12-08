@@ -7,6 +7,7 @@ use std::path::Path;
 
 use fs_err::{File, OpenOptions};
 use uv_cache::Cache;
+use uv_fs::cachedir::ensure_cachedir_tag;
 
 /// Return the file's metadata after syncing its allocated blocks.
 fn synced_metadata(path: &Path) -> io::Result<Metadata> {
@@ -19,7 +20,7 @@ fn synced_metadata(path: &Path) -> io::Result<Metadata> {
 #[test]
 fn remove_path_allocated_blocks() -> io::Result<()> {
     let cache = Cache::temp()?;
-    uv_fs::cachedir::ensure_tag(cache.root())?;
+    ensure_cachedir_tag(cache.root())?;
     let path = cache.root().join("cached.bin");
     fs_err::write(&path, [0])?;
     // Some filesystems store small files inline without allocating a block.
@@ -40,7 +41,7 @@ fn remove_path_allocated_blocks() -> io::Result<()> {
 #[test]
 fn prune_sparse_file() -> io::Result<()> {
     let cache = Cache::temp()?;
-    uv_fs::cachedir::ensure_tag(cache.root())?;
+    ensure_cachedir_tag(cache.root())?;
     // Prune treats unknown top-level directories as stale cache buckets.
     let stale = cache.root().join("stale-v0");
     let nested = stale.join("nested");
@@ -75,7 +76,7 @@ fn remove_path_retained_hardlink() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let cache = Cache::from_path(root.path().join("cache"));
     fs_err::create_dir(cache.root())?;
-    uv_fs::cachedir::ensure_tag(cache.root())?;
+    ensure_cachedir_tag(cache.root())?;
 
     let retained = root.path().join("retained.bin");
     fs_err::write(&retained, vec![0; 1024 * 1024])?;
@@ -97,7 +98,7 @@ fn remove_path_retained_hardlink() -> io::Result<()> {
 #[test]
 fn prune_hardlinks_once() -> io::Result<()> {
     let cache = Cache::temp()?;
-    uv_fs::cachedir::ensure_tag(cache.root())?;
+    ensure_cachedir_tag(cache.root())?;
     let first = cache.root().join("stale-v0");
     let second = cache.root().join("stale-v1");
     fs_err::create_dir(&first)?;

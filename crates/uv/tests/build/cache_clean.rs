@@ -13,6 +13,9 @@ use std::process::Command;
 
 use uv_cache::Cache;
 use uv_cache::CacheBucket;
+#[cfg(windows)]
+use uv_fs::cachedir::ensure_cachedir_tag;
+use uv_fs::cachedir::is_tagged;
 #[cfg(unix)]
 use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 use uv_static::EnvVars;
@@ -83,7 +86,7 @@ fn clean_all() -> Result<()> {
     ");
 
     assert!(context.cache_dir.child(".lock").is_file());
-    assert!(uv_fs::cachedir::is_tagged(&context.cache_dir)?);
+    assert!(is_tagged(&context.cache_dir)?);
 
     Ok(())
 }
@@ -634,7 +637,7 @@ fn clean_handles_verbatim_paths() -> Result<()> {
 
     // Attempt to create a file with a trailing dot (we need to make it verbatim to do so)
     uwsgi_shard.create_dir_all()?;
-    uv_fs::cachedir::ensure_tag(&context.cache_dir)?;
+    ensure_cachedir_tag(&context.cache_dir)?;
     let invalid_path = uwsgi_shard.child("logging.").to_path_buf();
     let invalid_file = uv_fs::verbatim_path(invalid_path.as_path());
     fs_err::write(&invalid_file, b"")?;

@@ -10,7 +10,8 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
 use uv_cache_info::Timestamp;
-use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, cachedir, directories};
+use uv_fs::cachedir::{ensure_cachedir_tag, is_tagged};
+use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, directories};
 use uv_normalize::PackageName;
 use uv_pypi_types::ResolutionMetadata;
 
@@ -460,7 +461,7 @@ impl Cache {
     /// Populate the cache scaffold.
     fn create_base_files(root: &PathBuf) -> io::Result<()> {
         // Add the CACHEDIR.TAG.
-        cachedir::ensure_tag(root)?;
+        ensure_cachedir_tag(root)?;
 
         // Add the .gitignore.
         match fs_err::OpenOptions::new()
@@ -578,7 +579,7 @@ impl Cache {
 
     /// Prepare for cleanup after attempting to acquire the exclusive lock.
     pub fn into_cleanup(self) -> io::Result<CacheCleanup> {
-        if cachedir::is_tagged(&self.root)? {
+        if is_tagged(&self.root)? {
             return Ok(CacheCleanup(self));
         }
 
@@ -1591,6 +1592,9 @@ impl Refresh {
 mod tests {
     use std::str::FromStr;
 
+    #[cfg(unix)]
+    use uv_fs::cachedir::ensure_cachedir_tag;
+
     use crate::ArchiveId;
 
     use super::{Cache, Link};
@@ -1634,7 +1638,7 @@ mod tests {
         use super::{Cache, CacheBucket};
 
         let cache_root = tempfile::tempdir()?;
-        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        ensure_cachedir_tag(cache_root.path())?;
         let victim_root = tempfile::tempdir()?;
         let environments = cache_root.path().join(CacheBucket::Environments.to_str());
         let victim_dir = victim_root.path().join("victim-dir");
@@ -1662,7 +1666,7 @@ mod tests {
         use super::{Cache, CacheBucket};
 
         let cache_root = tempfile::tempdir()?;
-        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        ensure_cachedir_tag(cache_root.path())?;
         let victim_root = tempfile::tempdir()?;
         let wheels = cache_root.path().join(CacheBucket::Wheels.to_str());
         let source_distributions = cache_root
@@ -1695,7 +1699,7 @@ mod tests {
         use super::{Cache, CacheBucket};
 
         let cache_root = tempfile::tempdir()?;
-        uv_fs::cachedir::ensure_tag(cache_root.path())?;
+        ensure_cachedir_tag(cache_root.path())?;
         let victim_root = tempfile::tempdir()?;
         let archives = cache_root.path().join(CacheBucket::Archive.to_str());
         let victim_dir = victim_root.path().join("victim-dir");
