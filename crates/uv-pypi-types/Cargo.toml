@@ -28,6 +28,7 @@ uv-small-str = { workspace = true }
 
 astral-mail-headers = { workspace = true }
 hashbrown = { workspace = true }
+icu_properties = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }

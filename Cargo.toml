@@ -122,7 +122,7 @@ anyhow = { version = "1.0.89", default-features = false, features = ["std"] }
 arcstr = { version = "1.2.0", default-features = false }
 arrayvec = { version = "0.7.6", default-features = false }
 astral-html = { version = "0.0.4", default-features = false }
-astral-ini = { version = "0.0.1", default-features = false }
+astral-ini = { version = "0.0.2", default-features = false }
 astral-mail-headers = { version = "0.0.1", default-features = false }
 async-channel = { version = "2.3.1", default-features = false, features = ["std"] }
 async-compression = { version = "0.4.12", default-features = false, features = [
@@ -202,6 +202,7 @@ hashbrown = { version = "0.17.0", default-features = false, features = [
 hex = { version = "0.4.3", default-features = false, features = ["std"] }
 http = { version = "1.1.0", default-features = false, features = ["std"] }
 http-content-range = { version = "0.2.4", default-features = false }
+icu_properties = { version = "2.1.2", default-features = false, features = ["compiled_data"] }
 indexmap = { version = "2.5.0", default-features = false, features = ["std"] }
 indicatif = { version = "0.18.0", default-features = false, features = ["unicode-width"] }
 indoc = { version = "2.0.5", default-features = false }
