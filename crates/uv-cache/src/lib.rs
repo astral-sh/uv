@@ -1604,11 +1604,10 @@ impl Refresh {
 mod tests {
     use std::str::FromStr;
 
-    #[cfg(unix)]
-    use uv_fs::cachedir::ensure_cachedir_tag;
-
     use crate::ArchiveId;
 
+    #[cfg(unix)]
+    use super::CacheBucket;
     use super::{Cache, Link};
 
     #[test]
@@ -1647,12 +1646,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_environment_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
-        ensure_cachedir_tag(cache_root.path()).unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let environments = cache_root.path().join(CacheBucket::Environments.to_str());
+        let environments = cache.bucket(CacheBucket::Environments);
         let victim_dir = victim_root.path().join("victim-dir");
 
         fs_err::create_dir_all(&environments).unwrap();
@@ -1660,11 +1656,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape")).unwrap();
 
-        let summary = Cache::from_path(cache_root.path())
-            .into_cleanup(false)
-            .unwrap()
-            .prune(false)
-            .unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1676,15 +1669,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_ci_does_not_follow_wheel_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
-        ensure_cachedir_tag(cache_root.path()).unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let wheels = cache_root.path().join(CacheBucket::Wheels.to_str());
-        let source_distributions = cache_root
-            .path()
-            .join(CacheBucket::SourceDistributions.to_str());
+        let wheels = cache.bucket(CacheBucket::Wheels);
+        let source_distributions = cache.bucket(CacheBucket::SourceDistributions);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = wheels.join("escape");
 
@@ -1694,11 +1682,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path())
-            .into_cleanup(false)
-            .unwrap()
-            .prune(true)
-            .unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(true).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1710,12 +1695,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_archive_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
-        ensure_cachedir_tag(cache_root.path()).unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let archives = cache_root.path().join(CacheBucket::Archive.to_str());
+        let archives = cache.bucket(CacheBucket::Archive);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = archives.join("escape");
 
@@ -1724,11 +1706,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path())
-            .into_cleanup(false)
-            .unwrap()
-            .prune(false)
-            .unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
