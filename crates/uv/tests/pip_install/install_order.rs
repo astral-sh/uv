@@ -129,10 +129,10 @@ fn sync_preserves_dependency_paths_through_excluded_packages() -> Result<()> {
     Ok(())
 }
 
-/// The dev group selects alpha, which has a runtime dependency on the project. Treating the
-/// group as a requirement of the project would create a cycle and put the project last.
+/// The `dev` group requests `alpha`, which depends on the project, `shared`. A false cycle
+/// would put `shared` last in name order and let it overwrite `alpha`'s console script.
 #[test]
-fn sync_orders_group_members_after_their_runtime_dependencies() -> Result<()> {
+fn sync_group_member_depends_on_project() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     make_project(
         context.temp_dir.path(),

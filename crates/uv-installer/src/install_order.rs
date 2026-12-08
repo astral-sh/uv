@@ -11,7 +11,7 @@ use uv_distribution_types::{CachedDist, Edge, Name, Node, Resolution};
 
 use crate::installer::InstallError;
 
-/// A schedule for installing prepared wheels in runtime dependency order.
+/// A schedule for installing prepared wheels in dependency order.
 #[derive(Default)]
 pub(crate) struct InstallOrder {
     components: Vec<Component>,
@@ -35,13 +35,15 @@ impl InstallOrder {
             return Ok(None);
         };
         let graph = resolution.graph();
-        // The synthetic root and dependency groups select packages to install. Only a
-        // package's runtime requirements, including selected extras, constrain its order.
-        let runtime = EdgeFiltered::from_fn(graph, |edge| match edge.weight() {
+        // Like an edge from the root, `Edge::Dev` records a request to install a package.
+        // For example, a group can request a plugin that depends on the project. Treating
+        // the plugin as a dependency of the project would create a false cycle. The plugin
+        // still installs after its own dependencies, including those from selected extras.
+        let dependency_graph = EdgeFiltered::from_fn(graph, |edge| match edge.weight() {
             Edge::Prod | Edge::Optional(_) => !matches!(graph[edge.source()], Node::Root),
             Edge::Dev(_) => false,
         });
-        if runtime.edge_references().next().is_none() {
+        if dependency_graph.edge_references().next().is_none() {
             return Ok(None);
         }
 
@@ -56,7 +58,7 @@ impl InstallOrder {
         // first. An edge within the current component has no entry in `component_by_node` yet.
         let mut order = Self::default();
         let mut component_by_node = vec![None; graph.node_count()];
-        for nodes in kosaraju_scc(&runtime) {
+        for nodes in kosaraju_scc(&dependency_graph) {
             let members = nodes
                 .iter()
                 .filter_map(|&node| match &graph[node] {
@@ -67,7 +69,7 @@ impl InstallOrder {
                 .collect::<Vec<_>>();
             let dependencies = nodes
                 .iter()
-                .flat_map(|&node| runtime.neighbors(node))
+                .flat_map(|&node| dependency_graph.neighbors(node))
                 .filter_map(|dependency| component_by_node[dependency.index()])
                 .sorted_unstable()
                 .dedup()
