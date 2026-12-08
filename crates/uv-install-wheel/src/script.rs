@@ -30,9 +30,7 @@ impl Script {
             r"^(?P<module>[\w\d_\-.]+)\s*:\s*(?P<function>[\w\d_\-.]+)(?:\s*\[\s*(?P<extras>(?:[^,]+,?\s*)+)\])?\s*$"
         )
             .captures(value)
-            .ok_or_else(|| {
-                FormatError::InvalidWheel(format!("invalid console script: '{value}'"))
-            })?;
+            .ok_or_else(|| FormatError::InvalidConsoleScript(value.to_owned()))?;
         Ok(Self {
             name: script_name.to_string(),
             module: captures.name("module").unwrap().as_str().to_string(),
@@ -73,9 +71,7 @@ impl EntryPoints {
             .case_sensitive(true)
             .delimiters(Delimiters::Equals)
             .parse(ini)
-            .map_err(|err| {
-                FormatError::InvalidWheel(format!("`entry_points.txt` is invalid: {err}"))
-            })?;
+            .map_err(FormatError::InvalidEntryPoints)?;
 
         let read_scripts = |section| {
             entry_points

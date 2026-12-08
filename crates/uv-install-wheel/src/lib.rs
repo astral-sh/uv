@@ -1,8 +1,10 @@
 //! Takes a wheel and installs it into a venv.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
+use itertools::Itertools;
 use owo_colors::OwoColorize;
 use thiserror::Error;
 
@@ -10,7 +12,7 @@ use uv_fs::Simplified;
 use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_pypi_types::Scheme;
+use uv_pypi_types::{MetadataError, Scheme};
 
 pub use install::{install_wheel, installed_dist_info_path};
 pub use linker::{InstallState, LinkMode};
@@ -89,9 +91,56 @@ impl Error {
 /// An error in the format of a wheel or an installed distribution.
 #[derive(Error, DebugNoInline)]
 pub enum FormatError {
-    /// The wheel is broken
+    #[error("The wheel is invalid: Missing .dist-info directory")]
+    MissingDistInfo,
+    #[error(
+        "The wheel is invalid: Multiple .dist-info directories found: {}",
+        .0.iter()
+            .filter_map(|path| path.file_stem())
+            .map(|prefix| prefix.to_string_lossy())
+            .format(", ")
+    )]
+    MultipleDistInfo(Vec<PathBuf>),
     #[error("The wheel is invalid: {0}")]
-    InvalidWheel(String),
+    InvalidMetadata(Box<MetadataError>),
+    #[error("The wheel is invalid: Failed to decode `{filename}` file: {error}")]
+    DecodeHeader {
+        filename: &'static str,
+        error: astral_mail_headers::DecodeError,
+    },
+    #[error("The wheel is invalid: Invalid Wheel-Version in `WHEEL` file: {0:?}")]
+    InvalidWheelVersion(Option<String>),
+    #[error("The wheel is invalid: Unsupported wheel major version (expected 1, got {0})")]
+    UnsupportedWheelMajorVersion(String),
+    #[error("The wheel is invalid: Unknown wheel data type: {}", .0.display())]
+    UnknownWheelDataType(OsString),
+    #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
+    InvalidEntryPoints(astral_ini::Error),
+    #[error("The wheel is invalid: invalid console script: '{0}'")]
+    InvalidConsoleScript(String),
+    #[error(
+        "The wheel is invalid: Script path must resolve to a file within the scripts directory: {0}"
+    )]
+    InvalidScriptPath(String),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (directory) in the `scripts` directory: {}",
+        .0.simplified_display()
+    )]
+    ScriptDirectory(PathBuf),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (broken symlink) in the `scripts` directory: {}",
+        .0.simplified_display()
+    )]
+    BrokenScriptSymlink(PathBuf),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (directory symlink) in the `scripts` directory: {} ({})",
+        path.simplified_display(),
+        target.simplified_display()
+    )]
+    ScriptDirectorySymlink { path: PathBuf, target: PathBuf },
     // This shouldn't be possible anymore, we keep it for better error reporting.
     #[error(
         "`RECORD` file doesn't match wheel contents, could not find entry for `{}` (`{}`)",
