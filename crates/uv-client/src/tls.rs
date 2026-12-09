@@ -1,8 +1,10 @@
 use std::env;
+use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use anyhow::Chain;
 use itertools::Itertools;
 use reqwest::{Certificate, Identity};
 use rustls_native_certs::{CertificateResult, load_certs_from_paths};
@@ -11,9 +13,32 @@ use tracing::{debug, warn};
 use webpki::{Error as WebPkiError, anchor_from_trusted_cert};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+use uv_errors::Hints;
 use uv_fs::Simplified;
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
+
+/// Return recovery hints when the platform verifier could not load system roots.
+pub fn tls_setup_hints(error: &(dyn Error + 'static)) -> Hints<'static> {
+    // Command errors can wrap the platform verifier's general rustls error.
+    if Chain::new(error).any(|cause| {
+        matches!(
+            cause.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::General(message))
+                if message == "No CA certificates were loaded from the system"
+        )
+    }) {
+        let mut hints = Hints::from(
+            "Install or repair the system CA bundle, such as the `ca-certificates` package on Linux.",
+        );
+        hints.push(
+            "To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`.",
+        );
+        hints
+    } else {
+        Hints::none()
+    }
+}
 
 #[derive(Debug, Clone)]
 enum CertificateSource {

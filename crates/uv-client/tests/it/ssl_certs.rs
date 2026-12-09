@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder};
+use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder, tls_setup_hints};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
 use uv_redacted::SafeUrl;
@@ -928,6 +928,29 @@ async fn test_system_certs_with_ssl_cert_dir_valid() -> Result<()> {
         .expect_https_connect_succeeds(&cert)
         .await;
     Ok(())
+}
+
+/// An empty native CA bundle reproduces a Linux image without usable system roots.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_empty_system_certs_hint() -> Result<()> {
+    let bundle = NamedTempFile::new()?;
+    let settings = client().ssl_cert_file(bundle.path());
+
+    async_with_vars(settings.ssl_vars(), async {
+        let error = BaseClientBuilder::default()
+            .with_system_certs(true)
+            .build()
+            .expect_err("system trust requires usable system roots");
+
+        let hints = tls_setup_hints(&error);
+        insta::assert_snapshot!(hints.iter().collect::<Vec<_>>().join("\n"), @"
+        Install or repair the system CA bundle, such as the `ca-certificates` package on Linux.
+        To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`.
+        ");
+        Ok(())
+    })
+    .await
 }
 
 /// Webpki roots include the CA for pypi.org, so a connection succeeds without

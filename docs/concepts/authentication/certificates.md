@@ -33,6 +33,10 @@ When using system certificates, certificate verification is performed by
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier), which delegates to
 the operating system's certificate verifier.
 
+On Linux, system certificate mode requires a usable CA store in the runtime filesystem. See
+[TLS certificates in Docker](../../guides/integration/docker.md#tls-certificates) for options in
+minimal images.
+
 ## Custom certificates
 
 To use custom CA certificates, set the

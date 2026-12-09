@@ -12,6 +12,7 @@ use crate::commands::tool::NoExecutablesError;
 use crate::commands::tool::run::{ToolRunScriptError, ToolRunUsageError};
 use crate::commands::tool::upgrade::ToolUpgradeError;
 use uv_build_commands::Error as BuildError;
+use uv_client::tls_setup_hints;
 use uv_command_support::UvError;
 use uv_errors::{Hinted, Hints};
 
@@ -63,7 +64,7 @@ fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Resul
 /// (via `anyhow::Error::chain`) and tries to downcast each error to known types
 /// that implement [`Hinted`]. All hint rendering logic should be consolidated here.
 pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
-    let mut hints = Hints::none();
+    let mut hints = tls_setup_hints(err.as_ref());
     for cause in err.chain() {
         collect_hint::<AddDependencyError>(cause, &mut hints);
         collect_hint::<ToolRunUsageError>(cause, &mut hints);
