@@ -28,7 +28,7 @@ use uv_distribution_types::IndexCredentialsError;
 use uv_errors::{Hinted, Hints};
 use uv_git::GitHttpSettings;
 use uv_pep508::MarkerEnvironment;
-use uv_platform::LinuxOsRelease;
+use uv_platform::{LinuxDistributionId, LinuxOsRelease};
 use uv_platform_tags::Platform;
 use uv_preview::{Preview, PreviewFeature};
 use uv_redacted::SafeUrl;
@@ -122,17 +122,21 @@ pub struct NoSystemCertificates(reqwest::Error);
 impl Hinted for NoSystemCertificates {
     fn hints(&self) -> Hints<'_> {
         let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
-        let install_hint = match distro.as_deref() {
-            Some("alpine") => {
+        let install_hint = match distro {
+            Some(LinuxDistributionId::Alpine) => {
                 "Add a system CA bundle (for example, `apk add --no-cache ca-certificates`)."
             }
-            Some("debian" | "ubuntu") => {
+            Some(LinuxDistributionId::Debian | LinuxDistributionId::Ubuntu) => {
                 "Add a system CA bundle (for example, `apt-get update && apt-get install -y ca-certificates`)."
             }
-            Some("fedora" | "rocky" | "almalinux") => {
-                "Add a system CA bundle (for example, `dnf install -y ca-certificates`)."
+            Some(
+                LinuxDistributionId::Fedora
+                | LinuxDistributionId::Rocky
+                | LinuxDistributionId::AlmaLinux,
+            ) => "Add a system CA bundle (for example, `dnf install -y ca-certificates`).",
+            Some(LinuxDistributionId::Other(_)) | None => {
+                "Install or repair the system CA store in the environment running uv."
             }
-            _ => "Install or repair the system CA store in the environment running uv.",
         };
         Hints::from(format!(
             "{install_hint} To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`."

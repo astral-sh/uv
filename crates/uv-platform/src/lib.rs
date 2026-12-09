@@ -9,7 +9,7 @@ use thiserror::Error;
 use tracing::trace;
 
 pub use crate::arch::{Arch, ArchVariant};
-pub use crate::host::{LinuxOsRelease, OsRelease, OsType};
+pub use crate::host::{LinuxDistributionId, LinuxOsRelease, OsRelease, OsType};
 pub use crate::libc::{Libc, LibcDetectionError};
 pub use crate::os::Os;
 
