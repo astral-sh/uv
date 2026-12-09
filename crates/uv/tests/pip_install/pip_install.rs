@@ -9280,13 +9280,14 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
     Ok(())
 }
 
-/// A wheel missing `RECORD` is invalid even if uv could read its metadata.
+/// A wheel without a RECORD must still track all installed files for uninstallation.
 #[test]
-fn reject_wheel_without_record() -> Result<()> {
+fn install_without_record() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = context.temp_dir.child("foo-0.1.0-py3-none-any.whl");
     let mut writer = ZipFileWriter::new(Vec::new());
     for (name, contents) in [
+        ("foo/__init__.py", ""),
         (
             "foo-0.1.0.dist-info/METADATA",
             indoc! {"
@@ -9309,14 +9310,29 @@ fn reject_wheel_without_record() -> Result<()> {
     }
     wheel.write_binary(&block_on(writer.close())?)?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(wheel.path()), @"
-    exit_code: 1 (failure)
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "content-addressed-cache"])
+        .arg(wheel.path())
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1"), @"
+    exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    error: Failed to read `foo @ file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl`
-      cause: The wheel is invalid: Missing `RECORD` file in `foo-0.1.0.dist-info`
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
     ");
 
+    let site_packages = context.site_packages();
+    assert_snapshot!(context.read(site_packages.join("foo-0.1.0.dist-info/RECORD")), @"
+    foo-0.1.0.dist-info/METADATA,,47
+    foo-0.1.0.dist-info/RECORD,,
+    foo-0.1.0.dist-info/WHEEL,,59
+    foo/__init__.py,,0
+    ");
+
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!site_packages.join("foo").exists());
+    assert!(!site_packages.join("foo-0.1.0.dist-info").exists());
     Ok(())
 }
 
