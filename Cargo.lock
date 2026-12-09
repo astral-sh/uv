@@ -5856,12 +5856,14 @@ dependencies = [
  "fs-err",
  "http",
  "insta",
+ "itertools 0.14.0",
  "percent-encoding",
  "reqsign",
  "reqwest",
  "rustc-hash",
  "schemars",
  "serde",
+ "serde_json",
  "tempfile",
  "test-case",
  "test-log",
@@ -7403,7 +7405,6 @@ dependencies = [
  "astral-reqwest-retry",
  "astral-tokio-tar",
  "async-compression",
- "base64 0.23.1",
  "fastrand",
  "fs-err",
  "futures",
@@ -7990,8 +7991,24 @@ dependencies = [
 name = "uv-sigstore"
 version = "0.0.103"
 dependencies = [
+ "astral-reqwest-middleware",
+ "base64 0.23.1",
+ "hex",
+ "http",
+ "insta",
+ "pem-rfc7468",
  "rcgen",
+ "reqwest",
+ "rustls-pki-types",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "thiserror",
+ "tokio",
+ "uv-auth",
+ "wiremock",
+ "x509-parser",
 ]
 
 [[package]]

@@ -2,12 +2,13 @@
 
 use reqwest_middleware::ClientWithMiddleware;
 use tracing::{debug, trace};
+use uv_auth::decode_oidc_token;
 use uv_client::BaseClient;
 use uv_redacted::SafeUrl;
 
 use crate::trusted_publishing::{
     Audience, BurnTokenRequest, MintTokenRequest, PublishToken, TrustedPublishingError,
-    TrustedPublishingService, TrustedPublishingToken, decode_oidc_token,
+    TrustedPublishingService, TrustedPublishingToken,
 };
 
 pub(crate) struct PyPIPublishingService<'a> {
@@ -132,7 +133,7 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
             Ok(publish_token.token)
         } else {
             match decode_oidc_token(oidc_token.reveal()) {
-                Some(claims) => {
+                Ok(claims) => {
                     // An error here means that something is misconfigured, e.g. a typo in the PyPI
                     // configuration, so we're showing the body and the JWT claims for more context, see
                     // https://docs.pypi.org/trusted-publishers/troubleshooting/#token-minting
@@ -143,7 +144,7 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
                         Box::new(claims),
                     ))
                 }
-                None => {
+                Err(_) => {
                     // This is not a user configuration error, the OIDC token should always have a valid
                     // format.
                     Err(TrustedPublishingError::InvalidOidcToken(
