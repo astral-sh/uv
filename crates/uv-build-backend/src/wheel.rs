@@ -153,7 +153,13 @@ fn write_wheel(
         for entry in WalkDir::new(src_root.join(module_relative))
             .sort_by(compare_build_entries)
             .into_iter()
-            .filter_entry(|entry| !exclude_matcher.is_match(entry.path()))
+            .filter_entry(|entry| {
+                let match_path = entry
+                    .path()
+                    .strip_prefix(source_tree)
+                    .expect("walkdir starts with root");
+                !exclude_matcher.is_match(match_path)
+            })
         {
             let entry = entry.map_err(|err| Error::WalkDir {
                 root: source_tree.to_path_buf(),
