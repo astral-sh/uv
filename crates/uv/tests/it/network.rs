@@ -1409,8 +1409,13 @@ fn wheel_response(
             .expect("byte range")
             .split_once('-')
             .expect("range bounds");
-        let start: usize = start.parse().expect("range start");
-        let mut end = if end.is_empty() {
+        let suffix = start.is_empty();
+        let start = if suffix {
+            size.saturating_sub(end.parse().expect("suffix length"))
+        } else {
+            start.parse().expect("range start")
+        };
+        let mut end = if suffix || end.is_empty() {
             size - 1
         } else {
             end.parse().expect("range end")
@@ -1527,6 +1532,192 @@ fn large_wheel(generator: &str) -> Result<Bytes> {
         block_on(writer.write_entry_whole(entry, bytes))?;
     }
     Ok(Bytes::from(block_on(writer.close())?))
+}
+
+/// Withhold the rest of the hashed response until the worker extracts the first module.
+#[cfg(feature = "test-python")]
+fn overlapping_body(
+    wheel: Bytes,
+    cache: std::path::PathBuf,
+    prefix: usize,
+) -> BoxBody<Bytes, Infallible> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Frame::data(wheel.slice(..prefix)))).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if fs_err::read_dir(&cache).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    fs_err::read(entry.path().join("build_tag/__init__.py"))
+                        .is_ok_and(|bytes| bytes == b"VALUE = 1\n")
+                })
+            }) {
+                let _ = tx.send(Ok(Frame::data(wheel.slice(prefix..)))).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    StreamBody::new(ReceiverStream::new(rx)).boxed()
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_overlaps_download() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let cache = context.cache_dir.path().to_owned();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.headers().contains_key(RANGE) || request.method() == hyper::Method::HEAD {
+            return wheel_response(
+                &request,
+                &wheel,
+                RangeResponse::Supported,
+                0,
+                &DownloadRequests::default(),
+            );
+        }
+        hyper::Response::builder()
+            .header(CONTENT_LENGTH, size)
+            .body(overlapping_body(wheel.clone(), cache.clone(), 64 * 1024))
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock,content-addressed-cache", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    Ok(())
+}
+
+/// Discover the length from a suffix request on a chunked download and discard the
+/// speculative extraction when the suffix disagrees with the hashed body.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_stale_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let stale = large_wheel("expired")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let cache = context.cache_dir.path().to_owned();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.headers().contains_key(RANGE) {
+            assert_eq!(request.headers()[RANGE], "bytes=-65557");
+            return wheel_response(
+                &request,
+                &stale,
+                RangeResponse::Supported,
+                0,
+                &DownloadRequests::default(),
+            );
+        }
+        hyper::Response::builder().body(overlapping_body(wheel.clone(), cache.clone(), 384 * 1024))
+    });
+    write_wheel_lockfile(&context, &server, None, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert_snapshot!(context.read(context.site_packages().join("build_tag-1.0.0.dist-info/WHEEL")), @"
+    Wheel-Version: 1.0
+    Generator: current
+    Root-Is-Purelib: true
+    Tag: py3-none-any
+    ");
+    Ok(())
+}
+
+/// The wheel download already holds the only permit. A speculative request must
+/// neither bypass the limit nor wait for the download to release its permit.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_range_download_limit() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let count = Arc::new(AtomicUsize::new(0));
+    let requests = count.clone();
+    let (server, _guard) = streaming_server(move |_| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        hyper::Response::builder().body(delayed_body(wheel.clone(), Duration::from_millis(250)))
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"])
+        .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "1"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// Keep the download open long enough for an immediate middleware retry to be
+/// observable. A failed speculative range should just use the full response.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_range_no_retry() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let count = Arc::new(AtomicUsize::new(0));
+    let ranges = count.clone();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.headers().contains_key(RANGE) {
+            ranges.fetch_add(1, Ordering::Relaxed);
+            return hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(http_body_util::Empty::new().boxed());
+        }
+        hyper::Response::builder().body(delayed_body(wheel.clone(), Duration::from_secs(1)))
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_ignored_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let size = wheel.len();
+    let (server, _guard) = streaming_server(move |_| {
+        hyper::Response::builder()
+            .header(CONTENT_LENGTH, size)
+            .body(http_body_util::Full::new(wheel.clone()).boxed())
+    });
+    write_wheel_lockfile(&context, &server, size as u64, &hash)?;
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--preview-features", "zip-codec,pylock", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    Ok(())
 }
 
 #[cfg(feature = "test-python")]
@@ -1677,7 +1868,16 @@ fn assert_wheel_download_timeout(
     assert_eq!(requests.resumed.load(Ordering::Relaxed), resumed_requests);
 }
 
-fn write_wheel_lockfile(context: &TestContext, server: &str, size: u64, hash: &str) -> Result<()> {
+fn write_wheel_lockfile(
+    context: &TestContext,
+    server: &str,
+    size: impl Into<Option<u64>>,
+    hash: &str,
+) -> Result<()> {
+    let size = size
+        .into()
+        .map(|size| format!("size = {size}, "))
+        .unwrap_or_default();
     context.temp_dir.child("pylock.toml").write_str(&formatdoc! {
         r#"
         lock-version = "1.0"
@@ -1686,7 +1886,7 @@ fn write_wheel_lockfile(context: &TestContext, server: &str, size: u64, hash: &s
         [[packages]]
         name = "build-tag"
         version = "1.0.0"
-        archive = {{ url = "{server}/build_tag-1.0.0-1-py2.py3-none-any.whl", size = {size}, hashes = {{ sha256 = "{hash}" }} }}
+        archive = {{ url = "{server}/build_tag-1.0.0-1-py2.py3-none-any.whl", {size}hashes = {{ sha256 = "{hash}" }} }}
         "#,
     })?;
     Ok(())

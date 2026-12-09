@@ -9,7 +9,7 @@ use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
 use reqwest_middleware::{ClientWithMiddleware, Middleware};
 use reqwest_retry::Jitter;
@@ -39,6 +39,7 @@ use uv_warnings::warn_user_once_with_chain;
 
 use crate::linehaul::LineHaul;
 use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware, StatusCodeMiddleware};
+use crate::retry::SkipRetries;
 use crate::tls::{Certificates, read_identity};
 use crate::{Connectivity, MetadataRangeRequest, RetriableError, RetryState, UvRetryMiddleware};
 
@@ -831,7 +832,7 @@ impl BaseClient {
     /// Executes a request, applying redirect policy.
     pub(crate) async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
         let client = self.for_host(&SafeUrl::from_url(req.url().clone()));
-        client.execute(req).await
+        client.execute(req, Extensions::new()).await
     }
 
     /// Returns `true` if the host is trusted to use the insecure client.
@@ -910,11 +911,20 @@ impl RedirectClientWithMiddleware {
     }
 
     /// Executes a request, applying the redirect policy.
-    async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
+    async fn execute(
+        &self,
+        req: Request,
+        mut extensions: Extensions,
+    ) -> reqwest_middleware::Result<Response> {
         match self.redirect_policy {
-            RedirectPolicy::BypassMiddleware => self.client.execute(req).await,
-            RedirectPolicy::RetriggerMiddleware => self.execute_with_redirect_handling(req).await,
-            RedirectPolicy::NoRedirect => self.client.execute(req).await,
+            RedirectPolicy::BypassMiddleware | RedirectPolicy::NoRedirect => {
+                self.client
+                    .execute_with_extensions(req, &mut extensions)
+                    .await
+            }
+            RedirectPolicy::RetriggerMiddleware => {
+                self.execute_with_redirect_handling(req, extensions).await
+            }
         }
     }
 
@@ -930,6 +940,7 @@ impl RedirectClientWithMiddleware {
     async fn execute_with_redirect_handling(
         &self,
         req: Request,
+        extensions: Extensions,
     ) -> reqwest_middleware::Result<Response> {
         let mut request = req;
         let mut redirects = 0;
@@ -938,7 +949,10 @@ impl RedirectClientWithMiddleware {
         loop {
             let result = self
                 .client
-                .execute(request.try_clone().expect("HTTP request must be cloneable"))
+                .execute_with_extensions(
+                    request.try_clone().expect("HTTP request must be cloneable"),
+                    &mut extensions.clone(),
+                )
                 .await;
             let Ok(response) = result else {
                 return result;
@@ -1182,7 +1196,14 @@ impl<'a> RequestBuilder<'a> {
     /// Constructs the Request and sends it to the target URL, returning a
     /// future Response.
     pub async fn send(self) -> reqwest_middleware::Result<Response> {
-        self.client.execute(self.build()?).await
+        self.client.execute(self.build()?, Extensions::new()).await
+    }
+
+    /// Send a best-effort request without retrying transient failures.
+    pub async fn send_without_retries(self) -> reqwest_middleware::Result<Response> {
+        let mut extensions = Extensions::new();
+        extensions.insert(SkipRetries);
+        self.client.execute(self.build()?, extensions).await
     }
 
     pub fn raw_builder(&self) -> &reqwest_middleware::RequestBuilder {
