@@ -1,4 +1,4 @@
-pub use error::Error;
+pub use error::{Error, is_transport_error};
 use regex::regex;
 pub use sync::*;
 use uv_static::EnvVars;

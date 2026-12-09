@@ -1184,6 +1184,56 @@ async fn retry_read_timeout_python_downloads_json() {
     ");
 }
 
+/// A timed-out response can surface as an invalid tar file during extraction.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn source_archive_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let (server, _guard) = streaming_server(time_out_response);
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {server}/source.tar.gz"))
+        .env_remove(EnvVars::UV_LEGACY_TAR_BACKEND)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.tar.gz`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.tar.gz
+      cause: Invalid tar file
+      cause: at byte 0: failed to read tar data
+      cause: failed to read tar data
+      cause: error decoding response body
+      cause: request or response body error
+      cause: operation timed out
+    ");
+}
+
+/// The server sends the full response, but the ZIP header is incomplete.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn truncated_source_zip() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK"))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {}/source.zip", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.zip`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.zip
+      cause: Invalid zip file structure
+      cause: an upstream reader returned an error: unexpected end of file
+      cause: unexpected end of file
+    ");
+}
+
 #[tokio::test]
 async fn retry_read_timeout_stream() {
     let context = uv_test::test_context!("3.12").with_fast_http_retry();
@@ -1193,7 +1243,7 @@ async fn retry_read_timeout_stream() {
     uv_snapshot!(context.filters(), context
         .pip_install()
         .arg(format!("{server}/tqdm-0.1-py3-none-any.whl")), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
       cause: Request failed after 1 retry in [TIME]

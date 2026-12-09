@@ -181,7 +181,6 @@ impl Error {
             | ErrorKind::MissingWheelGitLfsArtifacts(..)
             | ErrorKind::NonFileUrl(_)
             | ErrorKind::CannotBeABase(_)
-            | ErrorKind::Metadata(..)
             | ErrorKind::NoIndex(_)
             | ErrorKind::RemotePackageNotFound(_)
             | ErrorKind::LocalPackageNotFound(_)
@@ -193,11 +192,13 @@ impl Error {
             | ErrorKind::MetadataRangeRequestsRequired(..)
             | ErrorKind::WheelFilename(_)
             | ErrorKind::NameMismatch { .. }
-            | ErrorKind::Zip(..)
             | ErrorKind::MissingContentType(_)
             | ErrorKind::InvalidContentTypeHeader(..)
             | ErrorKind::UnsupportedMediaType(..)
             | ErrorKind::Offline(_) => true,
+            kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
+                !uv_extract::is_transport_error(kind)
+            }
             ErrorKind::Git(error) => error.is_user_failure(),
             ErrorKind::WrappedReqwestError(_, error) => error.is_user_failure(),
             ErrorKind::Flat(error) => error.is_user_failure(),
