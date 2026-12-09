@@ -51,11 +51,13 @@ use crate::error::Error;
 use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, GitWorkspaceMember, Metadata};
 use crate::source::built_wheel_metadata::{BuiltWheelFile, BuiltWheelMetadata};
+use crate::source::local_source::{LocalSourceArchive, LocalSourceTree};
 use crate::source::revision::Revision;
 use crate::source::validated_archive::{ArchiveValidation, ValidatedSourceArchive};
 use crate::{FirstPartyPackages, Reporter, RequiresDist};
 
 mod built_wheel_metadata;
+mod local_source;
 mod revision;
 mod validated_archive;
 
@@ -377,9 +379,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await?
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
-                self.source_tree(source, &DirectorySourceUrl::from(dist), tags, hashes)
-                    .boxed_local()
-                    .await?
+                self.source_tree(
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
+                    tags,
+                )
+                .boxed_local()
+                .await?
             }
             BuildableSource::Dist(SourceDist::Path(dist)) => {
                 let cache_shard = self.build_context.cache().shard(
@@ -428,7 +433,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await?
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
-                self.source_tree(source, resource, tags, hashes)
+                self.source_tree(LocalSourceTree::new(source, resource, &hashes)?, tags)
                     .boxed_local()
                     .await?
             }
@@ -547,9 +552,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
                 self.source_tree_metadata(
-                    source,
-                    &DirectorySourceUrl::from(dist),
-                    hashes,
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
@@ -602,9 +605,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
                 self.source_tree_metadata(
-                    source,
-                    resource,
-                    hashes,
+                    LocalSourceTree::new(source, resource, &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
@@ -1083,13 +1084,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ExpectedHashes<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer {
             cache_info,
             revision,
         } = self
-            .archive_revision(source, resource, cache_shard, hashes.clone())
+            .archive_revision(source, &archive, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -1132,7 +1134,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let revision = if source_entry.path().is_dir() {
             revision
         } else {
-            self.heal_archive_revision(source, resource, &source_entry, revision, hashes)
+            self.heal_archive_revision(source, &archive, &source_entry, revision, hashes)
                 .await?
         };
 
@@ -1185,10 +1187,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ExpectedHashes<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer { revision, .. } = self
-            .archive_revision(source, resource, cache_shard, hashes.clone())
+            .archive_revision(source, &archive, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
@@ -1248,7 +1251,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let revision = if source_entry.path().is_dir() {
             revision
         } else {
-            self.heal_archive_revision(source, resource, &source_entry, revision, hashes)
+            self.heal_archive_revision(source, &archive, &source_entry, revision, hashes)
                 .await?
         };
 
@@ -1329,17 +1332,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn archive_revision(
         &self,
         source: &BuildableSource<'_>,
-        resource: &PathSourceUrl<'_>,
+        archive: &LocalSourceArchive<'_>,
         cache_shard: &CacheShard,
         hashes: ExpectedHashes<'_>,
     ) -> Result<LocalRevisionPointer, Error> {
-        // Verify that the archive exists.
-        if !resource.path.is_file() {
-            return Err(Error::NotFound(resource.url.clone()));
-        }
-
-        // Determine the last-modified time of the source distribution.
-        let cache_info = CacheInfo::from_file(&resource.path).map_err(Error::CacheRead)?;
+        let cache_info = archive.cache_info();
 
         // Read the existing metadata from the cache.
         let revision_entry = cache_shard.entry(LOCAL_REVISION);
@@ -1362,14 +1359,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         debug!("Unpacking source distribution: {source}");
         let entry = cache_shard.shard(revision.id()).entry(SOURCE);
         let hashes = self
-            .persist_archive(
-                source,
-                &resource.path,
-                resource.ext,
-                entry.path(),
-                hashes,
-                &[],
-            )
+            .persist_archive(source, archive, entry.path(), hashes, &[])
             .await?;
 
         // Include the hashes and cache info in the revision.
@@ -1389,24 +1379,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// non-editable.
     async fn source_tree(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
+        tree: LocalSourceTree<'_>,
         tags: &Tags,
-        hashes: ExpectedHashes<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
-        // Before running the build, check that the hashes match.
-        if !hashes.is_empty() {
-            return Err(Error::HashesNotSupportedSourceTree(source.to_string()));
-        }
+        let source = tree.source();
 
-        let cache_shard = self.build_context.cache().shard(
-            CacheBucket::SourceDistributions,
-            if resource.editable.unwrap_or(false) {
-                WheelCache::Editable(resource.url).root()
-            } else {
-                WheelCache::Path(resource.url).root()
-            },
-        );
+        let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
@@ -1415,9 +1393,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let LocalRevisionPointer {
             cache_info,
             revision,
-        } = self
-            .source_tree_revision(source, resource, &cache_shard)
-            .await?;
+        } = self.source_tree_revision(&tree, &cache_shard).await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -1460,7 +1436,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let (disk_filename, filename, metadata) = self
             .build_distribution(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
@@ -1496,15 +1472,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// building the wheel.
     async fn source_tree_metadata(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
-        hashes: ExpectedHashes<'_>,
+        tree: LocalSourceTree<'_>,
         credentials_cache: &CredentialsCache,
     ) -> Result<ArchiveMetadata, Error> {
-        // Before running the build, check that the hashes match.
-        if !hashes.is_empty() {
-            return Err(Error::HashesNotSupportedSourceTree(source.to_string()));
-        }
+        let source = tree.source();
 
         // Project-style resolution always lowers workspace members as editable. Tool-style
         // resolution preserves an explicit local requirement choice instead, defaulting implicit
@@ -1512,15 +1483,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let editable = self
             .build_context
             .source_tree_editable_policy()
-            .workspace_member_editable(resource.editable);
+            .workspace_member_editable(tree.editable());
 
         // If the metadata is static, return it.
-        let dynamic = match StaticMetadata::read(source, resource.install_path, None).await? {
+        let dynamic = match StaticMetadata::read(source, tree.path(), None).await? {
             StaticMetadata::Some(metadata) => {
                 return Ok(ArchiveMetadata::from(
                     Metadata::from_workspace(
                         metadata,
-                        resource.install_path,
+                        tree.path(),
                         None,
                         self.build_context.locations(),
                         self.build_context.sources().clone(),
@@ -1536,22 +1507,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             StaticMetadata::None => false,
         };
 
-        let cache_shard = self.build_context.cache().shard(
-            CacheBucket::SourceDistributions,
-            if resource.editable.unwrap_or(false) {
-                WheelCache::Editable(resource.url).root()
-            } else {
-                WheelCache::Path(resource.url).root()
-            },
-        );
+        let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
 
         // Fetch the revision for the source distribution.
-        let LocalRevisionPointer { revision, .. } = self
-            .source_tree_revision(source, resource, &cache_shard)
-            .await?;
+        let LocalRevisionPointer { revision, .. } =
+            self.source_tree_revision(&tree, &cache_shard).await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -1590,7 +1553,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     return Ok(ArchiveMetadata::from(
                         Metadata::from_workspace(
                             metadata,
-                            resource.install_path,
+                            tree.path(),
                             None,
                             self.build_context.locations(),
                             self.build_context.sources().clone(),
@@ -1614,7 +1577,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         if let Some(metadata) = self
             .build_metadata(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 self.build_context.sources().clone(),
             )
@@ -1642,7 +1605,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             return Ok(ArchiveMetadata::from(
                 Metadata::from_workspace(
                     metadata,
-                    resource.install_path,
+                    tree.path(),
                     None,
                     self.build_context.locations(),
                     self.build_context.sources().clone(),
@@ -1664,7 +1627,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let (_disk_filename, _filename, metadata) = self
             .build_distribution(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
@@ -1695,7 +1658,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         Ok(ArchiveMetadata::from(
             Metadata::from_workspace(
                 metadata,
-                resource.install_path,
+                tree.path(),
                 None,
                 self.build_context.locations(),
                 self.build_context.sources().clone(),
@@ -1711,17 +1674,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// Return the [`Revision`] for a local source tree, refreshing it if necessary.
     async fn source_tree_revision(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
+        tree: &LocalSourceTree<'_>,
         cache_shard: &CacheShard,
     ) -> Result<LocalRevisionPointer, Error> {
-        // Verify that the source tree exists.
-        if !resource.install_path.is_dir() {
-            return Err(Error::NotFound(resource.url.clone()));
-        }
+        let source = tree.source();
 
         // Determine the last-modified time of the source distribution.
-        let cache_info = CacheInfo::from_directory(resource.install_path)?;
+        let cache_info = CacheInfo::from_directory(tree.path())?;
 
         // Read the existing metadata from the cache.
         let entry = cache_shard.entry(LOCAL_REVISION);
@@ -1817,11 +1776,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             Error::MissingSourceDistGitLfsArtifacts(resource.url.to_url(), error)
         })?;
 
-        // Verify that the archive exists.
         let install_path = fetch.path().join(&resource.path);
-        if !install_path.is_file() {
-            return Err(Error::NotFound(resource.url.to_url()));
-        }
+        let archive = LocalSourceArchive::new(&install_path, resource.url, resource.ext)?;
 
         // Read the existing metadata from the cache.
         let revision_entry = cache_shard.entry(HASHES);
@@ -1839,14 +1795,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         debug!("Unpacking source distribution: {source}");
         let entry = cache_shard.entry(SOURCE);
         let hashes = self
-            .persist_archive(
-                source,
-                &install_path,
-                resource.ext,
-                entry.path(),
-                hashes,
-                &[],
-            )
+            .persist_archive(source, &archive, entry.path(), hashes, &[])
             .await?;
 
         // Persist the revision.
@@ -2705,7 +2654,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn heal_archive_revision(
         &self,
         source: &BuildableSource<'_>,
-        resource: &PathSourceUrl<'_>,
+        archive: &LocalSourceArchive<'_>,
         entry: &CacheEntry,
         revision: Revision,
         hashes: ExpectedHashes<'_>,
@@ -2713,14 +2662,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         warn!("Re-extracting missing source distribution: {source}");
 
         let hashes = self
-            .persist_archive(
-                source,
-                &resource.path,
-                resource.ext,
-                entry.path(),
-                hashes,
-                revision.hashes(),
-            )
+            .persist_archive(source, archive, entry.path(), hashes, revision.hashes())
             .await?;
         Ok(revision.with_hashes(HashDigests::from(hashes)))
     }
@@ -2845,20 +2787,19 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn persist_archive(
         &self,
         source: &BuildableSource<'_>,
-        path: &Path,
-        ext: SourceDistExtension,
+        archive: &LocalSourceArchive<'_>,
         target: &Path,
         hash_policy: ExpectedHashes<'_>,
         existing_hashes: &[HashDigest],
     ) -> Result<Vec<HashDigest>, Error> {
-        debug!("Unpacking for build: {}", path.display());
-        let reader = fs_err::tokio::File::open(path)
+        debug!("Unpacking for build: {}", archive.path().display());
+        let reader = fs_err::tokio::File::open(archive.path())
             .await
             .map_err(Error::CacheRead)?;
         let archive = ValidatedSourceArchive::extract(
             reader,
             source,
-            ext,
+            archive.ext(),
             self.build_context.cache(),
             self.build_context.tar_backend(),
             ArchiveValidation {

@@ -49,6 +49,26 @@ fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
     std::env::join_paths(paths).unwrap()
 }
 
+/// A symlink loop produces a lookup error even when the tests run as root.
+#[cfg(unix)]
+#[test]
+fn tool_install_inaccessible_unnamed_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_filter((
+            r"(?:Too many levels of symbolic links|Symbolic link loop) \(os error \d+\)",
+            "Too many levels of symbolic links",
+        ));
+    fs_err::os::unix::fs::symlink("loop", context.temp_dir.join("loop"))?;
+    uv_snapshot!(context.filters(), context.tool_install().arg("./loop/source.tar.gz"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect source distribution
+      cause: failed to query metadata of file `[TEMP_DIR]/loop/source.tar.gz`: Too many levels of symbolic links
+    ");
+    Ok(())
+}
+
 #[test]
 fn tool_install() {
     let context = uv_test::test_context!("3.12")
