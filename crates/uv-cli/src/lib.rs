@@ -4504,6 +4504,16 @@ pub struct ExportArgs {
     #[arg(long)]
     pub single_use: bool,
 
+    /// Set the default dependency groups for a multi-use `pylock.toml`.
+    ///
+    /// May be provided multiple times. The specified groups replace the project's defaults
+    /// for this export. All extras and groups remain selectable at install time.
+    ///
+    /// Cannot be combined with `--single-use` or options that imply it, such as `--group`
+    /// and `--extra`.
+    #[arg(long, value_name = "GROUP", value_hint = ValueHint::Other)]
+    pub default_group: Vec<GroupName>,
+
     /// Export the entire workspace.
     ///
     /// The dependencies for all workspace members will be included in the exported requirements
@@ -4610,7 +4620,7 @@ pub struct ExportArgs {
     #[arg(long, hide = true, value_hint = ValueHint::FilePath, conflicts_with_all = [
         "output_file", "script", "package", "all_packages", "extra", "all_extras", "no_extra",
         "no_all_extras", "group", "no_group", "only_group", "all_groups", "no_default_groups",
-        "dev", "no_dev", "only_dev",
+        "dev", "no_dev", "only_dev", "default_group",
     ])]
     pub batch: Option<PathBuf>,
 

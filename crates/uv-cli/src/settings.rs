@@ -33,7 +33,7 @@ use uv_distribution_types::{
     PackageConfigSettings, Requirement,
 };
 use uv_install_wheel::LinkMode;
-use uv_normalize::{ExtraName, PackageName, PipGroupName};
+use uv_normalize::{ExtraName, GroupName, PackageName, PipGroupName};
 use uv_pep440::Version;
 use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::{Preview, PreviewFeature};
@@ -2746,6 +2746,7 @@ impl TreeSettings {
 pub struct ExportSettings {
     pub format: Option<ExportFormat>,
     pub single_use: bool,
+    pub default_group: Vec<GroupName>,
     pub all_packages: bool,
     pub package: Vec<PackageName>,
     pub prune: Vec<PackageName>,
@@ -2779,6 +2780,7 @@ impl ExportSettings {
         let ExportArgs {
             format,
             single_use,
+            default_group,
             all_packages,
             package,
             prune,
@@ -2865,6 +2867,7 @@ impl ExportSettings {
         Ok(Self {
             format,
             single_use,
+            default_group,
             all_packages,
             package,
             prune,
