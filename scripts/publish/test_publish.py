@@ -133,6 +133,7 @@ class Target:
     project_name: str
     publish_url: str
     index_url: str
+    registry: str = "TestPyPI"
     index: str | None = None
     publish_args: tuple[str, ...] = ()
     environment: tuple[tuple[str, str], ...] = ()
@@ -196,6 +197,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://gitlab.com/api/v4/projects/61853105/packages/pypi",
         "https://gitlab.com/api/v4/projects/61853105/packages/pypi/simple/",
+        registry="GitLab",
         publish_args=("--username", "astral-test-gitlab-pat"),
         secrets=(("UV_PUBLISH_PASSWORD", "UV_TEST_PUBLISH_GITLAB_PAT"),),
     ),
@@ -203,6 +205,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://codeberg.org/api/packages/astral-test-user/pypi",
         "https://codeberg.org/api/packages/astral-test-user/pypi/simple/",
+        registry="Codeberg",
         environment=(("UV_PUBLISH_USERNAME", "astral-test-user"),),
         secrets=(("UV_PUBLISH_PASSWORD", "UV_TEST_PUBLISH_CODEBERG_TOKEN"),),
         # Temporarily disabled on CI due to unreliability.
@@ -212,6 +215,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://python.cloudsmith.io/astral-test/astral-test-2/",
         "https://dl.cloudsmith.io/public/astral-test/astral-test-2/python/simple/",
+        registry="Cloudsmith",
         secrets=(("UV_PUBLISH_TOKEN", "UV_TEST_PUBLISH_CLOUDSMITH_TOKEN"),),
     ),
     "pypi-trusted-publishing-github": Target(
@@ -409,6 +413,7 @@ class PublishTest:
     def __init__(self, session: TargetSession):
         self.session = session
         self.target = session.target
+        self.published_version: Version | None = None
 
     def run(self):
         """Run the publish scenarios in dependency order."""
@@ -438,6 +443,7 @@ class PublishTest:
             project,
             ("--publish-url", self.target.publish_url),
         )
+        self.published_version = project.version
 
         if self.target.attestations:
             self._wait_for_index(project.version)
@@ -746,6 +752,25 @@ def select_targets(requested: list[str]) -> list[str]:
     return requested
 
 
+def write_summary(published: list[tuple[Target, Version]]) -> None:
+    """Append the published releases to the GitHub Actions step summary."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary or not published:
+        return
+
+    with Path(summary).open("a", encoding="utf-8") as output:
+        print("\n## Published packages\n", file=output)
+        print("| Package | Version | Registry |", file=output)
+        print("| --- | --- | --- |", file=output)
+        for target, version in published:
+            name = target.project_name
+            registry = target.registry
+            if target.index_url == TEST_PYPI_INDEX_URL:
+                url = f"https://test.pypi.org/project/{name}/{version}/"
+                registry = f"[{registry}]({url})"
+            print(f"| `{name}` | `{version}` | {registry} |", file=output)
+
+
 def main() -> int:
     parser = ArgumentParser()
     target_choices = [*TARGETS, "local", "all"]
@@ -767,17 +792,24 @@ def main() -> int:
         uv = REPOSITORY_ROOT.joinpath(f"target/debug/uv{executable_suffix}")
 
     targets = select_targets(args.targets)
+    published: list[tuple[Target, Version]] = []
+    exit_code = 0
 
     with TemporaryDirectory(prefix="uv-publish-keyring-") as temporary:
         for name in targets:
             session = TargetSession(name, uv, Path(temporary))
+            test = PublishTest(session)
             with session:
-                PublishTest(session).run()
+                test.run()
 
+            if test.published_version is not None:
+                published.append((session.target, test.published_version))
             if session.failed:
-                return 1
+                exit_code = 1
+                break
 
-    return 0
+    write_summary(published)
+    return exit_code
 
 
 if __name__ == "__main__":
