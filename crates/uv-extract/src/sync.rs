@@ -1,7 +1,49 @@
 use std::path::{Path, PathBuf};
 
+use async_zip::base::read::seek::ZipFileReader;
+use futures::executor::block_on;
+use futures::io::AllowStdIo;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use uv_preview::ZipBackend;
+use zip_codec::Member;
+
 use crate::Error;
 use crate::dirhash::{DirhashTree, HashedFile, UnhashedFile};
+
+/// Check whether a ZIP archive contains a file with the given name.
+pub fn zip_contains_file(file: fs_err::File, name: &str) -> Result<bool, Error> {
+    let reader = AllowStdIo::new(std::io::BufReader::new(file));
+    block_on(async {
+        match ZipBackend::current() {
+            ZipBackend::AsyncZip => {
+                let archive = ZipFileReader::new(reader).await?;
+                let Some(entry) = archive
+                    .file()
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.filename().as_str().ok() == Some(name))
+                else {
+                    return Ok(false);
+                };
+                Ok(!entry.dir()?)
+            }
+            ZipBackend::ZipCodec => {
+                let mut archive = crate::open_zip(reader.compat()).await?;
+                let Some(index) = archive
+                    .entries()
+                    .iter()
+                    .position(|entry| entry.directory().path() == name)
+                else {
+                    return Ok(false);
+                };
+                Ok(matches!(
+                    archive.member(index).await?,
+                    Some(Member::File { .. })
+                ))
+            }
+        }
+    })
+}
 
 /// Unzip a `.zip` archive into the target directory.
 ///

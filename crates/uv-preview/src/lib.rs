@@ -129,6 +129,26 @@ fn get() -> Preview {
     }
 }
 
+/// The implementation used for asynchronous ZIP reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipBackend {
+    AsyncZip,
+    ZipCodec,
+}
+
+impl ZipBackend {
+    /// Standalone library callers may have no preview configuration.
+    pub fn current() -> Self {
+        match PREVIEW.get() {
+            None => Self::AsyncZip,
+            #[cfg(feature = "testing")]
+            Some(PreviewMode::Test(_)) if !test::HELD.get() => Self::AsyncZip,
+            Some(_) if is_enabled(PreviewFeature::ZipCodec) => Self::ZipCodec,
+            Some(_) => Self::AsyncZip,
+        }
+    }
+}
+
 /// Check if a specific preview feature is enabled globally.
 pub fn is_enabled(flag: PreviewFeature) -> bool {
     get().is_enabled(flag)
@@ -485,6 +505,9 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
+    /// Use `zip-codec` for ZIP extraction and zipapp detection.
+    /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
+    ZipCodec,
 }
 
 impl Display for PreviewFeature {

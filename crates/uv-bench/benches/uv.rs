@@ -36,7 +36,7 @@ use uv_distribution_types::Requirement;
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
 use uv_install_wheel::{InstallState, Layout, LinkMode};
-use uv_preview::Preview;
+use uv_preview::{MaybePreviewFeature, Preview, PreviewFeature};
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
 use uv_resolver::Manifest;
@@ -271,18 +271,18 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::PerIteration,
         );
     });
-
-    uv_preview::set(Preview::default())
-        .expect("Failed to restore default preview features after tar benchmark");
-    uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
 fn unzip_wheel_many_files(c: &mut Criterion<WallTime>) {
     if is_codspeed_simulation() {
+        uv_preview::finalize().expect("Failed to finalize preview features");
         return;
     }
 
     let archive = create_many_files_wheel();
+    let features = [MaybePreviewFeature::Known(PreviewFeature::ZipCodec)];
+    uv_preview::set(Preview::from_feature_names(&features))
+        .expect("Failed to enable zip-codec for wheel extraction benchmarks");
 
     c.bench_function("unzip_wheel_many_files", |b| {
         b.iter_batched(
@@ -326,6 +326,10 @@ fn prepare_wheel_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::SmallInput,
         );
     });
+
+    uv_preview::set(Preview::default())
+        .expect("Failed to restore default preview features after wheel extraction benchmarks");
+    uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
 fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
@@ -475,6 +479,8 @@ criterion_group! {
         hash_sha256,
         hash_reader,
         unpack_sdist_many_files,
+        // Keep these three targets together. The first enables zip-codec and
+        // the last restores the default preview features before installation.
         unzip_wheel_many_files,
         wheel_archives,
         prepare_wheel_many_files,

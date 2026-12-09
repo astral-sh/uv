@@ -6,17 +6,11 @@ use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
-use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
+use uv_extract::dirhash::{UnzipOutput, dirhash_path};
 use uv_fs::PortablePath;
 use uv_install_wheel::validate_and_heal_record;
 
 use crate::Error;
-
-/// Per-file digests and the hash tree of an extracted wheel.
-pub(crate) struct HashedWheel {
-    pub(crate) files: Vec<HashedFile>,
-    pub(crate) tree: DirhashTree,
-}
 
 /// A temporary directory and configuration for extracting a wheel.
 pub(crate) struct WheelExtractor {
@@ -26,14 +20,8 @@ pub(crate) struct WheelExtractor {
 
 /// An extracted wheel that owns its temporary directory until persistence.
 pub(crate) struct ExtractedWheel {
-    temp_dir: TempDir,
-    files: ExtractedFiles,
-}
-
-/// Files extracted from a wheel, with or without content-addressing metadata.
-enum ExtractedFiles {
-    Unhashed(Vec<UnhashedFile>),
-    Hashed(HashedWheel),
+    pub(crate) temp_dir: TempDir,
+    pub(crate) files: UnzipOutput,
 }
 
 impl WheelExtractor {
@@ -55,20 +43,10 @@ impl WheelExtractor {
     where
         R: AsyncRead + Unpin,
     {
-        if self.content_addressed {
-            let (temp_dir, files, tree) =
-                uv_extract::stream::unzip_and_hash(reader, self.temp_dir).await?;
-            Ok(ExtractedWheel {
-                temp_dir,
-                files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
-            })
-        } else {
-            let (temp_dir, files) = uv_extract::stream::unzip(reader, self.temp_dir).await?;
-            Ok(ExtractedWheel {
-                temp_dir,
-                files: ExtractedFiles::Unhashed(files),
-            })
-        }
+        let (temp_dir, files) =
+            uv_extract::stream::unzip_streaming(reader, self.temp_dir, self.content_addressed)
+                .await?;
+        Ok(ExtractedWheel { temp_dir, files })
     }
 
     /// Extract a wheel from a seekable file, optionally retaining its per-file digests.
@@ -78,10 +56,9 @@ impl WheelExtractor {
     ) -> Result<ExtractedWheel, uv_extract::Error> {
         let files = if self.content_addressed {
             let (files, tree) = uv_extract::unzip_and_hash(reader, self.temp_dir.path())?;
-            ExtractedFiles::Hashed(HashedWheel { files, tree })
+            UnzipOutput::Hashed { files, tree }
         } else {
-            let files = uv_extract::unzip(reader, self.temp_dir.path())?;
-            ExtractedFiles::Unhashed(files)
+            UnzipOutput::Unhashed(uv_extract::unzip(reader, self.temp_dir.path())?)
         };
         Ok(ExtractedWheel {
             temp_dir: self.temp_dir,
@@ -91,24 +68,15 @@ impl WheelExtractor {
 }
 
 impl ExtractedWheel {
-    /// Return the temporary directory and optional content hashes for persistence.
-    pub(crate) fn into_parts(self) -> (TempDir, Option<HashedWheel>) {
-        let hashed_wheel = match self.files {
-            ExtractedFiles::Unhashed(_) => None,
-            ExtractedFiles::Hashed(wheel) => Some(wheel),
-        };
-        (self.temp_dir, hashed_wheel)
-    }
-
     /// Heal the wheel's `RECORD` and keep its hash tree consistent with the repaired contents.
     pub(crate) fn validate_and_heal_record(&mut self, dist: impl Display) -> Result<(), Error> {
         let root = self.temp_dir.path();
         let files = match &self.files {
-            ExtractedFiles::Unhashed(files) => {
+            UnzipOutput::Unhashed(files) => {
                 Either::Left(files.iter().map(|file| (file.path(), file.size())))
             }
-            ExtractedFiles::Hashed(wheel) => {
-                Either::Right(wheel.files.iter().map(|file| (file.path(), file.size())))
+            UnzipOutput::Hashed { files, .. } => {
+                Either::Right(files.iter().map(|file| (file.path(), file.size())))
             }
         };
         let Some(record_path) =
@@ -116,7 +84,7 @@ impl ExtractedWheel {
         else {
             return Ok(());
         };
-        let ExtractedFiles::Hashed(hashed_wheel) = &mut self.files else {
+        let UnzipOutput::Hashed { tree, .. } = &mut self.files else {
             return Ok(());
         };
 
@@ -127,9 +95,7 @@ impl ExtractedWheel {
             )
         })?;
         let record_path = PortablePath::from(record_path.as_path()).to_string();
-        hashed_wheel
-            .tree
-            .update_file(&record_path, hash)
+        tree.update_file(&record_path, hash)
             .map_err(|err| Error::Extract(record_path, uv_extract::Error::from(err)))
     }
 }

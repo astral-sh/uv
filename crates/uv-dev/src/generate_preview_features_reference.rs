@@ -477,6 +477,11 @@ mod tests {
         The `uv workspace metadata` command exposes structured information about a workspace and its
         resolved dependencies for use by other tools. Its output is experimental and may change; use
         `--sync` to include a mapping from importable modules to the packages that provide them.
+
+        ### `zip-codec` {#zip-codec}
+
+        Use `zip-codec` for ZIP extraction and zipapp detection.
+        The decoder checks ZIP framing and supports stored and DEFLATE entries.
         "##);
     }
 }
