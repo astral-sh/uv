@@ -2908,6 +2908,91 @@ async fn lock_sdist_registry_relock_hash_mismatch() -> Result<()> {
     Ok(())
 }
 
+/// A group source can select a subdirectory without changing the archive's expected digest.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_group_source_preserves_archive_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let version = "1.0.0".parse()?;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    let server = PackageServer::new(&name).await;
+    let archive_url = server.file_url(filename);
+    let trusted = generate_source_archive(&name, &version, "nested/", None)?;
+    let replacement = generate_source_archive(&name, &version, "nested/", Some(sentinel.path()))?;
+    let digest = hex::encode(Sha256::digest(&trusted));
+    let context = context
+        .with_filter((digest.clone(), "[TRUSTED_HASH]"))
+        .with_filter((
+            hex::encode(Sha256::digest(&replacement)),
+            "[REPLACEMENT_HASH]",
+        ));
+    server.serve(filename, &replacement, None).await;
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["demo-pkg @ {archive_url}#sha256={digest}"]
+
+        [tool.uv.sources]
+        demo-pkg = {{ url = "{archive_url}", subdirectory = "nested", group = "dev" }}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#subdirectory=nested&sha256=[TRUSTED_HASH]`
+      cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#subdirectory=nested&sha256=[TRUSTED_HASH]`
+
+             Expected:
+               sha256:[TRUSTED_HASH]
+
+             Computed:
+               sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(!sentinel.exists());
+
+    Ok(())
+}
+
+/// A group source that selects a different archive must discard the original digest.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_group_source_discards_replaced_archive_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let version = "1.0.0".parse()?;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    let server = PackageServer::new(&name).await;
+    let archive_url = server.file_url(filename);
+    let original = generate_source_archive(&name, &version, "", None)?;
+    let digest = hex::encode(Sha256::digest(&original));
+    let replacement = generate_source_archive(&name, &version, "nested/", Some(sentinel.path()))?;
+    server.serve(filename, &replacement, None).await;
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["demo-pkg @ https://example.com/{filename}#sha256={digest}"]
+
+        [tool.uv.sources]
+        demo-pkg = {{ url = "{archive_url}", subdirectory = "nested", group = "dev" }}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+    assert!(sentinel.exists());
+
+    Ok(())
+}
+
 /// Validate a locked source archive before invoking its potentially untrusted build backend.
 #[cfg(feature = "test-universal")]
 #[tokio::test]
@@ -29558,6 +29643,92 @@ fn lock_non_project_sources() -> Result<()> {
     ----- stderr -----
     warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
     Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Honor sources scoped to a dependency group at a non-project workspace root.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_non_project_group_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        dev = ["local", "remote"]
+
+        [tool.uv.sources]
+        local = { path = "local", group = "dev" }
+        remote = { index = "private", group = "dev" }
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "wheels"
+        format = "flat"
+        explicit = true
+    "#})?;
+    context
+        .temp_dir
+        .child("local/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "local"
+        version = "1.0.0"
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"remote".parse()?, &"1.0.0".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
+    ");
+
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [manifest.dependency-groups]
+        dev = [
+            { name = "local", directory = "local" },
+            { name = "remote", index = "file://[TEMP_DIR]/wheels" },
+        ]
+
+        [[package]]
+        name = "local"
+        version = "1.0.0"
+        source = { directory = "local" }
+
+        [[package]]
+        name = "remote"
+        version = "1.0.0"
+        source = { registry = "wheels" }
+        wheels = [
+            { path = "remote-1.0.0-py3-none-any.whl" },
+        ]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.lock().args(["--locked", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 2 packages in [TIME]
     ");
 
     Ok(())

@@ -425,6 +425,7 @@ async fn do_lock(
     let requirements = target
         .lower(
             requirements,
+            None,
             index_locations,
             sources,
             cache,
@@ -441,6 +442,7 @@ async fn do_lock(
                         target
                             .lower(
                                 vec![requirement],
+                                None,
                                 index_locations,
                                 sources,
                                 cache,
@@ -458,6 +460,7 @@ async fn do_lock(
                         dependencies: target
                             .lower(
                                 package.dependencies.into_vec(),
+                                None,
                                 index_locations,
                                 sources,
                                 cache,
@@ -475,6 +478,7 @@ async fn do_lock(
     let constraints = target
         .lower(
             constraints,
+            None,
             index_locations,
             sources,
             cache,
@@ -496,6 +500,7 @@ async fn do_lock(
         let requirements = target
             .lower(
                 group.requirements,
+                Some(&name),
                 index_locations,
                 sources,
                 cache,

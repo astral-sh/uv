@@ -8,6 +8,7 @@ use futures::future::join_all;
 use thiserror::Error;
 use uv_auth::CredentialsCache;
 use uv_cache::Cache;
+use uv_configuration::NoSources;
 use uv_distribution_filename::DistExtension;
 use uv_distribution_types::{
     Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, Origin, ProxyIndex,
@@ -20,15 +21,15 @@ use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerTree, VerbatimUrl, VersionOrUrl, looks_like_git_repository};
 use uv_pypi_types::{
-    ConflictItem, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
+    ConflictItem, Hashes, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedUrl, ParsedUrlError,
     VerbatimParsedUrl,
 };
 use uv_redacted::policy::Raw;
 use uv_redacted::{SafeUrl, SafeUrlError};
-use uv_workspace::pyproject::{PyProjectToml, Source, Sources, WorkspaceReference};
+use uv_workspace::pyproject::{PyProjectToml, Source, Sources, ToolUvSources, WorkspaceReference};
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache, WorkspaceError};
 
-use crate::metadata::GitWorkspaceMember;
+use crate::metadata::{GitWorkspaceMember, MetadataError};
 
 #[derive(Debug, Clone)]
 pub struct LoweredRequirement(Requirement);
@@ -44,6 +45,65 @@ enum RequirementOrigin {
 }
 
 impl LoweredRequirement {
+    /// Lower requirements declared at the workspace root, applying sources for the given group.
+    pub async fn from_workspace(
+        requirements: Vec<uv_pep508::Requirement<VerbatimParsedUrl>>,
+        group: Option<&GroupName>,
+        workspace: &Workspace,
+        locations: &IndexLocations,
+        sources: &NoSources,
+        cache: &Cache,
+        workspace_cache: &WorkspaceCache,
+        credentials_cache: &CredentialsCache,
+    ) -> Result<Vec<Requirement>, MetadataError> {
+        let uv = workspace
+            .pyproject_toml()
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.uv.as_ref());
+        let project_indexes = uv.and_then(|uv| uv.index.as_deref()).unwrap_or_default();
+        let empty = BTreeMap::default();
+        let project_sources = uv
+            .and_then(|uv| uv.sources.as_ref())
+            .map(ToolUvSources::inner)
+            .unwrap_or(&empty);
+
+        let mut lowered = Vec::new();
+        for requirement in requirements {
+            let requirement = requirement.with_origin(uv_pep508::RequirementOrigin::Workspace);
+            if sources.for_package(&requirement.name) {
+                lowered.push(Requirement::from(requirement));
+                continue;
+            }
+
+            let name = requirement.name.clone();
+            let extra = requirement.marker.top_level_extra_name();
+            for requirement in Self::from_requirement(
+                requirement,
+                None,
+                workspace.install_path(),
+                project_sources,
+                project_indexes,
+                extra.as_deref(),
+                group,
+                locations,
+                workspace,
+                None,
+                true,
+                cache,
+                workspace_cache,
+                credentials_cache,
+            )
+            .await
+            {
+                let requirement = requirement
+                    .map_err(|err| MetadataError::LoweringError(name.clone(), Box::new(err)))?;
+                lowered.push(requirement.into_inner());
+            }
+        }
+        Ok(lowered)
+    }
+
     /// Combine `project.dependencies` or `project.optional-dependencies` with `tool.uv.sources`.
     pub(crate) async fn from_requirement<'data>(
         requirement: uv_pep508::Requirement<VerbatimParsedUrl>,
@@ -763,11 +823,23 @@ fn url_source(
     if verbatim_url.fragment().is_some() {
         return Err(LoweringError::ForbiddenFragment(url.into_url()));
     }
+    let mut fragments = Vec::new();
     if let Some(subdirectory) = subdirectory.as_ref() {
         let subdirectory = subdirectory
             .to_str()
             .ok_or_else(|| LoweringError::NonUtf8Path(subdirectory.to_path_buf()))?;
-        verbatim_url.set_fragment(Some(&format!("subdirectory={subdirectory}")));
+        fragments.push(format!("subdirectory={subdirectory}"));
+    }
+    // A hash covers the whole archive, even if the source selects a different subdirectory.
+    if let Some(VersionOrUrl::Url(original)) = &requirement.version_or_url
+        && let ParsedUrl::Archive(archive) = &original.parsed_url
+        && let Some(fragment) = original.verbatim.fragment()
+        && archive.url.without_credentials() == url.as_url().without_credentials()
+    {
+        fragments.extend(Hashes::url_hash_parameters(fragment).map(str::to_owned));
+    }
+    if !fragments.is_empty() {
+        verbatim_url.set_fragment(Some(&fragments.join("&")));
     }
 
     let ext = match DistExtension::from_path(url.path()) {
