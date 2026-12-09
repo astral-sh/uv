@@ -1050,6 +1050,10 @@ pub fn validate_and_heal_record<'a>(
     let mut record = if has_record_file {
         read_record(File::open(wheel_dir.join(&record_path))?)?
     } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(wheel_dir.join(&record_path))?;
         Vec::new()
     };
 
