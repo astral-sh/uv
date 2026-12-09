@@ -19,6 +19,10 @@ use uv_redacted::SafeUrl;
 
 use crate::{RequestBuilder, WrappedReqwestError};
 
+/// Request extension for operations with an immediate fallback.
+#[derive(Clone, Copy)]
+pub(crate) struct SkipRetries;
+
 /// Passes the request method to the retry strategy.
 pub(crate) struct UvRetryMiddleware(pub(crate) ExponentialBackoff);
 
@@ -30,6 +34,9 @@ impl Middleware for UvRetryMiddleware {
         extensions: &mut Extensions,
         next: Next<'_>,
     ) -> reqwest_middleware::Result<Response> {
+        if extensions.get::<SkipRetries>().is_some() {
+            return next.run(request, extensions).await;
+        }
         // RetryableStrategy::handle receives only the result, so carry this request's method
         // into the strategy that classifies its errors.
         let strategy = UvRetryableStrategy(request.method().clone());
