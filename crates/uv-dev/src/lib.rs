@@ -84,7 +84,9 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let environment = EnvironmentOptions::new()?;
     match cli {
-        Cli::WheelMetadata(args) => wheel_metadata::wheel_metadata(args, environment).await?,
+        Cli::WheelMetadata(args) => {
+            Box::pin(wheel_metadata::wheel_metadata(args, environment)).await?;
+        }
         Cli::ValidateZip(args) => validate_zip::validate_zip(args, environment).await?,
         Cli::Compile(args) => compile::compile(args).await?,
         Cli::ClearCompile(args) => clear_compile::clear_compile(&args)?,

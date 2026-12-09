@@ -20,7 +20,8 @@ use uv_redacted::SafeUrl;
 
 use crate::base_client::CertificateSource;
 use crate::httpcache::{
-    AfterResponse, ArchivedCachePolicy, BeforeRequest, CachePolicy, CachePolicyBuilder,
+    AfterResponse, ArchivedCachePolicy, BeforeRequest, CachePayload, CachePolicy,
+    CachePolicyBuilder,
 };
 use crate::{BaseClient, Error, ErrorKind, OwnedArchive, ProblemDetails, RetryState};
 
@@ -38,6 +39,9 @@ use crate::{BaseClient, Error, ErrorKind, OwnedArchive, ProblemDetails, RetrySta
 /// `rkyvutil::OwnedArchive` mold, then an implementation of `Cacheable` is
 /// already provided for that type.
 pub(crate) trait Cacheable: Sized {
+    /// What a successful callback produces, for both cache writes and subsequent reads.
+    const PAYLOAD: CachePayload = CachePayload::Response;
+
     /// This associated type permits customizing what the "output" type of
     /// deserialization is. It can be identical to `Self`.
     ///
@@ -57,11 +61,27 @@ pub(crate) trait Cacheable: Sized {
 /// implement `Cacheable`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
-struct SerdeCacheable<T> {
+struct SerdeCacheable<T, const FROM_RANGES: bool = false> {
     inner: T,
 }
 
-impl<T: Serialize + DeserializeOwned + Send + 'static> Cacheable for SerdeCacheable<T> {
+/// Mark a complete callback result as cacheable even when the initial
+/// response supplied only part of the resource.
+pub(crate) fn cache_from_ranges<T: Serialize + DeserializeOwned + Send + 'static>(
+    inner: T,
+) -> impl Cacheable<Target = T> {
+    SerdeCacheable::<_, true> { inner }
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static, const FROM_RANGES: bool> Cacheable
+    for SerdeCacheable<T, FROM_RANGES>
+{
+    const PAYLOAD: CachePayload = if FROM_RANGES {
+        CachePayload::CompleteDerivedValue
+    } else {
+        CachePayload::Response
+    };
+
     type Target = T;
 
     fn from_aligned_bytes(bytes: AlignedVec) -> Result<T, Error> {
@@ -201,11 +221,8 @@ impl From<Freshness> for CacheControl {
 ///
 /// The implementation takes inspiration from the `http-cache` crate, but adds support for running
 /// an async callback on the response before caching. We use this to e.g. store a
-/// parsed version of the wheel metadata and for our remote zip reader. In the latter case, we want
-/// to read a single file from a remote zip using range requests (so we don't have to download the
-/// entire file). We send a HEAD request in the caching layer to check if the remote file has
-/// changed (and if range requests are supported), and in the callback we make the actual range
-/// requests if required.
+/// parsed version of the wheel metadata. The callback can issue additional
+/// range requests and return the complete metadata.
 ///
 /// Unlike `http-cache`, all outputs must be serializable/deserializable in some way, by
 /// implementing the `Cacheable` trait.
@@ -428,7 +445,7 @@ impl CachedClient {
         let payload = self
             .run_response_callback(cache_entry, cache_policy, start, response, async |resp| {
                 let payload = response_callback(resp).await?;
-                Ok(SerdeCacheable { inner: payload })
+                Ok(SerdeCacheable::<_> { inner: payload })
             })
             .await?;
 
@@ -466,7 +483,7 @@ impl CachedClient {
     >(
         &self,
         cache_entry: &CacheEntry,
-        cache_policy: Option<Box<CachePolicy>>,
+        cache_policy: Box<CachePolicy>,
         start: Instant,
         response: Response,
         response_callback: Callback,
@@ -482,9 +499,9 @@ impl CachedClient {
                 err,
                 duration: start.elapsed(),
             })?;
-        let Some(cache_policy) = cache_policy else {
+        if !cache_policy.to_archived().is_storable(Payload::PAYLOAD) {
             return Ok(data.into_target());
-        };
+        }
         async {
             fs_err::tokio::create_dir_all(cache_entry.dir())
                 .await
@@ -526,7 +543,10 @@ impl CachedClient {
                             );
                         }
                         let url = SafeUrl::from_url(req.url().clone());
-                        match cached.cache_policy().before_request(&mut req) {
+                        match cached
+                            .cache_policy()
+                            .before_request(&mut req, Payload::PAYLOAD)
+                        {
                             BeforeRequest::Fresh => {
                                 debug!("Found fresh response for: {url}");
                                 Some(CachedEntry::Fresh(Payload::from_aligned_bytes(
@@ -589,7 +609,10 @@ impl CachedClient {
             .cache_read_runtime()
             .spawn_blocking(move || {
                 let cached = DataWithCachePolicy::from_path_sync(&path).and_then(|cached| {
-                    if cached.cache_policy().matches_stale_request(&req) {
+                    if cached
+                        .cache_policy()
+                        .matches_stale_request(&req, Payload::PAYLOAD)
+                    {
                         Payload::from_aligned_bytes(cached.into_data()).map(Some)
                     } else {
                         Ok(None)
@@ -662,10 +685,7 @@ impl CachedClient {
                 debug!("Found modified response for: {url}");
                 Ok(CachedResponse::ModifiedOrNew {
                     response,
-                    cache_policy: new_policy
-                        .to_archived()
-                        .is_storable()
-                        .then(|| Box::new(new_policy)),
+                    cache_policy: Box::new(new_policy),
                 })
             }
         }
@@ -676,7 +696,7 @@ impl CachedClient {
         &self,
         req: Request,
         cache_control: CacheControl,
-    ) -> Result<(Response, Option<Box<CachePolicy>>), Error> {
+    ) -> Result<(Response, Box<CachePolicy>), Error> {
         let url = SafeUrl::from_url(req.url().clone());
         debug!("Sending fresh {} request for: {}", req.method(), url);
         let cache_policy_builder = CachePolicyBuilder::new(&req);
@@ -712,12 +732,7 @@ impl CachedClient {
         }
 
         let cache_policy = cache_policy_builder.build(&response);
-        let cache_policy = if cache_policy.to_archived().is_storable() {
-            Some(Box::new(cache_policy))
-        } else {
-            None
-        };
-        Ok((response, cache_policy))
+        Ok((response, Box::new(cache_policy)))
     }
 
     /// Perform a [`CachedClient::get_serde`] request with a default retry strategy.
@@ -744,7 +759,7 @@ impl CachedClient {
                 cache_control,
                 async |resp, retry_state| {
                     let payload = response_callback(resp, retry_state).await?;
-                    Ok(SerdeCacheable { inner: payload })
+                    Ok(SerdeCacheable::<_> { inner: payload })
                 },
             )
             .await?;
@@ -868,8 +883,6 @@ enum CachedResponse {
         new_policy: Box<CachePolicy>,
     },
     /// There was no prior cached response or the cache was outdated
-    ///
-    /// The cache policy is `None` if it isn't storable
     ModifiedOrNew {
         /// The response received from the server.
         response: Response,
@@ -877,7 +890,7 @@ enum CachedResponse {
         /// stale when making subsequent requests for the same resource.
         ///
         /// Box the policy to reduce the enum's stack size.
-        cache_policy: Option<Box<CachePolicy>>,
+        cache_policy: Box<CachePolicy>,
     },
 }
 
