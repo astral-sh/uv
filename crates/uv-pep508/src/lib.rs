@@ -1012,11 +1012,15 @@ fn parse_pep508_requirement<T: Pep508Url>(
     let marker = if cursor.peek_char() == Some(';') {
         // Skip past the semicolon
         cursor.next();
-        marker::parse::parse_markers_cursor_with_context(
-            cursor,
-            marker::parse::MarkerContext::Dependency,
-            reporter,
-        )?
+        let context = if let Some(VersionOrUrl::Url(_)) = requirement_kind {
+            cursor.eat_whitespace();
+            marker::parse::MarkerContext::NamedUrlRequirement {
+                marker_start: cursor.pos(),
+            }
+        } else {
+            marker::parse::MarkerContext::Dependency
+        };
+        marker::parse::parse_markers_cursor_with_context(cursor, context, reporter)?
     } else {
         None
     };
@@ -1598,6 +1602,21 @@ mod tests {
             Requirement::<VerbatimUrl>::from_str(r#"foo; "3" ~= sys_platform"#).unwrap();
 
         assert_eq!(requirement.to_string(), "foo");
+    }
+
+    #[test]
+    fn error_marker_nesting_url() {
+        let marker = "(".repeat(33);
+        let url = "https://user:password@example.org/demo.whl";
+        let error = parse_pep508_err(&format!("demo @ {url} ; {marker}"));
+        assert_snapshot!(error, @"
+        Exceeded maximum marker nesting depth of 32
+        (((((((((((((((((((((((((((((((((
+                                        ^
+        ");
+
+        #[cfg(feature = "non-pep508-extensions")]
+        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), error);
     }
 
     #[test]

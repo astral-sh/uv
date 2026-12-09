@@ -3149,6 +3149,21 @@ mod test {
     }
 
     #[test]
+    fn marker_nesting_limit() {
+        let nested = format!("{}os_name == 'nt'{}", "(".repeat(32), ")".repeat(32));
+        assert_eq!(
+            m(&format!("{nested} and {nested} or {nested}")),
+            m("os_name == 'nt'")
+        );
+
+        assert_snapshot!(parse_err(&format!("({nested})")), @"
+        Exceeded maximum marker nesting depth of 32
+        (((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))
+                                        ^
+        ");
+    }
+
+    #[test]
     fn wrong_quotes_dot_star() {
         assert_snapshot!(
             parse_err(r#"python_version == "3.8".* and python_version >= "3.8""#),
