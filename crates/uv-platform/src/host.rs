@@ -99,6 +99,8 @@ impl fmt::Display for OsRelease {
 /// Parsed fields from `/etc/os-release`.
 #[derive(Debug, Clone, Default)]
 pub struct LinuxOsRelease {
+    /// Distribution identifier (e.g., `"ubuntu"`).
+    pub id: Option<String>,
     /// Distribution name (e.g., `"Ubuntu"`).
     pub name: Option<String>,
     /// Version identifier (e.g., `"22.04"`).
@@ -142,6 +144,7 @@ impl FromStr for LinuxOsRelease {
             };
             let value = unquote(value);
             match key {
+                "ID" => release.id = Some(value.to_string()),
                 "NAME" => release.name = Some(value.to_string()),
                 "VERSION_ID" => release.version_id = Some(value.to_string()),
                 "VERSION_CODENAME" => release.version_codename = Some(value.to_string()),
@@ -181,6 +184,9 @@ ID=ubuntu
         let release: LinuxOsRelease = contents.parse().unwrap();
         assert_debug_snapshot!(release, @r#"
         LinuxOsRelease {
+            id: Some(
+                "ubuntu",
+            ),
             name: Some(
                 "Ubuntu",
             ),
@@ -197,6 +203,7 @@ ID=ubuntu
     #[test]
     fn test_parse_os_release_empty() {
         let release: LinuxOsRelease = "".parse().unwrap();
+        assert_eq!(release.id, None);
         assert_eq!(release.name, None);
         assert_eq!(release.version_id, None);
         assert_eq!(release.version_codename, None);

@@ -1,4 +1,5 @@
 use std::assert_matches;
+#[cfg(target_os = "linux")]
 use std::error::Error as _;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,7 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, Certificates, NoSystemCertificates, RegistryClientBuilder};
+#[cfg(target_os = "linux")]
+use uv_client::NoSystemCertificates;
+use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
 use uv_redacted::SafeUrl;
@@ -951,10 +954,15 @@ async fn test_empty_system_certs_hint() -> Result<()> {
             anyhow::bail!("expected a system certificate cause, got {error:?}");
         };
         let hints = cause.hints();
-        insta::assert_snapshot!(hints.iter().collect::<Vec<_>>().join("\n"), @"
-        Install or repair the system CA bundle, such as the `ca-certificates` package on Linux.
-        To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`.
-        ");
+        let hints = hints.iter().collect::<Vec<_>>();
+        let [hint] = hints.as_slice() else {
+            anyhow::bail!("expected one system certificate hint, got {hints:?}");
+        };
+        // The package installation advice depends on the test host's os-release file.
+        assert!(
+            hint.ends_with("To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`."),
+            "missing the bundled certificate alternative in {hint:?}"
+        );
         Ok(())
     })
     .await

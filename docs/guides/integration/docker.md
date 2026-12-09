@@ -172,7 +172,9 @@ ENTRYPOINT ["/uv"]
 ```
 
 For a corporate CA, add it to the image's system store or set `SSL_CERT_FILE` to a PEM bundle
-with every root uv should trust. To select uv's bundled Mozilla roots, set
+with every root uv should trust.
+
+To select uv's bundled Mozilla roots, unset `SSL_CERT_FILE` and `SSL_CERT_DIR`, then set
 `UV_SYSTEM_CERTS=false` or pass `--no-system-certs`.
 
 ### Installing a project
