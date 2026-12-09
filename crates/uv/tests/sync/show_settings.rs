@@ -50,6 +50,7 @@ fn show_settings_returns_before_running_commands() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -187,6 +188,7 @@ fn pip_compile_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -399,6 +401,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -588,6 +591,7 @@ fn pip_install_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -783,6 +787,7 @@ fn lock_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -914,6 +919,7 @@ fn version_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -1060,6 +1066,7 @@ fn tool_install_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -4058,7 +4065,9 @@ fn preview_features() {
              connectivity: Online,
              offline: Disabled,
     -        system_certs: false,
+    -        bundled_certs: true,
     +        system_certs: true,
+    +        bundled_certs: false,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5103,7 +5112,9 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
              connectivity: Online,
              offline: Disabled,
     -        system_certs: false,
+    -        bundled_certs: true,
     +        system_certs: true,
+    +        bundled_certs: false,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5171,7 +5182,9 @@ fn system_certs_default_preview_feature() {
              connectivity: Online,
              offline: Disabled,
     -        system_certs: false,
+    -        bundled_certs: true,
     +        system_certs: true,
+    +        bundled_certs: false,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5201,7 +5214,9 @@ fn system_certs_default_preview_feature() {
              connectivity: Online,
              offline: Disabled,
     -        system_certs: true,
+    -        bundled_certs: false,
     +        system_certs: false,
+    +        bundled_certs: true,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5756,4 +5771,52 @@ fn no_cache_env_override() -> anyhow::Result<()> {
         .env(EnvVars::UV_NO_CACHE, "true"), @"");
 
     Ok(())
+}
+
+/// Bundled roots can be enabled or disabled independently of system roots.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn bundled_certs() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version())
+            .arg("--show-settings")
+            .arg("--no-system-certs")
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .arg("--system-certs")
+        .env(EnvVars::UV_BUNDLED_CERTS, "1"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        system_certs: false,
+    +        system_certs: true,
+             bundled_certs: true,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .arg("--no-system-certs")
+        .env(EnvVars::UV_BUNDLED_CERTS, "0"), @"
+    ...
+             connectivity: Online,
+             offline: Disabled,
+             system_certs: false,
+    -        bundled_certs: true,
+    +        bundled_certs: false,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
 }

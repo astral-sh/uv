@@ -35,11 +35,22 @@ the operating system's certificate verifier.
 
 On Linux, the preview feature falls back to bundled Mozilla roots when all known system CA
 locations are absent, as in a minimal container. An empty, invalid, or inaccessible store does
-not trigger fallback. uv never adds bundled roots to the system store.
+not trigger fallback.
 
-Explicitly enabling system certificates requires a system trust store even with the preview feature
-enabled. Use `--no-system-certs` to select bundled roots. [Custom certificates](#custom-certificates)
-take precedence over either choice.
+By default, explicitly enabling system certificates requires a system trust store even with the
+preview feature enabled. Use `--no-system-certs` to select bundled roots.
+
+## Bundled certificates
+
+Set [`UV_BUNDLED_CERTS`](../../reference/environment.md#uv_bundled_certs) to `1` to trust bundled
+Mozilla roots even when system certificates are enabled. For example, setting both
+`UV_SYSTEM_CERTS=1` and `UV_BUNDLED_CERTS=1` lets uv trust a corporate root from the system
+store and public roots from the bundle. This can restore trust in roots removed from the system
+store. uv does not modify the system store.
+
+Set `UV_BUNDLED_CERTS=0` to disable bundled roots, including automatic fallback on Linux.
+This does not enable system certificates. If both sources are disabled, uv trusts no roots by
+default. [Custom certificates](#custom-certificates) override both sources.
 
 ## Custom certificates
 

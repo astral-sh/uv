@@ -160,9 +160,15 @@ impl EnvVars {
 
     /// Equivalent to the `--system-certs` command-line argument. If set to `true`, uv will
     /// load TLS certificates from the platform's native certificate store instead of the
-    /// bundled Mozilla root certificates.
+    /// bundled Mozilla root certificates, unless `UV_BUNDLED_CERTS` is also enabled.
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
+
+    /// Set to `1` to trust bundled Mozilla root certificates even when system certificates
+    /// are enabled. Set to `0` to disable bundled roots, including automatic fallback on Linux.
+    /// Custom certificates override both sources.
+    #[attr_added_in("next release")]
+    pub const UV_BUNDLED_CERTS: &'static str = "UV_BUNDLED_CERTS";
 
     /// Equivalent to the `--index-strategy` command-line argument.
     ///
