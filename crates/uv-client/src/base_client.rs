@@ -124,10 +124,10 @@ impl Hinted for NoSystemCertificates {
         let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
         let install_hint = match distro.as_deref() {
             Some("alpine") => {
-                "Add a system CA bundle (for example, `apk add --no-cache ca-certificates` on Alpine)."
+                "Add a system CA bundle (for example, `apk add --no-cache ca-certificates`)."
             }
             Some("debian" | "ubuntu") => {
-                "Add a system CA bundle (for example, `apt-get update && apt-get install -y ca-certificates` on Debian or Ubuntu)."
+                "Add a system CA bundle (for example, `apt-get update && apt-get install -y ca-certificates`)."
             }
             Some("fedora" | "rocky" | "almalinux") => {
                 "Add a system CA bundle (for example, `dnf install -y ca-certificates`)."
