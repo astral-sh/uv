@@ -695,6 +695,9 @@ async fn render_export<'output>(
                 .as_deref()
                 .and_then(Path::parent)
                 .unwrap_or(&CWD);
+            // A group requirement applies to the entire installation even if none
+            // of the group's packages match the target environment.
+            let requires_python = target.export_python_requirement(groups, prune)?;
             let mut export = PylockToml::from_lock(
                 &target,
                 &settings.index_locations,
@@ -706,6 +709,7 @@ async fn render_export<'output>(
                 editable.as_ref(),
                 install_options,
             )?;
+            export.requires_python = Some(requires_python);
 
             // Registries don't always provide hashes, but `packages.*.hashes` is a required
             // key in PEP 751, so we have to download and hash files with missing hashes.

@@ -6664,6 +6664,161 @@ fn pep_751_single_use() -> Result<()> {
     Ok(())
 }
 
+/// Even an empty group can restrict the Python versions that can install a single-use pylock.
+#[test]
+fn pep_751_single_use_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12", "3.13"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12,<3.15"
+
+            [dependency-groups]
+            docs = []
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13" }
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--python", "3.13"])
+        .args(["--group", "docs", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.13, <3.15"
+    packages = []
+
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Resolved 1 package in [TIME]
+    "#);
+
+    context.venv().args(["--python", "3.12"]).assert().success();
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "--python", "3.12", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The requested interpreter resolved to Python 3.12.[X], which is incompatible with the `pylock.toml`'s Python requirement: `>=3.13, <3.15`
+    ");
+
+    // Pruning the project removes its groups and their Python requirements.
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--python", "3.13"])
+        .args(["--group", "docs", "--prune", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12, <3.15"
+    packages = []
+
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Resolved 1 package in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// Only batch entries that include the default group inherit its Python requirement.
+#[test]
+fn pep_751_single_use_batch_default_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            dev = []
+
+            [tool.uv.dependency-groups]
+            dev = { requires-python = ">=3.13" }
+        "#})?;
+    context.temp_dir.child("batch.toml").write_str(indoc! {r#"
+        [[export]]
+        output-file = "pylock.toml"
+
+        [[export]]
+        output-file = "pylock.prod.toml"
+        no-group = ["dev"]
+    "#})?;
+    context
+        .export()
+        .args([
+            "--offline",
+            "--no-header",
+            "--single-use",
+            "--batch",
+            "batch.toml",
+        ])
+        .assert()
+        .success();
+
+    assert_snapshot!(context.read("pylock.toml"), @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.13"
+    packages = []
+    "#);
+    assert_snapshot!(context.read("pylock.prod.toml"), @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    packages = []
+    "#);
+
+    Ok(())
+}
+
+/// Each group is compatible with the project, but no interpreter satisfies both.
+/// Use `--frozen` to test the exporter's error. Otherwise, interpreter discovery
+/// rejects the combination before export.
+#[test]
+fn pep_751_single_use_disjoint_group_python_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+            legacy = []
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13" }
+            legacy = { requires-python = "<3.13" }
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    uv_snapshot!(context.filters(), frozen_export(&context)
+        .args(["--group", "docs", "--group", "legacy", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Found conflicting Python requirements:
+    - lockfile: >=3.12
+    - app:docs: >=3.13
+    - app:legacy: <3.13
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn pep_751_single_use_requires_pylock() {
     let context = uv_test::test_context!("3.12");
