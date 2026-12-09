@@ -4,6 +4,7 @@ use futures::io::BufReader;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use uv_distribution_filename::WheelFilename;
 use uv_metadata::{WheelMetadata, find_archive_dist_info, read_archive_variant_entry};
+use uv_preview::ZipBackend;
 use uv_redacted::SafeUrl;
 
 /// Read `METADATA` and, for a variant wheel, validate `variant.json` using HTTP range requests.
@@ -58,6 +59,12 @@ pub(crate) async fn wheel_metadata_from_remote_zip(
     reader
         .prefetch(reader.len().saturating_sub(CENTRAL_DIRECTORY_SIZE)..reader.len())
         .await;
+
+    if ZipBackend::current() == ZipBackend::ZipCodec {
+        return uv_metadata::read_codec_metadata(filename, tokio::io::BufReader::new(reader))
+            .await
+            .map_err(|err| ErrorKind::Metadata(debug_name.to_string(), err).into());
+    }
 
     // Construct a zip reader to uses the stream.
     let buf = BufReader::new(reader.compat());

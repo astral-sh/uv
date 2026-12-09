@@ -505,7 +505,7 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
-    /// Use `zip-codec` for ZIP extraction, zipapp detection, and wheel builds.
+    /// Use `zip-codec` for ZIP extraction, wheel metadata, and wheel builds.
     /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
     /// The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
     /// and later, where `zipimport` supports ZIP64.

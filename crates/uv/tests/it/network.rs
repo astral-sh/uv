@@ -1504,6 +1504,75 @@ fn wheel_response(
     ))
 }
 
+/// A stored payload separates the first module from the central directory.
+#[cfg(feature = "test-python")]
+fn large_wheel(generator: &str) -> Result<Bytes> {
+    use async_zip::base::write::ZipFileWriter;
+    use async_zip::{Compression, ZipEntryBuilder};
+    use futures::executor::block_on;
+
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let padding = vec![0; 1024 * 1024];
+    let metadata = format!(
+        "Wheel-Version: 1.0\nGenerator: {generator}\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    );
+    for (path, bytes) in [
+        ("build_tag/__init__.py", b"VALUE = 1\n".as_slice()),
+        ("build_tag-1.0.0.dist-info/METADATA", b"Metadata-Version: 2.3\nName: build-tag\nVersion: 1.0.0\n"),
+        ("build_tag/data", &padding),
+        ("build_tag-1.0.0.dist-info/WHEEL", metadata.as_bytes()),
+        ("build_tag-1.0.0.dist-info/RECORD", b"build_tag/__init__.py,,\nbuild_tag/data,,\nbuild_tag-1.0.0.dist-info/METADATA,,\nbuild_tag-1.0.0.dist-info/WHEEL,,\nbuild_tag-1.0.0.dist-info/RECORD,,\n"),
+    ] {
+        let entry = ZipEntryBuilder::new(path.to_owned().into(), Compression::Stored);
+        block_on(writer.write_entry_whole(entry, bytes))?;
+    }
+    Ok(Bytes::from(block_on(writer.close())?))
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_metadata_ranges() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel("current")?;
+    let (server, _guard) = streaming_server(move |request| {
+        if request.method() != hyper::Method::HEAD && !request.headers().contains_key(RANGE) {
+            return hyper::Response::builder()
+                .status(400)
+                .body(http_body_util::Empty::new().boxed());
+        }
+        let response = wheel_response(
+            &request,
+            &wheel,
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )?;
+        if request.method() != hyper::Method::HEAD {
+            assert!(
+                hyper::body::Body::size_hint(response.body())
+                    .upper()
+                    .is_some_and(|size| size < 128 * 1024)
+            );
+        }
+        Ok(response)
+    });
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!(
+            "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
+        ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
 fn wheel_server(
     context: &TestContext,
     range_response: RangeResponse,
