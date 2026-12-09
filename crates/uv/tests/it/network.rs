@@ -1234,6 +1234,74 @@ async fn truncated_source_zip() {
     ");
 }
 
+/// A failed range request after a successful `HEAD` surfaces as a ZIP read error.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_server_error() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::INTERNAL_SERVER_ERROR))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
+/// A missing wheel is a user error even when only the range request returns 404.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_not_found() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::NOT_FOUND))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
 /// A failed metadata read must abort resolution even if uv could skip the index candidate.
 #[cfg(feature = "test-python")]
 #[tokio::test]
