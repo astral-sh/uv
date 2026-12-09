@@ -74,11 +74,16 @@ impl Error {
     /// Return whether this is an expected user-facing failure.
     pub fn is_user_failure(&self) -> bool {
         match self {
-            Self::Format(_)
-            | Self::RecordCsv(_)
-            | Self::UnsupportedWindowsArch(_)
-            | Self::DirectUrlJson(_) => true,
-            Self::Io(_)
+            Self::Format(_) => true,
+            Self::RecordCsv(error) => matches!(
+                error.kind(),
+                csv::ErrorKind::Utf8 { .. }
+                    | csv::ErrorKind::UnequalLengths { .. }
+                    | csv::ErrorKind::Deserialize { .. }
+            ),
+            Self::UnsupportedWindowsArch(_)
+            | Self::DirectUrlJson(_)
+            | Self::Io(_)
             | Self::WalkDir(_)
             | Self::BrokenVenv(_)
             | Self::NotWindows
@@ -93,6 +98,8 @@ impl Error {
 pub enum FormatError {
     #[error("The wheel is invalid: Missing .dist-info directory")]
     MissingDistInfo,
+    #[error("The wheel is invalid: Missing `RECORD` file in `{0}`")]
+    MissingWheelRecord(String),
     #[error(
         "The wheel is invalid: Multiple .dist-info directories found: {}",
         .0.iter()

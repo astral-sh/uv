@@ -1037,8 +1037,12 @@ pub fn validate_and_heal_record<'a>(
     // In the record: The files we expect in the wheel.
     let dist_info_prefix = find_dist_info(wheel_dir)?;
     let dist_info_dir = format!("{dist_info_prefix}.dist-info");
-    let record_path = wheel_dir.join(&dist_info_dir).join("RECORD");
-    let mut record_file = File::open(&record_path)?;
+    let record_path = Path::new(&dist_info_dir).join("RECORD");
+    // A missing archive member is a format error. A failure to open an extracted file is I/O.
+    if !files.contains_key(record_path.as_path()) {
+        return Err(FormatError::MissingWheelRecord(dist_info_dir).into());
+    }
+    let mut record_file = File::open(wheel_dir.join(&record_path))?;
     let mut record = read_record(&mut record_file)?;
 
     // Remove matching files from both collections.
@@ -1102,7 +1106,7 @@ pub fn validate_and_heal_record<'a>(
         write_record(wheel_dir, &dist_info_prefix, record)?;
     }
 
-    Ok(healed.then(|| PathBuf::from(dist_info_dir).join("RECORD")))
+    Ok(healed.then_some(record_path))
 }
 
 /// Parse a file with email message format such as WHEEL and METADATA
@@ -1235,7 +1239,7 @@ impl RenameOrCopy {
 #[cfg(test)]
 mod test {
     use std::assert_matches;
-    use std::io::{BufReader, Cursor, ErrorKind, Seek};
+    use std::io::{self, BufReader, Cursor, ErrorKind, Seek};
     use std::path::Path;
 
     use anyhow::Result;
@@ -1340,6 +1344,12 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn record_io_error_is_unexpected() {
+        let error = csv::Error::from(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!Error::RecordCsv(error).is_user_failure());
     }
 
     #[test]
