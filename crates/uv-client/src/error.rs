@@ -181,7 +181,6 @@ impl Error {
             | ErrorKind::MissingWheelGitLfsArtifacts(..)
             | ErrorKind::NonFileUrl(_)
             | ErrorKind::CannotBeABase(_)
-            | ErrorKind::Metadata(..)
             | ErrorKind::NoIndex(_)
             | ErrorKind::RemotePackageNotFound(_)
             | ErrorKind::LocalPackageNotFound(_)
@@ -193,11 +192,29 @@ impl Error {
             | ErrorKind::MetadataRangeRequestsRequired(..)
             | ErrorKind::WheelFilename(_)
             | ErrorKind::NameMismatch { .. }
-            | ErrorKind::Zip(..)
             | ErrorKind::MissingContentType(_)
             | ErrorKind::InvalidContentTypeHeader(..)
             | ErrorKind::UnsupportedMediaType(..)
             | ErrorKind::Offline(_) => true,
+            ErrorKind::Metadata(
+                _,
+                uv_metadata::Error::Io(error)
+                | uv_metadata::Error::AsyncZip(ZipError::UpstreamReadError(error)),
+            )
+            | ErrorKind::Zip(_, ZipError::UpstreamReadError(error)) => {
+                // The range reader shares the I/O error across reads, so `source()`
+                // skips the middleware error that carries the HTTP status.
+                if let Some(AsyncHttpRangeReaderError::IoError(io)) = range_reader_error(error) {
+                    io.get_ref()
+                        .and_then(|source| source.downcast_ref::<reqwest_middleware::Error>())
+                        .is_some_and(request_is_user_failure)
+                } else {
+                    !uv_extract::is_transport_error(error)
+                }
+            }
+            kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
+                !uv_extract::is_transport_error(kind)
+            }
             ErrorKind::Git(error) => error.is_user_failure(),
             ErrorKind::WrappedReqwestError(_, error) => error.is_user_failure(),
             ErrorKind::Flat(error) => error.is_user_failure(),
@@ -384,11 +401,9 @@ impl Error {
             // The server doesn't support range requests, but we only discovered this while
             // unzipping due to erroneous server behavior.
             ErrorKind::Zip(_, ZipError::UpstreamReadError(err))
-                if let Some(inner) = err.get_ref()
-                    && let Some(range_reader_error) =
-                        inner.downcast_ref::<AsyncHttpRangeReaderError>() =>
+                if let Some(error) = range_reader_error(err) =>
             {
-                match range_reader_error {
+                match error {
                     AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
                     | AsyncHttpRangeReaderError::ContentLengthMissing
                     | AsyncHttpRangeReaderError::ContentRangeMissing => {
@@ -427,6 +442,10 @@ impl Error {
             ErrorKind::Zip(_, ZipError::FeatureNotSupported(_))
         )
     }
+}
+
+fn range_reader_error(error: &std::io::Error) -> Option<&AsyncHttpRangeReaderError> {
+    error.get_ref()?.downcast_ref()
 }
 
 impl Hinted for Error {
@@ -624,12 +643,15 @@ enum WrappedReqwestErrorContext {
     TlsCertificateSource(CertificateSource),
 }
 
+fn request_is_user_failure(error: &reqwest_middleware::Error) -> bool {
+    WrappedReqwestError::reqwest_error(error).and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
 impl WrappedReqwestError {
     /// Return whether the request failed because the resource does not exist.
     pub fn is_user_failure(&self) -> bool {
-        self.inner()
-            .and_then(reqwest::Error::status)
-            .is_some_and(|status| status == reqwest::StatusCode::NOT_FOUND)
+        request_is_user_failure(&self.error)
     }
 
     /// Create a new `WrappedReqwestError` with optional problem details
@@ -686,7 +708,11 @@ impl WrappedReqwestError {
 
     /// Return the inner [`reqwest::Error`] from the error chain, if it exists.
     pub fn inner(&self) -> Option<&reqwest::Error> {
-        match &self.error {
+        Self::reqwest_error(&self.error)
+    }
+
+    fn reqwest_error(error: &reqwest_middleware::Error) -> Option<&reqwest::Error> {
+        match error {
             reqwest_middleware::Error::Reqwest(err) => Some(err),
             reqwest_middleware::Error::Middleware(err) => err.chain().find_map(|err| {
                 if let Some(err) = err.downcast_ref::<reqwest::Error>() {

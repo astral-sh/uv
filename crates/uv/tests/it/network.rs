@@ -1184,6 +1184,163 @@ async fn retry_read_timeout_python_downloads_json() {
     ");
 }
 
+/// A timed-out response can surface as an invalid tar file during extraction.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn source_archive_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let (server, _guard) = streaming_server(time_out_response);
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {server}/source.tar.gz"))
+        .env_remove(EnvVars::UV_LEGACY_TAR_BACKEND)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.tar.gz`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.tar.gz
+      cause: Invalid tar file
+      cause: at byte 0: failed to read tar data
+      cause: failed to read tar data
+      cause: error decoding response body
+      cause: request or response body error
+      cause: operation timed out
+    ");
+}
+
+/// The server sends the full response, but the ZIP header is incomplete.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn truncated_source_zip() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK"))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {}/source.zip", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.zip`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.zip
+      cause: Invalid zip file structure
+      cause: an upstream reader returned an error: unexpected end of file
+      cause: unexpected end of file
+    ");
+}
+
+/// A failed range request after a successful `HEAD` surfaces as a ZIP read error.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_server_error() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::INTERNAL_SERVER_ERROR))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
+/// A missing wheel is a user error even when only the range request returns 404.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_not_found() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::NOT_FOUND))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
+/// A failed metadata read must abort resolution even if uv could skip the index candidate.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn index_wheel_metadata_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel =
+        Bytes::from(context.read_bytes(context.workspace_root.join("test/links").join(filename)));
+    // Stall after the ZIP header, while reading the contents of the metadata entry.
+    let entry = b"build_tag-1.0.0.dist-info/METADATA";
+    let start = wheel
+        .windows(entry.len())
+        .position(|bytes| bytes == entry)
+        .expect("METADATA entry")
+        + entry.len();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.uri().path() == "/build-tag/" {
+            let index = format!(r#"<a href="/{filename}">{filename}</a>"#);
+            return hyper::Response::builder()
+                .header(CONTENT_TYPE, "text/html")
+                .body(http_body_util::Full::new(Bytes::from(index)).boxed());
+        }
+        hyper::Response::builder().body(delayed_body(wheel.slice(..start), Duration::from_mins(1)))
+    });
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("build-tag==1.0.0")
+        .arg("--index-url")
+        .arg(server)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
+    ");
+}
+
 #[tokio::test]
 async fn retry_read_timeout_stream() {
     let context = uv_test::test_context!("3.12").with_fast_http_retry();
@@ -1193,7 +1350,7 @@ async fn retry_read_timeout_stream() {
     uv_snapshot!(context.filters(), context
         .pip_install()
         .arg(format!("{server}/tqdm-0.1-py3-none-any.whl")), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
       cause: Request failed after 1 retry in [TIME]

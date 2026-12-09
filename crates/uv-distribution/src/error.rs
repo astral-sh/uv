@@ -319,7 +319,6 @@ impl Error {
             | Self::BuiltWheelIncompatibleTargetPlatform { .. }
             | Self::Metadata(_)
             | Self::WheelMetadata(..)
-            | Self::Extract(..)
             | Self::MissingPkgInfo
             | Self::MissingSubdirectory(..)
             | Self::MissingSourceDistGitLfsArtifacts(..)
@@ -339,6 +338,7 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
+            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),
