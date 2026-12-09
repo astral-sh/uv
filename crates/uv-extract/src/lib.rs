@@ -14,6 +14,9 @@ mod vendor;
 
 static REPLACEMENT_CHARACTER: &str = "\u{FFFD}";
 
+/// The decoder searches for the 22-byte end record before a possible ZIP comment.
+pub const ZIP_SUFFIX_SIZE: u64 = 22 + u16::MAX as u64;
+
 /// Open a ZIP archive with uv's validation policy.
 pub async fn open_zip<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
     reader: R,
