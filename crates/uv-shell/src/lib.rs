@@ -43,6 +43,21 @@ pub enum Shell {
 }
 
 impl Shell {
+    /// Returns the command to activate a virtual environment whose scripts directory is `scripts`.
+    pub fn activate_command(self, scripts: &Path) -> String {
+        match self {
+            Self::Bash | Self::Zsh => {
+                format!("source {}", shlex_posix(scripts.join("activate")))
+            }
+            Self::Ksh => format!(". {}", shlex_posix(scripts.join("activate"))),
+            Self::Fish => format!("source {}", shlex_posix(scripts.join("activate.fish"))),
+            Self::Nushell => format!("overlay use {}", shlex_posix(scripts.join("activate.nu"))),
+            Self::Csh => format!("source {}", shlex_posix(scripts.join("activate.csh"))),
+            Self::Powershell => shlex_windows(scripts.join("activate"), Self::Powershell),
+            Self::Cmd => shlex_windows(scripts.join("activate"), Self::Cmd),
+        }
+    }
+
     /// Determine the user's current shell from the environment.
     ///
     /// First checks shell-specific environment variables (`NU_VERSION`, `FISH_VERSION`,

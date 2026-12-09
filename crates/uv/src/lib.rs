@@ -3020,6 +3020,25 @@ async fn run_project(
 fn suggest_subcommand(err: &mut Error) {
     if let Some(ContextValue::String(subcommand)) = err.get(ContextKind::InvalidSubcommand) {
         match subcommand.as_str() {
+            "activate" => {
+                let scripts = if cfg!(windows) {
+                    Path::new(".venv\\Scripts")
+                } else {
+                    Path::new(".venv/bin")
+                };
+                let shell = uv_shell::Shell::from_env().unwrap_or(if cfg!(windows) {
+                    uv_shell::Shell::Powershell
+                } else {
+                    uv_shell::Shell::Bash
+                });
+                let command = shell.activate_command(scripts);
+                *err = Cli::command().error(
+                    clap::error::ErrorKind::InvalidSubcommand,
+                    format!(
+                        "`uv activate` is not supported; a subprocess cannot modify the parent shell.\n\nUse `uv run` to run commands in the environment, or activate it manually with: `{command}`"
+                    ),
+                );
+            }
             "compile" => {
                 err.insert(
                     ContextKind::SuggestedSubcommand,

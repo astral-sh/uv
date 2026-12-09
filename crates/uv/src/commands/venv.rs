@@ -31,7 +31,7 @@ use uv_python_types::{
 };
 use uv_resolver::{ExcludeNewer, FlatIndex};
 use uv_settings::PythonInstallMirrors;
-use uv_shell::{Shell, shlex_posix, shlex_windows};
+use uv_shell::Shell;
 use uv_types::{
     AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, HashStrategy, SourceTreeEditablePolicy,
 };
@@ -387,28 +387,7 @@ pub(crate) async fn venv(
     };
 
     // Determine the appropriate activation command.
-    let activation = match Shell::from_env() {
-        None => None,
-        Some(Shell::Bash | Shell::Zsh) => {
-            Some(format!("source {}", shlex_posix(scripts.join("activate"))))
-        }
-        Some(Shell::Ksh) => Some(format!(". {}", shlex_posix(scripts.join("activate")))),
-        Some(Shell::Fish) => Some(format!(
-            "source {}",
-            shlex_posix(scripts.join("activate.fish"))
-        )),
-        Some(Shell::Nushell) => Some(format!(
-            "overlay use {}",
-            shlex_posix(scripts.join("activate.nu"))
-        )),
-        Some(Shell::Csh) => Some(format!(
-            "source {}",
-            shlex_posix(scripts.join("activate.csh"))
-        )),
-        Some(Shell::Powershell) => Some(shlex_windows(scripts.join("activate"), Shell::Powershell)),
-        Some(Shell::Cmd) => Some(shlex_windows(scripts.join("activate"), Shell::Cmd)),
-    };
-    if let Some(act) = activation {
+    if let Some(act) = Shell::from_env().map(|shell| shell.activate_command(&scripts)) {
         writeln!(printer.stderr(), "Activate with: {}", act.green())?;
     }
 

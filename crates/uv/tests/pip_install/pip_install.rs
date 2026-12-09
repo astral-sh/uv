@@ -1213,6 +1213,46 @@ fn missing_pip() {
 }
 
 #[test]
+fn activate_subcommand() {
+    let mut cmd = Command::new(get_bin!());
+    cmd.arg("activate")
+        .env_remove(uv_static::EnvVars::NU_VERSION)
+        .env_remove(uv_static::EnvVars::FISH_VERSION)
+        .env_remove(uv_static::EnvVars::BASH_VERSION)
+        .env_remove(uv_static::EnvVars::ZSH_VERSION)
+        .env_remove(uv_static::EnvVars::KSH_VERSION)
+        .env_remove(uv_static::EnvVars::PS_MODULE_PATH)
+        .env_remove(uv_static::EnvVars::SHELL)
+        .env_remove(uv_static::EnvVars::PROMPT);
+
+    #[cfg(unix)]
+    uv_snapshot!(cmd.env(uv_static::EnvVars::BASH_VERSION, "1"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `uv activate` is not supported; a subprocess cannot modify the parent shell.
+
+    Use `uv run` to run commands in the environment, or activate it manually with: `source .venv/bin/activate`
+
+    Usage: uv [OPTIONS] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+
+    #[cfg(windows)]
+    uv_snapshot!(cmd, @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `uv activate` is not supported; a subprocess cannot modify the parent shell.
+
+    Use `uv run` to run commands in the environment, or activate it manually with: `.venv/Scripts/activate`
+
+    Usage: uv [OPTIONS] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
 fn no_solution() {
     let context = uv_test::test_context!("3.12");
 
