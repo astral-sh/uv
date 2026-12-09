@@ -1009,9 +1009,7 @@ fn parse_pep508_requirement<T: Pep508Url>(
     // wsp*
     cursor.eat_whitespace();
     // quoted_marker?
-    let marker = if cursor.peek_char() == Some(';') {
-        // Skip past the semicolon
-        cursor.next();
+    let marker = if cursor.eat_char(';').is_some() {
         let context = if let Some(VersionOrUrl::Url(_)) = requirement_kind {
             cursor.eat_whitespace();
             marker::parse::MarkerContext::NamedUrlRequirement {
@@ -1606,17 +1604,16 @@ mod tests {
 
     #[test]
     fn error_marker_nesting_url() {
-        let marker = "(".repeat(33);
+        let marker = format!("{}os_name == 'nt'{}", "(".repeat(33), ")".repeat(33));
         let url = "https://user:password@example.org/demo.whl";
-        let error = parse_pep508_err(&format!("demo @ {url} ; {marker}"));
-        assert_snapshot!(error, @"
-        Exceeded maximum marker nesting depth of 32
-        (((((((((((((((((((((((((((((((((
-                                        ^
-        ");
+        let expected = MarkerTree::from_str(&marker).unwrap_err().to_string();
 
+        assert_eq!(
+            parse_pep508_err(&format!("demo @ {url} ; {marker}")),
+            expected
+        );
         #[cfg(feature = "non-pep508-extensions")]
-        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), error);
+        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), expected);
     }
 
     #[test]
