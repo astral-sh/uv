@@ -7992,6 +7992,7 @@ name = "uv-sigstore"
 version = "0.0.103"
 dependencies = [
  "astral-reqwest-middleware",
+ "aws-lc-rs",
  "base64 0.23.1",
  "hex",
  "http",
