@@ -45,8 +45,10 @@
   descriptions, or other maintainer-facing prose. Write for readers who have not seen our
   conversation.
 - ALWAYS reread new or edited code comments in the finished file without the diff. Rewrite or
-  remove any that depend on knowing what changed. Explain the current behavior and rationale.
-  Name the specific compatibility constraint if one applies. Avoid "preserve the existing behavior".
+  remove any that depend on knowing what changed. Explain the choice the code makes and what it
+  achieves. For example, `LC_ALL=C` makes Git emit the English diagnostics uv matches when
+  classifying fetch failures. Name the specific compatibility constraint if one applies. Avoid
+  "preserve the existing behavior".
 - Use test comments to explain what the code leaves implicit, such as why an assertion depends
   on a particular setup or an earlier check. Omit comments that merely restate assertions or
   speculate about mistakes in the test itself.
