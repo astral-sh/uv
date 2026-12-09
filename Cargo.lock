@@ -6978,6 +6978,7 @@ dependencies = [
  "uv-resolver",
  "uv-scripts",
  "uv-settings",
+ "uv-shell",
  "uv-types",
  "uv-warnings",
  "uv-workspace",
