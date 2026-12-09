@@ -4057,10 +4057,7 @@ mod tests {
         assert_eq!(p("2!*"), ErrorKind::NoLeadingReleaseNumber.into());
         // Non-whitespace input after the wildcard is still an error, even
         // when separated from it by whitespace.
-        assert_eq!(
-            p("5.6.* x"),
-            PatternErrorKind::WildcardNotTrailing.into()
-        );
+        assert_eq!(p("5.6.* x"), PatternErrorKind::WildcardNotTrailing.into());
     }
 
     // Tests that the ordering between versions is correct.
