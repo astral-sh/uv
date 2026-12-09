@@ -69,6 +69,8 @@ pub enum Error {
     },
     #[error("Failed to write wheel zip archive")]
     AsyncZip(#[from] async_zip::error::ZipError),
+    #[error("Failed to encode ZIP archive")]
+    ZipCodec(#[from] zip_codec::BuildError<zip_codec::EncodeError>),
     #[error("Failed to write `RECORD` file")]
     Csv(#[from] csv::Error),
     #[error("Failed to write JSON metadata file")]
