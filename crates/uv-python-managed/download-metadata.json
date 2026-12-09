@@ -115565,6 +115565,23 @@
     "variant": null,
     "build": "25.2.4"
   },
+  "graalpy-3.12.0-darwin-aarch64-none-25.0.5.1": {
+    "name": "graalpy",
+    "arch": {
+      "family": "aarch64",
+      "variant": null
+    },
+    "os": "darwin",
+    "libc": "none",
+    "major": 3,
+    "minor": 12,
+    "patch": 0,
+    "prerelease": "",
+    "url": "https://github.com/oracle/graalpython/releases/download/graal-25.0.5.1/graalpy-25.0.5.1-macos-aarch64.tar.gz",
+    "sha256": "3367895543cf2c8414244ba4acea7c900f541f0a57d23efd45985333bad8ab54",
+    "variant": null,
+    "build": "25.0.5.1"
+  },
   "graalpy-3.12.0-darwin-x86_64-none": {
     "name": "graalpy",
     "arch": {
@@ -115599,6 +115616,23 @@
     "variant": null,
     "build": "25.2.4"
   },
+  "graalpy-3.12.0-linux-aarch64-gnu-25.0.5.1": {
+    "name": "graalpy",
+    "arch": {
+      "family": "aarch64",
+      "variant": null
+    },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 12,
+    "patch": 0,
+    "prerelease": "",
+    "url": "https://github.com/oracle/graalpython/releases/download/graal-25.0.5.1/graalpy-25.0.5.1-linux-aarch64.tar.gz",
+    "sha256": "66ef988cd50a6a657c33ff8c4955ad3608466c537338648dae8db6ea282faf03",
+    "variant": null,
+    "build": "25.0.5.1"
+  },
   "graalpy-3.12.0-linux-x86_64-gnu": {
     "name": "graalpy",
     "arch": {
@@ -115616,6 +115650,23 @@
     "variant": null,
     "build": "25.2.4"
   },
+  "graalpy-3.12.0-linux-x86_64-gnu-25.0.5.1": {
+    "name": "graalpy",
+    "arch": {
+      "family": "x86_64",
+      "variant": null
+    },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 12,
+    "patch": 0,
+    "prerelease": "",
+    "url": "https://github.com/oracle/graalpython/releases/download/graal-25.0.5.1/graalpy-25.0.5.1-linux-amd64.tar.gz",
+    "sha256": "99277ddc99839650bb263cd57a81ade484d0e66d20b3edad5ff8ba0c4b7da36e",
+    "variant": null,
+    "build": "25.0.5.1"
+  },
   "graalpy-3.12.0-windows-x86_64-none": {
     "name": "graalpy",
     "arch": {
@@ -115632,6 +115683,23 @@
     "sha256": "b5f9aaec93b2771ef58ea10113cc26ab8291e2748e6c265a6b9538f771d543d0",
     "variant": null,
     "build": "25.2.4"
+  },
+  "graalpy-3.12.0-windows-x86_64-none-25.0.5.1": {
+    "name": "graalpy",
+    "arch": {
+      "family": "x86_64",
+      "variant": null
+    },
+    "os": "windows",
+    "libc": "none",
+    "major": 3,
+    "minor": 12,
+    "patch": 0,
+    "prerelease": "",
+    "url": "https://github.com/oracle/graalpython/releases/download/graal-25.0.5.1/graalpy-25.0.5.1-windows-amd64.zip",
+    "sha256": "10cfb9705690472e2be74e45f5681828254d19ca6b23bb71aa4e2d74c7df9bf2",
+    "variant": null,
+    "build": "25.0.5.1"
   },
   "graalpy-3.11.0-darwin-aarch64-none": {
     "name": "graalpy",

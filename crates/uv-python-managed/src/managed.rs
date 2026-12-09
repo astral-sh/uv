@@ -90,8 +90,8 @@ pub enum Error {
 /// Compare two build version strings.
 ///
 /// Build versions are typically YYYYMMDD date strings or dotted implementation versions.
-/// Compare numeric components when both builds contain only integers separated by dots,
-/// otherwise fall back to lexicographic comparison.
+/// Compare numeric builds by their integer components. Other builds sort after numeric
+/// builds and are compared lexicographically.
 pub fn compare_build_versions(a: &str, b: &str) -> Ordering {
     let a_parts = a
         .split('.')
@@ -101,10 +101,11 @@ pub fn compare_build_versions(a: &str, b: &str) -> Ordering {
         .split('.')
         .map(str::parse::<u64>)
         .collect::<Result<Vec<_>, _>>();
-    if let (Ok(a_parts), Ok(b_parts)) = (a_parts, b_parts) {
-        a_parts.cmp(&b_parts)
-    } else {
-        a.cmp(b)
+    match (a_parts, b_parts) {
+        (Ok(a_parts), Ok(b_parts)) => a_parts.cmp(&b_parts),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
     }
 }
 
@@ -1441,6 +1442,8 @@ mod tests {
     #[test]
     fn test_compare_build_versions() {
         assert_eq!(compare_build_versions("9", "10"), Ordering::Less);
+        assert_eq!(compare_build_versions("9", "2-custom"), Ordering::Less);
+        assert_eq!(compare_build_versions("2-custom", "10"), Ordering::Greater);
         assert_eq!(compare_build_versions("0010", "10"), Ordering::Equal);
         assert_eq!(compare_build_versions("25.0.0", "25.0.0.1"), Ordering::Less);
         assert_eq!(
