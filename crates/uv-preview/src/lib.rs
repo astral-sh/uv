@@ -482,6 +482,8 @@ pub enum PreviewFeature {
     Http2KeepAlive,
     /// Allows using [proxy indexes](./indexes.md#proxy-indexes).
     ProxyIndex,
+    /// Enables [system certificates](../concepts/authentication/certificates.md) by default.
+    SystemCertsDefault,
 }
 
 impl Display for PreviewFeature {
