@@ -359,6 +359,11 @@ impl NetworkSettings {
             );
         }
 
+        let custom_certificates = custom_certificate_file
+            .map(Certificates::from_file)
+            .transpose()?
+            .or_else(Certificates::from_env);
+
         // Resolve whether to use system certificates.
         //
         // `--native-tls` is a legacy alias for `--system-certs` — it enables system certificates
@@ -382,7 +387,10 @@ impl NetworkSettings {
                             .system_certs
                             .or(workspace.globals.native_tls)
                     })
-                    .unwrap_or(preview.is_enabled(PreviewFeature::SystemCertsDefault))
+                    .unwrap_or_else(|| {
+                        preview.is_enabled(PreviewFeature::SystemCertsDefault)
+                            && (custom_certificates.is_some() || Certificates::prefer_system())
+                    })
             };
 
         let allow_insecure_host = args
@@ -405,11 +413,6 @@ impl NetworkSettings {
         let http_proxy = workspace.and_then(|workspace| workspace.globals.http_proxy.clone());
         let https_proxy = workspace.and_then(|workspace| workspace.globals.https_proxy.clone());
         let no_proxy = workspace.and_then(|workspace| workspace.globals.no_proxy.clone());
-
-        let custom_certificates = custom_certificate_file
-            .map(Certificates::from_file)
-            .transpose()?
-            .or_else(Certificates::from_env);
 
         Ok(Self {
             connectivity,

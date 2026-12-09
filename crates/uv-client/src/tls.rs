@@ -197,6 +197,16 @@ impl Display for InvalidCertificateWarning {
 pub struct Certificates(Vec<CertificateDer<'static>>);
 
 impl Certificates {
+    /// Whether to prefer the platform verifier when no certificate source was selected.
+    pub fn prefer_system() -> bool {
+        #[cfg(target_os = "linux")]
+        if linux_ca_locations_absent(Path::new("/")) {
+            debug!("No system certificate locations found, using bundled Mozilla roots");
+            return false;
+        }
+        true
+    }
+
     /// Load the bundled Mozilla root certificates.
     ///
     /// We use `webpki-root-certs` (which gives us [`CertificateDer`] values) rather than the more
@@ -499,11 +509,112 @@ pub(crate) fn read_identity(
     })
 }
 
+/// Check for the absence of every Linux CA location used by rustls-native-certs.
+/// openssl-probe filters out inaccessible paths and dangling links, so its probe result
+/// alone cannot establish absence. Keep these locations in sync with
+/// <https://docs.rs/openssl-probe/0.2.1/src/openssl_probe/lib.rs.html#137-179>.
+#[cfg(target_os = "linux")]
+fn linux_ca_locations_absent(root: &Path) -> bool {
+    const LOCATIONS: &[&str] = &[
+        "etc/ssl/certs",
+        "etc/pki/tls/certs",
+        "etc/security/certificates",
+        "etc/ssl/certs/ca-certificates.crt",
+        "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "etc/pki/tls/certs/ca-bundle.crt",
+        "etc/ssl/ca-bundle.pem",
+        "etc/pki/tls/cacert.pem",
+        "etc/ssl/cert.pem",
+        "opt/etc/ssl/certs/ca-certificates.crt",
+        "etc/ssl/certs/cacert.pem",
+    ];
+
+    LOCATIONS.iter().all(|location| {
+        // A missing target of a symlink in any ancestor also reports NotFound. Check
+        // each component without following links so ambiguous layouts stay system-only.
+        let mut path = root.to_path_buf();
+        for component in Path::new(location).components() {
+            path.push(component);
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return false,
+                Err(err) => return err.kind() == io::ErrorKind::NotFound,
+            }
+        }
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    mod linux_ca {
+        use std::fs;
+        use std::io;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use super::linux_ca_locations_absent;
+
+        #[test]
+        fn absent_locations() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join("etc/ssl"))?;
+            assert!(linux_ca_locations_absent(root.path()));
+            Ok(())
+        }
+
+        #[test]
+        fn empty_directory() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join("etc/ssl/certs"))?;
+            assert!(!linux_ca_locations_absent(root.path()));
+            Ok(())
+        }
+
+        #[test]
+        fn invalid_alpine_bundle() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join("etc/ssl"))?;
+            fs::write(root.path().join("etc/ssl/cert.pem"), "invalid")?;
+            assert!(!linux_ca_locations_absent(root.path()));
+            Ok(())
+        }
+
+        #[test]
+        fn dangling_bundle() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join("etc/ssl"))?;
+            symlink("missing", root.path().join("etc/ssl/cert.pem"))?;
+            assert!(!linux_ca_locations_absent(root.path()));
+            Ok(())
+        }
+
+        #[test]
+        fn dangling_ancestor() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            symlink("missing", root.path().join("opt"))?;
+            assert!(!linux_ca_locations_absent(root.path()));
+            Ok(())
+        }
+
+        #[test]
+        fn inaccessible_ancestor() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let directory = root.path().join("etc/ssl");
+            fs::create_dir_all(&directory)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o000))?;
+            // Root may still be able to confirm that the directory has no CA locations.
+            let can_search = directory.join("cert.pem").try_exists().is_ok();
+            let absent = linux_ca_locations_absent(root.path());
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(absent, can_search);
+            Ok(())
+        }
+    }
 
     fn generate_cert_pem() -> String {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
