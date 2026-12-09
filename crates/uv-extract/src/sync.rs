@@ -1,7 +1,36 @@
 use std::path::{Path, PathBuf};
 
+use async_zip::base::read::seek::ZipFileReader;
+use futures::executor::block_on;
+use futures::io::AllowStdIo;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use uv_preview::ZipBackend;
+
 use crate::Error;
 use crate::dirhash::{DirhashTree, HashedFile, UnhashedFile};
+
+/// Look up a file by its central directory name without reading its contents.
+pub fn zip_contains_file(file: fs_err::File, name: &str) -> Result<bool, Error> {
+    if name.ends_with('/') {
+        return Ok(false);
+    }
+    let reader = AllowStdIo::new(std::io::BufReader::new(file));
+    block_on(async {
+        match crate::zip_reader_backend() {
+            ZipBackend::AsyncZip => Ok(ZipFileReader::new(reader)
+                .await?
+                .file()
+                .entries()
+                .iter()
+                .any(|entry| entry.filename().as_str().ok() == Some(name))),
+            ZipBackend::ZipCodec => Ok(crate::open_zip(reader.compat())
+                .await?
+                .entries()
+                .iter()
+                .any(|entry| entry.directory().path() == name)),
+        }
+    })
+}
 
 /// Unzip a `.zip` archive into the target directory.
 ///

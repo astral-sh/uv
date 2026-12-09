@@ -2321,7 +2321,8 @@
             "pypi-attestations",
             "local-date-exclude-newer",
             "system-certs-default",
-            "hardlink-binaries"
+            "hardlink-binaries",
+            "zip-codec"
           ]
         },
         {

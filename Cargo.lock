@@ -133,6 +133,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-trait"
+version = "0.0.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6033db50b476d2d66ce2ed6a327b0366d9d13e0d37be33962b446fecbee93507"
+dependencies = [
+ "cap-std",
+ "thiserror",
+ "tokio",
+ "walkdir",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "arcstr"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4861,7 +4874,7 @@ version = "0.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8395160834c17b93af7a47a40cbc078a6d16043e4649d6092f1486393c65d535"
 dependencies = [
- "archive-trait",
+ "archive-trait 0.0.21",
  "tar-framing",
  "thiserror",
  "tokio",
@@ -6633,9 +6646,11 @@ dependencies = [
  "tracing",
  "uv-distribution-filename",
  "uv-macros",
+ "uv-preview",
  "uv-pypi-types",
  "uv-static",
  "uv-threads",
+ "zip-codec",
 ]
 
 [[package]]
@@ -7240,7 +7255,6 @@ version = "0.0.110"
 dependencies = [
  "anstream",
  "anyhow",
- "astral_async_zip",
  "clap",
  "ctrlc",
  "fs-err",
@@ -7275,6 +7289,7 @@ dependencies = [
  "uv-distribution-types",
  "uv-environment-operations",
  "uv-errors",
+ "uv-extract",
  "uv-fs",
  "uv-git",
  "uv-git-types",
@@ -9073,6 +9088,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "zip-codec"
+version = "0.0.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d92b89ff80eb66f24959c5a18d4fd1f265cfad5ab190d998b922974b000be536"
+dependencies = [
+ "archive-trait 0.0.22",
+ "flate2",
+ "thiserror",
+ "tokio",
+ "zip-framing",
+]
+
+[[package]]
+name = "zip-framing"
+version = "0.0.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b6ac3c72d4ba7ed5d29fb35df40f997760d534894971145e750689c139150a6"
+dependencies = [
+ "crc32fast",
+ "memchr",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -6,6 +6,10 @@ use crate::validate_archive_member_name;
 
 #[derive(DebugNoInline, thiserror::Error)]
 pub enum Error {
+    #[error("Failed to decode ZIP archive")]
+    ZipCodec(#[from] zip_codec::DecodeError),
+    #[error("Failed to extract ZIP archive")]
+    ZipExtraction(#[source] Box<zip_codec::ExtractError<zip_codec::DecodeError>>),
     #[error("I/O operation failed during extraction")]
     Io(#[source] std::io::Error),
     #[error("Invalid zip file structure")]
@@ -114,6 +118,16 @@ pub enum Error {
         "Archive contains a file with an unsupported compression method; files must be compressed with 'stored', 'DEFLATE', or 'zstd'"
     )]
     UnsupportedCompression,
+}
+
+impl From<zip_codec::ExtractError<zip_codec::DecodeError>> for Error {
+    fn from(err: zip_codec::ExtractError<zip_codec::DecodeError>) -> Self {
+        match err {
+            zip_codec::ExtractError::Archive(err) => Self::ZipCodec(err),
+            zip_codec::ExtractError::PathCollision { path } => Self::DuplicateOutputPath { path },
+            err => Self::ZipExtraction(Box::new(err)),
+        }
+    }
 }
 
 impl From<async_zip::error::ZipError> for Error {
