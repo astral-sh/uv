@@ -121,6 +121,12 @@ pub struct NoSystemCertificates(reqwest::Error);
 
 impl Hinted for NoSystemCertificates {
     fn hints(&self) -> Hints<'_> {
+        if env::var_os(EnvVars::SSL_CERT_FILE).is_some_and(|path| path.is_empty()) {
+            return Hints::from(
+                "Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store.",
+            );
+        }
+
         let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
         let install_hint = match distro {
             Some(LinuxDistributionId::Alpine) => {

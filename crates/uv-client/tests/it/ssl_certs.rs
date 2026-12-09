@@ -968,6 +968,33 @@ async fn test_empty_system_certs_hint() -> Result<()> {
     .await
 }
 
+/// The native certificate loader treats an empty `SSL_CERT_FILE` as an override.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_empty_ssl_cert_file_hint() -> Result<()> {
+    let settings = client().with_env(EnvVars::SSL_CERT_FILE, "");
+
+    async_with_vars(settings.ssl_vars(), async {
+        let error = BaseClientBuilder::default()
+            .with_system_certs(true)
+            .build()
+            .expect_err("the empty override prevents system CA discovery");
+
+        let Some(cause) = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<NoSystemCertificates>())
+        else {
+            anyhow::bail!("expected a system certificate cause, got {error:?}");
+        };
+        insta::assert_snapshot!(
+            cause.hints().iter().collect::<Vec<_>>().join("\n"),
+            @"Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store."
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Webpki roots include the CA for pypi.org, so a connection succeeds without
 /// any custom configuration.
 #[cfg(feature = "test-pypi")]
