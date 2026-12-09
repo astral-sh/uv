@@ -985,3 +985,55 @@ async fn test_system_certs_with_ssl_cert_dir_replaces_system_roots() -> Result<(
         .await;
     Ok(())
 }
+
+/// Point Linux's platform verifier at a private CA. Constructing the client directly
+/// bypasses uv's custom certificate override, so only the bundled roots can verify PyPI.
+#[cfg(all(target_os = "linux", feature = "test-pypi"))]
+#[tokio::test]
+async fn test_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let settings = client().ssl_cert_file(&cert.trust_path);
+    async_with_vars(settings.ssl_vars(), async {
+        let client = BaseClientBuilder::default()
+            .with_system_certs(true)
+            .with_bundled_certs(true)
+            .build()?;
+        let (server_task, addr) = start_https_user_agent_server(&cert.server).await?;
+        let url = SafeUrl::from_str(&format!("https://{addr}"))?;
+        client.for_host(&url).get(url.clone()).send().await?;
+        server_task.await??;
+
+        let url = SafeUrl::from_str("https://pypi.org/")?;
+        client.for_host(&url).get(url.clone()).send().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Disabling both sources leaves certificate verification enabled without trusted roots.
+#[cfg(feature = "test-pypi")]
+#[tokio::test]
+async fn test_no_default_certs() -> Result<()> {
+    let client = BaseClientBuilder::default()
+        .with_system_certs(false)
+        .with_bundled_certs(false)
+        .build()?;
+    let url = SafeUrl::from_str("https://pypi.org/")?;
+    assert_fatal_reqwest_error(&client.for_host(&url).get(url.clone()).send().await);
+    Ok(())
+}
+
+/// A custom CA replaces both sources even when they are explicitly enabled.
+#[cfg(feature = "test-pypi")]
+#[tokio::test]
+async fn test_custom_certs_replace_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let client = BaseClientBuilder::default()
+        .with_system_certs(true)
+        .with_bundled_certs(true)
+        .custom_certificates(Certificates::from_file(&cert.trust_path)?)
+        .build()?;
+    let url = SafeUrl::from_str("https://pypi.org/")?;
+    assert_fatal_reqwest_error(&client.for_host(&url).get(url.clone()).send().await);
+    Ok(())
+}

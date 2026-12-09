@@ -111,6 +111,7 @@ pub struct BaseClientBuilder<'a> {
     preview: Preview,
     allow_insecure_host: Vec<TrustedHost>,
     system_certs: bool,
+    bundled_certs: Option<bool>,
     custom_certificates: Option<Certificates>,
     retries: u32,
     connectivity: Connectivity,
@@ -224,6 +225,7 @@ impl Default for BaseClientBuilder<'_> {
             preview: Preview::default(),
             allow_insecure_host: vec![],
             system_certs: false,
+            bundled_certs: None,
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
@@ -342,6 +344,13 @@ impl<'a> BaseClientBuilder<'a> {
     #[must_use]
     pub fn with_system_certs(mut self, system_certs: bool) -> Self {
         self.system_certs = system_certs;
+        self
+    }
+
+    /// Override whether to trust bundled Mozilla roots independently of system roots.
+    #[must_use]
+    pub fn with_bundled_certs(mut self, bundled_certs: bool) -> Self {
+        self.bundled_certs = Some(bundled_certs);
         self
     }
 
@@ -583,16 +592,9 @@ impl<'a> BaseClientBuilder<'a> {
             .custom_certificates
             .as_ref()
             .map(Certificates::to_reqwest_certs);
-        let certificate_source = if custom_certs.is_some() {
-            CertificateSource::Custom
-        } else if self.system_certs {
-            CertificateSource::System
-        } else {
-            CertificateSource::WebPki
-        };
 
         // Create a secure client that validates certificates.
-        let raw_client = self.create_client(
+        let (raw_client, certificate_source) = self.create_client(
             &user_agent_string,
             read_timeout,
             connect_timeout,
@@ -602,7 +604,7 @@ impl<'a> BaseClientBuilder<'a> {
         )?;
 
         // Create an insecure client that accepts invalid certificates.
-        let raw_dangerous_client = self.create_client(
+        let (raw_dangerous_client, _) = self.create_client(
             &user_agent_string,
             read_timeout,
             connect_timeout,
@@ -622,7 +624,7 @@ impl<'a> BaseClientBuilder<'a> {
         custom_certs: Option<Vec<Certificate>>,
         security: Security,
         redirect_policy: RedirectPolicy,
-    ) -> Result<Client, ClientBuildError> {
+    ) -> Result<(Client, CertificateSource), ClientBuildError> {
         // Configure the builder.
         let client_builder = ClientBuilder::new()
             .http1_title_case_headers()
@@ -652,12 +654,25 @@ impl<'a> BaseClientBuilder<'a> {
         //
         // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
         // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder = if let Some(custom_certs) = custom_certs {
-            client_builder.tls_certs_only(custom_certs)
-        } else if self.system_certs {
-            client_builder
+        let (client_builder, certificate_source) = if let Some(custom_certs) = custom_certs {
+            (
+                client_builder.tls_certs_only(custom_certs),
+                CertificateSource::Custom,
+            )
         } else {
-            client_builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs())
+            let bundled_certs = self.bundled_certs.unwrap_or(!self.system_certs);
+            match (self.system_certs, bundled_certs) {
+                (true, true) => (
+                    client_builder.tls_certs_merge(Certificates::webpki_roots().to_reqwest_certs()),
+                    CertificateSource::SystemAndWebPki,
+                ),
+                (true, false) => (client_builder, CertificateSource::System),
+                (false, true) => (
+                    client_builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs()),
+                    CertificateSource::WebPki,
+                ),
+                (false, false) => (client_builder.tls_certs_only([]), CertificateSource::Empty),
+            }
         };
 
         // Configure mTLS.
@@ -702,7 +717,7 @@ impl<'a> BaseClientBuilder<'a> {
             client_builder = client_builder.proxy(proxy);
         }
 
-        client_builder.build().map_err(Into::into)
+        Ok((client_builder.build()?, certificate_source))
     }
 
     fn apply_middleware(&self, client: Client) -> ClientWithMiddleware {
@@ -800,6 +815,10 @@ pub(crate) enum CertificateSource {
     System,
     /// The bundled `WebPKI` certificate roots.
     WebPki,
+    /// Both system and bundled roots.
+    SystemAndWebPki,
+    /// No trusted roots.
+    Empty,
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.
