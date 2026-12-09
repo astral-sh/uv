@@ -1607,14 +1607,15 @@ mod tests {
         let marker =
             "(((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))";
         let url = "https://user:password@example.org/demo.whl";
-        let expected = MarkerTree::from_str(marker).unwrap_err().to_string();
+        let error = parse_pep508_err(&format!("demo @ {url} ; {marker}"));
+        assert_snapshot!(error, @"
+        Exceeded maximum marker nesting depth of 32
+        (((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))
+                                        ^
+        ");
 
-        assert_eq!(
-            parse_pep508_err(&format!("demo @ {url} ; {marker}")),
-            expected
-        );
         #[cfg(feature = "non-pep508-extensions")]
-        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), expected);
+        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), error);
     }
 
     #[test]

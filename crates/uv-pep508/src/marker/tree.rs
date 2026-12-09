@@ -3156,11 +3156,7 @@ mod test {
             m("os_name == 'nt'")
         );
 
-        assert_snapshot!(parse_err(&format!("({nested})")), @"
-        Exceeded maximum marker nesting depth of 32
-        (((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))
-                                        ^
-        ");
+        assert!(MarkerTree::from_str(&format!("({nested})")).is_err());
     }
 
     #[test]
