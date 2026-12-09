@@ -106,6 +106,20 @@ impl<T> ForkMap<T> {
         self.0.contains_key(package_name)
     }
 
+    /// Environment boundaries for entries selected by an active extra or group.
+    pub(crate) fn scoped_markers(
+        &self,
+        name: &PackageName,
+        env: &ResolverEnvironment,
+    ) -> impl Iterator<Item = MarkerTree> {
+        self.0
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.scope.conflict.is_some() && entry.scope.matches(env))
+            .map(|entry| entry.scope.marker.without_extras())
+    }
+
     /// Returns a list of values associated with a package that are compatible with the given fork.
     ///
     /// Compatibility implies that the markers on the requirement that contained this value

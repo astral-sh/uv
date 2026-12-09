@@ -1,7 +1,9 @@
+use crate::pubgrub::{DependencySource, PubGrubDependency};
 use crate::resolver::ForkMap;
 use crate::{DependencyMode, Manifest, PythonRequirement, ResolverEnvironment};
 use uv_distribution_types::{IndexMetadata, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
+use uv_pep508::MarkerTree;
 
 /// A map of package names to their explicit index.
 ///
@@ -61,6 +63,25 @@ impl Indexes {
             recorder.source_policy(name);
         }
         self.indexes.contains_key(name)
+    }
+
+    /// Return the markers of scoped index pins that this dependency can inherit.
+    ///
+    /// A base dependency may be visited before the extra or group that pins its index.
+    /// Split on these markers before recording the index, since child forks inherit it.
+    pub(crate) fn fork_markers(
+        &self,
+        dependency: &PubGrubDependency,
+        env: &ResolverEnvironment,
+        python_marker: MarkerTree,
+    ) -> impl Iterator<Item = MarkerTree> {
+        let name = match dependency.source {
+            DependencySource::Unspecified => dependency.package.name(),
+            DependencySource::Url(_) | DependencySource::ExplicitIndex(_) => None,
+        };
+        name.into_iter()
+            .flat_map(move |name| self.indexes.scoped_markers(name, env))
+            .filter(move |marker| !marker.is_disjoint(python_marker))
     }
 
     /// Return the explicit index used for a package in the given fork.

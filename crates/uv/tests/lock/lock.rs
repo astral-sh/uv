@@ -35667,6 +35667,60 @@ fn lock_multiple_index_with_absent_extra() -> Result<()> {
     Ok(())
 }
 
+/// A group pin must not select the Linux index for the base requirement on Windows.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_group_index_by_platform() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let default = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let alternate = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["six"]
+
+        [dependency-groups]
+        a = ["six"]
+
+        [tool.uv.sources]
+        six = {{ index = "alternate", group = "a", marker = "sys_platform == 'linux'" }}
+
+        [[tool.uv.index]]
+        name = "alternate"
+        url = "{}"
+        explicit = true
+        "#, alternate.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(default.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--group")
+        .arg("a")
+        .arg("--python-platform")
+        .arg("windows")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + six==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Sources will be ignored when a `group` is applied, but references a non-existent group.
 #[cfg(feature = "test-universal")]
 #[test]

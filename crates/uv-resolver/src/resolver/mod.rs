@@ -1981,6 +1981,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 env,
                 python_requirement,
                 &self.conflicts,
+                &self.indexes,
             ))
         }
     }
@@ -3769,7 +3770,7 @@ impl Dependencies {
     }
 }
 
-/// A package's [`Dependencies`], possibly split by requirement markers or declared conflicts.
+/// A package's [`Dependencies`], possibly split by requirement markers, index pins or conflicts.
 #[derive(Debug)]
 enum ForkedDependencies {
     /// Package dependencies are not available.
@@ -3781,7 +3782,7 @@ enum ForkedDependencies {
     /// Two or more forks for this package version.
     Forked {
         forks: Vec<Fork>,
-        /// Packages whose requirements or conflicts were considered for splitting.
+        /// Packages whose requirements, index pins or conflicts were considered for splitting.
         diverging_packages: BTreeSet<PackageName>,
     },
     /// Package metadata has a `Requires-Python` specifier that is incompatible with the target.
@@ -3796,6 +3797,7 @@ impl ForkedDependencies {
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
         conflicts: &Conflicts,
+        indexes: &Indexes,
     ) -> Self {
         let deps = match dependencies {
             Dependencies::Available(deps) => deps,
@@ -3815,7 +3817,7 @@ impl ForkedDependencies {
             name_to_deps.entry(name).or_default().push(dep);
         }
         let (mut forks, diverging_packages) =
-            Self::fork(name_to_deps, env, python_requirement, conflicts);
+            Self::fork(name_to_deps, env, python_requirement, conflicts, indexes);
         if forks.is_empty() {
             Self::Unforked(vec![])
         } else if forks.len() == 1 {
@@ -3849,6 +3851,7 @@ impl ForkedDependencies {
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
         conflicts: &Conflicts,
+        indexes: &Indexes,
     ) -> (Vec<Fork>, BTreeSet<PackageName>) {
         let python_marker = python_requirement.to_marker_tree();
 
@@ -3869,14 +3872,22 @@ impl ForkedDependencies {
 
             for dep in deps {
                 let dependency_marker = dep.package.marker();
-                if fork_on_requirements && !dependency_marker.is_true() {
-                    if !env.included_by_marker(dependency_marker) {
+                let requirement_marker = if fork_on_requirements {
+                    Some(dependency_marker)
+                } else {
+                    None
+                };
+                let index_markers = indexes.fork_markers(&dep, env, python_marker);
+                for marker in requirement_marker.into_iter().chain(index_markers) {
+                    if marker.is_true() || !env.included_by_marker(dependency_marker) {
                         continue;
                     }
                     diverging_packages.insert(name.clone());
                     let mut new = Vec::new();
                     for fork in std::mem::take(&mut forks) {
-                        let Some((with, without)) = fork_by_marker(&fork.env, dependency_marker)
+                        // An index pin only matters in forks that require the dependency.
+                        let Some((with, without)) = fork_by_marker(&fork.env, marker)
+                            .filter(|_| fork.env.included_by_marker(dependency_marker))
                         else {
                             // Forking on wheel availability can produce a fork outside
                             // Requires-Python even if the dependency applies to the entire fork.
@@ -3897,6 +3908,7 @@ impl ForkedDependencies {
                     forks = new;
                 }
 
+                // The dependency's own marker determines where it is required.
                 for fork in &mut forks {
                     if fork.env.included_by_marker(dependency_marker) {
                         fork.add_dependency(dep.clone());
