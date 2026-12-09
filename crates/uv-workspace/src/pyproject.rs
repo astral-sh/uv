@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use glob::Pattern;
+use itertools::Itertools;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -1192,7 +1193,7 @@ impl TryFrom<SourcesWire> for Sources {
         match wire {
             SourcesWire::One(source) => Ok(Self(vec![source])),
             SourcesWire::Many(sources) => {
-                for [lhs, rhs] in sources.array_windows() {
+                for (lhs, rhs) in sources.iter().tuple_combinations() {
                     if lhs.extra() != rhs.extra() {
                         continue;
                     }
