@@ -3150,7 +3150,9 @@ mod test {
 
     #[test]
     fn marker_nesting_limit() {
-        let nested = format!("{}os_name == 'nt'{}", "(".repeat(32), ")".repeat(32));
+        // This marker is nested 32 levels deep.
+        let nested =
+            "((((((((((((((((((((((((((((((((os_name == 'nt'))))))))))))))))))))))))))))))))";
         assert_eq!(
             m(&format!("{nested} and {nested} or {nested}")),
             m("os_name == 'nt'")
