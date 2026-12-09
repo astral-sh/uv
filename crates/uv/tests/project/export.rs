@@ -12,13 +12,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(all(unix, feature = "test-universal"))]
 use std::thread;
-use uv_configuration::{DependencyGroups, InstallOptions};
-use uv_distribution_types::IndexLocations;
-use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 #[cfg(feature = "test-universal")]
 use uv_fs::Simplified;
-use uv_lock::{Lock, PylockToml};
-use uv_normalize::DefaultGroups;
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 #[cfg(feature = "test-universal")]
@@ -1672,6 +1667,8 @@ fn export_recursive_extra_marker_on_virtual_packages() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.9"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "shared"
@@ -5715,6 +5712,8 @@ fn pep_751_dependency() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -5774,6 +5773,8 @@ fn pep_751_no_packages() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
     packages = []
 
     ----- stderr -----
@@ -5810,6 +5811,8 @@ fn pep_751_supported_environments() -> Result<()> {
     created-by = "uv"
     environments = ["sys_platform == 'linux'", "sys_platform == 'darwin'"]
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
     packages = []
 
     ----- stderr -----
@@ -5857,6 +5860,8 @@ fn pep_751_missing_hashes() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "filelock"
@@ -5916,6 +5921,8 @@ fn pep_751_missing_hashes_find_links() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.13"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "basic-package"
@@ -5959,6 +5966,8 @@ fn pep_751_export_no_header() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -6022,6 +6031,8 @@ fn pep_751_export_no_editable() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -6085,6 +6096,8 @@ fn pep_751_dependency_extra() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "blinker"
@@ -6206,10 +6219,47 @@ fn pep_751_project_extra() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = [
+        "async",
+        "pytest",
+    ]
+    dependency-groups = []
+
+    [[packages]]
+    name = "anyio"
+    version = "3.7.0"
+    marker = "'async' in extras"
+    index = "https://pypi.org/simple"
+    sdist = { url = "https://files.pythonhosted.org/packages/c6/b3/fefbf7e78ab3b805dec67d698dc18dd505af7a18a8dd08868c9b4fa736b5/anyio-3.7.0.tar.gz", upload-time = 2023-05-27T11:12:46Z, size = 142737, hashes = { sha256 = "275d9973793619a5374e1c89a4f4ad3f4b0a5510a2b5b939444bee8f4c4d37ce" } }
+    wheels = [{ url = "https://files.pythonhosted.org/packages/68/fe/7ce1926952c8a403b35029e194555558514b365ad77d75125f521a2bec62/anyio-3.7.0-py3-none-any.whl", upload-time = 2023-05-27T11:12:44Z, size = 80873, hashes = { sha256 = "eddca883c4175f14df8aedce21054bfca3adb70ffe76a9f607aef9d7fa2ea7f0" } }]
+
+    [[packages]]
+    name = "idna"
+    version = "3.6"
+    marker = "'async' in extras"
+    index = "https://pypi.org/simple"
+    sdist = { url = "https://files.pythonhosted.org/packages/bf/3f/ea4b9117521a1e9c50344b909be7886dd00a519552724809bb1f486986c2/idna-3.6.tar.gz", upload-time = 2023-11-25T15:40:54Z, size = 175426, hashes = { sha256 = "9ecdbbd083b06798ae1e86adcbfe8ab1479cf864e4ee30fe4e46a003d12491ca" } }
+    wheels = [{ url = "https://files.pythonhosted.org/packages/c2/e7/a82b05cf63a603df6e68d59ae6a68bf5064484a0718ea5033660af4b54a9/idna-3.6-py3-none-any.whl", upload-time = 2023-11-25T15:40:52Z, size = 61567, hashes = { sha256 = "c05567e9c24a6b9faaa835c4821bad0590fbb9d5779e7caa6e1cc4978e7eb24f" } }]
+
+    [[packages]]
+    name = "iniconfig"
+    version = "2.0.0"
+    marker = "'pytest' in extras"
+    index = "https://pypi.org/simple"
+    sdist = { url = "https://files.pythonhosted.org/packages/d7/4b/cbd8e699e64a6f16ca3a8220661b5f83792b3017d0f79807cb8708d33913/iniconfig-2.0.0.tar.gz", upload-time = 2023-01-07T11:08:11Z, size = 4646, hashes = { sha256 = "2d91e135bf72d31a410b17c16da610a82cb55f6b0477d1a902134b24a455b8b3" } }
+    wheels = [{ url = "https://files.pythonhosted.org/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl", upload-time = 2023-01-07T11:08:09Z, size = 5892, hashes = { sha256 = "b6a85871a79d2e3b22d2d1b94ac2824226a63c6b741c88f7ae975f18b6778374" } }]
 
     [[packages]]
     name = "project"
     directory = { path = ".", editable = true }
+
+    [[packages]]
+    name = "sniffio"
+    version = "1.3.1"
+    marker = "'async' in extras"
+    index = "https://pypi.org/simple"
+    sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e041b6ae58d80074f81b7d5121207425c964ddf5cfdbd/sniffio-1.3.1.tar.gz", upload-time = 2024-02-25T23:20:04Z, size = 20372, hashes = { sha256 = "f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc" } }
+    wheels = [{ url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", upload-time = 2024-02-25T23:20:01Z, size = 10235, hashes = { sha256 = "2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2" } }]
 
     [[packages]]
     name = "typing-extensions"
@@ -6427,6 +6477,8 @@ fn pep_751_git_dependency() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "uv-public-pypackage"
@@ -6466,6 +6518,8 @@ fn pep_751_wheel_url() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -6519,6 +6573,8 @@ fn pep_751_sdist_url() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -6575,6 +6631,8 @@ fn pep_751_sdist_url_subdirectory() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -6665,28 +6723,10 @@ fn pep_751_multi_use() -> Result<()> {
             name = "linter"
             version = "1.0"
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let defaults = lock.member_default_groups(&app).expect("locked member");
-    let groups = DependencyGroups::default().with_defaults(defaults);
-    let pylock = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )?;
-    assert_snapshot!(pylock.to_toml()?, @r#"
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
@@ -6713,6 +6753,9 @@ fn pep_751_multi_use() -> Result<()> {
     [[packages]]
     name = "renderer"
     directory = { path = "renderer", editable = true }
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
     "#);
 
     Ok(())
@@ -6739,33 +6782,21 @@ fn pep_751_multi_use_conflicting_extras() -> Result<()> {
             [tool.uv]
             conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
-    let error = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )
-    .expect_err("conflicting extras");
-    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `app[cpu]` and `app[gpu]` may be active together");
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Cannot export a multi-use pylock.toml because conflicting selections `app[cpu]` and `app[gpu]` may be active together
+
+    hint: Use `--extra cpu` or `--extra gpu` to export a single-use pylock.toml
+    "#);
 
     Ok(())
 }
 
 /// Selecting both `pdf` and `docs` would activate conflicting extras of `renderer`.
+/// The hint must not suggest selecting `cpu` or `gpu` as extras of `app`.
 #[test]
 fn pep_751_multi_use_overlapping_transitive_conflicts() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -6823,28 +6854,35 @@ fn pep_751_multi_use_overlapping_transitive_conflicts() -> Result<()> {
             name = "gpu-backend"
             version = "1.0"
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
-    let error = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )
-    .expect_err("conflicting transitive extras");
-    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `renderer[cpu]` and `renderer[gpu]` may be active together");
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    error: Cannot export a multi-use pylock.toml because conflicting selections `renderer[cpu]` and `renderer[gpu]` may be active together
+
+    hint: Use `--single-use` with a compatible selection
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--extra", "pdf", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+
+    [[packages]]
+    name = "cpu-backend"
+    directory = { path = "cpu-backend", editable = true }
+
+    [[packages]]
+    name = "renderer"
+    directory = { path = "renderer", editable = true }
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    "#);
 
     Ok(())
 }
@@ -6893,28 +6931,16 @@ fn pep_751_multi_use_conflicting_transitive_projects() -> Result<()> {
             name = "gpu-backend"
             version = "1.0"
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
-    let error = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )
-    .expect_err("conflicting workspace projects");
-    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `cpu-backend` and `gpu-backend` may be active together");
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
+    Resolved 3 packages in [TIME]
+    error: Cannot export a multi-use pylock.toml because conflicting selections `cpu-backend` and `gpu-backend` may be active together
+
+    hint: Use `--single-use` with a compatible selection
+    ");
 
     Ok(())
 }
@@ -6991,27 +7017,10 @@ fn pep_751_multi_use_disjoint_transitive_conflicts() -> Result<()> {
             [tool.uv]
             conflicts = [[{ group = "test" }, { group = "docs" }]]
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
-    let pylock = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )?;
-    assert_snapshot!(pylock.to_toml()?, @r#"
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
@@ -7032,6 +7041,9 @@ fn pep_751_multi_use_disjoint_transitive_conflicts() -> Result<()> {
     name = "renderer"
     marker = "sys_platform == 'linux' or sys_platform == 'win32'"
     directory = { path = "renderer", editable = true }
+
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
     "#);
 
     Ok(())
@@ -7095,27 +7107,10 @@ fn pep_751_multi_use_conflicts_on_excluded_python() -> Result<()> {
             name = "gpu-backend"
             version = "1.0"
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
-    let pylock = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )?;
-    assert_snapshot!(pylock.to_toml()?, @r#"
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12, !=3.13.*"
@@ -7135,15 +7130,18 @@ fn pep_751_multi_use_conflicts_on_excluded_python() -> Result<()> {
     [[packages]]
     name = "renderer"
     directory = { path = "renderer", editable = true }
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
     "#);
 
     Ok(())
 }
 
-/// The member can select the workspace root's `dev` group, but the implicit `dev`
-/// default applies only to groups declared by the member itself.
+/// A member can request the workspace root's `dev` group, but the implicit `dev` default
+/// applies only if the member declares that group itself.
 #[test]
-fn pep_751_multi_use_inherited_dev_group() -> Result<()> {
+fn pep_751_synthetic_default_group_ignores_inherited_dev() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -7180,28 +7178,11 @@ fn pep_751_multi_use_inherited_dev_group() -> Result<()> {
             name = "linter"
             version = "1.0"
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let defaults = lock.member_default_groups(&app).expect("locked member");
-    let groups = DependencyGroups::default().with_defaults(defaults);
-    let pylock = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )?;
-    assert_snapshot!(pylock.to_toml()?, @r#"
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
@@ -7214,14 +7195,107 @@ fn pep_751_multi_use_inherited_dev_group() -> Result<()> {
     name = "linter"
     marker = "'dev' in dependency_groups"
     directory = { path = "linter", editable = false }
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
     "#);
 
     Ok(())
 }
 
-/// Even an empty, non-default group can exclude a Python version supported by the project.
+/// Even an empty, non-default group inherited from the workspace root is selectable.
+/// A package marker cannot enforce its Python requirement at install time.
 #[test]
-fn pep_751_multi_use_group_requires_python() -> Result<()> {
+fn pep_751_multi_use_inherited_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13" }
+
+            [tool.uv.workspace]
+            members = ["app"]
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Cannot export a multi-use pylock.toml because group `root:docs` requires Python `>=3.13`, which excludes versions supported by the lockfile (`>=3.12`)
+
+    hint: Use `--group docs` or `--no-group docs` to export a single-use pylock.toml
+    ");
+
+    Ok(())
+}
+
+/// Together, the supported environments and the lockfile's Python exclusion
+/// already rule out every version that the group excludes.
+#[test]
+fn pep_751_multi_use_group_requires_python_within_supported_environments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12,!=3.14.*"
+
+            [dependency-groups]
+            docs = []
+
+            [tool.uv]
+            environments = ["python_version >= '3.13'"]
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13,!=3.14.*" }
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    environments = ["python_full_version >= '3.13'"]
+    requires-python = ">=3.12, !=3.14.*"
+    extras = []
+    dependency-groups = [
+        "docs",
+    ]
+    packages = []
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// A group can exclude a Python version without changing either bound of the range.
+#[test]
+fn pep_751_multi_use_group_excludes_python_version() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -7236,31 +7310,86 @@ fn pep_751_multi_use_group_requires_python() -> Result<()> {
             docs = []
 
             [tool.uv.dependency-groups]
-            docs = { requires-python = ">=3.13" }
+            docs = { requires-python = "!=3.13.*" }
         "#})?;
-    context.lock().arg("--offline").assert().success();
 
-    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
-    let app = "app".parse()?;
-    let target = InstallTarget::Lockfile {
-        root: context.temp_dir.path(),
-        project_name: Some(&app),
-        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
-        lock: &lock,
-    };
-    let defaults = lock.member_default_groups(&app).expect("locked member");
-    let groups = DependencyGroups::default().with_defaults(defaults);
-    let error = PylockToml::from_lock_multi_use(
-        &target,
-        &IndexLocations::default(),
-        context.temp_dir.path(),
-        &[],
-        &groups,
-        None,
-        &InstallOptions::default(),
-    )
-    .expect_err("docs requires a newer Python");
-    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because group `app:docs` requires Python `>=3.13`, which excludes versions supported by the lockfile (`>=3.12`)");
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Cannot export a multi-use pylock.toml because group `app:docs` requires Python `!=3.13.*`, which excludes versions supported by the lockfile (`>=3.12`)
+
+    hint: Use `--group docs` or `--no-group docs` to export a single-use pylock.toml
+    ");
+
+    Ok(())
+}
+
+/// An explicit group makes only that batch entry single-use.
+#[test]
+fn pep_751_batch_group_selection() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            test = ["test-runner"]
+
+            [tool.uv.sources]
+            test-runner = { path = "test-runner" }
+        "#})?;
+    context
+        .temp_dir
+        .child("test-runner/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "test-runner"
+            version = "1.0"
+        "#})?;
+    context.temp_dir.child("batch.toml").write_str(indoc! {r#"
+        [[export]]
+        output-file = "pylock.toml"
+
+        [[export]]
+        output-file = "pylock.test.toml"
+        group = ["test"]
+    "#})?;
+
+    context
+        .export()
+        .args(["--offline", "--no-header", "--batch", "batch.toml"])
+        .assert()
+        .success();
+
+    assert_snapshot!(context.read("pylock.toml"), @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "test",
+    ]
+
+    [[packages]]
+    name = "test-runner"
+    marker = "'test' in dependency_groups"
+    directory = { path = "test-runner", editable = false }
+    "#);
+    assert_snapshot!(context.read("pylock.test.toml"), @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+
+    [[packages]]
+    name = "test-runner"
+    directory = { path = "test-runner", editable = false }
+    "#);
 
     Ok(())
 }
@@ -7543,6 +7672,8 @@ fn pep_751_infer_output_format() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -7581,6 +7712,8 @@ fn pep_751_infer_output_format() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "anyio"
@@ -7702,6 +7835,8 @@ fn pep_751_https_git_credentials() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "uv-private-pypackage"
@@ -7742,6 +7877,8 @@ async fn pep_751_https_credentials() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "iniconfig"
@@ -7794,6 +7931,8 @@ fn pep_751_index_strips_userinfo_and_preserves_query() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "example"
@@ -7875,6 +8014,8 @@ fn pep_751_relative_and_absolute_paths() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "a"
@@ -7899,6 +8040,8 @@ fn pep_751_relative_and_absolute_paths() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "a"
@@ -7974,6 +8117,8 @@ fn pep_751_output_file_relative_paths() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "child"
@@ -8027,6 +8172,8 @@ fn pep_751_output_file_relative_paths() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "child"
@@ -12078,7 +12225,9 @@ fn cyclonedx_export_all_packages_conflicting_workspace_members() -> Result<()> {
     ----- stderr -----
     warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
     Resolved 4 packages in [TIME]
-    error: Package `child` and package `project` are incompatible with the declared conflicts: {child, project}
+    error: Cannot export a multi-use pylock.toml because conflicting selections `child` and `project` may be active together
+
+    hint: Use `--single-use` with a compatible selection
     ");
     Ok(())
 }
@@ -12157,6 +12306,8 @@ fn export_package_conflicting_workspace_members() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "project"
@@ -12199,6 +12350,8 @@ fn export_package_conflicting_workspace_members() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "child"
@@ -12333,6 +12486,8 @@ fn requirements_txt_conflicting_workspace_member_package() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "child-a"
@@ -12359,6 +12514,8 @@ fn requirements_txt_conflicting_workspace_member_package() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "child-b"
@@ -12462,6 +12619,8 @@ fn requirements_txt_conflicting_workspace_root_package() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "project"
@@ -12906,6 +13065,8 @@ fn pylock_toml_filter_by_requires_python() -> Result<()> {
     lock-version = "1.0"
     created-by = "uv"
     requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
 
     [[packages]]
     name = "numpy"

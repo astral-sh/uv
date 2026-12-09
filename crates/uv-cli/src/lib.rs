@@ -4495,7 +4495,12 @@ pub struct ExportArgs {
     /// change the selection at install time, so omit `--extra` and `--group` when installing
     /// from the file.
     ///
-    /// This is currently the default for `pylock.toml` exports.
+    /// By default, `pylock.toml` exports are multi-use, allowing extras and dependency groups
+    /// to be selected at install time.
+    ///
+    /// Options that explicitly include or exclude extras or groups, such as `--extra` and
+    /// `--group`, imply `--single-use` for `pylock.toml` exports. On its own, `--single-use`
+    /// uses the project's defaults.
     #[arg(long)]
     pub single_use: bool,
 

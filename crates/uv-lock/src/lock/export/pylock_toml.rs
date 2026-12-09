@@ -237,6 +237,16 @@ impl uv_errors::Hinted for PylockTomlError {
             uv_errors::Hints::from(hint.to_string())
         } else if let PylockTomlErrorKind::LockError(error) = self.kind.as_ref() {
             error.hints()
+        } else if let PylockTomlErrorKind::MultiUseGroupRequiresPython {
+            declaration:
+                RequiresPythonDeclaration::Member(_, Some(group))
+                | RequiresPythonDeclaration::Workspace(group),
+            ..
+        } = self.kind.as_ref()
+        {
+            uv_errors::Hints::from(format!(
+                "Use `--group {group}` or `--no-group {group}` to export a single-use pylock.toml"
+            ))
         } else {
             uv_errors::Hints::none()
         }
@@ -866,10 +876,7 @@ impl<'lock> PylockToml {
         let lock = target.lock();
         let supported = supported_environments_marker(lock);
         for (declaration, requires_python) in requirements {
-            if !supported
-                .implies(requires_python_marker(&requires_python))
-                .is_true()
-            {
+            if !supported.is_subset(requires_python_marker(&requires_python)) {
                 return Err(PylockTomlErrorKind::MultiUseGroupRequiresPython {
                     declaration,
                     requires_python,

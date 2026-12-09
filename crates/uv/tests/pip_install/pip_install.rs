@@ -15366,6 +15366,8 @@ fn pep_751_install_path_wheel() -> Result<()> {
         lock-version = "1.0"
         created-by = "uv"
         requires-python = ">=3.12"
+        extras = []
+        dependency-groups = []
 
         [[packages]]
         name = "iniconfig"

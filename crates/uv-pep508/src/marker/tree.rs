@@ -912,6 +912,13 @@ impl MarkerTree {
         self.negate().or(consequent)
     }
 
+    /// Returns `true` if every environment that satisfies `self` also satisfies `other`.
+    ///
+    /// Like [`Self::is_disjoint`], this check can return false negatives for complex expressions.
+    pub fn is_subset(self, other: Self) -> bool {
+        self.is_disjoint(other.negate())
+    }
+
     /// Returns `true` if there is no environment in which both marker trees can apply,
     /// i.e. their conjunction is always `false`.
     ///
@@ -4109,6 +4116,44 @@ mod test {
             "extra == 'x1' and extra != 'x2'",
             "extra == 'x2'"
         ));
+    }
+
+    #[test]
+    fn is_subset() {
+        let narrow = m("python_full_version >= '3.13'");
+        let broad = m("python_full_version >= '3.12'");
+        assert!(narrow.is_subset(broad));
+        assert!(!broad.is_subset(narrow));
+        assert!(narrow.is_subset(narrow));
+    }
+
+    #[test]
+    fn is_subset_with_constants() {
+        let linux = m("sys_platform == 'linux'");
+        assert!(MarkerTree::FALSE.is_subset(linux));
+        assert!(!linux.is_subset(MarkerTree::FALSE));
+        assert!(linux.is_subset(MarkerTree::TRUE));
+        assert!(!MarkerTree::TRUE.is_subset(linux));
+    }
+
+    #[test]
+    fn is_subset_with_version_exclusion() {
+        let supported = m("python_full_version >= '3.12'");
+        let allowed = m("python_full_version != '3.13.*'");
+        assert!(!supported.is_subset(allowed));
+        assert!(!allowed.is_subset(supported));
+        assert!(!m("python_full_version == '3.13.*'").is_subset(allowed));
+        assert!(m("python_full_version >= '3.14'").is_subset(allowed));
+    }
+
+    /// Every branch must satisfy the Python requirement.
+    #[test]
+    fn is_subset_with_multiple_environments() {
+        let linux = m("sys_platform == 'linux' and python_version >= '3.13'");
+        let windows = m("sys_platform == 'win32' and python_version >= '3.12'");
+        let supported = linux.or(windows);
+        assert!(supported.is_subset(m("python_full_version >= '3.12'")));
+        assert!(!supported.is_subset(m("python_full_version >= '3.13'")));
     }
 
     #[test]
