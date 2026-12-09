@@ -1,5 +1,5 @@
 use crate::resolver::ForkMap;
-use crate::{DependencyMode, Manifest, ResolverEnvironment};
+use crate::{DependencyMode, Manifest, PythonRequirement, ResolverEnvironment};
 use uv_distribution_types::{IndexMetadata, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
 
@@ -28,6 +28,7 @@ impl Indexes {
         manifest: &Manifest,
         env: &ResolverEnvironment,
         dependencies: DependencyMode,
+        python_requirement: &PythonRequirement,
     ) -> Self {
         let mut indexes = ForkMap::default();
 
@@ -38,6 +39,13 @@ impl Indexes {
             else {
                 continue;
             };
+            if env.marker_environment().is_none()
+                && requirement
+                    .marker
+                    .is_disjoint(python_requirement.to_marker_tree())
+            {
+                continue;
+            }
             indexes.add(requirement.as_ref(), index.clone());
         }
 
