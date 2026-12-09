@@ -124,16 +124,16 @@ impl Hinted for NoSystemCertificates {
         let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
         let install_hint = match distro {
             Some(LinuxDistributionId::Alpine) => {
-                "Add a system CA bundle (for example, `apk add --no-cache ca-certificates`)."
+                "To install a system CA bundle, run `apk add --no-cache ca-certificates`."
             }
             Some(LinuxDistributionId::Debian | LinuxDistributionId::Ubuntu) => {
-                "Add a system CA bundle (for example, `apt-get update && apt-get install -y ca-certificates`)."
+                "To install a system CA bundle, run `apt-get update && apt-get install -y ca-certificates`."
             }
             Some(
                 LinuxDistributionId::Fedora
                 | LinuxDistributionId::Rocky
                 | LinuxDistributionId::AlmaLinux,
-            ) => "Add a system CA bundle (for example, `dnf install -y ca-certificates`).",
+            ) => "To install a system CA bundle, run `dnf install -y ca-certificates`.",
             Some(LinuxDistributionId::Other(_)) | None => {
                 "Install or repair the system CA store in the environment running uv."
             }
