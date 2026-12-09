@@ -10,6 +10,8 @@ use assert_fs::fixture::{ChildPath, FileWriteStr, PathChild};
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+#[cfg(feature = "test-python")]
+use http::header::{ETAG, IF_RANGE};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -20,6 +22,8 @@ use insta::{allow_duplicates, assert_snapshot};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_stream::wrappers::ReceiverStream;
+#[cfg(feature = "test-python")]
+use wiremock::matchers::header;
 use wiremock::matchers::{any, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -1713,25 +1717,148 @@ fn zip_codec_ignored_range() -> Result<()> {
 fn zip_codec_metadata_ranges() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = large_wheel(">=3.12")?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let requests = count.clone();
     let (server, _guard) = streaming_server(move |request| {
-        if request.method() != hyper::Method::HEAD && !request.headers().contains_key(RANGE) {
-            return hyper::Response::builder()
-                .status(400)
-                .body(http_body_util::Empty::new().boxed());
+        assert_eq!(request.method(), hyper::Method::GET);
+        if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            assert_eq!(request.headers()[RANGE], "bytes=-65557");
+            assert!(!request.headers().contains_key(IF_RANGE));
+        } else {
+            assert_eq!(request.headers()[IF_RANGE], r#""current""#);
         }
-        let response = wheel_response(
+        let mut response = wheel_response(
             &request,
             &wheel,
             RangeResponse::Supported,
             0,
             &DownloadRequests::default(),
         )?;
-        if request.method() != hyper::Method::HEAD {
-            assert!(
-                hyper::body::Body::size_hint(response.body())
-                    .upper()
-                    .is_some_and(|size| size < 128 * 1024)
-            );
+        response.headers_mut().insert(ETAG, r#""current""#.parse()?);
+        assert!(
+            hyper::body::Body::size_hint(response.body())
+                .upper()
+                .is_some_and(|size| size < 128 * 1024)
+        );
+        Ok(response)
+    });
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!(
+            "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
+        ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    // One suffix and one remote METADATA record. The parsed result is complete
+    // and reusable offline even though the server responded with partial content.
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--offline", "--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
+/// Only the artifact host knows this `ETag`. The range reader sends subsequent
+/// requests to the original URL, so uv must restart there without the validator.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_metadata_redirected_suffix() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel(">=3.12")?;
+    let artifact = wheel.clone();
+    let (target, _target_guard) = streaming_server(move |request| {
+        assert_eq!(request.headers()[RANGE], "bytes=-65557");
+        let mut response = wheel_response(
+            &request,
+            &artifact,
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )?;
+        response.headers_mut().insert(ETAG, r#""private""#.parse()?);
+        Ok(response)
+    });
+    let (source, _source_guard) = streaming_server(move |request| {
+        assert!(!request.headers().contains_key(IF_RANGE));
+        if request
+            .headers()
+            .get(RANGE)
+            .is_some_and(|range| range == "bytes=-65557")
+        {
+            return hyper::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(http::header::LOCATION, &target)
+                .body(http_body_util::Empty::new().boxed());
+        }
+        wheel_response(
+            &request,
+            &wheel,
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )
+    });
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!(
+            "build-tag @ {source}/build_tag-1.0.0-1-py2.py3-none-any.whl"
+        ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
+/// A failed `If-Range` returns the new wheel in full. Discard the old ZIP
+/// directory and start over instead of combining bytes from different wheels.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_metadata_changed_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let old = large_wheel(">=3.13")?;
+    let current = large_wheel(">=3.12")?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let requests = count.clone();
+    let (server, _guard) = streaming_server(move |request| {
+        let attempt = requests.fetch_add(1, Ordering::Relaxed);
+        if attempt == 0 {
+            assert_eq!(request.headers()[RANGE], "bytes=-65557");
+        } else if attempt == 1 {
+            assert_eq!(request.headers()[IF_RANGE], r#""old""#);
+            return hyper::Response::builder()
+                .header(ETAG, r#""current""#)
+                .body(http_body_util::Full::new(current.clone()).boxed());
+        } else if attempt == 2 {
+            assert_eq!(request.method(), hyper::Method::HEAD);
+        }
+        assert!(!request.headers().contains_key(IF_RANGE));
+        let mut response = wheel_response(
+            &request,
+            if attempt == 0 { &old } else { &current },
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )?;
+        if attempt == 0 {
+            response.headers_mut().insert(ETAG, r#""old""#.parse()?);
         }
         Ok(response)
     });
@@ -1741,6 +1868,73 @@ fn zip_codec_metadata_ranges() -> Result<()> {
         .write_str(&format!(
             "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
         ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    assert!(count.load(Ordering::Relaxed) > 3);
+    Ok(())
+}
+
+/// Revalidate metadata from a 206 with the wheel's `ETag`. A 304 makes the parsed
+/// metadata fresh again, so the third resolution needs no HTTP requests.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn zip_codec_metadata_revalidation() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    let size = wheel.len();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header("range", "bytes=-65557"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::PARTIAL_CONTENT)
+                .insert_header("content-range", format!("bytes 0-{}/{size}", size - 1))
+                .insert_header("etag", r#""wheel""#)
+                .insert_header("cache-control", "no-cache")
+                .set_body_bytes(wheel),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(header("range", "bytes=-65557"))
+        .and(header("if-none-match", r#""wheel""#))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::NOT_MODIFIED)
+                .insert_header("etag", r#""wheel""#)
+                .insert_header("cache-control", "max-age=3600"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!("build-tag @ {}/{filename}", server.uri()))?;
+
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
     uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
     exit_code: 0 (success)
     ----- stdout -----

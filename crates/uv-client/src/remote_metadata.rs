@@ -1,11 +1,58 @@
-use crate::{Error, ErrorKind};
-use async_http_range_reader::AsyncHttpRangeReader;
+use async_http_range_reader::{AsyncHttpRangeReader, AsyncHttpRangeReaderError};
 use futures::io::BufReader;
+use http::{HeaderMap, StatusCode};
+use http_content_range::ContentRange;
+use reqwest::Response;
 use tokio_util::compat::TokioAsyncReadCompatExt;
+
 use uv_distribution_filename::WheelFilename;
+use uv_extract::ZIP_SUFFIX_SIZE;
 use uv_metadata::{WheelMetadata, find_archive_dist_info, read_archive_variant_entry};
 use uv_preview::ZipBackend;
 use uv_redacted::SafeUrl;
+
+use crate::{Error, ErrorKind, RedirectClientWithMiddleware};
+
+/// Seed the range reader with the ZIP directory at the end of the wheel.
+pub(crate) async fn reader_from_zip_suffix(
+    client: RedirectClientWithMiddleware,
+    response: Response,
+    url: &SafeUrl,
+    mut headers: HeaderMap,
+) -> Result<AsyncHttpRangeReader, AsyncHttpRangeReaderError> {
+    let url = url.clone().into_unsafe_url();
+    // Follow-up ranges go to the original URL. Retry from HEAD on a cross-origin
+    // redirect so we never send the artifact host's ETag to the redirecting host.
+    if response.url().origin() != url.origin() || !is_zip_suffix(&response) {
+        return Err(AsyncHttpRangeReaderError::HttpRangeRequestUnsupported);
+    }
+
+    // If the wheel changes, the reader rejects the full response and we retry
+    // from HEAD with a new directory. If-Range requires a strong ETag.
+    if let Some(etag) = response.headers().get(http::header::ETAG)
+        && let [b'"', .., b'"'] = etag.as_bytes()
+    {
+        headers.insert(http::header::IF_RANGE, etag.clone());
+    }
+    AsyncHttpRangeReader::from_range_response(client, response, url, headers).await
+}
+
+/// A suffix GET must identify the complete size and cover the requested end of the file.
+fn is_zip_suffix(response: &Response) -> bool {
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return false;
+    }
+    let Some(ContentRange::Bytes(range)) = response
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|header| header.to_str().ok())
+        .and_then(ContentRange::parse)
+    else {
+        return false;
+    };
+    range.first_byte == range.complete_length.saturating_sub(ZIP_SUFFIX_SIZE)
+        && range.last_byte.checked_add(1) == Some(range.complete_length)
+}
 
 /// Read `METADATA` and, for a variant wheel, validate `variant.json` using HTTP range requests.
 ///
@@ -52,19 +99,26 @@ pub(crate) async fn wheel_metadata_from_remote_zip(
     debug_name: &SafeUrl,
     reader: &mut AsyncHttpRangeReader,
 ) -> Result<WheelMetadata, Error> {
-    // Make sure we have the back part of the stream.
-    // Best guess for the central directory size inside the zip
     const CENTRAL_DIRECTORY_SIZE: u64 = 16384;
-    // Because the zip index is at the back
+
+    if uv_extract::zip_reader_backend() == ZipBackend::ZipCodec {
+        return uv_metadata::read_codec_metadata_with_prefetch(
+            filename,
+            reader,
+            async |reader, record| {
+                // Local headers are still unverified. Bound speculative reads of oversized records.
+                let end = record.end.min(record.start.saturating_add(1024 * 1024));
+                reader.prefetch(record.start..end).await;
+            },
+        )
+        .await
+        .map_err(|err| ErrorKind::Metadata(debug_name.to_string(), err).into());
+    }
+
+    // Prefetch the typical central directory for the async-zip reader.
     reader
         .prefetch(reader.len().saturating_sub(CENTRAL_DIRECTORY_SIZE)..reader.len())
         .await;
-
-    if uv_extract::zip_reader_backend() == ZipBackend::ZipCodec {
-        return uv_metadata::read_codec_metadata(filename, tokio::io::BufReader::new(reader))
-            .await
-            .map_err(|err| ErrorKind::Metadata(debug_name.to_string(), err).into());
-    }
 
     // Construct a zip reader to uses the stream.
     let buf = BufReader::new(reader.compat());
