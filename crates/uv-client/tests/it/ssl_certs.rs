@@ -1,4 +1,6 @@
 use std::assert_matches;
+#[cfg(target_os = "linux")]
+use std::error::Error as _;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
+#[cfg(target_os = "linux")]
+use uv_client::NoSystemCertificates;
 use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
@@ -928,6 +932,67 @@ async fn test_system_certs_with_ssl_cert_dir_valid() -> Result<()> {
         .expect_https_connect_succeeds(&cert)
         .await;
     Ok(())
+}
+
+/// An empty native CA bundle reproduces a Linux image without usable system roots.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_empty_system_certs_hint() -> Result<()> {
+    let bundle = NamedTempFile::new()?;
+    let settings = client().ssl_cert_file(bundle.path());
+
+    async_with_vars(settings.ssl_vars(), async {
+        let error = BaseClientBuilder::default()
+            .with_system_certs(true)
+            .build()
+            .expect_err("system trust requires usable system roots");
+
+        let Some(cause) = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<NoSystemCertificates>())
+        else {
+            anyhow::bail!("expected a system certificate cause, got {error:?}");
+        };
+        let hints = cause.hints();
+        let hints = hints.iter().collect::<Vec<_>>();
+        let [hint] = hints.as_slice() else {
+            anyhow::bail!("expected one system certificate hint, got {hints:?}");
+        };
+        // The package installation advice depends on the test host's os-release file.
+        assert!(
+            hint.ends_with("To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`."),
+            "missing the bundled certificate alternative in {hint:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// The native certificate loader treats an empty `SSL_CERT_FILE` as an override.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_empty_ssl_cert_file_hint() -> Result<()> {
+    let settings = client().with_env(EnvVars::SSL_CERT_FILE, "");
+
+    async_with_vars(settings.ssl_vars(), async {
+        let error = BaseClientBuilder::default()
+            .with_system_certs(true)
+            .build()
+            .expect_err("the empty override prevents system CA discovery");
+
+        let Some(cause) = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<NoSystemCertificates>())
+        else {
+            anyhow::bail!("expected a system certificate cause, got {error:?}");
+        };
+        insta::assert_snapshot!(
+            cause.hints().iter().collect::<Vec<_>>().join("\n"),
+            @"Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store."
+        );
+        Ok(())
+    })
+    .await
 }
 
 /// Webpki roots include the CA for pypi.org, so a connection succeeds without

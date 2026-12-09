@@ -4,7 +4,7 @@ use std::num::ParseIntError;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTimeError};
 
-use anyhow::anyhow;
+use anyhow::{Chain, anyhow};
 use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
@@ -25,8 +25,10 @@ use uv_auth::{
 use uv_configuration::ProxyUrlKind;
 use uv_configuration::{Concurrency, KeyringProviderType, ProxyUrl, TrustedHost};
 use uv_distribution_types::IndexCredentialsError;
+use uv_errors::{Hinted, Hints};
 use uv_git::GitHttpSettings;
 use uv_pep508::MarkerEnvironment;
+use uv_platform::{LinuxDistributionId, LinuxOsRelease};
 use uv_platform_tags::Platform;
 use uv_preview::{Preview, PreviewFeature};
 use uv_redacted::SafeUrl;
@@ -74,7 +76,9 @@ fn ping_ack_timeout(read_timeout: Duration) -> Duration {
 #[derive(Debug, Error)]
 pub enum ClientBuildError {
     #[error("failed to build HTTP client")]
-    Reqwest(#[from] reqwest::Error),
+    Reqwest(#[source] reqwest::Error),
+    #[error("failed to build HTTP client")]
+    SystemCertificates(#[source] NoSystemCertificates),
     #[error(transparent)]
     Credentials(#[from] CredentialsFromUrlError),
     #[error(transparent)]
@@ -86,8 +90,63 @@ impl ClientBuildError {
     pub fn is_user_failure(&self) -> bool {
         match self {
             Self::Credentials(_) | Self::IndexCredentials(_) => true,
-            Self::Reqwest(_) => false,
+            Self::Reqwest(_) | Self::SystemCertificates(_) => false,
         }
+    }
+}
+
+impl From<reqwest::Error> for ClientBuildError {
+    fn from(error: reqwest::Error) -> Self {
+        // The platform verifier reports an empty system root store as a general rustls error.
+        if error.is_builder()
+            && Chain::new(&error).any(|cause| {
+                matches!(
+                    cause.downcast_ref::<rustls::Error>(),
+                    Some(rustls::Error::General(message))
+                        if message == "No CA certificates were loaded from the system"
+                )
+            })
+        {
+            Self::SystemCertificates(NoSystemCertificates(error))
+        } else {
+            Self::Reqwest(error)
+        }
+    }
+}
+
+/// The platform verifier could not load usable system CA roots.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct NoSystemCertificates(reqwest::Error);
+
+impl Hinted for NoSystemCertificates {
+    fn hints(&self) -> Hints<'_> {
+        if env::var_os(EnvVars::SSL_CERT_FILE).is_some_and(|path| path.is_empty()) {
+            return Hints::from(
+                "Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store.",
+            );
+        }
+
+        let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
+        let install_hint = match distro {
+            Some(LinuxDistributionId::Alpine) => {
+                "To install a system CA bundle, run `apk add --no-cache ca-certificates`."
+            }
+            Some(LinuxDistributionId::Debian | LinuxDistributionId::Ubuntu) => {
+                "To install a system CA bundle, run `apt-get update && apt-get install -y ca-certificates`."
+            }
+            Some(
+                LinuxDistributionId::Fedora
+                | LinuxDistributionId::Rocky
+                | LinuxDistributionId::AlmaLinux,
+            ) => "To install a system CA bundle, run `dnf install -y ca-certificates`.",
+            Some(LinuxDistributionId::Other(_)) | None => {
+                "Install or repair the system CA store in the environment running uv."
+            }
+        };
+        Hints::from(format!(
+            "{install_hint} To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`."
+        ))
     }
 }
 

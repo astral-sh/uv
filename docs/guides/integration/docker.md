@@ -148,6 +148,35 @@ Or, with the installer:
 ADD https://astral.sh/uv/0.13.13/install.sh /uv-installer.sh
 ```
 
+### TLS certificates
+
+When [system certificates](../../concepts/authentication/certificates.md#system-certificates)
+are enabled, uv reads the CA store from the stage that runs it. Install or copy any required
+CA certificates into that stage.
+
+On Debian or Ubuntu, install `ca-certificates` with
+`apt-get update && apt-get install -y --no-install-recommends ca-certificates`. On Alpine, use
+`apk add --no-cache ca-certificates`.
+
+For a `scratch` image, copy a CA bundle from a build stage that provides one.
+
+```dockerfile title="Dockerfile"
+FROM alpine:3.23 AS certificates
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ENV UV_SYSTEM_CERTS=true
+ENTRYPOINT ["/uv"]
+```
+
+For a corporate CA, add it to the image's system store or set `SSL_CERT_FILE` to a PEM bundle
+with every root uv should trust.
+
+To select uv's bundled Mozilla roots, unset `SSL_CERT_FILE` and `SSL_CERT_DIR`, then set
+`UV_SYSTEM_CERTS=false` or pass `--no-system-certs`.
+
 ### Installing a project
 
 If you're using uv to manage your project, you can copy it into the image and install it:
