@@ -7997,6 +7997,7 @@ dependencies = [
  "hex",
  "http",
  "insta",
+ "itertools 0.14.0",
  "pem-rfc7468",
  "rcgen",
  "reqwest",

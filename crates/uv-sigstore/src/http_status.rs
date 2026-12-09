@@ -8,12 +8,14 @@ use thiserror::Error;
 #[derive(Debug)]
 pub(super) enum Service {
     Fulcio,
+    Rekor,
 }
 
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fulcio => f.write_str("Fulcio"),
+            Self::Rekor => f.write_str("Rekor"),
         }
     }
 }

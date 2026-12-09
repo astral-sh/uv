@@ -11,13 +11,16 @@
 mod dsse;
 mod fulcio;
 mod http_status;
+mod rekor;
 
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use reqwest_middleware::ClientWithMiddleware;
 use rustls_pki_types::CertificateDer;
+use serde_json::Value;
 use thiserror::Error;
 
 use fulcio::{FulcioError, SigstoreToken};
+use rekor::RekorError;
 
 /// Failure to sign a statement or obtain its verification material.
 #[derive(Debug, Error)]
@@ -28,14 +31,17 @@ enum SigningError {
     Fulcio(#[from] FulcioError),
     #[error("Failed to sign the DSSE envelope")]
     Sign(#[source] rcgen::Error),
+    #[error(transparent)]
+    Rekor(#[from] RekorError),
 }
 
 async fn sign_with_services(
     client: &ClientWithMiddleware,
     fulcio_url: &str,
+    rekor_url: &str,
     token: SigstoreToken,
     statement: &str,
-) -> Result<(dsse::SignedEnvelope, CertificateDer<'static>), SigningError> {
+) -> Result<(dsse::SignedEnvelope, CertificateDer<'static>, Value), SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
@@ -47,12 +53,18 @@ async fn sign_with_services(
     // with the in-toto statement.
     let envelope = dsse::create_envelope(&key, statement)?;
 
-    Ok((envelope, certificate))
+    // Send Rekor the DSSE envelope and the certificate Fulcio issued for our public key.
+    // Check that the returned entry matches our submission.
+    let transparency_entry =
+        rekor::submit_envelope(client, rekor_url, &envelope, &certificate).await?;
+
+    Ok((envelope, certificate, transparency_entry))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::sync::{Arc, OnceLock};
 
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
     use base64::Engine as _;
@@ -61,14 +73,20 @@ mod tests {
     use reqwest::Client;
     use reqwest_middleware::{ClientBuilder, RequestBuilder};
     use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
     use x509_parser::parse_x509_certificate;
 
     use crate::{SigstoreToken, sign_with_services};
 
+    /// Exercise [`sign_with_services`] end to end with local Fulcio and Rekor mocks.
+    ///
+    /// Fulcio issues a certificate for the key in our CSR. Rekor records our
+    /// envelope and returns a conflict so we fetch the receipt by ID. We check the returned
+    /// log entry and use the certificate to verify the DSSE signature over the original statement.
     #[tokio::test]
-    async fn sign_with_services_signs_a_dsse_envelope() -> Result<(), Box<dyn Error>> {
+    async fn sign_with_services_end_to_end() -> Result<(), Box<dyn Error>> {
         let server = MockServer::start().await;
         let issuer = Issuer::new(CertificateParams::default(), KeyPair::generate()?);
         let claims = json!({"aud": "sigstore"});
@@ -101,6 +119,62 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        // Model a retried POST: the entry exists, but its receipt must be fetched by ID.
+        let stored_entry = Arc::new(OnceLock::<Value>::new());
+        let saved_entry = stored_entry.clone();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/log/entries/abcd"))
+            .respond_with(move |_: &Request| {
+                ResponseTemplate::new(200).set_body_json(saved_entry.get().expect("entry recorded"))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let receipt = stored_entry.clone();
+        Mock::given(method("POST"))
+            .and(header("x-test-client", "signer"))
+            .and(path("/api/v1/log/entries"))
+            .respond_with(move |request: &Request| {
+                let request: Value = request.body_json().expect("Rekor request");
+                let proposed = &request["spec"]["proposedContent"];
+                let envelope = proposed["envelope"].as_str().expect("DSSE envelope");
+                let parsed: Value = serde_json::from_str(envelope).expect("Valid envelope");
+                assert_eq!(parsed["payloadType"], "application/vnd.in-toto+json");
+                let statement = BASE64_STANDARD
+                    .decode(parsed["payload"].as_str().expect("Signed statement"))
+                    .expect("Base64 statement");
+                let envelope_hash = hex::encode(Sha256::digest(envelope));
+                let payload_hash = hex::encode(Sha256::digest(statement));
+                let body = serde_json::to_vec(&json!({
+                    "apiVersion": "0.0.1", "kind": "dsse", "spec": {
+                        "envelopeHash": {"algorithm": "sha256", "value": envelope_hash},
+                        "payloadHash": {"algorithm": "sha256", "value": payload_hash},
+                        "signatures": [{
+                            "signature": parsed["signatures"][0]["sig"],
+                            "verifier": proposed["verifiers"][0],
+                        }],
+                    }
+                }))
+                .expect("Canonical entry");
+                let entry = json!({
+                    "body": BASE64_STANDARD.encode(&body), "integratedTime": 1_700_000_000,
+                    "logID": hex::encode([0x12; 32]), "logIndex": 10,
+                    "verification": {
+                        "signedEntryTimestamp": "c2ln",
+                        "inclusionProof": {
+                            "rootHash": hex::encode([0x34; 32]), "logIndex": 0, "treeSize": 2,
+                            "hashes": [hex::encode([0xab; 32])], "checkpoint": "test checkpoint\n",
+                        }
+                    }
+                });
+                stored_entry
+                    .set(json!({"abcd": entry}))
+                    .expect("single insertion");
+                ResponseTemplate::new(409).insert_header("Location", "/api/v1/log/entries/abcd/")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
         let statement = serde_json::to_string(&json!({
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [],
@@ -109,30 +183,43 @@ mod tests {
         let client = ClientBuilder::new(Client::new())
             .with_init(|request: RequestBuilder| request.header("x-test-client", "signer"))
             .build();
-        let (envelope, der) = sign_with_services(
+        let (envelope, der, transparency_entry) = sign_with_services(
             &client,
             &format!("{}/api/v2/signingCert", server.uri()),
+            &format!("{}/api/v1/log/entries", server.uri()),
             SigstoreToken::parse(&token)?,
             &statement,
         )
         .await?;
 
-        assert_eq!(envelope.statement, statement);
-        let [signature] = &envelope.signatures;
+        // Check that the receipt survives conversion to Sigstore protobuf JSON.
+        let entry = &receipt.get().expect("recorded entry")["abcd"];
         assert_eq!(
-            serde_json::to_value(&envelope)?,
+            transparency_entry,
             json!({
-                "payloadType": "application/vnd.in-toto+json",
-                "payload": envelope.payload,
-                "signatures": [{"sig": signature.sig}],
+                "canonicalizedBody": entry["body"],
+                "inclusionPromise": {"signedEntryTimestamp": "c2ln"},
+                "inclusionProof": {
+                    "checkpoint": {"envelope": "test checkpoint\n"},
+                    "hashes": ["q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s="],
+                    "logIndex": "0",
+                    "rootHash": BASE64_STANDARD.encode([0x34; 32]),
+                    "treeSize": "2",
+                },
+                "integratedTime": "1700000000",
+                "kindVersion": {"kind": "dsse", "version": "0.0.1"},
+                "logId": {"keyId": BASE64_STANDARD.encode([0x12; 32])},
+                "logIndex": "10",
             })
         );
+
         assert_eq!(
             BASE64_STANDARD.decode(envelope.payload)?,
             statement.as_bytes()
         );
         let (_, cert) = parse_x509_certificate(&der)?;
-        let signature = BASE64_STANDARD.decode(&signature.sig)?;
+        let [signature] = envelope.signatures;
+        let signature = BASE64_STANDARD.decode(signature.sig)?;
         let pae = format!(
             "DSSEv1 28 application/vnd.in-toto+json {} {}",
             statement.len(),
