@@ -44,7 +44,7 @@ use uv_workspace::RequiresPythonDeclaration;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
-use crate::lock::export::{ExportableRequirements, VirtualPackages, export_roots};
+use crate::lock::export::{ExportMode, ExportableRequirements, VirtualPackages, export_roots};
 use crate::lock::{
     Source, WheelTagHint, implicit_constraints_marker, is_wheel_unreachable_for_marker,
 };
@@ -234,6 +234,8 @@ impl uv_errors::Hinted for PylockTomlError {
     fn hints(&self) -> uv_errors::Hints<'_> {
         if let Some(hint) = &self.hint {
             uv_errors::Hints::from(hint.to_string())
+        } else if let PylockTomlErrorKind::LockError(error) = self.kind.as_ref() {
+            error.hints()
         } else {
             uv_errors::Hints::none()
         }
@@ -926,8 +928,8 @@ impl<'lock> PylockToml {
 
     /// Construct a multi-use [`PylockToml`] with extras and groups selectable at install time.
     ///
-    /// `groups` supplies the target's default selection. The caller must ensure the available
-    /// selections are compatible. Relative paths are based on `output_dir`.
+    /// `groups` supplies the target's default selection. Declared conflicts that could be
+    /// active together prevent export. Relative paths are based on `output_dir`.
     ///
     /// Returns an error if a selectable group excludes a Python version supported by the lock.
     pub fn from_lock_multi_use(
@@ -938,7 +940,7 @@ impl<'lock> PylockToml {
         groups: &DependencyGroupsWithDefaults,
         editable: Option<&EditableMode>,
         install_options: &'lock InstallOptions,
-    ) -> Result<Self, PylockTomlErrorKind> {
+    ) -> Result<Self, PylockTomlError> {
         let all_extras =
             ExtrasSpecification::from_all_extras().with_defaults(DefaultExtras::default());
         let all_groups =
@@ -960,6 +962,7 @@ impl<'lock> PylockToml {
             false,
             install_options,
             VirtualPackages::Exclude,
+            ExportMode::MultiUse,
             |extra| MarkerTree::selected_extra(extra.clone()),
             |owner, group| {
                 Self::group_selection_marker(

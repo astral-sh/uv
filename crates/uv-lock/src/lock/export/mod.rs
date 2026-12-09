@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::{iter, mem};
 
 use either::Either;
+use itertools::Itertools;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::prelude::EdgeRef;
@@ -26,7 +27,7 @@ pub(crate) use crate::lock::export::metadata::{
 pub use crate::lock::export::pylock_toml::{PylockToml, PylockTomlError, PylockTomlErrorKind};
 pub use crate::lock::export::requirements_txt::RequirementsTxtExport;
 use crate::lock::{LockErrorKind, PackageIndex, Source};
-use crate::{Installable, InstallableRootKind, LockError, Package};
+use crate::{Installable, InstallableRootKind, Lock, LockError, Package};
 
 pub mod cyclonedx_json;
 mod metadata;
@@ -38,6 +39,13 @@ mod requirements_txt;
 enum VirtualPackages {
     Include,
     Exclude,
+}
+
+/// Whether extras and groups are selected at export time or at install time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportMode {
+    SingleUse,
+    MultiUse,
 }
 
 /// Look up the unpruned root packages for an export.
@@ -107,6 +115,7 @@ impl<'lock> ExportableRequirements<'lock> {
             annotate,
             install_options,
             virtual_packages,
+            ExportMode::SingleUse,
             |_| MarkerTree::TRUE,
             |_, _| MarkerTree::TRUE,
         )
@@ -136,6 +145,7 @@ impl<'lock> ExportableRequirements<'lock> {
         annotate: bool,
         install_options: &'lock InstallOptions,
         virtual_packages: VirtualPackages,
+        mode: ExportMode,
         extra_selection_marker: impl Fn(&ExtraName) -> MarkerTree,
         group_selection_marker: impl Fn(Option<&PackageName>, &GroupName) -> MarkerTree,
     ) -> Result<Self, LockError> {
@@ -164,6 +174,31 @@ impl<'lock> ExportableRequirements<'lock> {
         // Add the workspace packages and any additional dependency-group roots to the queue.
         for export_root in export_roots(target, prune, groups) {
             let (dist, root_kind) = export_root?;
+
+            // A public extra or group can participate in a conflict even when it has
+            // no dependency edges and is recorded only in the package metadata.
+            if mode == ExportMode::MultiUse && !target.lock().conflicts().is_empty() {
+                if root_kind == InstallableRootKind::Production {
+                    for extra in dist.provides_extras() {
+                        if !dist.optional_dependencies.contains_key(extra) {
+                            root_selection_markers.insert(
+                                ConflictItem::from((dist.name().clone(), extra.clone())),
+                                extra_selection_marker(extra),
+                            );
+                        }
+                    }
+                }
+                for group in dist.dependency_groups().keys() {
+                    if !dist.dependency_groups.contains_key(group)
+                        && let Some(marker) = group_marker(Some(dist.name()), group)
+                    {
+                        root_selection_markers.insert(
+                            ConflictItem::from((dist.name().clone(), group.clone())),
+                            marker,
+                        );
+                    }
+                }
+            }
 
             if root_kind == InstallableRootKind::Production && groups.prod() {
                 let marker = MarkerTree::TRUE;
@@ -398,7 +433,8 @@ impl<'lock> ExportableRequirements<'lock> {
             &graph,
             root,
             &root_selection_markers,
-            target.lock().conflicts(),
+            target.lock(),
+            mode,
             include_package,
         )?;
 
@@ -488,10 +524,11 @@ fn conflict_marker_reachability<'lock>(
     graph: &Graph<Node<'lock>, Edge<'lock>>,
     root: NodeIndex,
     root_selection_markers: &FxHashMap<ConflictItem, MarkerTree>,
-    conflicts: &Conflicts,
+    lock: &Lock,
+    mode: ExportMode,
     include_package: impl Fn(&Package) -> bool,
 ) -> Result<FxHashMap<NodeIndex, MarkerTree>, LockError> {
-    let variables = ConflictVariables::from_graph(graph, root_selection_markers, conflicts);
+    let variables = ConflictVariables::from_graph(graph, root_selection_markers, lock.conflicts());
 
     // Give each requested package extra its own reachability node. For `a -> foo[ssl]`, the
     // edge reaches both `foo` and `foo[ssl]`; the optional dependencies of `foo[ssl]` leave
@@ -542,13 +579,17 @@ fn conflict_marker_reachability<'lock>(
     }
     solver.add_reachability(root.index(), MarkerTree::TRUE);
 
-    resolve_marker_bindings(graph, root, &mut solver, &variables);
+    let multi_use_conflicts = (mode == ExportMode::MultiUse).then_some(lock.conflicts());
+    resolve_marker_bindings(graph, root, &mut solver, &variables, multi_use_conflicts);
     solver.simplify_unconditional_activations(&variables);
     solver.solve();
 
     // Recursive activations may remain uncertain, but only emitted packages need
     // determined reachability. Omitted packages still participate in the analysis.
     let bounds = ExportActivationBounds::new(&solver.activations, &variables).solve();
+    if mode == ExportMode::MultiUse && !lock.conflicts().is_empty() {
+        validate_multi_use_conflicts(lock, &variables, &bounds, root_selection_markers)?;
+    }
     let mut resolved = FxHashMap::default();
     let mut reachability = FxHashMap::default();
     for index in graph.node_indices() {
@@ -576,6 +617,44 @@ fn conflict_marker_reachability<'lock>(
     }
 
     Ok(reachability)
+}
+
+/// Pylock cannot enforce mutual exclusion between selections. Require the possible
+/// activations of each declared pair to be disjoint in the environments the lock supports.
+fn validate_multi_use_conflicts(
+    lock: &Lock,
+    variables: &ConflictVariables,
+    bounds: &[(MarkerTree, MarkerTree)],
+    root_selection_markers: &FxHashMap<ConflictItem, MarkerTree>,
+) -> Result<(), LockError> {
+    let environments = lock
+        .supported_environments()
+        .iter()
+        .copied()
+        .reduce(MarkerTree::or)
+        .unwrap_or(MarkerTree::TRUE)
+        .and(lock.requires_python().to_marker_tree());
+
+    for set in lock.conflicts().iter() {
+        let active = set.iter().filter_map(|item| {
+            let (_, upper) = bounds[variables.by_item[item]];
+            let marker = upper.and(environments);
+            (!marker.is_false()).then_some((item, marker))
+        });
+        for ((left, left_marker), (right, right_marker)) in active.tuple_combinations() {
+            if left_marker.is_disjoint(right_marker) {
+                continue;
+            }
+            return Err(LockErrorKind::MultiUseExportConflict {
+                left: left.clone(),
+                right: right.clone(),
+                both_direct: root_selection_markers.contains_key(left)
+                    && root_selection_markers.contains_key(right),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Global conflict variables, indexed by both their conflict item and encoded marker name.
@@ -683,6 +762,7 @@ fn resolve_marker_bindings(
     root: NodeIndex,
     solver: &mut SymbolicExportReachability,
     variables: &ConflictVariables,
+    multi_use_conflicts: Option<&Conflicts>,
 ) {
     // Request lists follow edge order, so membership checks can use binary search.
     let mut requests = vec![Vec::new(); variables.len()];
@@ -692,6 +772,34 @@ fn resolve_marker_bindings(
                 requests[fact].push(EdgeIndex::new(index));
             }
         }
+    }
+
+    // For multi-use exports, `(edge, fact)` is present exactly when the edge requests
+    // an extra that shares a declared conflict set with a different item indexed by
+    // `fact` in `variables`. For single-use exports the vector is empty. At lookup,
+    // the pairs are unique and sorted by edge, then by fact, for binary search.
+    //
+    // Bind the fact to false only on this edge. If the edge also requests the fact,
+    // the request takes precedence so the overlap check can see both activations.
+    // For example, a Linux-only CPU request can have the guard `cpu and (linux or gpu)`.
+    // With CPU on and GPU off, the guard reduces to `linux` without affecting GPU
+    // requests on other edges.
+    let mut excluded_on_request = Vec::new();
+    if let Some(conflicts) = multi_use_conflicts {
+        for set in conflicts.iter() {
+            for item in set.iter() {
+                for &edge in &requests[variables.by_item[item]] {
+                    excluded_on_request.extend(
+                        set.iter()
+                            .filter(|other| *other != item)
+                            .map(|other| (edge, variables.by_item[other])),
+                    );
+                }
+            }
+        }
+        // Conflict sets can overlap and are not visited in edge order.
+        excluded_on_request.sort_unstable();
+        excluded_on_request.dedup();
     }
 
     let scoped_fact = |source: NodeIndex, name: &ExtraName| match graph[source] {
@@ -765,6 +873,11 @@ fn resolve_marker_bindings(
             let marker = fact.map_or(MarkerTree::FALSE, |fact| {
                 if requests[fact].binary_search(&edge.id()).is_ok() {
                     MarkerTree::TRUE
+                } else if excluded_on_request
+                    .binary_search(&(edge.id(), fact))
+                    .is_ok()
+                {
+                    MarkerTree::FALSE
                 } else {
                     conflict_variable(&variables.names[fact])
                 }

@@ -10012,6 +10012,22 @@ impl Hinted for LockError {
             ))
         } else if let Some(hint) = &self.hint {
             Hints::from(hint.to_string())
+        } else if let LockErrorKind::MultiUseExportConflict {
+            left,
+            right,
+            both_direct,
+        } = self.kind.as_ref()
+        {
+            if *both_direct
+                && left.package() == right.package()
+                && let (Some(left_extra), Some(right_extra)) = (left.extra(), right.extra())
+            {
+                Hints::from(format!(
+                    "Use `--extra {left_extra}` or `--extra {right_extra}` to export a single-use pylock.toml"
+                ))
+            } else {
+                Hints::from("Use `--single-use` with a compatible selection")
+            }
         } else {
             Hints::none()
         }
@@ -10739,6 +10755,16 @@ enum LockErrorKind {
         package: PackageId,
         /// The ID of the dependency whose inclusion is ambiguous.
         dependency: PackageId,
+    },
+    /// Two selections declared as conflicting could be active together in a multi-use pylock.
+    #[error(
+        "Cannot export a multi-use pylock.toml because conflicting selections `{left}` and `{right}` may be active together"
+    )]
+    MultiUseExportConflict {
+        left: ConflictItem,
+        right: ConflictItem,
+        /// Only extras selected directly on export roots can be suggested with `--extra`.
+        both_direct: bool,
     },
     /// Recursive extra conditions leave a package's export marker undetermined.
     #[error(
