@@ -2159,4 +2159,46 @@ mod tests {
         build-backend = "uv_build"
         "#);
     }
+
+    /// Unanchored exclude patterns must be matched relative to the source tree, not against
+    /// ancestor directories above it.
+    #[test]
+    fn wheel_exclude_ignores_ancestor_directories() {
+        let _preview = uv_preview::test::with_features(&[]);
+        let root = TempDir::new().unwrap();
+        let source_tree = root.path().join("build/project");
+        let dist = TempDir::new().unwrap();
+
+        fs_err::create_dir_all(source_tree.join("src/project/build")).unwrap();
+        fs_err::write(
+            source_tree.join("pyproject.toml"),
+            indoc! {r#"
+                [project]
+                name = "project"
+                version = "0.1.0"
+
+                [tool.uv.build-backend]
+                wheel-exclude = ["build/**"]
+
+                [build-system]
+                requires = ["uv_build>=0.7,<10000"]
+                build-backend = "uv_build"
+            "#},
+        )
+        .unwrap();
+        fs_err::write(source_tree.join("src/project/__init__.py"), "").unwrap();
+        fs_err::write(source_tree.join("src/project/build/ignored.py"), "").unwrap();
+
+        let filename =
+            build_wheel(&source_tree, dist.path(), None, MOCK_UV_VERSION, false).unwrap();
+        let wheel_path = dist.path().join(filename.to_string());
+        assert_snapshot!(wheel_contents(&wheel_path).join("\n"), @"
+        project-0.1.0.dist-info/
+        project-0.1.0.dist-info/METADATA
+        project-0.1.0.dist-info/RECORD
+        project-0.1.0.dist-info/WHEEL
+        project/
+        project/__init__.py
+        ");
+    }
 }
