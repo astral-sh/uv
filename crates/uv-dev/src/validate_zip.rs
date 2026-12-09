@@ -51,7 +51,7 @@ pub(crate) async fn validate_zip(
 
     let target = tempfile::TempDir::new()?;
 
-    uv_extract::stream::unzip(reader.compat(), target).await?;
+    uv_extract::stream::unzip(reader.compat(), target, None).await?;
 
     Ok(())
 }

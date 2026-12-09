@@ -25,7 +25,7 @@ async fn reject_conflicting_compression_methods() -> anyhow::Result<()> {
         .success();
 
     let bytes = archive.get_output().stdout.as_slice();
-    let error = uv_extract::stream::unzip(bytes, tempfile::tempdir()?)
+    let error = uv_extract::stream::unzip(bytes, tempfile::tempdir()?, None)
         .await
         .unwrap_err();
     insta::assert_debug_snapshot!(error, @r#"
@@ -80,10 +80,13 @@ async fn reject_data_descriptor_conflicting_compressed_size() -> anyhow::Result<
         .assert()
         .success();
 
-    let error =
-        uv_extract::stream::unzip(archive.get_output().stdout.as_slice(), tempfile::tempdir()?)
-            .await
-            .unwrap_err();
+    let error = uv_extract::stream::unzip(
+        archive.get_output().stdout.as_slice(),
+        tempfile::tempdir()?,
+        None,
+    )
+    .await
+    .unwrap_err();
     insta::assert_debug_snapshot!(error, @r#"
     ConflictingCompressedSizes {
         path: "file.txt",

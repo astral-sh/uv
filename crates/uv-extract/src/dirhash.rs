@@ -82,7 +82,7 @@ pub(crate) use archive::directory_tree_from_extracted;
 pub(crate) use archive::make_executable;
 pub use archive::{ArchiveDigest, HashedFile, UnhashedFile};
 pub(crate) use archive::{ExtractedEntry, UnzipOutput};
-pub(crate) use codec::unzip_codec;
+pub(crate) use codec::{unzip_codec, unzip_codec_stream};
 pub(crate) use seek::{unzip, unzip_and_hash};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is

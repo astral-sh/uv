@@ -34,13 +34,14 @@ use uv_distribution_types::{
 };
 use uv_extract::dirhash::{ArchiveDigest, HashedFile};
 use uv_extract::hash::{HashReader, Hasher};
+use uv_extract::stream::{FetchedRange, ZipRange, ZipRanges};
 use uv_fs::{LockedFile, write_atomic};
 use uv_git::Fetch;
 use uv_metadata::read_archive_wheel_variant;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Tags;
-use uv_preview::PreviewFeature;
+use uv_preview::{PreviewFeature, ZipBackend};
 use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, PyProjectToml, ResolutionMetadata};
 use uv_python_types::PythonVariant;
 use uv_redacted::SafeUrl;
@@ -882,6 +883,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let verifier = hashes.for_download(wheel_index_hashes(dist));
 
                 let progress_size_hint = download_limit.or_else(|| content_length(&response));
+                let ranges = if uv_extract::zip_reader_backend() == ZipBackend::ZipCodec {
+                    Some(self.zip_ranges(&url, progress_size_hint.or(expected_size)))
+                } else {
+                    None
+                };
 
                 let progress = self.reporter.as_ref().map(|reporter| {
                     (
@@ -911,9 +917,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let mut extracted = match progress {
                     Some((reporter, progress)) => {
                         let mut reader = ProgressReader::new(&mut hasher, progress, &**reporter);
-                        extractor.extract_streaming(&mut reader).await
+                        extractor.extract_streaming(&mut reader, ranges).await
                     }
-                    None => extractor.extract_streaming(&mut hasher).await,
+                    None => extractor.extract_streaming(&mut hasher, ranges).await,
                 }
                 .map_err(|err| Error::Extract(filename.to_string(), err))?;
                 // The ZIP reader may leave trailing bytes outside the last entry.
@@ -996,7 +1002,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     client
                         .cached_client()
                         .skip_cache_with_retry(
-                            self.request(url)?,
+                            self.request(url.clone())?,
                             &http_entry,
                             cache_control,
                             download,
@@ -1376,7 +1382,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 {
                     return Err(err);
                 }
-                let Some(range) = content_range(&resumed_response, offset, download_size) else {
+                let Some(range) = content_range(&resumed_response, download_size)
+                    .filter(|range| range.first_byte == offset)
+                else {
                     warn!(
                         "Invalid range request response from server that declares HTTP range \
                          request support, abandoning resumed download: {url}"
@@ -1526,7 +1534,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
             // Unzip the wheel to a temporary directory.
             let mut extracted = extractor
-                .extract_streaming(&mut hasher)
+                .extract_streaming(&mut hasher, None)
                 .await
                 .map_err(|err| Error::Extract(filename.to_string(), err))?;
 
@@ -1689,6 +1697,64 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 reqwest::header::HeaderValue::from_static("identity"),
             )
             .build()
+    }
+
+    /// Fetch bounded ZIP index ranges using the same authentication and redirect policy.
+    fn zip_ranges(&self, url: &SafeUrl, length: Option<u64>) -> ZipRanges {
+        let client = self.client.unmanaged.uncached_client(url).clone();
+        let control = self.client.control.clone();
+        let url = url.clone();
+        ZipRanges {
+            length,
+            fetch: Box::new(move |range| {
+                let client = client.clone();
+                let control = control.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    // The full download already holds a permit. Never wait for a second
+                    // one or retry a failed probe while the same bytes are on their way.
+                    let _permit = control.try_acquire().ok()?;
+                    let header = match &range {
+                        ZipRange::Bytes(range) => {
+                            format!("bytes={}-{}", range.start, range.end - 1)
+                        }
+                        ZipRange::Suffix(size) => format!("bytes=-{size}"),
+                    };
+                    let mut response = client
+                        .get(url)
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                        .header(reqwest::header::RANGE, header)
+                        .send_without_retries()
+                        .await
+                        .ok()?;
+                    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return None;
+                    }
+                    let actual = content_range(&response, length)?;
+                    let range = match range {
+                        ZipRange::Bytes(range) => range,
+                        ZipRange::Suffix(size) => {
+                            actual.complete_length.checked_sub(size)?..actual.complete_length
+                        }
+                    };
+                    if actual.first_byte != range.start || actual.last_byte != range.end - 1 {
+                        return None;
+                    }
+                    let size = usize::try_from(range.end - range.start).ok()?;
+                    let mut bytes = Vec::with_capacity(size);
+                    while let Some(chunk) = response.chunk().await.ok()? {
+                        if chunk.len() > size - bytes.len() {
+                            return None;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    (bytes.len() == size).then_some(FetchedRange {
+                        length: actual.complete_length,
+                        bytes,
+                    })
+                })
+            }),
+        }
     }
 
     /// Build a GET request with a `Range: bytes=<offset>-` header.
@@ -1905,10 +1971,9 @@ fn content_length(response: &reqwest::Response) -> Option<u64> {
         .and_then(|val| val.parse::<u64>().ok())
 }
 
-/// Return the bounds of a range response starting at `offset` with a known complete length.
+/// Return the bounds of a range response with a known complete length.
 fn content_range(
     response: &reqwest::Response,
-    offset: u64,
     download_size: Option<u64>,
 ) -> Option<ContentRangeBytes> {
     let range = response
@@ -1930,8 +1995,7 @@ fn content_range(
         ContentRange::Unsatisfied(_) => return None,
     };
 
-    if range.first_byte != offset
-        || range.last_byte >= range.complete_length
+    if range.last_byte >= range.complete_length
         || download_size.is_some_and(|size| size != range.complete_length)
     {
         return None;

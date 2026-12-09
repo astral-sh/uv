@@ -89,6 +89,18 @@ pub(crate) fn unzip_codec(
     output(entries, target, hash_contents)
 }
 
+/// Extract in physical order so a sequential download can feed the decoder.
+pub(crate) fn unzip_codec_stream(
+    reader: impl io::Read + io::Seek + Unpin,
+    target: &Path,
+    hash_contents: bool,
+) -> Result<UnzipOutput, Error> {
+    let archive = block_on(crate::open_zip(AllowStdIo::new(reader).compat()))?;
+    let mut entries = plan(archive.entries())?;
+    extract(archive, entries.iter_mut(), target, hash_contents)?;
+    output(entries, target, hash_contents)
+}
+
 /// Reject duplicate destinations after normalization, before assigning work to readers.
 fn plan(directory: &[IndexedEntry]) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::with_capacity(directory.len());
