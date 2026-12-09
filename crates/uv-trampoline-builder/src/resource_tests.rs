@@ -276,7 +276,7 @@ fn large_script_survives_launcher_rewrites() -> Result<()> {
         "{}print('large trampoline')\n",
         "# Padding keeps the stored ZIP larger than 64 KiB.\n".repeat(2_000),
     );
-    let original = windows_script_launcher(&script, false, original_python)?;
+    let original = windows_script_launcher((3, 12), &script, false, original_python)?;
     fs_err::write(original_path.path(), &original)?;
     let launcher = Launcher::try_from_path(original_path.path())?
         .context("Original launcher was not recognized")?;
