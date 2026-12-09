@@ -599,12 +599,32 @@ fn parse_version_expr(
 /// Creates an instance of [`MarkerExpression::Version`] from an inverted expression.
 ///
 /// Reports a warning on failure, and returns `None`.
+///
+/// A reversed `~=`, such as `'3.9' ~= python_full_version`, is ignored: unlike the other
+/// operators, `~=` is not symmetric. `packaging` evaluates it as
+/// `Specifier("~=3.12.15").contains("3.9")`, i.e. the right-hand side (the marker's value) forms
+/// the specifier and the left-hand side is the candidate version. A version expression can only
+/// represent `<marker> <specifier>`, so the inverted form can't be expressed, and inverting the
+/// operator (which maps `~=` to itself) would evaluate it with the operands swapped, giving the
+/// opposite result to `pip`.
 fn parse_inverted_version_expr(
     value: &str,
     marker_operator: MarkerOperator,
     key: MarkerValueVersion,
     reporter: &mut impl Reporter,
 ) -> Option<MarkerExpression> {
+    if marker_operator == MarkerOperator::TildeEqual {
+        reporter.report(
+            MarkerWarningKind::ReversedTildeEqual,
+            format!(
+                "Can't compare a version with `~=` on the left hand side, \
+                 `'{value}' ~= {key}` will be ignored"
+            ),
+        );
+
+        return None;
+    }
+
     // Invert the operator to normalize the expression order.
     let marker_operator = marker_operator.invert();
 

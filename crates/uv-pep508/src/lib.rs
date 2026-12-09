@@ -1601,6 +1601,17 @@ mod tests {
     }
 
     #[test]
+    fn reversed_compatible_release_version_marker() {
+        // `packaging` evaluates `'3.9' ~= python_full_version` as
+        // `Specifier("~=3.12.15").contains("3.9")`, which can't be expressed as a version marker;
+        // it is ignored (with a warning) instead of being evaluated with the operands swapped.
+        let requirement =
+            Requirement::<VerbatimUrl>::from_str(r"foo; '3.9' ~= python_full_version").unwrap();
+
+        assert_eq!(requirement.to_string(), "foo");
+    }
+
+    #[test]
     fn error_marker_incomplete1() {
         assert_snapshot!(
             parse_pep508_err(r"numpy; sys_platform"),

@@ -42,6 +42,8 @@ pub enum MarkerWarningKind {
     DependencyGroupsInvalidComparison,
     /// Comparing a string valued marker and a string lexicographically, such as `"3.9" > "3.10"`
     LexicographicComparison,
+    /// Using `~=` with a version on the left hand side, such as `'3.9' ~= python_full_version`
+    ReversedTildeEqual,
     /// Comparing two markers, such as `os_name != sys_implementation`
     MarkerMarkerComparison,
     /// Failed to parse a PEP 440 version or version specifier, e.g. `>=1<2`
@@ -2015,7 +2017,7 @@ mod test {
     use uv_pep440::Version;
 
     use crate::marker::{MarkerEnvironment, MarkerEnvironmentBuilder};
-    use crate::{MarkerExpression, MarkerOperator, MarkerTree, MarkerValueString};
+    use crate::{MarkerExpression, MarkerOperator, MarkerTree, MarkerValueString, StringVersion};
 
     fn parse_err(input: &str) -> String {
         MarkerTree::from_str(input).unwrap_err().to_string()
@@ -3087,6 +3089,16 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "tracing")]
+    #[tracing_test::traced_test]
+    fn warnings_reversed_tilde_equal() {
+        let env = env37();
+        let marker = MarkerTree::from_str("'3.6' ~= python_version").unwrap();
+        assert!(marker.evaluate(&env, &[]));
+        logs_contain("Can't compare a version with `~=` on the left hand side");
+    }
+
+    #[test]
     fn test_not_in() {
         MarkerTree::from_str("'posix' not in os_name").unwrap();
     }
@@ -3141,6 +3153,50 @@ mod test {
             .unwrap()
             .evaluate(&env37, &[]);
         assert!(result);
+    }
+
+    #[test]
+    fn test_reversed_tilde_equal() {
+        let env = env37()
+            .with_python_version(StringVersion::from_str("3.12").unwrap())
+            .with_python_full_version(StringVersion::from_str("3.12.15").unwrap());
+
+        // `packaging` evaluates `'3.12.99' ~= python_full_version` as
+        // `Specifier("~=3.12.15").contains("3.12.99")`, i.e. `True`; evaluating it with the
+        // operands swapped gives `False`. The reversed form can't be represented, so it's ignored
+        // (with a warning), which makes the expression always true.
+        let marker = MarkerTree::from_str("'3.12.99' ~= python_full_version").unwrap();
+        assert!(marker.evaluate(&env, &[]));
+        assert_eq!(marker, MarkerTree::TRUE);
+
+        // Also ignored, rather than evaluated with the operands swapped (which would be `True`,
+        // while `packaging` evaluates it to `False`).
+        let marker = MarkerTree::from_str("'3.9' ~= python_full_version").unwrap();
+        assert_eq!(marker, MarkerTree::TRUE);
+
+        // Ignoring only drops the expression it belongs to.
+        assert!(
+            MarkerTree::from_str("'3.9' ~= python_version and sys_platform == 'linux'")
+                .unwrap()
+                .evaluate(&env, &[])
+        );
+        assert!(
+            !MarkerTree::from_str("'3.9' ~= python_version and sys_platform == 'win32'")
+                .unwrap()
+                .evaluate(&env, &[])
+        );
+
+        // The non-inverted form is unaffected.
+        assert!(
+            MarkerTree::from_str("python_full_version ~= '3.12'")
+                .unwrap()
+                .evaluate(&env, &[])
+        );
+        assert!(
+            !MarkerTree::from_str("python_full_version ~= '3.9.0'")
+                .unwrap()
+                .evaluate(&env, &[])
+        );
     }
 
     #[test]
@@ -3784,13 +3840,13 @@ mod test {
             m("python_version < '3.6' or python_version != '3.*'")
         );
         assert_eq!(
-            m("'3.6' ~= python_version").negate(),
-            m("python_version < '3.6' or python_version != '3.*'")
-        );
-        assert_eq!(
             m("python_version ~= '3.6.2'").negate(),
             m("python_version < '3.6.2' or python_version != '3.6.*'")
         );
+
+        // `~=` isn't symmetric, so a reversed `~=`, such as `'3.6' ~= python_version`, is ignored
+        // and always evaluates to true. Thus the negation always returns false.
+        assert_eq!(m("'3.6' ~= python_version").negate(), MarkerTree::FALSE);
 
         assert_eq!(
             m("sys_platform == 'linux'").negate(),
