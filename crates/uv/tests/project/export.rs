@@ -6667,6 +6667,379 @@ fn pep_751_sdist_url_subdirectory() -> Result<()> {
     Ok(())
 }
 
+/// The workspace root supplies a group, and `app[pdf]` requests `renderer[fonts]`.
+/// Only `pdf` should be a selectable extra when exporting `app`.
+#[test]
+fn pep_751_available_extras_for_workspace_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            fonts = []
+
+            [dependency-groups]
+            test = []
+
+            [tool.uv.workspace]
+            members = ["app"]
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            pdf = ["renderer[fonts]"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = [
+        "pdf",
+    ]
+    dependency-groups = [
+        "test",
+    ]
+
+    [[packages]]
+    name = "renderer"
+    marker = "'pdf' in extras"
+    directory = { path = ".", editable = true }
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// The member inherits `docs` and supplies its own `test` group. Both are
+/// selectable even though they are empty and neither is enabled by default.
+#[test]
+fn pep_751_available_groups_for_workspace_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+            test = []
+
+            [tool.uv.workspace]
+            members = ["app"]
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            test = []
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "docs",
+        "test",
+    ]
+    packages = []
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    "#);
+
+    // Pruning the member must not expose the workspace root's shadowed `test` group.
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "--prune", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "docs",
+    ]
+    packages = []
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// A workspace without a root project can declare groups directly on the lock manifest.
+#[test]
+fn pep_751_available_groups_for_non_project_workspace() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {"
+            [dependency-groups]
+            docs = []
+
+            [tool.uv.workspace]
+            members = []
+        "})?;
+
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "docs",
+    ]
+    packages = []
+
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// Public groups reserve their normalized names even when they are not enabled by default.
+#[test]
+fn pep_751_synthetic_default_group_avoids_public_names() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            test = []
+            uv-default = []
+            UV_Default_1 = []
+
+            [tool.uv]
+            default-groups = ["test"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "test",
+        "uv-default",
+        "uv-default-1",
+    ]
+    default-groups = [
+        "uv-default-2",
+    ]
+    packages = []
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// A member can request the workspace root's `dev` group, but the implicit `dev` default
+/// applies only if the member declares that group itself.
+#[test]
+fn pep_751_synthetic_default_group_ignores_inherited_dev() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            dev = ["linter"]
+
+            [tool.uv.workspace]
+            members = ["app"]
+
+            [tool.uv.sources]
+            linter = { path = "linter" }
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "dev",
+    ]
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups"
+    directory = { path = "linter", editable = false }
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
+/// Even with `default-groups = "all"`, only the member's own groups are enabled
+/// by default. The inherited `docs` group must still be selected by name.
+#[test]
+fn pep_751_synthetic_default_group_marker_respects_ownership() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = ["doc-builder"]
+
+            [tool.uv.workspace]
+            members = ["app"]
+
+            [tool.uv.sources]
+            doc-builder = { path = "doc-builder" }
+            linter = { path = "linter" }
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            dev = ["linter"]
+
+            [tool.uv]
+            default-groups = "all"
+        "#})?;
+    context
+        .temp_dir
+        .child("doc-builder/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "doc-builder"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "dev",
+        "docs",
+    ]
+    default-groups = [
+        "uv-default",
+    ]
+
+    [[packages]]
+    name = "doc-builder"
+    marker = "'docs' in dependency_groups"
+    directory = { path = "doc-builder", editable = false }
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups or 'uv-default' in dependency_groups"
+    directory = { path = "linter", editable = false }
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
 /// The app always needs `renderer`, but only `app[pdf]` requests `renderer[fonts]`.
 /// The marker on `font-files` must refer to the app's public `pdf` extra.
 #[test]
@@ -7133,71 +7506,6 @@ fn pep_751_multi_use_conflicts_on_excluded_python() -> Result<()> {
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    "#);
-
-    Ok(())
-}
-
-/// A member can request the workspace root's `dev` group, but the implicit `dev` default
-/// applies only if the member declares that group itself.
-#[test]
-fn pep_751_synthetic_default_group_ignores_inherited_dev() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(indoc! {r#"
-            [project]
-            name = "root"
-            version = "1.0"
-            requires-python = ">=3.12"
-
-            [dependency-groups]
-            dev = ["linter"]
-
-            [tool.uv.workspace]
-            members = ["app"]
-
-            [tool.uv.sources]
-            linter = { path = "linter" }
-        "#})?;
-    context
-        .temp_dir
-        .child("app/pyproject.toml")
-        .write_str(indoc! {r#"
-            [project]
-            name = "app"
-            version = "1.0"
-            requires-python = ">=3.12"
-        "#})?;
-    context
-        .temp_dir
-        .child("linter/pyproject.toml")
-        .write_str(indoc! {r#"
-            [project]
-            name = "linter"
-            version = "1.0"
-        "#})?;
-
-    uv_snapshot!(context.filters(), context.export()
-        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"]), @r#"
-    exit_code: 0 (success)
-    ----- stdout -----
-    lock-version = "1.0"
-    created-by = "uv"
-    requires-python = ">=3.12"
-    extras = []
-    dependency-groups = [
-        "dev",
-    ]
-
-    [[packages]]
-    name = "linter"
-    marker = "'dev' in dependency_groups"
-    directory = { path = "linter", editable = false }
-
-    ----- stderr -----
-    Resolved 3 packages in [TIME]
     "#);
 
     Ok(())
