@@ -2132,9 +2132,10 @@ impl<'a> Parser<'a> {
 
     /// Attempts to parse a trailing wildcard after the numbers in the release
     /// component. Upon success, this returns `true` and positions the parser
-    /// immediately after the `.*` (which must necessarily be the end of
-    /// input), or leaves it unchanged if no wildcard was found. It is an error
-    /// if a `.*` is found and there is still more input after the `.*`.
+    /// at the end of input, or leaves it unchanged if no wildcard was found.
+    /// Trailing ASCII whitespace after the `.*` is allowed, consistent with
+    /// verbatim versions. It is an error if a `.*` is found and there is
+    /// still more non-whitespace input after the `.*`.
     ///
     /// Callers should use this immediately after parsing all of the numbers in
     /// the release component of the version.
@@ -2142,6 +2143,7 @@ impl<'a> Parser<'a> {
         if !self.bump_if(".*") {
             return Ok(false);
         }
+        self.bump_while(|byte| byte.is_ascii_whitespace());
         if !self.is_done() {
             return Err(PatternErrorKind::WildcardNotTrailing.into());
         }
@@ -4032,6 +4034,12 @@ mod tests {
 
         assert_eq!(p("5.*"), VersionPattern::wildcard(Version::new([5])));
         assert_eq!(p("5.6.*"), VersionPattern::wildcard(Version::new([5, 6])));
+        // Trailing whitespace is allowed, as it is for verbatim versions.
+        // This matters for markers, where the version is quoted and a
+        // trailing space would otherwise fail to parse, e.g.
+        // `python_version == "3.* "`.
+        assert_eq!(p("5.6.* "), VersionPattern::wildcard(Version::new([5, 6])));
+        assert_eq!(p("5.6.*\t"), VersionPattern::wildcard(Version::new([5, 6])));
         assert_eq!(
             p("2!5.6.*"),
             VersionPattern::wildcard(Version::new([5, 6]).with_epoch(2))
@@ -4047,6 +4055,12 @@ mod tests {
 
         assert_eq!(p("*"), ErrorKind::NoLeadingNumber.into());
         assert_eq!(p("2!*"), ErrorKind::NoLeadingReleaseNumber.into());
+        // Non-whitespace input after the wildcard is still an error, even
+        // when separated from it by whitespace.
+        assert_eq!(
+            p("5.6.* x"),
+            PatternErrorKind::WildcardNotTrailing.into()
+        );
     }
 
     // Tests that the ordering between versions is correct.
