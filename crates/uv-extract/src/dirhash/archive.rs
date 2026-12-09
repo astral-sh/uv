@@ -10,7 +10,7 @@ const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const BASE36_RADIX: u16 = 36;
 
 /// Files extracted with or without content hashes.
-pub(crate) enum UnzipOutput {
+pub enum UnzipOutput {
     Unhashed(Vec<UnhashedFile>),
     Hashed {
         files: Vec<HashedFile>,

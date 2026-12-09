@@ -36,7 +36,7 @@ use uv_distribution_types::Requirement;
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
 use uv_install_wheel::{InstallState, Layout, LinkMode};
-use uv_preview::Preview;
+use uv_preview::{MaybePreviewFeature, Preview, PreviewFeature};
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
 use uv_resolver::Manifest;
@@ -271,9 +271,19 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::PerIteration,
         );
     });
+}
+
+fn zip_benchmarks(c: &mut Criterion<WallTime>) {
+    let features = [MaybePreviewFeature::Known(PreviewFeature::ZipCodec)];
+    uv_preview::set(Preview::from_feature_names(&features))
+        .expect("Failed to enable zip-codec for ZIP benchmarks");
+
+    unzip_wheel_many_files(c);
+    wheel_archives(c);
+    prepare_wheel_many_files(c);
 
     uv_preview::set(Preview::default())
-        .expect("Failed to restore default preview features after tar benchmark");
+        .expect("Failed to restore default preview features after ZIP benchmarks");
     uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
@@ -475,9 +485,7 @@ criterion_group! {
         hash_sha256,
         hash_reader,
         unpack_sdist_many_files,
-        unzip_wheel_many_files,
-        wheel_archives,
-        prepare_wheel_many_files,
+        zip_benchmarks,
         install_wheel_many_files,
         resolve_warm_jupyter,
         resolve_warm_jupyter_universal,

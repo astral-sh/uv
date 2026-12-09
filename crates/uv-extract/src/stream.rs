@@ -18,15 +18,16 @@ use tokio::io::{AsyncRead, AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt};
 use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
+use tokio_util::io::SyncIoBridge;
 use tracing::{debug, warn};
 
 use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
+use uv_preview::ZipBackend;
 use uv_static::TarBackend;
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -79,8 +80,7 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: TempDir,
 ) -> Result<(TempDir, Vec<UnhashedFile>), Error> {
-    let (target, UnzipOutput::Unhashed(files)) =
-        unzip_streaming_inner(reader, target, false).await?
+    let (target, UnzipOutput::Unhashed(files)) = unzip_streaming(reader, target, false).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was unexpectedly computed",
@@ -89,28 +89,8 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
     Ok((target, files))
 }
 
-/// Extract a streaming ZIP archive and compute a hash tree of the extracted files.
-///
-/// The tree includes regular-file paths, contents, and empty directories. ZIP entries are never
-/// followed as symlinks; non-directory entries are materialized and hashed as regular files.
-///
-/// See [`unzip`] for details on buffering, cleanup, and finalizing download hashes.
-pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
-    target: TempDir,
-) -> Result<(TempDir, Vec<HashedFile>, DirhashTree), Error> {
-    let (target, UnzipOutput::Hashed { files, tree }) =
-        unzip_streaming_inner(reader, target, true).await?
-    else {
-        return Err(Error::Io(std::io::Error::other(
-            "streaming ZIP hash tree was not computed",
-        )));
-    };
-    Ok((target, files, tree))
-}
-
 /// Feed a borrowed archive reader to an extraction worker that owns the temporary directory.
-async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
+pub async fn unzip_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     target: TempDir,
     hash_contents: bool,
@@ -119,7 +99,20 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    let backend = crate::zip_reader_backend();
     let mut extraction = tokio::task::spawn_blocking(move || {
+        if backend == ZipBackend::ZipCodec {
+            // The decoder needs a seekable archive to read the central directory.
+            let parent = target
+                .path()
+                .parent()
+                .ok_or_else(|| Error::Io(io::Error::other("missing temporary directory parent")))?;
+            let mut file = tempfile::tempfile_in(parent).map_err(Error::Io)?;
+            io::copy(&mut SyncIoBridge::new(receiver), &mut file).map_err(Error::Io)?;
+            let file = fs_err::File::from_parts(file, parent);
+            let output = crate::dirhash::unzip_codec(file, target.path(), hash_contents)?;
+            return Ok((target, output));
+        }
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),
