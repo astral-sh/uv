@@ -269,7 +269,12 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             selector: CandidateSelector::for_resolution(&options, &manifest, &env),
             dependency_mode: options.dependency_mode,
             urls: Urls::from_manifest(&manifest, &env, git, options.dependency_mode),
-            indexes: Indexes::from_manifest(&manifest, &env, options.dependency_mode),
+            indexes: Indexes::from_manifest(
+                &manifest,
+                &env,
+                options.dependency_mode,
+                python_requirement,
+            ),
             recorder: manifest.recorder.clone(),
             project: manifest.project,
             workspace_members: manifest.workspace_members.into_keys().collect(),

@@ -35745,6 +35745,58 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     Ok(())
 }
 
+/// A group index that only applies outside `requires-python` must not pin the base dependency.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_group_index_outside_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let default = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let alternate = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["six"]
+
+        [dependency-groups]
+        a = ["six"]
+
+        [tool.uv.sources]
+        six = {{ index = "alternate", group = "a", marker = "python_version < '3.13'" }}
+
+        [[tool.uv.index]]
+        name = "alternate"
+        url = "{}"
+        explicit = true
+        "#, alternate.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(default.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--group")
+        .arg("a")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + six==1.0.0
+    ");
+
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_dry_run() -> Result<()> {
