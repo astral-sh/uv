@@ -217,6 +217,36 @@ pub(crate) fn unzip_codec(
     codec_output(extracted.into_iter().flatten(), hash_contents)
 }
 
+/// Extract in physical order so a sequential download can feed the decoder.
+pub(crate) fn unzip_codec_stream(
+    reader: impl std::io::Read + std::io::Seek + Unpin,
+    target: &Path,
+    hash_contents: bool,
+) -> Result<UnzipOutput, Error> {
+    block_on(async {
+        let mut archive = crate::open_zip(AllowStdIo::new(reader).compat()).await?;
+        let entries = codec_paths(archive.entries())?;
+        let directories = Mutex::new(FxHashSet::default());
+        let mut buffer = Vec::new();
+        let mut extracted = Vec::with_capacity(entries.len());
+        for (index, path) in entries {
+            extracted.push(
+                extract_codec_entry(
+                    &mut archive,
+                    index,
+                    path,
+                    target,
+                    &directories,
+                    &mut buffer,
+                    hash_contents,
+                )
+                .await?,
+            );
+        }
+        codec_output(extracted.into_iter(), hash_contents)
+    })
+}
+
 /// Reject duplicate destinations before workers can race to create them.
 fn codec_paths(entries: &[IndexedEntry]) -> Result<Vec<(usize, SanitizedArchivePath)>, Error> {
     let mut paths = Vec::with_capacity(entries.len());
