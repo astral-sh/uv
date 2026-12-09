@@ -2,16 +2,24 @@
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use rcgen::{KeyPair, SigningKey as _};
-use serde_json::json;
+use serde::Serialize;
 
 use crate::SigningError;
 
 /// Keep the receipt checks tied to the exact DSSE envelope submitted to Rekor.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct SignedEnvelope {
-    pub(super) json: String,
+    #[serde(skip)]
     pub(super) statement: String,
     pub(super) payload: String,
-    pub(super) signature: String,
+    pub(super) payload_type: &'static str,
+    pub(super) signatures: [Signature; 1],
+}
+
+#[derive(Serialize)]
+pub(super) struct Signature {
+    pub(super) sig: String,
 }
 
 pub(super) fn create_envelope(
@@ -28,14 +36,9 @@ pub(super) fn create_envelope(
     let signature = BASE64_STANDARD.encode(signed);
     let payload = BASE64_STANDARD.encode(statement);
     Ok(SignedEnvelope {
-        json: json!({
-            "payloadType": "application/vnd.in-toto+json",
-            "payload": payload,
-            "signatures": [{"sig": signature}],
-        })
-        .to_string(),
         statement: statement.to_owned(),
         payload,
-        signature,
+        payload_type: "application/vnd.in-toto+json",
+        signatures: [Signature { sig: signature }],
     })
 }

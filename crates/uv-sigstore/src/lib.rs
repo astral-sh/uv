@@ -118,12 +118,13 @@ mod tests {
         .await?;
 
         assert_eq!(envelope.statement, statement);
+        let [signature] = &envelope.signatures;
         assert_eq!(
-            serde_json::from_str::<Value>(&envelope.json)?,
+            serde_json::to_value(&envelope)?,
             json!({
                 "payloadType": "application/vnd.in-toto+json",
                 "payload": envelope.payload,
-                "signatures": [{"sig": envelope.signature}],
+                "signatures": [{"sig": signature.sig}],
             })
         );
         assert_eq!(
@@ -131,7 +132,7 @@ mod tests {
             statement.as_bytes()
         );
         let (_, cert) = parse_x509_certificate(&der)?;
-        let signature = BASE64_STANDARD.decode(envelope.signature)?;
+        let signature = BASE64_STANDARD.decode(&signature.sig)?;
         let pae = format!(
             "DSSEv1 28 application/vnd.in-toto+json {} {}",
             statement.len(),
