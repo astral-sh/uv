@@ -12,7 +12,6 @@ use crate::commands::tool::NoExecutablesError;
 use crate::commands::tool::run::{ToolRunScriptError, ToolRunUsageError};
 use crate::commands::tool::upgrade::ToolUpgradeError;
 use uv_build_commands::Error as BuildError;
-use uv_client::tls_setup_hints;
 use uv_command_support::UvError;
 use uv_errors::{Hinted, Hints};
 
@@ -64,7 +63,7 @@ fn write_error_chain(err: &anyhow::Error, stream: impl fmt::Write) -> fmt::Resul
 /// (via `anyhow::Error::chain`) and tries to downcast each error to known types
 /// that implement [`Hinted`]. All hint rendering logic should be consolidated here.
 pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
-    let mut hints = tls_setup_hints(err.as_ref());
+    let mut hints = Hints::none();
     for cause in err.chain() {
         collect_hint::<AddDependencyError>(cause, &mut hints);
         collect_hint::<ToolRunUsageError>(cause, &mut hints);
@@ -103,6 +102,7 @@ pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
         collect_hint::<uv_distribution::LoweringError>(cause, &mut hints);
         collect_hint::<uv_virtualenv::Error>(cause, &mut hints);
         collect_hint::<uv_client::Error>(cause, &mut hints);
+        collect_hint::<uv_client::NoSystemCertificates>(cause, &mut hints);
         #[cfg(not(feature = "self-update"))]
         collect_hint::<crate::ExternallyInstalledError>(cause, &mut hints);
     }

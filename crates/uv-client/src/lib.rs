@@ -1,8 +1,8 @@
 pub use base_client::{
     AuthIntegration, BaseClient, BaseClientBuilder, ClientBuildError, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_MAX_REDIRECTS, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD, DEFAULT_RETRIES,
-    ExtraMiddleware, RedirectClientWithMiddleware, RedirectPolicy, RequestBuilder,
-    RetryParsingError, fetch_with_url_fallback,
+    ExtraMiddleware, NoSystemCertificates, RedirectClientWithMiddleware, RedirectPolicy,
+    RequestBuilder, RetryParsingError, fetch_with_url_fallback,
 };
 pub use cached_client::{CacheControl, CachedClient, CachedClientError, DataWithCachePolicy};
 pub use error::{Error, ErrorKind, ProblemDetails, WrappedReqwestError, is_media_type};
@@ -15,7 +15,7 @@ pub use registry_client::{
 pub(crate) use retry::UvRetryMiddleware;
 pub use retry::{RetriableError, RetryState, retryable_on_request_failure};
 pub use rkyvutil::OwnedArchive;
-pub use tls::{CertificateFileError, Certificates, tls_setup_hints};
+pub use tls::{CertificateFileError, Certificates};
 
 mod base_client;
 mod cached_client;

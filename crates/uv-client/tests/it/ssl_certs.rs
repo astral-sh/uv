@@ -1,4 +1,5 @@
 use std::assert_matches;
+use std::error::Error as _;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder, tls_setup_hints};
+use uv_client::{BaseClientBuilder, Certificates, NoSystemCertificates, RegistryClientBuilder};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
 use uv_redacted::SafeUrl;
@@ -943,7 +944,13 @@ async fn test_empty_system_certs_hint() -> Result<()> {
             .build()
             .expect_err("system trust requires usable system roots");
 
-        let hints = tls_setup_hints(&error);
+        let Some(cause) = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<NoSystemCertificates>())
+        else {
+            anyhow::bail!("expected a system certificate cause, got {error:?}");
+        };
+        let hints = cause.hints();
         insta::assert_snapshot!(hints.iter().collect::<Vec<_>>().join("\n"), @"
         Install or repair the system CA bundle, such as the `ca-certificates` package on Linux.
         To use bundled Mozilla roots, pass `--no-system-certs` or set `UV_SYSTEM_CERTS=false`.
