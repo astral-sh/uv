@@ -7183,6 +7183,62 @@ fn pep_751_multi_use() -> Result<()> {
     Ok(())
 }
 
+/// The `test` extra and group both require `helper`. Only the extra restricts it to Linux.
+#[test]
+fn pep_751_multi_use_extra_and_group_with_same_name() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            test = ["helper ; sys_platform == 'linux'"]
+
+            [dependency-groups]
+            test = ["helper"]
+
+            [tool.uv.sources]
+            helper = { path = "helper" }
+        "#})?;
+    context
+        .temp_dir
+        .child("helper/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "helper"
+            version = "1.0"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = [
+        "test",
+    ]
+    dependency-groups = [
+        "test",
+    ]
+
+    [[packages]]
+    name = "helper"
+    marker = "(sys_platform == 'linux' and 'test' in extras) or 'test' in dependency_groups"
+    directory = { path = "helper", editable = false }
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    "#);
+
+    Ok(())
+}
+
 /// Even empty extras are selectable, so a pylock would allow selecting both sides
 /// of the declared conflict.
 #[test]
