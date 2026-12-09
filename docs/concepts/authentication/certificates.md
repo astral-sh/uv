@@ -33,11 +33,13 @@ When using system certificates, certificate verification is performed by
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier), which delegates to
 the operating system's certificate verifier.
 
-On Linux, the platform verifier discovers CA bundles from the filesystem (via `rustls-native-certs`
-/ `openssl-probe`). uv always merges the bundled Mozilla root certificates alongside the platform
-verifier, so connectivity still works in minimal environments where the system CA bundle is absent
-(e.g., scratch containers). On macOS and Windows, the platform's built-in trust store is always
-available, so no additional roots are merged.
+On Linux, the preview feature falls back to bundled Mozilla roots when all known system CA
+locations are absent, as in a minimal container. An empty, invalid, or inaccessible store does
+not trigger fallback. uv never adds bundled roots to the system store.
+
+Explicitly enabling system certificates requires a system trust store even with the preview feature
+enabled. Use `--no-system-certs` to select bundled roots. [Custom certificates](#custom-certificates)
+take precedence over either choice.
 
 ## Custom certificates
 
