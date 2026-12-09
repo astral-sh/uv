@@ -5,6 +5,7 @@ use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
+use std::collections::BTreeMap;
 #[cfg(all(unix, feature = "test-universal"))]
 use std::os::unix::fs::FileTypeExt;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
@@ -7179,6 +7180,72 @@ fn pep_751_multi_use() -> Result<()> {
      + doc-builder @ file://[TEMP_DIR]/doc-builder
      + renderer @ file://[TEMP_DIR]/renderer
     ");
+
+    Ok(())
+}
+
+/// The conflict lets uv resolve `renderer` to version 2 by default and version 1
+/// for `app[legacy]`. Treating `legacy` as unconditionally active would export
+/// only version 1.
+#[test]
+fn pep_751_multi_use_conditional_root_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+            dependencies = ["renderer"]
+
+            [project.optional-dependencies]
+            legacy = ["renderer==1"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "legacy" }, { package = "renderer", extra = "modern" }]]
+            no-index = true
+            find-links = ["wheels"]
+        "#})?;
+
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"renderer".parse()?, &"1.0.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    let (filename, wheel) = WheelBuilder::new(&"renderer".parse()?, &"2.0.0".parse()?)
+        .extras(&BTreeMap::from([("modern".parse()?, vec![])]))
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.export().args(["--offline", "--no-header", "-o", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = [
+        "legacy",
+    ]
+    dependency-groups = []
+
+    [[packages]]
+    name = "renderer"
+    version = "1.0.0"
+    marker = "'legacy' in extras"
+    index = "file://[TEMP_DIR]/wheels"
+    wheels = [{ url = "file://[TEMP_DIR]/wheels/renderer-1.0.0-py3-none-any.whl", hashes = { sha256 = "6bb1f832860702e71b21395de1efb43b9c2415e2091899a44dd65be210a26f08" } }]
+
+    [[packages]]
+    name = "renderer"
+    version = "2.0.0"
+    marker = "'legacy' not in extras"
+    index = "file://[TEMP_DIR]/wheels"
+    wheels = [{ url = "file://[TEMP_DIR]/wheels/renderer-2.0.0-py3-none-any.whl", hashes = { sha256 = "e0d6abcc619669144ef3d2d17a5ff2743e71a65103d362c458b8581d454182be" } }]
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    "#);
 
     Ok(())
 }
