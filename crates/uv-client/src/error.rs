@@ -196,6 +196,10 @@ impl Error {
             | ErrorKind::InvalidContentTypeHeader(..)
             | ErrorKind::UnsupportedMediaType(..)
             | ErrorKind::Offline(_) => true,
+            // The transparent metadata variant skips the I/O error in its source chain.
+            ErrorKind::Metadata(_, uv_metadata::Error::Io(error)) => {
+                !uv_extract::is_transport_error(error)
+            }
             kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
                 !uv_extract::is_transport_error(kind)
             }

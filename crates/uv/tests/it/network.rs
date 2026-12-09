@@ -1234,6 +1234,45 @@ async fn truncated_source_zip() {
     ");
 }
 
+/// A failed metadata read must abort resolution even if uv could skip the index candidate.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn index_wheel_metadata_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel =
+        Bytes::from(context.read_bytes(context.workspace_root.join("test/links").join(filename)));
+    // Stall after the ZIP header, while reading the contents of the metadata entry.
+    let entry = b"build_tag-1.0.0.dist-info/METADATA";
+    let start = wheel
+        .windows(entry.len())
+        .position(|bytes| bytes == entry)
+        .expect("METADATA entry")
+        + entry.len();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.uri().path() == "/build-tag/" {
+            let index = format!(r#"<a href="/{filename}">{filename}</a>"#);
+            return hyper::Response::builder()
+                .header(CONTENT_TYPE, "text/html")
+                .body(http_body_util::Full::new(Bytes::from(index)).boxed());
+        }
+        hyper::Response::builder().body(delayed_body(wheel.slice(..start), Duration::from_mins(1)))
+    });
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("build-tag==1.0.0")
+        .arg("--index-url")
+        .arg(server)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
+    ");
+}
+
 #[tokio::test]
 async fn retry_read_timeout_stream() {
     let context = uv_test::test_context!("3.12").with_fast_http_retry();

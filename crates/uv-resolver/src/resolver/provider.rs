@@ -183,6 +183,11 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
 pub(super) fn classify_metadata_error(
     error: uv_client::Error,
 ) -> Result<MetadataUnavailable, uv_client::Error> {
+    // A failed transfer does not establish that the candidate is unusable.
+    if !error.is_user_failure() {
+        return Err(error);
+    }
+
     let retries = error.retries();
     let duration = error.duration();
     match error.into_kind() {
