@@ -26,6 +26,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 #[cfg(feature = "test-pypi")]
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+#[cfg(feature = "test-python")]
+use uv_test::packse::WheelBuilder;
 use uv_test::{TestContext, uv_snapshot};
 
 /// Creates a CONNECT tunnel proxy that forwards connections to the target.
@@ -1502,6 +1504,61 @@ fn wheel_response(
         wheel.slice(..size / 2),
         Duration::from_mins(1),
     ))
+}
+
+/// Keep the first module and METADATA outside the suffix containing the central directory.
+#[cfg(feature = "test-python")]
+fn large_wheel(requires_python: &str) -> Result<Bytes> {
+    let padding = "x".repeat(1024 * 1024);
+    let (_, wheel) = WheelBuilder::new(&"build-tag".parse()?, &"1.0.0".parse()?)
+        .requires_python(Some(&requires_python.parse()?))
+        .files(&[("build_tag/data", &padding)])
+        .build();
+    Ok(Bytes::from(wheel))
+}
+
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_metadata_ranges() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = large_wheel(">=3.12")?;
+    let (server, _guard) = streaming_server(move |request| {
+        if request.method() != hyper::Method::HEAD && !request.headers().contains_key(RANGE) {
+            return hyper::Response::builder()
+                .status(400)
+                .body(http_body_util::Empty::new().boxed());
+        }
+        let response = wheel_response(
+            &request,
+            &wheel,
+            RangeResponse::Supported,
+            0,
+            &DownloadRequests::default(),
+        )?;
+        if request.method() != hyper::Method::HEAD {
+            assert!(
+                hyper::body::Body::size_hint(response.body())
+                    .upper()
+                    .is_some_and(|size| size < 128 * 1024)
+            );
+        }
+        Ok(response)
+    });
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!(
+            "build-tag @ {server}/build_tag-1.0.0-1-py2.py3-none-any.whl"
+        ))?;
+    uv_snapshot!(context.filters(), context.pip_compile().args(["--preview-features", "zip-codec", "--no-header", "--no-annotate", "requirements.in"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
 }
 
 fn wheel_server(
