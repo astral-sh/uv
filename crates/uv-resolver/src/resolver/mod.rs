@@ -73,9 +73,7 @@ pub(crate) use crate::resolver::availability::{
 use crate::resolver::batch_prefetch::BatchPrefetcher;
 use crate::resolver::derivation::DerivationChainBuilder;
 pub use crate::resolver::environment::ResolverEnvironment;
-use crate::resolver::environment::{
-    ForkingPossibility, fork_version_by_marker, fork_version_by_python_requirement,
-};
+use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requirement};
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
@@ -1689,7 +1687,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     // Darwin >= 25. This avoids introducing forks for unrelated wheel tags.
                     let coverage = dist.implied_markers().and(fork_markers);
                     let split = marker.restrict(marker.or(coverage));
-                    let Some((left, right)) = fork_version_by_marker(env, split) else {
+                    let Some((left, right)) = fork_by_marker(env, split) else {
                         return Ok(Some(ResolverVersion::Unavailable(
                             candidate.version().clone(),
                             UnavailableVersion::IncompatibleDist(IncompatibleDist::Wheel(
@@ -1830,7 +1828,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
 
         // Otherwise, we need to fork.
-        let Some((base_env, local_env)) = fork_version_by_marker(env, remainder) else {
+        let Some((base_env, local_env)) = fork_by_marker(env, remainder) else {
             return Ok(None);
         };
 
@@ -3766,12 +3764,7 @@ impl Dependencies {
     }
 }
 
-/// Information about the (possibly forked) dependencies for a particular
-/// package.
-///
-/// This is like `Dependencies` but with an extra variant that only occurs when
-/// a `Dependencies` list has multiple dependency specifications with the same
-/// name and non-overlapping marker expressions (i.e., a fork occurs).
+/// A package's [`Dependencies`], possibly split by requirement markers or declared conflicts.
 #[derive(Debug)]
 enum ForkedDependencies {
     /// Package dependencies are not available.
@@ -3780,14 +3773,10 @@ enum ForkedDependencies {
     ///
     /// This is the same as `Dependencies::Available`.
     Unforked(Vec<PubGrubDependency>),
-    /// Forked containers for all available package versions.
-    ///
-    /// Note that there is always at least two forks. If there would
-    /// be fewer than 2 forks, then there is no fork at all and the
-    /// `Unforked` variant is used instead.
+    /// Two or more forks for this package version.
     Forked {
         forks: Vec<Fork>,
-        /// The package(s) with different requirements for disjoint markers.
+        /// Packages whose requirements or conflicts were considered for splitting.
         diverging_packages: BTreeSet<PackageName>,
     },
     /// Package metadata has a `Requires-Python` specifier that is incompatible with the target.
@@ -3797,10 +3786,6 @@ enum ForkedDependencies {
 impl ForkedDependencies {
     /// Turn a flat list of dependencies into a potential set of forked
     /// groups of dependencies.
-    ///
-    /// A fork *only* occurs when there are multiple dependencies with the same
-    /// name *and* those dependency specifications have corresponding marker
-    /// expressions that are completely disjoint with one another.
     fn from_dependencies_universal(
         dependencies: Dependencies,
         env: &ResolverEnvironment,
@@ -3853,8 +3838,7 @@ impl ForkedDependencies {
     /// Any time a marker expression is seen that is not true for all possible
     /// marker environments, it is possible for it to introduce a new fork.
     ///
-    /// Returns the forks discovered among the dependencies and the package(s) that
-    /// provoked at least one additional fork.
+    /// Returns the forks and the package names to report in split diagnostics.
     fn fork(
         name_to_deps: BTreeMap<PackageName, Vec<PubGrubDependency>>,
         env: &ResolverEnvironment,
@@ -3865,107 +3849,54 @@ impl ForkedDependencies {
 
         let mut forks = vec![Fork::new(env.clone())];
         let mut diverging_packages = BTreeSet::new();
-        for (name, mut deps) in name_to_deps {
-            assert!(!deps.is_empty(), "every name has at least one dependency");
-            // We never fork if there's only one dependency
-            // specification for a given package name. This particular
-            // strategy results in a "conservative" approach to forking
-            // that gives up correctness in some cases in exchange for
-            // more limited forking. More limited forking results in
-            // simpler-and-easier-to-understand lock files and faster
-            // resolving. The correctness we give up manifests when
-            // two transitive non-sibling dependencies conflict. In
-            // that case, we don't detect the fork ahead of time (at
-            // present).
-            if let [dep] = deps.as_slice() {
-                // There's one exception: if the requirement increases the minimum-supported Python
-                // version, we also fork in order to respect that minimum in the subsequent
-                // resolution.
-                //
-                // For example, given `requires-python = ">=3.7"` and `uv ; python_version >= "3.8"`,
-                // where uv itself only supports Python 3.8 and later, we need to fork to ensure
-                // that the resolution can find a solution.
-                if marker::requires_python(dep.package.marker())
-                    .is_none_or(|bound| !python_requirement.raises(&bound))
-                {
-                    let dep = deps.pop().unwrap();
-                    let marker = dep.package.marker();
-                    for fork in &mut forks {
-                        if fork.env.included_by_marker(marker) {
-                            fork.add_dependency(dep.clone());
-                        }
+        for (name, deps) in name_to_deps {
+            // Fork when sibling requirements have different markers. Keeping a single
+            // solution otherwise limits the number of forks, but can miss conflicts
+            // between requirements from different parents.
+            //
+            // Also fork when the marker raises the Python lower bound. For example, a
+            // project supporting Python 3.10 can select a version requiring Python 3.11
+            // if the dependency is conditional on `python_version >= '3.11'`.
+            let first_marker = deps[0].package.marker();
+            let fork_on_requirements = deps.iter().any(|dep| dep.package.marker() != first_marker)
+                || marker::requires_python(first_marker)
+                    .is_some_and(|bound| python_requirement.raises(&bound));
+
+            for dep in deps {
+                let dependency_marker = dep.package.marker();
+                if fork_on_requirements && !dependency_marker.is_true() {
+                    if !env.included_by_marker(dependency_marker) {
+                        continue;
                     }
-                    continue;
-                }
-            } else {
-                // If all dependencies have the same markers, we should also avoid forking.
-                if let Some(dep) = deps.first() {
-                    let marker = dep.package.marker();
-                    if deps.iter().all(|dep| marker == dep.package.marker()) {
-                        // Unless that "same marker" is a Python requirement that is stricter than
-                        // the current Python requirement. In that case, we need to fork to respect
-                        // the stricter requirement.
-                        if marker::requires_python(marker)
-                            .is_none_or(|bound| !python_requirement.raises(&bound))
-                        {
-                            for dep in deps {
-                                for fork in &mut forks {
-                                    if fork.env.included_by_marker(marker) {
-                                        fork.add_dependency(dep.clone());
-                                    }
-                                }
+                    diverging_packages.insert(name.clone());
+                    let mut new = Vec::new();
+                    for fork in std::mem::take(&mut forks) {
+                        let Some((with, without)) = fork_by_marker(&fork.env, dependency_marker)
+                        else {
+                            // Forking on wheel availability can produce a fork outside
+                            // Requires-Python even if the dependency applies to the entire fork.
+                            if fork.env.included_by_marker(python_marker) {
+                                new.push(fork);
                             }
                             continue;
+                        };
+                        // Push the matching fork last so it's solved first when priorities tie.
+                        for env in [without, with] {
+                            if env.included_by_marker(python_marker) {
+                                let mut fork = fork.clone();
+                                fork.set_env(env);
+                                new.push(fork);
+                            }
                         }
+                    }
+                    forks = new;
+                }
+
+                for fork in &mut forks {
+                    if fork.env.included_by_marker(dependency_marker) {
+                        fork.add_dependency(dep.clone());
                     }
                 }
-            }
-            for dep in deps {
-                let mut forker = match ForkingPossibility::new(env, &dep) {
-                    ForkingPossibility::Possible(forker) => forker,
-                    ForkingPossibility::DependencyAlwaysExcluded => {
-                        // If the markers can never be satisfied by the parent
-                        // fork, then we can drop this dependency unceremoniously.
-                        continue;
-                    }
-                    ForkingPossibility::NoForkingPossible => {
-                        // Or, if the markers are always true, then we just
-                        // add the dependency to every fork unconditionally.
-                        for fork in &mut forks {
-                            fork.add_dependency(dep.clone());
-                        }
-                        continue;
-                    }
-                };
-                // Otherwise, we *should* need to add a new fork...
-                diverging_packages.insert(name.clone());
-
-                let mut new = vec![];
-                for fork in std::mem::take(&mut forks) {
-                    let Some((remaining_forker, envs)) = forker.fork(&fork.env) else {
-                        new.push(fork);
-                        continue;
-                    };
-                    forker = remaining_forker;
-
-                    for fork_env in envs {
-                        let mut new_fork = fork.clone();
-                        new_fork.set_env(fork_env);
-                        // We only add the dependency to this fork if it
-                        // satisfies the fork's markers. Some forks are
-                        // specifically created to exclude this dependency,
-                        // so this isn't always true!
-                        if forker.included(&new_fork.env) {
-                            new_fork.add_dependency(dep.clone());
-                        }
-                        // Filter out any forks we created that are disjoint with our
-                        // Python requirement.
-                        if new_fork.env.included_by_marker(python_marker) {
-                            new.push(new_fork);
-                        }
-                    }
-                }
-                forks = new;
             }
         }
         // When there is a conflicting group configuration, we need
