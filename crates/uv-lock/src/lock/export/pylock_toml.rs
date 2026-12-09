@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf, absolute};
 use std::str::FromStr;
@@ -15,8 +15,8 @@ use toml_edit::{Array, ArrayOfTables, Item, Table, Value, value};
 
 use uv_client::{FileHashError, RegistryClient};
 use uv_configuration::{
-    BuildOptions, DependencyGroupsWithDefaults, EditableMode, ExtrasSpecificationWithDefaults,
-    InstallOptions,
+    BuildOptions, DependencyGroups, DependencyGroupsWithDefaults, EditableMode,
+    ExtrasSpecification, ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_distribution_filename::{
     BuildTag, DistExtension, ExtensionError, SourceDistExtension, SourceDistFilename,
@@ -31,7 +31,7 @@ use uv_distribution_types::{
 use uv_fs::{PortablePathBuf, normalize_path, try_relative_to_if};
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
-use uv_normalize::{ExtraName, GroupName, PackageName};
+use uv_normalize::{DefaultExtras, DefaultGroups, ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
 use uv_pep508::{MarkerEnvironment, MarkerTree, VerbatimUrl};
 use uv_platform_tags::{TagCompatibility, TagPriority, Tags};
@@ -43,9 +43,9 @@ use uv_warnings::warn_user_once;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
-use crate::lock::export::{ExportableRequirements, VirtualPackages};
+use crate::lock::export::{ExportableRequirements, VirtualPackages, export_roots};
 use crate::lock::{Source, WheelTagHint, is_wheel_unreachable_for_marker};
-use crate::{Installable, LockError, LockHashError};
+use crate::{Installable, InstallableRootKind, LockError, LockHashError};
 
 /// Format an array so that each element is on its own line and has a trailing comma.
 fn each_element_on_its_line_array(elements: impl Iterator<Item = impl Into<Value>>) -> Array {
@@ -733,6 +733,105 @@ impl<'lock> PylockToml {
         .into())
     }
 
+    /// Return the sorted, unique extras available for selection in a multi-use pylock.
+    ///
+    /// Only production roots contribute extras. A workspace root included solely for its
+    /// dependency groups does not expose its extras to the selected member.
+    fn available_extras(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        groups: &DependencyGroupsWithDefaults,
+    ) -> Result<Vec<ExtraName>, LockError> {
+        let mut extras = BTreeSet::new();
+        for root in export_roots(target, prune, groups) {
+            let (package, root_kind) = root?;
+            if root_kind == InstallableRootKind::Production {
+                extras.extend(package.extra_names());
+            }
+        }
+        Ok(extras.into_iter().cloned().collect())
+    }
+
+    /// Choose a synthetic name for the default selection, if any groups are enabled by default.
+    ///
+    /// PEP 751 recommends keeping `default-groups` separate from the public `dependency-groups`.
+    /// A distinct name lets package markers refer to the default selection as a whole.
+    /// `public_groups` must be sorted for the binary search.
+    fn synthetic_default_group(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        groups: &DependencyGroupsWithDefaults,
+        public_groups: &[GroupName],
+    ) -> Result<Option<GroupName>, LockError> {
+        // A member can inherit a public group like `dev` without enabling it by default.
+        // Check which groups are selected on their owning projects before choosing a name.
+        if !Self::selected_groups(target, prune, groups)?
+            .iter()
+            .any(|group| groups.contains_because_default(group))
+        {
+            return Ok(None);
+        }
+
+        let mut name = "uv-default".parse().expect("valid group name");
+        let mut suffix = 0usize;
+        while public_groups.binary_search(&name).is_ok() {
+            suffix += 1;
+            name = format!("uv-default-{suffix}")
+                .parse()
+                .expect("valid group name");
+        }
+        Ok(Some(name))
+    }
+
+    /// Build the marker for a publicly selectable group in a multi-use pylock.
+    ///
+    /// Include the synthetic default only if the target enables this owner's group by default.
+    /// A `None` owner denotes a workspace root without a project.
+    fn group_selection_marker(
+        target: &impl Installable<'lock>,
+        owner: Option<&PackageName>,
+        group: &GroupName,
+        groups: &DependencyGroupsWithDefaults,
+        synthetic_default: Option<&GroupName>,
+    ) -> MarkerTree {
+        let marker = MarkerTree::selected_group(group.clone());
+        if let Some(default) = synthetic_default
+            && groups.contains_because_default(group)
+            && target.includes_group(owner, group, groups)
+        {
+            marker.or(MarkerTree::selected_group(default.clone()))
+        } else {
+            marker
+        }
+    }
+
+    /// Return the sorted, unique names of selected groups, respecting workspace inheritance.
+    fn selected_groups(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        selection: &DependencyGroupsWithDefaults,
+    ) -> Result<Vec<GroupName>, LockError> {
+        let mut groups = BTreeSet::new();
+        for root in export_roots(target, prune, selection) {
+            let (package, _) = root?;
+            groups.extend(
+                package
+                    .group_names()
+                    .filter(|group| target.includes_group(Some(package.name()), group, selection)),
+            );
+        }
+
+        // A workspace without a root project records its groups on the lock manifest.
+        groups.extend(
+            target
+                .lock()
+                .dependency_groups()
+                .keys()
+                .filter(|group| target.includes_group(None, group, selection)),
+        );
+        Ok(groups.into_iter().cloned().collect())
+    }
+
     /// Construct a single-use [`PylockToml`] from a uv lockfile.
     ///
     /// `requires_python` must include the Python requirements of the selected groups
@@ -750,7 +849,7 @@ impl<'lock> PylockToml {
         install_options: &'lock InstallOptions,
     ) -> Result<Self, PylockTomlErrorKind> {
         // Extract the packages from the lock file.
-        let ExportableRequirements(mut nodes) = ExportableRequirements::from_lock(
+        let requirements = ExportableRequirements::from_lock(
             target,
             prune,
             extras,
@@ -759,7 +858,84 @@ impl<'lock> PylockToml {
             install_options,
             VirtualPackages::Exclude,
         )?;
+        Self::from_requirements(
+            target,
+            index_locations,
+            output_dir,
+            editable,
+            requires_python,
+            requirements,
+        )
+    }
 
+    /// Construct a multi-use [`PylockToml`] with extras and groups selectable at install time.
+    ///
+    /// `groups` supplies the target's default selection. The caller must ensure the available
+    /// selections are compatible. Relative paths are based on `output_dir`.
+    pub fn from_lock_multi_use(
+        target: &impl Installable<'lock>,
+        index_locations: &IndexLocations,
+        output_dir: &Path,
+        prune: &[PackageName],
+        groups: &DependencyGroupsWithDefaults,
+        editable: Option<&EditableMode>,
+        install_options: &'lock InstallOptions,
+    ) -> Result<Self, PylockTomlErrorKind> {
+        let all_extras =
+            ExtrasSpecification::from_all_extras().with_defaults(DefaultExtras::default());
+        let all_groups =
+            DependencyGroups::from_all_groups().with_defaults(DefaultGroups::default());
+        let extras = Self::available_extras(target, prune, &all_groups)?;
+        // Include inherited workspace groups even when they are not enabled by default.
+        let dependency_groups = Self::selected_groups(target, prune, &all_groups)?;
+        let synthetic_default =
+            Self::synthetic_default_group(target, prune, groups, &dependency_groups)?;
+
+        // Traverse every public selection, letting its marker determine when to install
+        // the dependencies reached through it.
+        let requirements = ExportableRequirements::from_lock_with_selection_markers(
+            target,
+            prune,
+            &all_extras,
+            &all_groups,
+            false,
+            install_options,
+            VirtualPackages::Exclude,
+            |extra| MarkerTree::selected_extra(extra.clone()),
+            |owner, group| {
+                Self::group_selection_marker(
+                    target,
+                    owner,
+                    group,
+                    groups,
+                    synthetic_default.as_ref(),
+                )
+            },
+        )?;
+        Ok(Self {
+            extras: Some(extras),
+            dependency_groups: Some(dependency_groups),
+            default_groups: synthetic_default.into_iter().collect(),
+            ..Self::from_requirements(
+                target,
+                index_locations,
+                output_dir,
+                editable,
+                target.lock().requires_python().clone(),
+                requirements,
+            )?
+        })
+    }
+
+    /// Convert the flattened requirements and their package markers into a pylock.
+    fn from_requirements(
+        target: &impl Installable<'lock>,
+        index_locations: &IndexLocations,
+        output_dir: &Path,
+        editable: Option<&EditableMode>,
+        requires_python: RequiresPython,
+        ExportableRequirements(mut nodes): ExportableRequirements<'lock>,
+    ) -> Result<Self, PylockTomlErrorKind> {
         // Sort the nodes.
         nodes.sort_unstable_by_key(|node| &node.package.id);
 
