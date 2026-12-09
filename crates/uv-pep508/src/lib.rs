@@ -1604,9 +1604,10 @@ mod tests {
 
     #[test]
     fn error_marker_nesting_url() {
-        let marker = format!("{}os_name == 'nt'{}", "(".repeat(33), ")".repeat(33));
+        let marker =
+            "(((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))";
         let url = "https://user:password@example.org/demo.whl";
-        let expected = MarkerTree::from_str(&marker).unwrap_err().to_string();
+        let expected = MarkerTree::from_str(marker).unwrap_err().to_string();
 
         assert_eq!(
             parse_pep508_err(&format!("demo @ {url} ; {marker}")),
