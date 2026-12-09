@@ -218,13 +218,12 @@ fn check_body(
     Ok(())
 }
 
-/// Only report public receipt fields here, never the DSSE payload or credential.
 fn check_field(field: &'static str, expected: &str, actual: &str) -> Result<(), RekorError> {
     if actual != expected {
         return Err(RekorError::Mismatch {
             field,
             expected: expected.to_owned(),
-            actual: actual[..actual.floor_char_boundary(128)].to_owned(),
+            actual: actual.to_owned(),
         });
     }
     Ok(())
