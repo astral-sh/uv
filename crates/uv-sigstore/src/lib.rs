@@ -5,17 +5,14 @@
 //! Its signed integration time lets a verifier establish when the short-lived certificate
 //! was used, even after it expires.
 
-// Exercise the signing steps internally until the complete signing API is available.
-#![cfg(test)]
-
 mod dsse;
 mod fulcio;
 mod http_status;
 mod rekor;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use reqwest_middleware::ClientWithMiddleware;
-use rustls_pki_types::CertificateDer;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -24,7 +21,7 @@ use rekor::RekorError;
 
 /// Failure to sign a statement or obtain its verification material.
 #[derive(Debug, Error)]
-enum SigningError {
+pub enum SigningError {
     #[error("Failed to generate the ephemeral signing key")]
     GenerateKey(#[source] rcgen::Error),
     #[error(transparent)]
@@ -35,13 +32,44 @@ enum SigningError {
     Rekor(#[from] RekorError),
 }
 
+/// A signed in-toto statement and its Sigstore verification material.
+pub struct SignedStatement {
+    /// Base64-encoded bytes of the original statement.
+    pub payload: String,
+    /// Base64-encoded DER ECDSA signature over the DSSE pre-authentication encoding.
+    pub signature: String,
+    /// Base64-encoded DER of the Fulcio signing certificate.
+    pub certificate: String,
+    /// Rekor entry in Sigstore protobuf JSON format.
+    pub transparency_entry: Value,
+}
+
+/// Sign an in-toto statement and record its DSSE envelope in Rekor.
+///
+/// - `client` is the HTTPS client for requests to Fulcio and Rekor, with redirects disabled.
+/// - `token` is the raw OIDC JWT issued by the CI provider for the `sigstore`
+///   audience. We send it to Fulcio as a bearer token to obtain a signing certificate.
+/// - `statement` is the serialized in-toto statement as UTF-8 JSON. We use its exact bytes
+///   as the DSSE payload and handle signing and base64 encoding here.
+///
+/// We check the certificate's public key and match the logged entry to our submission.
+/// Consumers verify the certificate and the Rekor receipt against their own trust roots.
+pub async fn sign_statement(
+    client: &ClientWithMiddleware,
+    token: &str,
+    statement: &str,
+) -> Result<SignedStatement, SigningError> {
+    let token = SigstoreToken::parse(token)?;
+    sign_with_services(client, fulcio::URL, rekor::URL, token, statement).await
+}
+
 async fn sign_with_services(
     client: &ClientWithMiddleware,
     fulcio_url: &str,
     rekor_url: &str,
     token: SigstoreToken,
     statement: &str,
-) -> Result<(dsse::SignedEnvelope, CertificateDer<'static>, Value), SigningError> {
+) -> Result<SignedStatement, SigningError> {
     // Generate a fresh ECDSA P-256 key pair for this statement. The private key stays on the runner.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(SigningError::GenerateKey)?;
 
@@ -58,7 +86,15 @@ async fn sign_with_services(
     let transparency_entry =
         rekor::submit_envelope(client, rekor_url, &envelope, &certificate).await?;
 
-    Ok((envelope, certificate, transparency_entry))
+    // Return the signed payload and verification material for the caller to assemble the
+    // attestation.
+    let [signature] = envelope.signatures;
+    Ok(SignedStatement {
+        payload: envelope.payload,
+        signature: signature.sig,
+        certificate: BASE64_STANDARD.encode(certificate),
+        transparency_entry,
+    })
 }
 
 #[cfg(test)]
@@ -183,7 +219,7 @@ mod tests {
         let client = ClientBuilder::new(Client::new())
             .with_init(|request: RequestBuilder| request.header("x-test-client", "signer"))
             .build();
-        let (envelope, der, transparency_entry) = sign_with_services(
+        let signed = sign_with_services(
             &client,
             &format!("{}/api/v2/signingCert", server.uri()),
             &format!("{}/api/v1/log/entries", server.uri()),
@@ -195,7 +231,7 @@ mod tests {
         // Check that the receipt survives conversion to Sigstore protobuf JSON.
         let entry = &receipt.get().expect("recorded entry")["abcd"];
         assert_eq!(
-            transparency_entry,
+            signed.transparency_entry,
             json!({
                 "canonicalizedBody": entry["body"],
                 "inclusionPromise": {"signedEntryTimestamp": "c2ln"},
@@ -214,12 +250,12 @@ mod tests {
         );
 
         assert_eq!(
-            BASE64_STANDARD.decode(envelope.payload)?,
+            BASE64_STANDARD.decode(signed.payload)?,
             statement.as_bytes()
         );
+        let der = BASE64_STANDARD.decode(signed.certificate)?;
         let (_, cert) = parse_x509_certificate(&der)?;
-        let [signature] = envelope.signatures;
-        let signature = BASE64_STANDARD.decode(signature.sig)?;
+        let signature = BASE64_STANDARD.decode(signed.signature)?;
         let pae = format!(
             "DSSEv1 28 application/vnd.in-toto+json {} {}",
             statement.len(),
