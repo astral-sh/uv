@@ -482,6 +482,9 @@ pub enum PreviewFeature {
     Http2KeepAlive,
     /// Allows using [proxy indexes](./indexes.md#proxy-indexes).
     ProxyIndex,
+    /// Add support for publish attestations with `uv publish`. Generating attestations requires
+    /// trusted publishing.
+    PypiAttestations,
 }
 
 impl Display for PreviewFeature {

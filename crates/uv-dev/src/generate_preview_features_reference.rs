@@ -367,6 +367,11 @@ mod tests {
         `uv pip install -r pylock.toml` or `uv pip sync pylock.toml`; enabling this feature silences
         the preview warning.
 
+        ### `pypi-attestations` {#pypi-attestations}
+
+        Add support for publish attestations with `uv publish`. Generating attestations requires
+        trusted publishing.
+
         ### `python-install-default` {#python-install-default}
 
         The `uv python install --default` option installs `python` and `python3` executables
