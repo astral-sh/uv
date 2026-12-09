@@ -257,8 +257,8 @@ async fn publish_files(
     }
 
     if error_count > 0 {
-        let failed = if error_count == 1 { "file" } else { "files" };
-        writeln!(printer.stderr(), "Found issues with {error_count} {failed}")?;
+        let s = if error_count == 1 { "" } else { "s" };
+        writeln!(printer.stderr(), "Found issues with {error_count} file{s}")?;
         return Ok(failure_status);
     }
 
