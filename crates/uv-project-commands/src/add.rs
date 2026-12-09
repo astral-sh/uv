@@ -1148,7 +1148,7 @@ async fn lock_and_sync(
             printer,
             preview,
         )
-        .with_constraints(constraints)
+        .with_constraints(constraints.clone())
         .with_first_party_exclusions(first_party_exclusions.clone())
         .execute((&target).into()),
     )
@@ -1278,6 +1278,7 @@ async fn lock_and_sync(
                     printer,
                     preview,
                 )
+                .with_constraints(constraints)
                 .with_first_party_exclusions(first_party_exclusions)
                 .execute((&target).into()),
             )

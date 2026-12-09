@@ -6142,6 +6142,39 @@ fn add_requirements_file_with_marker_flag() -> Result<()> {
     Ok(())
 }
 
+/// Adding a lower bound triggers a second resolution. An upgrade should ignore preferences
+/// from the first lock but continue to respect the input constraints.
+#[test]
+fn add_upgrade_with_constraints() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str("ok==1.0.0")?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .args(["ok", "--upgrade", "-c", "constraints.txt", "--no-index", "--find-links"])
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Add from requirement file, with additional, external constraints.
 ///
 /// The constraints should be respected, but they should _not_ be recorded in the `pyproject.toml`
