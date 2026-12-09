@@ -705,11 +705,11 @@ async fn render_export<'output>(
                 prune,
                 extras,
                 groups,
+                requires_python,
                 include_annotations,
                 editable.as_ref(),
                 install_options,
             )?;
-            export.requires_python = Some(requires_python);
 
             // Registries don't always provide hashes, but `packages.*.hashes` is a required
             // key in PEP 751, so we have to download and hash files with missing hashes.
