@@ -455,13 +455,17 @@ impl InternerGuard<'_> {
         // (e.g. `3.8` and `3.8.0`), operand order determines which one survives intersection.
         let cache_key = |x, y| if x < y { (x, y) } else { (y, x) };
         let root = cache_key(xi, yi);
+        if let Some(&result) = self.state.cache.get(&root) {
+            return result;
+        }
 
         // A flat marker can have one decision per term. Use an explicit stack to
         // finish each child conjunction before interning its parent.
         let mut pending = SmallVec::from_slice(&[(xi, yi)]);
         while let Some(&(xi, yi)) = pending.last() {
             let key = cache_key(xi, yi);
-            if self.state.cache.contains_key(&key) {
+            // The root was checked above. A sibling may have cached a pending child.
+            if pending.len() > 1 && self.state.cache.contains_key(&key) {
                 pending.pop();
                 continue;
             }
