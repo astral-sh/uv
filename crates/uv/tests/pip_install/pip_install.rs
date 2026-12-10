@@ -6052,33 +6052,25 @@ fn install_constraints_with_markers() -> Result<()> {
     Ok(())
 }
 
-/// Tests that we can install `polars==0.14.0`, which has this odd dependency
-/// requirement in its wheel metadata: `pyarrow>=4.0.*; extra == 'pyarrow'`.
+/// The invalid dependency in `polars==0.14.0` makes the wheel unusable even when
+/// the `pyarrow` extra is not requested.
 ///
-/// The `>=4.0.*` is invalid, but is something we "fix" because it is out
-/// of the control of the end user. However, our fix for this case ends up
-/// stripping the quotes around `pyarrow` and thus produces an irrevocably
-/// invalid dependency requirement.
-///
-/// See: <https://github.com/astral-sh/uv/issues/1477>
+/// See <https://github.com/astral-sh/uv/issues/1477>.
 #[test]
 fn install_pinned_polars_invalid_metadata() {
     let context = uv_test::test_context!("3.12");
 
-    // Install Flask.
-    uv_snapshot!(context.pip_install()
-        .arg("polars==0.14.0"),
-        @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.pip_install().arg("polars==0.14.0"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + polars==0.14.0
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because polars==0.14.0 has invalid metadata and you require polars==0.14.0, we can conclude that your requirements are unsatisfiable.
 
-    context.assert_command("import polars").success();
+    hint: Metadata for `polars` (v0.14.0) could not be parsed:
+      Operator >= cannot be used with a wildcard version specifier
+      pyarrow>=4.0.*; extra == 'pyarrow'
+             ^^^^^^^
+    ");
 }
 
 /// Install a source distribution with `--resolution=lowest-direct`, to ensure that the build

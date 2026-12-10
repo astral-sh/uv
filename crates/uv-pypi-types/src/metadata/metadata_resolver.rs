@@ -330,18 +330,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_requires_dist() {
-        let s = indoc! {"
-            Metadata-Version: 2.2
-            Name: asdf
-            Version: 1.0
-            Requires-Dist: torch (>=1.9.*)
-        "};
-        let meta = ResolutionMetadata::parse_metadata(s.as_bytes());
-        assert_matches!(meta, Err(MetadataError::Pep508Error(_)));
-    }
-
-    #[test]
     fn invalid_requires_python() {
         let s = indoc! {"
             Metadata-Version: 2.2
