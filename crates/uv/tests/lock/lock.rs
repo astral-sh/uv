@@ -1,4 +1,5 @@
 #[cfg(feature = "test-universal")]
+use std::fmt::Write;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use std::process::Command;
 
@@ -36699,6 +36700,45 @@ fn lock_group_include_cycle() -> Result<()> {
     ----- stderr -----
     error: Project `project` has malformed dependency groups
       cause: Detected a cycle in `dependency-groups`: `bar` -> `foobar` -> `foo` -> `bar`
+    ");
+
+    Ok(())
+}
+
+/// A long chain of group inclusions should fail before overflowing the stack.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_group_include_depth() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let mut pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+    "#}
+    .to_string();
+    // Zero-pad the names so uv resolves the outermost group first, before caching any includes.
+    for index in 0..33 {
+        writeln!(
+            pyproject,
+            "group{index:02} = [{{ include-group = \"group{:02}\" }}]",
+            index + 1
+        )?;
+    }
+    pyproject.push_str("group33 = []\n");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Project `project` has malformed dependency groups
+      cause: Exceeded the maximum recursion depth of 32 while including group `group33`
     ");
 
     Ok(())

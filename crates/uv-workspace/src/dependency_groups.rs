@@ -13,6 +13,9 @@ use uv_pypi_types::{DependencyGroupSpecifier, VerbatimParsedUrl};
 
 use crate::pyproject::{DependencyGroupSettings, PyProjectToml, ToolUvDependencyGroups};
 
+/// Bound the stack used by recursive `include-group` expansion.
+const MAX_GROUP_INCLUDE_DEPTH: usize = 32;
+
 /// PEP 735 dependency groups, with any `include-group` entries resolved.
 #[derive(Debug, Default, Clone)]
 pub struct FlatDependencyGroups(BTreeMap<GroupName, FlatDependencyGroup>);
@@ -122,6 +125,12 @@ impl FlatDependencyGroups {
             // If we already resolved this group, short-circuit.
             if resolved.contains_key(name) {
                 return Ok(());
+            }
+
+            if parents.len() > MAX_GROUP_INCLUDE_DEPTH {
+                return Err(DependencyGroupErrorInner::GroupIncludeDepthExceeded(
+                    name.clone(),
+                ));
             }
 
             parents.push(name);
@@ -282,6 +291,10 @@ enum DependencyGroupErrorInner {
     DevGroupInclude(GroupName),
     #[error("Detected a cycle in `dependency-groups`: {0}")]
     DependencyGroupCycle(Cycle),
+    #[error(
+        "Exceeded the maximum recursion depth of {MAX_GROUP_INCLUDE_DEPTH} while including group `{0}`"
+    )]
+    GroupIncludeDepthExceeded(GroupName),
     #[error("Group `{0}` contains an unknown dependency object specifier: {1:?}")]
     DependencyObjectSpecifierNotSupported(GroupName, BTreeMap<String, String>),
     #[error("Failed to find group `{0}` specified in `[tool.uv.dependency-groups]`")]
