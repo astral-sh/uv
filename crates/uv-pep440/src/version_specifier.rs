@@ -960,7 +960,7 @@ fn parse_version_specifiers(
     let mut version_ranges = Vec::with_capacity(specifier_count);
     let mut start: usize = 0;
     let separator = ",";
-    for version_range_spec in spec.split(separator) {
+    for version_range_spec in spec.trim_end().split_terminator(separator) {
         match VersionSpecifier::from_str(version_range_spec) {
             Err(err) => {
                 return Err(VersionSpecifiersParseError {
@@ -1716,6 +1716,14 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn trailing_comma() {
+        let expected = VersionSpecifiers::from_str(">=3.6").unwrap();
+        assert_eq!(VersionSpecifiers::from_str(">=3.6, ").unwrap(), expected);
+        assert!(VersionSpecifiers::from_str(">=3.6,,").is_err());
+        assert!(VersionSpecifiers::from_str(",").is_err());
     }
 
     #[test]
