@@ -1,3 +1,6 @@
+// TODO: Drop this test-only gate when the signing PR in this stack uses the statement in uploads.
+#[cfg(test)]
+mod attestations;
 mod trusted_publishing;
 
 use std::borrow::Cow;
