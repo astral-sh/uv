@@ -451,20 +451,20 @@ impl InternerGuard<'_> {
             "`and_nontrivial` requires a non-trivial conjunction"
         );
 
-        // Only sort the cache key. When equal version bounds have different spellings
-        // (e.g. `3.8` and `3.8.0`), operand order determines which one survives intersection.
-        let cache_key = |x, y| if x < y { (x, y) } else { (y, x) };
-        let root = cache_key(xi, yi);
-        if let Some(&result) = self.state.cache.get(&root) {
+        if let Some(&result) = self.state.cache.get(&xi.and_key(yi)) {
             return result;
         }
+        self.and_uncached(xi, yi)
+    }
 
+    /// Compute a missing conjunction, keeping the traversal's stack frame off the cache-hit path.
+    fn and_uncached(&mut self, xi: NodeId, yi: NodeId) -> NodeId {
         // A flat marker can have one decision per term. Use an explicit stack to
         // finish each child conjunction before interning its parent.
         let mut pending = SmallVec::from_slice(&[(xi, yi)]);
         while let Some(&(xi, yi)) = pending.last() {
-            let key = cache_key(xi, yi);
-            // The root was checked above. A sibling may have cached a pending child.
+            let key = xi.and_key(yi);
+            // The root is uncached, but a sibling may have cached a pending child.
             if pending.len() > 1 && self.state.cache.contains_key(&key) {
                 pending.pop();
                 continue;
@@ -475,7 +475,7 @@ impl InternerGuard<'_> {
                 if let Some(result) = left.and_trivial(right) {
                     return result;
                 }
-                if let Some(&result) = self.state.cache.get(&cache_key(left, right)) {
+                if let Some(&result) = self.state.cache.get(&left.and_key(right)) {
                     return result;
                 }
                 // Both edge operations visit every child. Discard the temporary edges
@@ -500,7 +500,7 @@ impl InternerGuard<'_> {
             self.state.cache.insert(key, node);
             pending.pop();
         }
-        self.state.cache[&root]
+        self.state.cache[&xi.and_key(yi)]
     }
 
     /// Returns `true` if there is no environment in which both marker trees can apply,
@@ -1234,6 +1234,16 @@ impl NodeId {
     /// Returns `true` if this node represents a trivially `true` node.
     pub(crate) fn is_true(self) -> bool {
         self == Self::TRUE
+    }
+
+    /// Sort only the conjunction cache key. When equal version bounds have different spellings
+    /// (e.g. `3.8` and `3.8.0`), operand order determines which one survives intersection.
+    fn and_key(self, other: Self) -> (Self, Self) {
+        if self < other {
+            (self, other)
+        } else {
+            (other, self)
+        }
     }
 
     /// Returns the conjunction if it can be determined without inspecting the interner.
