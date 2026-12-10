@@ -262,6 +262,6 @@ pub(super) async fn run(
         writeln!(stderr, "`")?;
     }
 
-    let handle = command.spawn().context("Failed to spawn `ty check`")?;
+    let handle = command.spawn().context("Failed to spawn `ty check` — is the Python interpreter available? Run `uv python pin` to set one")?;
     run_to_completion(handle).await
 }
