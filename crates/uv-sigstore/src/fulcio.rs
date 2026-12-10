@@ -16,6 +16,7 @@ use x509_parser::{error::X509Error, nom, parse_x509_certificate};
 
 use uv_auth::{OidcTokenError, decode_oidc_token};
 
+use crate::SIGSTORE_AUDIENCE;
 use crate::http_status::{HttpStatusError, Service};
 
 pub(super) const URL: &str = "https://fulcio.sigstore.dev/api/v2/signingCert";
@@ -34,7 +35,7 @@ impl SigstoreToken {
         let token = token.trim();
         // Check the intended audience before sending the token. Fulcio authenticates the identity.
         let claims: Claims = decode_oidc_token(token)?;
-        if claims.aud != "sigstore" {
+        if claims.aud != SIGSTORE_AUDIENCE {
             return Err(FulcioError::TokenAudience);
         }
         Ok(Self(token.into()))

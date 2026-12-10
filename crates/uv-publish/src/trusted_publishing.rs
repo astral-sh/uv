@@ -7,6 +7,7 @@ use std::env;
 use std::fmt::Display;
 use thiserror::Error;
 use uv_redacted::{SafeUrl, SafeUrlError};
+use uv_sigstore::SIGSTORE_AUDIENCE;
 use uv_static::EnvVars;
 
 pub(crate) mod pypi;
@@ -150,7 +151,7 @@ pub(crate) trait TrustedPublishingService {
         let audience = self.audience().await?;
         // The registry receives this token. Don't let it request a signing credential.
         // GitLab uppercases the audience to find the token's environment variable.
-        if audience.eq_ignore_ascii_case("sigstore") {
+        if audience.eq_ignore_ascii_case(SIGSTORE_AUDIENCE) {
             return Err(TrustedPublishingError::ReservedAudience);
         }
 
