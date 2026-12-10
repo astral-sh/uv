@@ -452,42 +452,51 @@ impl InternerGuard<'_> {
         );
 
         // Conjunction is commutative, so either operand order shares one entry.
-        let key = if xi < yi { (xi, yi) } else { (yi, xi) };
-        if let Some(result) = self.state.cache.get(&key) {
-            return *result;
+        let key = |x, y| if x < y { (x, y) } else { (y, x) };
+
+        // Even a flat marker can have one decision per term. Keep unfinished conjunctions
+        // on an explicit stack and memoize each result before revisiting its parents.
+        let mut pending = SmallVec::from_slice(&[key(xi, yi)]);
+        loop {
+            let &(xi, yi) = pending.last().expect("the root is pending until we return");
+            let result = if let Some(&result) = self.state.cache.get(&(xi, yi)) {
+                result
+            } else {
+                let depth = pending.len();
+                let mut and = |left: NodeId, right: NodeId| {
+                    if let Some(result) = left.and_trivial(right) {
+                        return result;
+                    }
+                    let pair = key(left, right);
+                    if let Some(&result) = self.state.cache.get(&pair) {
+                        return result;
+                    }
+                    // Both edge operations visit every child. Queue all missing pairs and
+                    // discard the edges containing placeholders until those pairs are cached.
+                    pending.push(pair);
+                    NodeId::FALSE
+                };
+
+                // Perform Shannon expansion on the higher order variable.
+                let (x, y) = (self.shared.node(xi), self.shared.node(yi));
+                let (var, children) = match x.var.cmp(&y.var) {
+                    Ordering::Less => (&x.var, x.children.map(xi, |node| and(node, yi))),
+                    Ordering::Greater => (&y.var, y.children.map(yi, |node| and(node, xi))),
+                    Ordering::Equal => (&x.var, x.children.apply(xi, &y.children, yi, and)),
+                };
+                if pending.len() > depth {
+                    continue;
+                }
+
+                let node = self.create_node(var.clone(), children);
+                self.state.cache.insert((xi, yi), node);
+                node
+            };
+            pending.pop();
+            if pending.is_empty() {
+                return result;
+            }
         }
-
-        let (x, y) = (self.shared.node(xi), self.shared.node(yi));
-
-        // Perform Shannon Expansion of the higher order variable.
-        let (func, children) = match x.var.cmp(&y.var) {
-            // X is higher order than Y, apply Y to every child of X.
-            Ordering::Less => {
-                let children = x.children.map(xi, |node| self.and(node, yi));
-                (x.var.clone(), children)
-            }
-            // Y is higher order than X, apply X to every child of Y.
-            Ordering::Greater => {
-                let children = y.children.map(yi, |node| self.and(node, xi));
-                (y.var.clone(), children)
-            }
-            // X and Y represent the same variable, merge their children.
-            Ordering::Equal => {
-                let children = x.children.apply(xi, &y.children, yi, |x, y| self.and(x, y));
-                (x.var.clone(), children)
-            }
-        };
-
-        // Create the output node.
-        let node = self.create_node(func, children);
-
-        // Memoize the result of this operation.
-        //
-        // ADDs often contain duplicated subgraphs in distinct branches due to the restricted
-        // variable ordering. Memoizing allows ADD operations to remain polynomial time.
-        self.state.cache.insert(key, node);
-
-        node
     }
 
     /// Returns `true` if there is no environment in which both marker trees can apply,

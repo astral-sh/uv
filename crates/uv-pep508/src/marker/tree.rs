@@ -2282,6 +2282,17 @@ mod test {
         );
     }
 
+    /// Sorting distinct extras forces the final merge to traverse the entire left half of the chain.
+    #[test]
+    fn parse_long_boolean_chain() {
+        let chain = (0..4096)
+            .map(|index| format!("extra == 'e{index:04}'"))
+            .join(" or ");
+        let marker = m(&chain);
+        assert!(!marker.is_true());
+        assert!(marker.or(m("extra != 'e4095'")).is_true());
+    }
+
     #[test]
     fn parse_constant_boolean_chain_trailing_error() {
         assert_snapshot!(parse_err("(extra == 'a' or extra != 'a') or (python_version < invalid)"), @"
