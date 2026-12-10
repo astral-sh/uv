@@ -1568,7 +1568,8 @@ fn tool_install_with_incompatible_build_constraints() -> Result<()> {
 
 #[test]
 fn tool_install_suggest_other_packages_with_executable() {
-    // FastAPI 0.111 is only available from this date onwards.
+    // FastAPI 0.111.1 relies on fastapi-cli for the executable. Starting in 0.112.0,
+    // FastAPI provides its own.
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-05-04T00:00:00Z")
         .with_filtered_exe_suffix()
@@ -1576,22 +1577,24 @@ fn tool_install_suggest_other_packages_with_executable() {
         .with_tool_dirs();
 
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("fastapi==0.111.0"), @"
+        .arg("--exclude-newer-package")
+        .arg("fastapi=2024-07-16T00:00:00Z")
+        .arg("fastapi==0.111.1"), @"
     exit_code: 2 (failure)
     ----- stdout -----
     No executables are provided by package `fastapi`; removing tool
 
     ----- stderr -----
-    Resolved 35 packages in [TIME]
-    Prepared 35 packages in [TIME]
-    Installed 35 packages in [TIME]
+    Resolved 33 packages in [TIME]
+    Prepared 33 packages in [TIME]
+    Installed 33 packages in [TIME]
      + annotated-types==0.6.0
      + anyio==4.3.0
      + certifi==2024.2.2
      + click==8.1.7
      + dnspython==2.6.1
      + email-validator==2.1.1
-     + fastapi==0.111.0
+     + fastapi==0.111.1
      + fastapi-cli==0.0.2
      + h11==0.14.0
      + httpcore==1.0.5
@@ -1602,7 +1605,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + markdown-it-py==3.0.0
      + markupsafe==2.1.5
      + mdurl==0.1.2
-     + orjson==3.10.3
      + pydantic==2.7.1
      + pydantic-core==2.18.2
      + pygments==2.17.2
@@ -1615,7 +1617,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + starlette==0.37.2
      + typer==0.12.3
      + typing-extensions==4.11.0
-     + ujson==5.9.0
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
