@@ -28,9 +28,6 @@ pub(super) fn is_publish_attestation(attestation: &Value) -> bool {
     else {
         return false;
     };
-    // gh-action-pypi-publish v1.10.0 used Pydantic 2.7.1, which wrapped base64 at 76 columns.
-    // https://github.com/pypa/gh-action-pypi-publish/blob/v1.10.0/requirements/runtime.txt#L76
-    let encoded: String = encoded.split_ascii_whitespace().collect();
     let Ok(statement) = BASE64_STANDARD.decode(encoded) else {
         return false;
     };
@@ -91,11 +88,9 @@ mod tests {
     fn recognizes_existing_publish_attestation() {
         let publish = BASE64_STANDARD
             .encode(br#"{"predicateType":"https://docs.pypi.org/attestations/publish/v1"}"#);
-        // Some sidecars wrap the base64 statement at 76 columns.
-        let (first, rest) = publish.split_at(76);
-        assert!(is_publish_attestation(&json!({"envelope": {
-            "statement": format!("{first}\n{rest}\n")
-        }})));
+        assert!(is_publish_attestation(
+            &json!({"envelope": {"statement": publish}})
+        ));
 
         let slsa = BASE64_STANDARD.encode(br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#);
         assert!(!is_publish_attestation(
