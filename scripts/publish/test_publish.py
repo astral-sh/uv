@@ -799,7 +799,8 @@ def main() -> int:
     with TemporaryDirectory(prefix="uv-publish-keyring-") as temporary:
         for name in targets:
             session = TargetSession(name, uv, Path(temporary))
-            if (version := PublishTest(session).run()) is not None:
+            version = PublishTest(session).run()
+            if version is not None:
                 published.append((session.target, version))
             if session.failed:
                 exit_code = 1
