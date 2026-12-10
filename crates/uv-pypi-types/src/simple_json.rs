@@ -13,8 +13,7 @@ use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifiers, VersionSpecifiersParseError};
 use uv_small_str::SmallString;
 
-use crate::ProjectStatus;
-use crate::lenient_requirement::LenientVersionSpecifiers;
+use crate::{LenientVersionSpecifiers, ProjectStatus};
 
 /// A collection of "files" from `PyPI`'s JSON API for a single package, as served by the
 /// `vnd.pypi.simple.v1` media type.
