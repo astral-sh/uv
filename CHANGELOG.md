@@ -6,66 +6,53 @@ Released on 2026-12-10.
 
 ### Enhancements
 
-- Show install commands as hints in `uv tool upgrade` errors ([#23594](https://github.com/astral-sh/uv/pull/23594))
+- Suggest `uv init` when a project command cannot find `pyproject.toml` ([astral-sh/uv#23580](https://github.com/astral-sh/uv/pull/23580))
+- Suggest the appropriate `uv tool install` command when an upgrade cannot repair a tool ([astral-sh/uv#23594](https://github.com/astral-sh/uv/pull/23594))
 
 ### Preview features
 
-- Add a preview feature for PyPI attestations ([#23427](https://github.com/astral-sh/uv/pull/23427))
-- Align planned and applied actions in `uv sync` reports ([#23627](https://github.com/astral-sh/uv/pull/23627))
-- Bypass proxy indexes in `uv publish` ([#23536](https://github.com/astral-sh/uv/pull/23536))
-- Configure when uv publish generates attestations ([#23428](https://github.com/astral-sh/uv/pull/23428))
-- Preserve machine-readable output across terminal settings ([#23520](https://github.com/astral-sh/uv/pull/23520))
-- Report lockfile replacements as updates in `uv sync` ([#23624](https://github.com/astral-sh/uv/pull/23624))
-- Sign and upload PyPI Publish attestations ([#23431](https://github.com/astral-sh/uv/pull/23431))
-- Stop saving proxy indexes in tool receipts ([#23544](https://github.com/astral-sh/uv/pull/23544))
+- Generate and upload PyPI Publish attestations during trusted publishing with the `pypi-attestations` preview feature ([astral-sh/uv#23422](https://github.com/astral-sh/uv/pull/23422), [astral-sh/uv#23423](https://github.com/astral-sh/uv/pull/23423), [astral-sh/uv#23424](https://github.com/astral-sh/uv/pull/23424), [astral-sh/uv#23425](https://github.com/astral-sh/uv/pull/23425), [astral-sh/uv#23427](https://github.com/astral-sh/uv/pull/23427), [astral-sh/uv#23431](https://github.com/astral-sh/uv/pull/23431))
+- Configure when `uv publish` generates attestations ([astral-sh/uv#23428](https://github.com/astral-sh/uv/pull/23428))
+- Preserve machine-readable output across color and quiet terminal settings ([astral-sh/uv#23520](https://github.com/astral-sh/uv/pull/23520))
+- Check upstream indexes directly when publishing through configured proxy indexes ([astral-sh/uv#23536](https://github.com/astral-sh/uv/pull/23536))
+- Use current proxy-index configuration instead of saved proxy settings when upgrading tools ([astral-sh/uv#23544](https://github.com/astral-sh/uv/pull/23544))
+- Accurately distinguish lockfile and environment creations, updates, and replacements in `uv sync` reports ([astral-sh/uv#23624](https://github.com/astral-sh/uv/pull/23624), [astral-sh/uv#23627](https://github.com/astral-sh/uv/pull/23627))
 
 ### Configuration
 
-- Warn and skip unknown settings in uv configuration files ([#23446](https://github.com/astral-sh/uv/pull/23446))
+- Warn about and skip unknown configuration keys while continuing to apply recognized settings, with literal dotted keys quoted in diagnostics ([astral-sh/uv#23446](https://github.com/astral-sh/uv/pull/23446), [astral-sh/uv#23453](https://github.com/astral-sh/uv/pull/23453))
 
 ### Bug fixes
 
-- Drop dependencies with impossible markers after merging resolver forks ([#23541](https://github.com/astral-sh/uv/pull/23541))
-- Exit with code `2` when a distribution download fails mid-stream ([#23657](https://github.com/astral-sh/uv/pull/23657))
-- Ignore index pins outside the supported Python range ([#23637](https://github.com/astral-sh/uv/pull/23637))
-- Quote literal dotted keys in unknown setting warnings ([#23453](https://github.com/astral-sh/uv/pull/23453))
-- Reject non-adjacent overlapping source markers ([#23631](https://github.com/astral-sh/uv/pull/23631))
-- Report invalid distribution metadata as a user failure in `uv publish` ([#23592](https://github.com/astral-sh/uv/pull/23592))
-- Report required environment creation or replacement in `uv sync --check` ([#23588](https://github.com/astral-sh/uv/pull/23588))
-- Require checked local sources for distribution builds and metadata ([#23628](https://github.com/astral-sh/uv/pull/23628))
-- Respect external constraints when `uv add` resolves again after setting bounds ([#23668](https://github.com/astral-sh/uv/pull/23668))
-- Return a failure status when removing managed Python installations fails ([#23587](https://github.com/astral-sh/uv/pull/23587))
-- Return exit code 1 for wheel format errors during installation ([#23613](https://github.com/astral-sh/uv/pull/23613))
-- Use classified errors for `uv python install` ([#23625](https://github.com/astral-sh/uv/pull/23625))
-- Use classified errors for `uv tool upgrade` ([#23623](https://github.com/astral-sh/uv/pull/23623))
-- Use the interpreter discovery exit code for `uv python find --script` ([#23589](https://github.com/astral-sh/uv/pull/23589))
-- Use the lock validation exit code for missing script lockfiles ([#23591](https://github.com/astral-sh/uv/pull/23591))
-- Use the underlying failure to select the exit code for `uv build` ([#23590](https://github.com/astral-sh/uv/pull/23590))
+- Respect external constraints when `uv add` resolves again after adding version bounds ([astral-sh/uv#23668](https://github.com/astral-sh/uv/pull/23668))
+- Prevent failed Git cache initialization from writing dependency refs into the surrounding project repository ([astral-sh/uv#23595](https://github.com/astral-sh/uv/pull/23595))
+- Avoid writing dependencies with impossible markers after resolver forks are merged ([astral-sh/uv#23541](https://github.com/astral-sh/uv/pull/23541))
+- Ignore explicit index pins that cannot apply to the project's supported Python versions ([astral-sh/uv#23637](https://github.com/astral-sh/uv/pull/23637))
+- Reject overlapping source markers even when the conflicting declarations are not adjacent ([astral-sh/uv#23631](https://github.com/astral-sh/uv/pull/23631))
+- Keep inferred dependency-group conflicts in a stable order so unchanged lockfiles remain valid ([astral-sh/uv#23561](https://github.com/astral-sh/uv/pull/23561))
+- Report required environment creation or replacement in `uv sync --check` ([astral-sh/uv#23588](https://github.com/astral-sh/uv/pull/23588))
+- Report filesystem errors while inspecting local build sources instead of treating the sources as missing ([astral-sh/uv#23628](https://github.com/astral-sh/uv/pull/23628))
+- Show server error messages when JSON content types include parameters or a resumed wheel download fails ([astral-sh/uv#23577](https://github.com/astral-sh/uv/pull/23577), [astral-sh/uv#23578](https://github.com/astral-sh/uv/pull/23578))
+- Exit with code `2` when a distribution download fails mid-stream ([astral-sh/uv#23657](https://github.com/astral-sh/uv/pull/23657))
+- Exit with code `1` for wheel format errors during installation ([astral-sh/uv#23613](https://github.com/astral-sh/uv/pull/23613))
+- Return a failure status when removing a managed Python installation fails ([astral-sh/uv#23587](https://github.com/astral-sh/uv/pull/23587))
+- Use the interpreter discovery exit code for `uv python find --script` ([astral-sh/uv#23589](https://github.com/astral-sh/uv/pull/23589))
+- Exit with code `1` when `--locked` or `--frozen` requires a missing script lockfile ([astral-sh/uv#23591](https://github.com/astral-sh/uv/pull/23591))
+- Exit with code `1` when `uv publish` encounters invalid distribution metadata or malformed attestations ([astral-sh/uv#23592](https://github.com/astral-sh/uv/pull/23592))
+- Select the `uv build` exit code from the underlying failure ([astral-sh/uv#23590](https://github.com/astral-sh/uv/pull/23590))
+- Classify `uv tool upgrade` failures consistently and report every requested tool failure ([astral-sh/uv#23623](https://github.com/astral-sh/uv/pull/23623))
+- Classify `uv python install` failures consistently while reporting independent failures together ([astral-sh/uv#23625](https://github.com/astral-sh/uv/pull/23625))
+- Show argument errors even with `-qq` ([astral-sh/uv#20626](https://github.com/astral-sh/uv/pull/20626))
 
 ### Documentation
 
-- Fix `uv -V` comment in `docs/getting-started/help.md` ([#23532](https://github.com/astral-sh/uv/pull/23532))
+- Add the required `conflicts` declaration to the PyTorch optional-dependency example ([astral-sh/uv#23610](https://github.com/astral-sh/uv/pull/23610))
+- Document that `uv -V` includes the build commit and date ([astral-sh/uv#23532](https://github.com/astral-sh/uv/pull/23532))
 
 ### Other changes
 
-- Accept `Content-Type` parameters when reading server error messages ([#23577](https://github.com/astral-sh/uv/pull/23577))
-- Add `conflicts` to PyTorch example in `docs/concepts/projects/dependencies.md` ([#23610](https://github.com/astral-sh/uv/pull/23610))
-- Add a hint to run `uv init` when `pyproject.toml` is missing ([#23580](https://github.com/astral-sh/uv/pull/23580))
-- Bump `tar-codec` to 0.0.21 ([#23673](https://github.com/astral-sh/uv/pull/23673))
-- Centralize Git LFS validation on the fetched checkout ([#23583](https://github.com/astral-sh/uv/pull/23583))
-- Limit Git repository discovery to the cache entry ([#23595](https://github.com/astral-sh/uv/pull/23595))
-- Pass the buildable source to build setup ([#23599](https://github.com/astral-sh/uv/pull/23599))
-- Pass transport settings through Git fetches ([#23596](https://github.com/astral-sh/uv/pull/23596))
-- Request a Fulcio certificate for the CI identity and check its public key ([#23422](https://github.com/astral-sh/uv/pull/23422))
-- Return the signed statement and its verification material from uv-sigstore ([#23425](https://github.com/astral-sh/uv/pull/23425))
-- Share Astral mirror selection for binary downloads ([#23585](https://github.com/astral-sh/uv/pull/23585))
-- Show argument errors with double quiet ([#20626](https://github.com/astral-sh/uv/pull/20626))
-- Show problem details when a resumed wheel download fails ([#23578](https://github.com/astral-sh/uv/pull/23578))
-- Sign the in-toto statement and encode its DSSE envelope ([#23423](https://github.com/astral-sh/uv/pull/23423))
-- Stabilize the order of inferred dependency group conflicts ([#23561](https://github.com/astral-sh/uv/pull/23561))
-- Standardize setup-uv usage ([#23534](https://github.com/astral-sh/uv/pull/23534))
-- Submit the envelope to Rekor and match the receipt to the submission ([#23424](https://github.com/astral-sh/uv/pull/23424))
-- Use targeted checkouts and 2-vCPU runners for pull request reviews ([#23559](https://github.com/astral-sh/uv/pull/23559))
+- Reject contiguous-file and directory-like hard-link entries when extracting tar archives ([astral-sh/uv#23673](https://github.com/astral-sh/uv/pull/23673))
+- Use Astral's mirror for Ruff and ty downloads selected from version manifests ([astral-sh/uv#23585](https://github.com/astral-sh/uv/pull/23585))
 
 ## 0.13.13
 
