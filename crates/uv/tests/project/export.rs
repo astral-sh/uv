@@ -6717,6 +6717,52 @@ fn pep_751_multi_use() -> Result<()> {
     Ok(())
 }
 
+/// Even an empty, non-default group can exclude a Python version supported by the project.
+#[test]
+fn pep_751_multi_use_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13" }
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let defaults = lock.member_default_groups(&app).expect("locked member");
+    let groups = DependencyGroups::default().with_defaults(defaults);
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("docs requires a newer Python");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because group `app:docs` requires Python `>=3.13`, which excludes versions supported by the lockfile (`>=3.12`)");
+
+    Ok(())
+}
+
 /// With no explicit selections, a single-use pylock includes the default group
 /// and omits the optional extra.
 #[test]

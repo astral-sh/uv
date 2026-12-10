@@ -3305,7 +3305,7 @@ impl Lock {
     }
 
     /// Return dependency group metadata for a workspace root without a `[project]` table.
-    pub fn workspace_group_metadata(&self) -> &BTreeMap<GroupName, GroupMetadata> {
+    fn workspace_group_metadata(&self) -> &BTreeMap<GroupName, GroupMetadata> {
         &self.manifest.group_requires_python
     }
 

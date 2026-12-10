@@ -32,19 +32,22 @@ use uv_fs::{PortablePathBuf, normalize_path, try_relative_to_if};
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
 use uv_normalize::{DefaultExtras, DefaultGroups, ExtraName, GroupName, PackageName};
-use uv_pep440::Version;
-use uv_pep508::{MarkerEnvironment, MarkerTree, VerbatimUrl};
+use uv_pep440::{Version, VersionSpecifiers};
+use uv_pep508::{MarkerEnvironment, MarkerExpression, MarkerTree, MarkerValueVersion, VerbatimUrl};
 use uv_platform_tags::{TagCompatibility, TagPriority, Tags};
 use uv_pypi_types::{HashDigests, Hashes, ParsedGitDirectoryUrl, VcsKind};
 use uv_redacted::SafeUrl;
 use uv_redacted::policy::{Raw, Stripped};
 use uv_small_str::SmallString;
 use uv_warnings::warn_user_once;
+use uv_workspace::RequiresPythonDeclaration;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
 use crate::lock::export::{ExportableRequirements, VirtualPackages, export_roots};
-use crate::lock::{Source, WheelTagHint, is_wheel_unreachable_for_marker};
+use crate::lock::{
+    Source, WheelTagHint, implicit_constraints_marker, is_wheel_unreachable_for_marker,
+};
 use crate::{Installable, InstallableRootKind, LockError, LockHashError};
 
 /// Format an array so that each element is on its own line and has a trailing comma.
@@ -80,6 +83,15 @@ pub enum PylockTomlErrorKind {
     },
     #[error("Package `{0}` requires Python {2}, but the target Python version is {1}")]
     IncompatibleRequiresPython(PackageName, Version, RequiresPython),
+    #[error(
+        "Cannot export a multi-use pylock.toml because group `{declaration}` requires Python \
+         `{requires_python}`, which excludes versions supported by the lockfile (`{locked}`)"
+    )]
+    MultiUseGroupRequiresPython {
+        declaration: RequiresPythonDeclaration,
+        requires_python: VersionSpecifiers,
+        locked: VersionSpecifiers,
+    },
     #[error(
         "Package `{0}` includes both a registry (`packages.wheels`) and a directory source (`packages.directory`)"
     )]
@@ -832,6 +844,50 @@ impl<'lock> PylockToml {
         Ok(groups.into_iter().cloned().collect())
     }
 
+    /// Check that every selectable dependency group supports every Python version
+    /// allowed by the lockfile and its supported environments.
+    ///
+    /// A multi-use pylock cannot reject Python 3.12 only when the installer selects a
+    /// group requiring Python 3.13. A file-wide requirement would reject every install
+    /// on 3.12, and package markers would silently skip the group's dependencies.
+    fn validate_multi_use_python_requirements(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        all_groups: &DependencyGroupsWithDefaults,
+    ) -> Result<(), PylockTomlErrorKind> {
+        let requirements = target.group_python_requirements(all_groups, prune);
+        if requirements.is_empty() {
+            return Ok(());
+        }
+
+        // RequiresPython::to_marker_tree uses only the outer bounds. Include exclusions
+        // like `!=3.13.*` on both the lockfile and the group.
+        let python_marker = |specifiers: &VersionSpecifiers| {
+            specifiers
+                .iter()
+                .fold(MarkerTree::TRUE, |marker, specifier| {
+                    marker.and(MarkerTree::expression(MarkerExpression::Version {
+                        key: MarkerValueVersion::PythonFullVersion,
+                        specifier: specifier.clone(),
+                    }))
+                })
+        };
+        let lock = target.lock();
+        let locked = lock.requires_python().specifiers();
+        let supported =
+            implicit_constraints_marker(python_marker(locked), lock.supported_environments());
+        for (declaration, requires_python) in requirements {
+            if !supported.implies(python_marker(&requires_python)).is_true() {
+                return Err(PylockTomlErrorKind::MultiUseGroupRequiresPython {
+                    declaration,
+                    requires_python,
+                    locked: locked.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a single-use [`PylockToml`] from a uv lockfile.
     ///
     /// `requires_python` must include the Python requirements of the selected groups
@@ -872,6 +928,8 @@ impl<'lock> PylockToml {
     ///
     /// `groups` supplies the target's default selection. The caller must ensure the available
     /// selections are compatible. Relative paths are based on `output_dir`.
+    ///
+    /// Returns an error if a selectable group excludes a Python version supported by the lock.
     pub fn from_lock_multi_use(
         target: &impl Installable<'lock>,
         index_locations: &IndexLocations,
@@ -885,6 +943,7 @@ impl<'lock> PylockToml {
             ExtrasSpecification::from_all_extras().with_defaults(DefaultExtras::default());
         let all_groups =
             DependencyGroups::from_all_groups().with_defaults(DefaultGroups::default());
+        Self::validate_multi_use_python_requirements(target, prune, &all_groups)?;
         let extras = Self::available_extras(target, prune, &all_groups)?;
         // Include inherited workspace groups even when they are not enabled by default.
         let dependency_groups = Self::selected_groups(target, prune, &all_groups)?;
