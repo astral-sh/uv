@@ -6717,6 +6717,85 @@ fn pep_751_multi_use() -> Result<()> {
     Ok(())
 }
 
+/// The member can select the workspace root's `dev` group, but the implicit `dev`
+/// default applies only to groups declared by the member itself.
+#[test]
+fn pep_751_multi_use_inherited_dev_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            dev = ["linter"]
+
+            [tool.uv.workspace]
+            members = ["app"]
+
+            [tool.uv.sources]
+            linter = { path = "linter" }
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let defaults = lock.member_default_groups(&app).expect("locked member");
+    let groups = DependencyGroups::default().with_defaults(defaults);
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "dev",
+    ]
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups"
+    directory = { path = "linter", editable = false }
+    "#);
+
+    Ok(())
+}
+
 /// Even an empty, non-default group can exclude a Python version supported by the project.
 #[test]
 fn pep_751_multi_use_group_requires_python() -> Result<()> {
