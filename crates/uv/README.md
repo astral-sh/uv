@@ -10,8 +10,8 @@ for more information.
 This crate is the entry point to the uv command-line interface. The Rust API exposed here is not
 considered public interface.
 
-This is version 0.13.13. The source can be found
-[here](https://github.com/astral-sh/uv/blob/0.13.13/crates/uv).
+This is version 0.13.14. The source can be found
+[here](https://github.com/astral-sh/uv/blob/0.13.14/crates/uv).
 
 The following uv workspace members are also available:
 
@@ -84,6 +84,7 @@ The following uv workspace members are also available:
 - [uv-scripts](https://crates.io/crates/uv-scripts)
 - [uv-settings](https://crates.io/crates/uv-settings)
 - [uv-shell](https://crates.io/crates/uv-shell)
+- [uv-sigstore](https://crates.io/crates/uv-sigstore)
 - [uv-small-str](https://crates.io/crates/uv-small-str)
 - [uv-state](https://crates.io/crates/uv-state)
 - [uv-static](https://crates.io/crates/uv-static)

@@ -413,7 +413,7 @@ impl EnvVars {
 
     /// Equivalent to the `--attestations` command-line argument in `uv publish`.
     /// Controls when uv generates PEP 740 publish attestations.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.14")]
     pub const UV_PUBLISH_ATTESTATIONS: &'static str = "UV_PUBLISH_ATTESTATIONS";
 
     /// Equivalent to the `--no-attestations` command-line argument in `uv publish`. If set,
@@ -1175,7 +1175,7 @@ impl EnvVars {
 
     /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
     #[attr_hidden]
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.14")]
     pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
 
     /// Used for testing GitLab CI trusted publishing.
