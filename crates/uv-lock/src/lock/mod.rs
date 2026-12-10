@@ -524,6 +524,23 @@ impl DependencyContext<'_> {
         marker.for_dependency_extra(extra)
     }
 
+    /// Return the environments where this section requests the given package extra.
+    fn requested_extra_marker(
+        self,
+        requirements: &BTreeSet<Requirement>,
+        package: &PackageName,
+        extra: &ExtraName,
+    ) -> MarkerTree {
+        requirements
+            .iter()
+            .filter(|requirement| {
+                &requirement.name == package && requirement.extras.contains(extra)
+            })
+            .fold(MarkerTree::FALSE, |marker, requirement| {
+                marker.or(self.requirement_marker(requirement.marker))
+            })
+    }
+
     /// Return the conflict item selected by this extra or dependency-group node, if any.
     fn selected_conflict(
         self,
@@ -685,14 +702,8 @@ impl<'a> LockedDependencyBuilder<'a> {
                     })
                 })
             {
-                let selected_marker = requirements
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.name == requirement.name && candidate.extras.contains(selected)
-                    })
-                    .fold(MarkerTree::FALSE, |marker, candidate| {
-                        marker.or(context.requirement_marker(candidate.marker))
-                    });
+                let selected_marker =
+                    context.requested_extra_marker(requirements, &requirement.name, selected);
                 requirement_marker = requirement_marker.and(selected_marker.negate());
             }
 
@@ -2239,20 +2250,17 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             {
                 forbidden_conflict.or(self.conflicting_alternatives(&selected));
             }
-            for extra in &dependency.extra {
-                if self
-                    .lock
-                    .conflicts
-                    .contains(&dependency.package_id.name, extra)
-                {
-                    forbidden_conflict.or(self.conflicting_alternatives(&ConflictItem::from((
-                        dependency.package_id.name.clone(),
-                        extra.clone(),
-                    ))));
-                }
+            let mut marker = dependency.complexified_marker;
+            let package = &dependency.package_id.name;
+            for extra in dependency
+                .extra
+                .iter()
+                .filter(|extra| self.lock.conflicts.contains(package, *extra))
+            {
+                let selected = ConflictItem::from((package.clone(), extra.clone()));
+                forbidden_conflict.or(self.conflicting_alternatives(&selected));
             }
 
-            let mut marker = dependency.complexified_marker;
             marker.and(activation);
             let target = self.lock.package(self.lock.by_id[&dependency.package_id]);
             for alternative in self
