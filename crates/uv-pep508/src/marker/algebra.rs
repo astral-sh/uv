@@ -451,52 +451,52 @@ impl InternerGuard<'_> {
             "`and_nontrivial` requires a non-trivial conjunction"
         );
 
-        // Conjunction is commutative, so either operand order shares one entry.
-        let key = |x, y| if x < y { (x, y) } else { (y, x) };
+        // Only sort the cache key. When equal version bounds have different spellings
+        // (e.g. `3.8` and `3.8.0`), operand order determines which one survives intersection.
+        let cache_key = |x, y| if x < y { (x, y) } else { (y, x) };
+        let root = cache_key(xi, yi);
 
-        // Even a flat marker can have one decision per term. Keep unfinished conjunctions
-        // on an explicit stack and memoize each result before revisiting its parents.
-        let mut pending = SmallVec::from_slice(&[key(xi, yi)]);
-        loop {
-            let &(xi, yi) = pending.last().expect("the root is pending until we return");
-            let result = if let Some(&result) = self.state.cache.get(&(xi, yi)) {
-                result
-            } else {
-                let depth = pending.len();
-                let mut and = |left: NodeId, right: NodeId| {
-                    if let Some(result) = left.and_trivial(right) {
-                        return result;
-                    }
-                    let pair = key(left, right);
-                    if let Some(&result) = self.state.cache.get(&pair) {
-                        return result;
-                    }
-                    // Both edge operations visit every child. Queue all missing pairs and
-                    // discard the edges containing placeholders until those pairs are cached.
-                    pending.push(pair);
-                    NodeId::FALSE
-                };
-
-                // Perform Shannon expansion on the higher order variable.
-                let (x, y) = (self.shared.node(xi), self.shared.node(yi));
-                let (var, children) = match x.var.cmp(&y.var) {
-                    Ordering::Less => (&x.var, x.children.map(xi, |node| and(node, yi))),
-                    Ordering::Greater => (&y.var, y.children.map(yi, |node| and(node, xi))),
-                    Ordering::Equal => (&x.var, x.children.apply(xi, &y.children, yi, and)),
-                };
-                if pending.len() > depth {
-                    continue;
-                }
-
-                let node = self.create_node(var.clone(), children);
-                self.state.cache.insert((xi, yi), node);
-                node
-            };
-            pending.pop();
-            if pending.is_empty() {
-                return result;
+        // A flat marker can have one decision per term. Use an explicit stack to
+        // finish each child conjunction before interning its parent.
+        let mut pending = SmallVec::from_slice(&[(xi, yi)]);
+        while let Some(&(xi, yi)) = pending.last() {
+            let key = cache_key(xi, yi);
+            if self.state.cache.contains_key(&key) {
+                pending.pop();
+                continue;
             }
+
+            let start = pending.len();
+            let mut and = |left: NodeId, right: NodeId| {
+                if let Some(result) = left.and_trivial(right) {
+                    return result;
+                }
+                if let Some(&result) = self.state.cache.get(&cache_key(left, right)) {
+                    return result;
+                }
+                // Both edge operations visit every child. Discard the temporary edges
+                // and rebuild them once all missing conjunctions are cached.
+                pending.push((left, right));
+                NodeId::FALSE
+            };
+
+            let (x, y) = (self.shared.node(xi), self.shared.node(yi));
+            let (var, children) = match x.var.cmp(&y.var) {
+                Ordering::Less => (&x.var, x.children.map(xi, |node| and(node, yi))),
+                Ordering::Greater => (&y.var, y.children.map(yi, |node| and(node, xi))),
+                Ordering::Equal => (&x.var, x.children.apply(xi, &y.children, yi, and)),
+            };
+            if pending.len() > start {
+                // Visit siblings in edge order so the first occurrence of a shared node wins.
+                pending[start..].reverse();
+                continue;
+            }
+
+            let node = self.create_node(var.clone(), children);
+            self.state.cache.insert(key, node);
+            pending.pop();
         }
+        self.state.cache[&root]
     }
 
     /// Returns `true` if there is no environment in which both marker trees can apply,
