@@ -26,7 +26,7 @@
       }
     },
     "attestations": {
-      "description": "Control when to generate PEP 740 publish attestations.\n\nWith the `pypi-attestations` preview feature enabled, uv signs distributions by default\nwhen using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even\non other indexes, or `never` to upload only attestations that already exist.\n\nSigning sends the filename and digest to Sigstore and records the signing identity and\nsignature in its public transparency log.",
+      "description": "Control when to generate PEP 740 publish attestations.\n\nWith the `pypi-attestations` preview feature enabled, uv signs distributions by default\nwhen using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even\non other indexes, or `never` to upload only attestations that already exist.\n\nSigning sends the filename and digest to Sigstore's public instance and records the\nsigning identity and signature in its public transparency log.",
       "anyOf": [
         {
           "$ref": "#/definitions/Attestations"

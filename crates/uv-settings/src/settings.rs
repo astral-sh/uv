@@ -2955,8 +2955,8 @@ pub struct PublishOptions {
     /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
     /// on other indexes, or `never` to upload only attestations that already exist.
     ///
-    /// Signing sends the filename and digest to Sigstore and records the signing identity and
-    /// signature in its public transparency log.
+    /// Signing sends the filename and digest to Sigstore's public instance and records the
+    /// signing identity and signature in its public transparency log.
     #[option(
         default = "never",
         value_type = "str",
