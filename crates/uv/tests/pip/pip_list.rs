@@ -955,3 +955,150 @@ fn list_prefix() -> Result<()> {
 
     Ok(())
 }
+
+/// With `sys-path-discovery`, packages that a `.pth` file adds to `sys.path` are listed, and
+/// `sys.path` is read again on every invocation.
+#[test]
+fn list_sys_path_discovery() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let dist_info = context
+        .temp_dir
+        .child("layer")
+        .child("inherited-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: inherited
+        Version: 1.0.0
+    "})?;
+    let pth = ChildPath::new(context.site_packages()).child("layer.pth");
+    pth.write_str(&context.temp_dir.child("layer").path().display().to_string())?;
+
+    uv_snapshot!(context.filters(), context.pip_list(), @"exit_code: 0 (success)");
+
+    uv_snapshot!(context.filters(), context.pip_list()
+        .arg("--preview-features")
+        .arg("sys-path-discovery"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Package   Version
+    --------- -------
+    inherited 1.0.0
+    ");
+
+    fs_err::remove_file(pth.path())?;
+
+    uv_snapshot!(context.filters(), context.pip_list()
+        .arg("--preview-features")
+        .arg("sys-path-discovery"), @"exit_code: 0 (success)");
+
+    Ok(())
+}
+
+/// With `sys-path-discovery`, packages on `PYTHONPATH` are listed.
+#[test]
+fn list_sys_path_discovery_pythonpath() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let dist_info = context
+        .temp_dir
+        .child("layer")
+        .child("inherited-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: inherited
+        Version: 1.0.0
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_list()
+        .arg("--preview-features")
+        .arg("sys-path-discovery")
+        .env(EnvVars::PYTHONPATH, context.temp_dir.child("layer").path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Package   Version
+    --------- -------
+    inherited 1.0.0
+    ");
+
+    Ok(())
+}
+
+/// With `sys-path-discovery`, startup output without a trailing newline does not hide packages on
+/// `PYTHONPATH`.
+#[test]
+fn list_sys_path_discovery_startup_output_without_newline() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let layer = context.temp_dir.child("layer");
+    let dist_info = layer.child("inherited-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: inherited
+        Version: 1.0.0
+    "})?;
+    layer
+        .child("sitecustomize.py")
+        .write_str("print('banner', end='')\n")?;
+
+    uv_snapshot!(context.filters(), context.pip_list()
+        .arg("--preview-features")
+        .arg("sys-path-discovery")
+        .env(EnvVars::PYTHONPATH, layer.path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Package   Version
+    --------- -------
+    inherited 1.0.0
+    ");
+
+    Ok(())
+}
+
+/// With `sys-path-discovery`, a failing `sitecustomize` warns and falls back to the environment's
+/// own packages instead of failing `uv pip list`.
+#[test]
+fn list_sys_path_discovery_broken_sitecustomize() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let layer = context.temp_dir.child("layer");
+    layer.create_dir_all()?;
+    layer
+        .child("sitecustomize.py")
+        .write_str("raise SystemExit(1)\n")?;
+
+    let dist_info = ChildPath::new(context.site_packages()).child("envpkg-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: envpkg
+        Version: 1.0.0
+    "})?;
+
+    let output = context
+        .pip_list()
+        .arg("--preview-features")
+        .arg("sys-path-discovery")
+        .env(EnvVars::PYTHONPATH, layer.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "expected `uv pip list` to succeed:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Failed to query"),
+        "expected a `sys.path` warning:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("envpkg"),
+        "expected environment packages:\n{stdout}"
+    );
+
+    Ok(())
+}

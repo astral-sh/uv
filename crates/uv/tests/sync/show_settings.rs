@@ -4117,6 +4117,7 @@ fn preview_features() {
     +            Http2KeepAlive,
     +            ProxyIndex,
     +            PypiAttestations,
+    +            SysPathDiscovery,
     +        ],
          },
          python_preference: Managed,
