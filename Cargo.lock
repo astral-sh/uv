@@ -7404,7 +7404,6 @@ dependencies = [
  "itertools 0.14.0",
  "jiff",
  "petgraph",
- "regex",
  "rkyv",
  "rustc-hash",
  "schemars",
