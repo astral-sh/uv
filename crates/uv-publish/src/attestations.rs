@@ -1,5 +1,3 @@
-use base64::Engine as _;
-use base64::prelude::BASE64_STANDARD;
 use reqwest_middleware::ClientWithMiddleware;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -7,8 +5,6 @@ use uv_pypi_types::HashDigest;
 use uv_sigstore::{SIGSTORE_AUDIENCE, sign_statement};
 
 use crate::trusted_publishing::{TrustedPublishingError, get_oidc_token};
-
-const PYPI_PUBLISH_V1: &str = "https://docs.pypi.org/attestations/publish/v1";
 
 #[derive(Debug, Error)]
 pub enum AttestationError {
@@ -18,21 +14,6 @@ pub enum AttestationError {
     MissingSigningIdentity,
     #[error(transparent)]
     Signing(#[from] uv_sigstore::SigningError),
-}
-
-/// Warehouse accepts at most one attestation per predicate type. Leave validation to the index.
-pub(super) fn is_publish_attestation(attestation: &Value) -> bool {
-    let Some(encoded) = attestation
-        .pointer("/envelope/statement")
-        .and_then(Value::as_str)
-    else {
-        return false;
-    };
-    let Ok(statement) = BASE64_STANDARD.decode(encoded) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&statement)
-        .is_ok_and(|statement| statement["predicateType"] == PYPI_PUBLISH_V1)
 }
 
 pub(super) async fn generate_attestation(
@@ -70,7 +51,7 @@ fn publish_statement(filename: &str, sha256: &str) -> String {
     json!({
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [{ "name": filename, "digest": { "sha256": sha256 } }],
-        "predicateType": PYPI_PUBLISH_V1,
+        "predicateType": "https://docs.pypi.org/attestations/publish/v1",
         "predicate": {},
     })
     .to_string()
@@ -78,25 +59,7 @@ fn publish_statement(filename: &str, sha256: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
-    use base64::prelude::BASE64_STANDARD;
-    use serde_json::json;
-
-    use super::{is_publish_attestation, publish_statement};
-
-    #[test]
-    fn recognizes_existing_publish_attestation() {
-        let publish = BASE64_STANDARD
-            .encode(br#"{"predicateType":"https://docs.pypi.org/attestations/publish/v1"}"#);
-        assert!(is_publish_attestation(
-            &json!({"envelope": {"statement": publish}})
-        ));
-
-        let slsa = BASE64_STANDARD.encode(br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#);
-        assert!(!is_publish_attestation(
-            &json!({"envelope": {"statement": slsa}})
-        ));
-    }
+    use super::publish_statement;
 
     #[test]
     fn publish_statement_subject() -> Result<(), serde_json::Error> {

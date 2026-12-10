@@ -7405,7 +7405,6 @@ dependencies = [
  "astral-reqwest-retry",
  "astral-tokio-tar",
  "async-compression",
- "base64 0.23.1",
  "fastrand",
  "fs-err",
  "futures",

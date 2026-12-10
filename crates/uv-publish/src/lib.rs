@@ -347,17 +347,20 @@ impl PreparedDistribution {
             let mut attestations = Vec::with_capacity(self.attestations.len());
             for attestation_path in &self.attestations {
                 let contents = fs_err::tokio::read_to_string(attestation_path).await?;
-                // The index is responsible for verifying supplied attestations.
                 let attestation =
                     serde_json::from_str::<serde_json::Value>(&contents).map_err(|err| {
                         PublishPrepareError::InvalidAttestation(attestation_path.clone(), err)
                     })?;
                 attestations.push(attestation);
             }
+            // Warehouse accepts only one attestation per predicate type. We use the filename
+            // to avoid duplicates and expect the index to validate the supplied attestation.
             if let Some(client) = signing_client
-                && !attestations
-                    .iter()
-                    .any(attestations::is_publish_attestation)
+                && !self.attestations.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".publish.attestation"))
+                })
             {
                 let attestation =
                     attestations::generate_attestation(client, &self.raw_filename, &sha256).await?;
