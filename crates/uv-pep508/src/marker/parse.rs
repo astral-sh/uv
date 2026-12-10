@@ -22,6 +22,7 @@ use crate::{
 pub(crate) enum MarkerContext {
     Environment,
     Dependency,
+    NamedRequirement { marker_start: usize },
     UnnamedRequirement { marker_start: usize },
 }
 
@@ -174,7 +175,9 @@ fn parse_marker_value<T: Pep508Url>(
                 })?;
             if value.is_variant() {
                 let offset = match context {
-                    MarkerContext::Dependency => return Ok(value),
+                    MarkerContext::Dependency | MarkerContext::NamedRequirement { .. } => {
+                        return Ok(value);
+                    }
                     MarkerContext::Environment => 0,
                     // Omit the URL, which may contain credentials.
                     MarkerContext::UnnamedRequirement { marker_start } => marker_start,
@@ -688,11 +691,29 @@ fn parse_extra_expr(
 fn parse_marker_expr<T: Pep508Url>(
     cursor: &mut Cursor,
     context: MarkerContext,
+    depth: usize,
     reporter: &mut impl Reporter,
 ) -> Result<Option<MarkerTree>, Pep508Error<T>> {
     cursor.eat_whitespace();
     if let Some(start_pos) = cursor.eat_char('(') {
-        let marker = parse_marker_or(cursor, context, reporter)?;
+        // Bound stack use as each group recurses through both `or` and `and`.
+        const MAX_DEPTH: usize = 32;
+        if depth >= MAX_DEPTH {
+            let offset = match context {
+                MarkerContext::Environment | MarkerContext::Dependency => 0,
+                MarkerContext::NamedRequirement { marker_start }
+                | MarkerContext::UnnamedRequirement { marker_start } => marker_start,
+            };
+            return Err(Pep508Error {
+                message: Pep508ErrorSource::String(format!(
+                    "Exceeded maximum marker nesting depth of {MAX_DEPTH}"
+                )),
+                start: start_pos - offset,
+                len: 1,
+                input: cursor.to_string().split_off(offset),
+            });
+        }
+        let marker = parse_marker_or(cursor, context, depth + 1, reporter)?;
         cursor.next_expect_char(')', start_pos)?;
         Ok(marker)
     } else {
@@ -707,13 +728,14 @@ fn parse_marker_expr<T: Pep508Url>(
 fn parse_marker_and<T: Pep508Url>(
     cursor: &mut Cursor,
     context: MarkerContext,
+    depth: usize,
     reporter: &mut impl Reporter,
 ) -> Result<Option<MarkerTree>, Pep508Error<T>> {
     parse_marker_op(
         cursor,
         "and",
         MarkerTree::and,
-        |cursor, reporter| parse_marker_expr(cursor, context, reporter),
+        |cursor, reporter| parse_marker_expr(cursor, context, depth, reporter),
         reporter,
     )
 }
@@ -725,13 +747,14 @@ fn parse_marker_and<T: Pep508Url>(
 fn parse_marker_or<T: Pep508Url>(
     cursor: &mut Cursor,
     context: MarkerContext,
+    depth: usize,
     reporter: &mut impl Reporter,
 ) -> Result<Option<MarkerTree>, Pep508Error<T>> {
     parse_marker_op(
         cursor,
         "or",
         MarkerTree::or,
-        |cursor, reporter| parse_marker_and(cursor, context, reporter),
+        |cursor, reporter| parse_marker_and(cursor, context, depth, reporter),
         reporter,
     )
 }
@@ -800,7 +823,7 @@ pub(crate) fn parse_markers_cursor_with_context<T: Pep508Url>(
     context: MarkerContext,
     reporter: &mut impl Reporter,
 ) -> Result<Option<MarkerTree>, Pep508Error<T>> {
-    let marker = parse_marker_or(cursor, context, reporter)?;
+    let marker = parse_marker_or(cursor, context, 0, reporter)?;
     cursor.eat_whitespace();
     if let Some((pos, unexpected)) = cursor.next() {
         // If we're here, both parse_marker_or and parse_marker_and returned because the next

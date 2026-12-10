@@ -3149,6 +3149,19 @@ mod test {
     }
 
     #[test]
+    fn marker_nesting_limit() {
+        // This marker is nested 32 levels deep.
+        let nested =
+            "((((((((((((((((((((((((((((((((os_name == 'nt'))))))))))))))))))))))))))))))))";
+        assert_eq!(
+            m(&format!("{nested} and {nested} or {nested}")),
+            m("os_name == 'nt'")
+        );
+
+        assert!(MarkerTree::from_str(&format!("({nested})")).is_err());
+    }
+
+    #[test]
     fn wrong_quotes_dot_star() {
         assert_snapshot!(
             parse_err(r#"python_version == "3.8".* and python_version >= "3.8""#),
