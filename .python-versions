@@ -7,8 +7,8 @@
 # to use the versions of Python embedded in the local checkout of `uv`.
 
 # Keep Python 3.14 first for development tools with dependencies that lack Python 3.15 wheels.
-3.14.10
-3.15.2
+3.14.11
+3.15.3
 3.13.18
 3.12.16
 3.11.18
@@ -19,7 +19,7 @@
 3.13.0
 # Free-threaded versions required for testing
 3.13.18t
-3.14.10t
+3.14.11t
 # Pre-release version required for testing
 3.16.0a2
 
