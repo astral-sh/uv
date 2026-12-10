@@ -7435,6 +7435,7 @@ dependencies = [
  "uv-preview",
  "uv-pypi-types",
  "uv-redacted",
+ "uv-sigstore",
  "uv-static",
  "uv-warnings",
  "wiremock",

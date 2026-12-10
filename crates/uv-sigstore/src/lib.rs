@@ -19,6 +19,9 @@ use thiserror::Error;
 use fulcio::{FulcioError, SigstoreToken};
 use rekor::RekorError;
 
+/// The OIDC audience Fulcio accepts when issuing signing certificates.
+pub const SIGSTORE_AUDIENCE: &str = "sigstore";
+
 /// Failure to sign a statement or obtain its verification material.
 #[derive(Debug, Error)]
 pub enum SigningError {

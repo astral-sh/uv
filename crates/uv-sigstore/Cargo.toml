@@ -2,7 +2,6 @@
 name = "uv-sigstore"
 version = "0.0.103"
 description = "This is an internal component crate of uv"
-publish = false
 edition = { workspace = true }
 rust-version = { workspace = true }
 homepage = { workspace = true }
