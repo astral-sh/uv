@@ -202,22 +202,23 @@ pub async fn export(
 
     // Determine the output format.
     let output_format = |output_file: Option<&Path>| {
-        format.unwrap_or_else(|| {
-            if output_file
-                .and_then(Path::extension)
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-            {
-                ExportFormat::RequirementsTxt
-            } else if output_file
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str)
-                .is_some_and(is_pylock_toml)
-            {
-                ExportFormat::PylockToml
-            } else {
-                ExportFormat::RequirementsTxt
-            }
-        })
+        if let Some(format) = format {
+            return format;
+        }
+        if output_file
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            ExportFormat::RequirementsTxt
+        } else if output_file
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .is_some_and(is_pylock_toml)
+        {
+            ExportFormat::PylockToml
+        } else {
+            ExportFormat::RequirementsTxt
+        }
     };
     if single_use {
         let has_pylock = match &batch {
