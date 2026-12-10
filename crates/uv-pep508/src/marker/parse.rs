@@ -22,7 +22,7 @@ use crate::{
 pub(crate) enum MarkerContext {
     Environment,
     Dependency,
-    NamedUrlRequirement { marker_start: usize },
+    NamedRequirement { marker_start: usize },
     UnnamedRequirement { marker_start: usize },
 }
 
@@ -175,7 +175,7 @@ fn parse_marker_value<T: Pep508Url>(
                 })?;
             if value.is_variant() {
                 let offset = match context {
-                    MarkerContext::Dependency | MarkerContext::NamedUrlRequirement { .. } => {
+                    MarkerContext::Dependency | MarkerContext::NamedRequirement { .. } => {
                         return Ok(value);
                     }
                     MarkerContext::Environment => 0,
@@ -701,8 +701,7 @@ fn parse_marker_expr<T: Pep508Url>(
         if depth >= MAX_DEPTH {
             let offset = match context {
                 MarkerContext::Environment | MarkerContext::Dependency => 0,
-                // Omit the URL, which may contain credentials.
-                MarkerContext::NamedUrlRequirement { marker_start }
+                MarkerContext::NamedRequirement { marker_start }
                 | MarkerContext::UnnamedRequirement { marker_start } => marker_start,
             };
             return Err(Pep508Error {
