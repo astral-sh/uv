@@ -1342,7 +1342,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
     );
 }
 
-/// Both successful and failed dry runs finalize the session without uploading.
+/// Both successful and failed dry runs finalize the session without uploading or signing.
 #[tokio::test]
 async fn trusted_publishing_dry_run() {
     let context = uv_test::test_context!("3.12").with_filtered_sizes();
@@ -1358,6 +1358,10 @@ async fn trusted_publishing_dry_run() {
 
     uv_snapshot!(context.filters(), context.publish()
         .arg("--dry-run")
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
         .arg("--trusted-publishing")
         .arg("always")
         .arg("--publish-url")
@@ -1704,6 +1708,93 @@ fn dry_run_reports_all_errors() {
     Found issues with 2 files
     "
     );
+}
+
+#[test]
+fn required_attestations_with_trusted_publishing_disabled() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--trusted-publishing")
+        .arg("never")
+        .arg(dummy_wheel()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to https://upload.pypi.org/legacy/
+    error: Cannot generate PyPI Publish attestations because trusted publishing is disabled
+    ");
+}
+
+/// Requiring signing makes a failure to obtain trusted publishing credentials fatal, even when
+/// trusted publishing would normally fall back to another credential source.
+#[tokio::test]
+async fn required_attestations_report_trusted_publishing_error() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_/oidc/audience"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "audience": "pypi" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg(dummy_wheel())
+        .env(EnvVars::GITLAB_CI, "true"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to http://[LOCALHOST]/upload
+    error: Failed to obtain token for trusted publishing
+      cause: Failed to discover OIDC token
+      cause: GitLab CI detection error
+      cause: ID token variable not found: PYPI_ID_TOKEN
+    ");
+}
+
+/// A PyPI token cannot sign an attestation. If signing fails, revoke the token without uploading.
+#[tokio::test]
+async fn publish_attestations_missing_sigstore_token() {
+    let context = uv_test::test_context_with_versions!(&[]).with_filtered_sizes();
+    let server = MockServer::start().await;
+    mock_trusted_publishing(&server, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/upload"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg(dummy_wheel())
+        .env(EnvVars::GITLAB_CI, "true")
+        .env_remove(EnvVars::SIGSTORE_ID_TOKEN)
+        .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to http://[LOCALHOST]/upload
+    Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
+    error: Failed to publish: [WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl
+      cause: Failed to sign the PyPI Publish attestation
+      cause: Failed to obtain an OIDC token for the `sigstore` audience
+      cause: Failed to discover OIDC token
+      cause: GitLab CI detection error
+      cause: ID token variable not found: SIGSTORE_ID_TOKEN
+    ");
 }
 
 /// Preparation validates attestations, including during dry runs, unless they are disabled.

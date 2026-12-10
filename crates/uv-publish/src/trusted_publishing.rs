@@ -180,7 +180,7 @@ pub(crate) trait TrustedPublishingService {
 }
 
 /// Perform ambient OIDC token discovery.
-async fn get_oidc_token(
+pub(crate) async fn get_oidc_token(
     audience: &str,
     client: &ClientWithMiddleware,
 ) -> Result<Option<ambient_id::IdToken>, TrustedPublishingError> {

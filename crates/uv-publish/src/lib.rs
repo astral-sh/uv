@@ -1,5 +1,3 @@
-// TODO: Drop this test-only gate when the signing PR in this stack uses the statement in uploads.
-#[cfg(test)]
 mod attestations;
 mod trusted_publishing;
 
@@ -20,6 +18,7 @@ use reqwest::header::{
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Response, StatusCode};
+use reqwest_middleware::ClientWithMiddleware;
 use reqwest_retry::RetryError;
 use reqwest_retry::policies::ExponentialBackoff;
 use rustc_hash::FxHashMap;
@@ -38,7 +37,7 @@ use uv_client::{
     ProblemDetails, RegistryClientBuilder, RequestBuilder, RetryParsingError, RetryState,
     is_media_type,
 };
-use uv_configuration::{KeyringProviderType, TrustedPublishing};
+use uv_configuration::{Attestations, KeyringProviderType, TrustedPublishing};
 use uv_distribution_filename::{DistFilename, SourceDistExtension, SourceDistFilename};
 use uv_distribution_types::{IndexCapabilities, IndexUrl};
 use uv_extract::hash::Hasher;
@@ -72,6 +71,8 @@ pub enum PublishError {
     PublishSend(PathBuf, Box<SafeUrl>, #[source] Box<PublishSendError>),
     #[error("Failed to obtain token for trusted publishing")]
     TrustedPublishing(#[from] Box<TrustedPublishingError>),
+    #[error("Cannot generate PyPI Publish attestations because trusted publishing is disabled")]
+    AttestationsWithTrustedPublishingDisabled,
     #[error("{0} are not allowed when using trusted publishing")]
     MixedCredentials(String),
     #[error("Failed to query check URL")]
@@ -123,6 +124,8 @@ pub enum PublishPrepareError {
     TokioTarRead(String, #[source] io::Error),
     #[error("Invalid PEP 740 attestation (not JSON): {0}")]
     InvalidAttestation(PathBuf, #[source] serde_json::Error),
+    #[error("Failed to sign the PyPI Publish attestation")]
+    Signing(#[from] attestations::AttestationError),
 }
 
 impl PublishPrepareError {
@@ -140,7 +143,7 @@ impl PublishPrepareError {
             Self::Metadata(err) => is_archive_validation_failure(err),
             Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
             Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
-            Self::InvalidHeaderValue(_) => false,
+            Self::InvalidHeaderValue(_) | Self::Signing(_) => false,
         }
     }
 }
@@ -314,6 +317,7 @@ impl PreparedDistribution {
         &self,
         reporter: Arc<impl Reporter>,
         tar_backend: TarBackend,
+        signing_client: Option<&ClientWithMiddleware>,
     ) -> Result<(FormMetadata, Option<String>, u64), PublishError> {
         let size = fs_err::tokio::metadata(&self.file)
             .await
@@ -343,11 +347,23 @@ impl PreparedDistribution {
             let mut attestations = Vec::with_capacity(self.attestations.len());
             for attestation_path in &self.attestations {
                 let contents = fs_err::tokio::read_to_string(attestation_path).await?;
-                // Only validate that attestations are JSON; their interior structure is not checked.
                 let attestation =
                     serde_json::from_str::<serde_json::Value>(&contents).map_err(|err| {
                         PublishPrepareError::InvalidAttestation(attestation_path.clone(), err)
                     })?;
+                attestations.push(attestation);
+            }
+            // Warehouse accepts only one attestation per predicate type. We use the filename
+            // to avoid duplicates and expect the index to validate the supplied attestation.
+            if let Some(client) = signing_client
+                && !self.attestations.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".publish.attestation"))
+                })
+            {
+                let attestation =
+                    attestations::generate_attestation(client, &self.raw_filename, &sha256).await?;
                 attestations.push(attestation);
             }
             // PEP 740 specifies the `attestations` field as a JSON array of attestation objects.
@@ -387,6 +403,7 @@ pub struct PublishSession<'a> {
     oidc_client: &'a BaseClient,
     retry_policy: ExponentialBackoff,
     tar_backend: TarBackend,
+    signing_client: Option<&'a ClientWithMiddleware>,
     check_url_client: Option<CheckUrlClient<'a>>,
     download_concurrency: Semaphore,
 }
@@ -667,6 +684,13 @@ pub async fn check_trusted_publishing(
     }
 }
 
+/// Whether the destination is one of PyPI's public upload services.
+fn is_public_pypi(url: &SafeUrl) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(url.host_str(), Some("upload.pypi.org" | "test.pypi.org"))
+}
+
 impl<'a> PublishSession<'a> {
     /// Start a session with resolved credentials and configured HTTP clients.
     ///
@@ -688,6 +712,7 @@ impl<'a> PublishSession<'a> {
             oidc_client,
             retry_policy,
             tar_backend,
+            signing_client: None,
             check_url_client: None,
             // Check URL requests are made one at a time against a single index.
             download_concurrency: Semaphore::new(1),
@@ -701,6 +726,27 @@ impl<'a> PublishSession<'a> {
     pub fn with_credentials_prompt(mut self, prompt: CredentialsPrompt) -> Self {
         self.credentials_prompt = Some(prompt);
         self
+    }
+
+    /// Configure signing after resolving the upload credentials. Warehouse verifies attestations
+    /// against the Trusted Publisher that minted those credentials. For other indexes, require
+    /// explicit opt-in before sending potentially private distribution details to Sigstore.
+    pub fn configure_attestations(&mut self, mode: Attestations) -> Result<(), PublishError> {
+        let trusted = matches!(
+            self.credentials,
+            PublishingCredentials::TrustedPublishing(_)
+        );
+        let sign = match mode {
+            Attestations::Never => false,
+            Attestations::Automatic => trusted && is_public_pypi(&self.publish_url),
+            Attestations::Always if !trusted => {
+                return Err(PublishError::AttestationsWithTrustedPublishingDisabled);
+            }
+            Attestations::Always => true,
+        };
+        self.signing_client =
+            sign.then(|| self.oidc_client.for_host(&self.publish_url).raw_client());
+        Ok(())
     }
 
     /// Configure the index used to skip existing distributions and detect raced uploads.
@@ -745,7 +791,10 @@ impl<'a> PublishSession<'a> {
         prepared: &PreparedDistribution,
         reporter: Arc<impl Reporter>,
     ) -> Result<(), PublishError> {
-        prepared.read_metadata(reporter, self.tar_backend).await?;
+        // Never write to the public transparency log during a dry run.
+        prepared
+            .read_metadata(reporter, self.tar_backend, None)
+            .await?;
         Ok(())
     }
 
@@ -760,7 +809,7 @@ impl<'a> PublishSession<'a> {
         reporter: Arc<impl Reporter>,
     ) -> Result<UploadOutcome, PublishError> {
         let (form_metadata, attestations, size) = prepared
-            .read_metadata(reporter.clone(), self.tar_backend)
+            .read_metadata(reporter.clone(), self.tar_backend, self.signing_client)
             .await?;
         reporter.on_upload_ready(&prepared.filename, size)?;
 
@@ -2043,7 +2092,7 @@ mod tests {
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter), TarBackend::default())
+            .read_metadata(Arc::new(DummyReporter), TarBackend::default(), None)
             .await
             .expect("Failed to read upload metadata");
 
@@ -2171,7 +2220,7 @@ mod tests {
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter), TarBackend::default())
+            .read_metadata(Arc::new(DummyReporter), TarBackend::default(), None)
             .await
             .expect("Failed to read upload metadata");
 

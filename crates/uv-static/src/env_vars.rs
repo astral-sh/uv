@@ -1173,6 +1173,11 @@ impl EnvVars {
     #[attr_added_in("0.8.18")]
     pub const PYPI_ID_TOKEN: &'static str = "PYPI_ID_TOKEN";
 
+    /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
+    #[attr_hidden]
+    #[attr_added_in("next release")]
+    pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
+
     /// Used for testing GitLab CI trusted publishing.
     #[attr_hidden]
     #[attr_added_in("0.8.18")]
