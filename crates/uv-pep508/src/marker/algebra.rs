@@ -458,6 +458,7 @@ impl InternerGuard<'_> {
     }
 
     /// Compute a missing conjunction, keeping the traversal's stack frame off the cache-hit path.
+    #[inline(never)]
     fn and_uncached(&mut self, xi: NodeId, yi: NodeId) -> NodeId {
         // A flat marker can have one decision per term. Use an explicit stack to
         // finish each child conjunction before interning its parent.
