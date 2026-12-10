@@ -17049,7 +17049,7 @@ fn reject_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
     let wheel = wheel_with_entrypoint(&context, "gui_scripts", "nested/../normalized-gui")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -17071,7 +17071,7 @@ fn reject_normalized_wheel_entrypoint_paths() -> Result<()> {
     let wheel = wheel_with_entrypoint(&context, "console_scripts", "nested/../normalized-script")?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -17097,7 +17097,7 @@ fn reject_invalid_gui_wheel_entrypoint_before_install() -> Result<()> {
     )?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
