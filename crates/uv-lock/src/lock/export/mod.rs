@@ -114,6 +114,18 @@ impl<'lock> ExportableRequirements<'lock> {
 
     /// Build the export graph with a marker for each selected root extra and dependency group.
     ///
+    /// For selections fixed at export time, both callbacks return [`MarkerTree::TRUE`].
+    /// For a multi-use `pylock.toml`, they return conditions the installer evaluates.
+    /// The graph combines markers along each dependency path with `and`, then combines
+    /// alternative paths to the same package with `or`.
+    ///
+    /// For example, suppose the `pdf` extra requires `renderer[fonts]` and the non-default
+    /// `docs` group requires `renderer`. Either selection installs `renderer`, so its marker
+    /// is `'pdf' in extras or 'docs' in dependency_groups`. Only `pdf` requests `fonts`,
+    /// so a package needed only by `renderer[fonts]` gets the marker `'pdf' in extras`.
+    /// If the project also requires `renderer` unconditionally, `renderer` needs no marker
+    /// and the condition on its optional dependency stays the same.
+    ///
     /// The group callback receives the owning package, or `None` for a workspace without a
     /// root project. Production roots remain unconditional.
     fn from_lock_with_selection_markers(
