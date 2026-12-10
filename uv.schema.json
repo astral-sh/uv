@@ -25,6 +25,17 @@
         "$ref": "#/definitions/TrustedHost"
       }
     },
+    "attestations": {
+      "description": "Control when to generate PEP 740 publish attestations.\n\nWith the `pypi-attestations` preview feature enabled, uv signs distributions by default\nwhen using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even\non other indexes, or `never` to upload only attestations that already exist.\n\nSigning sends the filename and digest to Sigstore's public instance and records the\nsigning identity and signature in its public transparency log.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Attestations"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "audit": {
       "anyOf": [
         {
@@ -813,6 +824,26 @@
           "description": "Render each annotation on its own line.",
           "type": "string",
           "const": "split"
+        }
+      ]
+    },
+    "Attestations": {
+      "description": "When to generate a PEP 740 publish attestation for each distribution.",
+      "oneOf": [
+        {
+          "description": "Sign when using trusted publishing on PyPI or TestPyPI.",
+          "type": "string",
+          "const": "automatic"
+        },
+        {
+          "description": "Require signing, including on other indexes. Fails without trusted publishing.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Do not generate attestations. Matching attestation files are still uploaded.",
+          "type": "string",
+          "const": "never"
         }
       ]
     },

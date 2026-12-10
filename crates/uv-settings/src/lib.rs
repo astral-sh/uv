@@ -585,6 +585,7 @@ fn warn_uv_toml_masked_fields(options: &Options) {
             PublishOptions {
                 publish_url,
                 trusted_publishing,
+                attestations,
                 check_url,
             },
         add: AddOptions { add_bounds },
@@ -780,6 +781,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
     }
     if trusted_publishing.is_some() {
         masked_fields.push("trusted-publishing");
+    }
+    if attestations.is_some() {
+        masked_fields.push("attestations");
     }
     if check_url.is_some() {
         masked_fields.push("check-url");
