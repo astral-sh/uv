@@ -20,7 +20,7 @@ Released on 2026-12-10.
 
 ### Configuration
 
-- Warn about and skip unknown configuration keys while continuing to apply recognized settings, with literal dotted keys quoted in diagnostics ([astral-sh/uv#23446](https://github.com/astral-sh/uv/pull/23446), [astral-sh/uv#23453](https://github.com/astral-sh/uv/pull/23453))
+- Warn about and skip unknown configuration keys while continuing to apply recognized settings ([astral-sh/uv#23446](https://github.com/astral-sh/uv/pull/23446), [astral-sh/uv#23453](https://github.com/astral-sh/uv/pull/23453))
 
 ### Bug fixes
 
