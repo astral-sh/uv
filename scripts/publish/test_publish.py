@@ -413,17 +413,24 @@ class PublishTest:
     def __init__(self, session: TargetSession):
         self.session = session
         self.target = session.target
-        self.published_version: Version | None = None
 
-    def run(self):
-        """Run the publish scenarios in dependency order."""
-        project = self._publish_fresh()
-        self._verify_same_file_reupload(project)
-        self._verify_existing_files_skipped(project)
-        self._verify_modified_files_rejected(project)
+    def run(self) -> Version | None:
+        """Return the published version even if a subsequent check fails."""
+        project = None
+        with self.session:
+            project = self._publish_fresh()
+            if self.target.attestations:
+                self._wait_for_index(project.version)
+                self._check_index_for_provenance(project)
+
+            self._verify_same_file_reupload(project)
+            self._verify_existing_files_skipped(project)
+            self._verify_modified_files_rejected(project)
+
+        return project.version if project is not None else None
 
     def _publish_fresh(self) -> BuiltProject:
-        """Publish a new project version and verify its attestations."""
+        """Publish a new project version."""
         project_name = self.target.project_name
 
         print(f"\nPublish {project_name} for {self.session.name}", file=sys.stderr)
@@ -443,12 +450,6 @@ class PublishTest:
             project,
             ("--publish-url", self.target.publish_url),
         )
-        self.published_version = project.version
-
-        if self.target.attestations:
-            self._wait_for_index(project.version)
-            self._check_index_for_provenance(project)
-
         return project
 
     def _verify_same_file_reupload(self, project: BuiltProject):
@@ -798,12 +799,8 @@ def main() -> int:
     with TemporaryDirectory(prefix="uv-publish-keyring-") as temporary:
         for name in targets:
             session = TargetSession(name, uv, Path(temporary))
-            test = PublishTest(session)
-            with session:
-                test.run()
-
-            if test.published_version is not None:
-                published.append((session.target, test.published_version))
+            if (version := PublishTest(session).run()) is not None:
+                published.append((session.target, version))
             if session.failed:
                 exit_code = 1
                 break
