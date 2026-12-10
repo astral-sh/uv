@@ -5,19 +5,10 @@
 #     "keyring",
 #     "keyrings-alt",
 #     "packaging>=24.1,<25",
-#     "pypi-attestations>=0.0.28",
-#     "sigstore>=4.4.0",
 # ]
 # [tool.uv]
 # no-build = true
 # exclude-newer = "P7D"
-#
-# [tool.uv.exclude-newer-package]
-# # Override the seven-day cutoff to allow sigstore 4.5.1, recommended by
-# # Python's security announcement in response to the eMudhra incident.
-# # Remove this cutoff once 4.5.1 is seven days old, so later sigstore
-# # releases can be selected after the seven-day wait.
-# sigstore = "2026-10-20T15:12:51Z"
 # ///
 
 """Test `uv publish`.
@@ -92,10 +83,6 @@ from typing import IO
 import httpx
 from keyrings.alt.file import PlaintextKeyring
 from packaging.version import Version
-from pypi_attestations import Attestation, Distribution
-from sigstore import oidc
-from sigstore.models import ClientTrustConfig
-from sigstore.sign import SigningContext
 
 TEST_PYPI_PUBLISH_URL = "https://test.pypi.org/legacy/"
 TEST_PYPI_INDEX_URL = "https://test.pypi.org/simple/"
@@ -437,8 +424,11 @@ class PublishTest:
 
         project = self._build_project(self._fresh_version())
 
+        # Only sign the fresh upload: retries in later scenarios exercise the index's handling
+        # of existing files and don't need another public transparency log entry.
+        destination = ("--publish-url", self.target.publish_url)
         if self.target.attestations:
-            self._create_attestations(project)
+            destination += ("--preview-features", "pypi-attestations")
 
         print(
             f"\n=== 1. Publishing a new version: "
@@ -446,10 +436,7 @@ class PublishTest:
             file=sys.stderr,
         )
 
-        self.session.publish(
-            project,
-            ("--publish-url", self.target.publish_url),
-        )
+        self.session.publish(project, destination)
         return project
 
     def _verify_same_file_reupload(self, project: BuiltProject):
@@ -704,37 +691,14 @@ class PublishTest:
             )
             response.raise_for_status()
 
-        data = response.json()
-        for file_data in data["files"]:
-            if str(project.version) in file_data["filename"] and not file_data.get(
-                "provenance"
-            ):
-                raise RuntimeError(
-                    f"Missing provenance for {self.target.project_name} "
-                    f"{project.version} file {file_data['filename']}"
-                )
-
-    @staticmethod
-    def _create_attestations(project: BuiltProject):
-        """Create a Sigstore attestation for each distribution."""
-        trust = ClientTrustConfig.production()
-        identity = oidc.detect_credential()
-
-        if not identity:
-            raise RuntimeError("Failed to detect OIDC credential for signing")
-
-        identity_token = oidc.IdentityToken(identity)
-        context = SigningContext.from_trust_config(trust)
-
-        with context.signer(identity_token=identity_token) as signer:
-            for filename in project.filenames:
-                dist_path = project.root / "dist" / filename
-                distribution = Distribution.from_file(dist_path)
-                attestation = Attestation.sign(signer, distribution)
-                attestation_path = dist_path.with_suffix(
-                    dist_path.suffix + ".publish.attestation"
-                )
-                attestation_path.write_text(attestation.model_dump_json())
+        files_with_provenance = {
+            file["filename"]
+            for file in response.json()["files"]
+            if file.get("provenance")
+        }
+        missing = set(project.filenames) - files_with_provenance
+        if missing:
+            raise RuntimeError(f"Missing provenance for {', '.join(sorted(missing))}")
 
     @staticmethod
     def _fresh_version() -> Version:
