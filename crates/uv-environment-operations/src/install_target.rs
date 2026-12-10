@@ -13,10 +13,10 @@ use uv_configuration::{
 use uv_distribution_types::{Index, RequiresPython, Resolution};
 use uv_lock::{Installable, InstallableRootKind, Lock, LockError, Package};
 use uv_normalize::{DEV_DEPENDENCIES, ExtraName, GroupName, PackageName};
+use uv_pep508::Requirement;
 use uv_platform_tags::Tags;
 use uv_pypi_types::{
-    DependencyGroupSpecifier, DependencyGroups, LenientRequirement, ResolverMarkerEnvironment,
-    VerbatimParsedUrl,
+    DependencyGroupSpecifier, DependencyGroups, ResolverMarkerEnvironment, VerbatimParsedUrl,
 };
 use uv_python_discovery::ProjectPythonRequirement;
 use uv_python_discovery::PythonRequirementSource;
@@ -523,7 +523,7 @@ impl<'lock> InstallTarget<'lock> {
     /// Return an iterator over all requirements defined by the target.
     pub(crate) fn requirements(
         &self,
-    ) -> impl Iterator<Item = Cow<'lock, uv_pep508::Requirement<VerbatimParsedUrl>>> {
+    ) -> impl Iterator<Item = Cow<'lock, Requirement<VerbatimParsedUrl>>> {
         match self {
             Self::Project { workspace, .. }
             | Self::Projects { workspace, .. }
@@ -593,10 +593,7 @@ impl<'lock> InstallTarget<'lock> {
                                 .chain(optional_dependencies)
                                 .chain(dependency_groups)
                                 .filter_map(|requires_dist| {
-                                    LenientRequirement::<VerbatimParsedUrl>::from_str(requires_dist)
-                                        .map(uv_pep508::Requirement::from)
-                                        .map(Cow::Owned)
-                                        .ok()
+                                    Requirement::from_str(requires_dist).map(Cow::Owned).ok()
                                 })
                                 .chain(dev_dependencies.map(Cow::Borrowed))
                         })),
