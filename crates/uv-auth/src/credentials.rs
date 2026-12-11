@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::str::{FromStr, Utf8Error};
@@ -18,6 +17,7 @@ use thiserror::Error;
 
 use uv_netrc::Netrc;
 use uv_redacted::SafeUrl;
+use uv_secret::Secret;
 use uv_static::EnvVars;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,64 +86,48 @@ impl From<Option<String>> for Username {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Password(String);
+pub struct Password(Secret<String>);
 
 impl Password {
     pub fn new(password: String) -> Self {
-        Self(password)
+        Self(Secret::from(password))
     }
 
     /// Return the [`Password`] as a string slice.
     fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.0.expose()
     }
 }
 
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "****")
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Deserialize)]
 #[serde(transparent)]
-pub struct Token(Vec<u8>);
+pub struct Token(Secret<Vec<u8>>);
 
 impl Token {
-    pub(crate) fn new(token: Vec<u8>) -> Self {
-        Self(token)
+    pub(crate) fn new(token: impl Into<Vec<u8>>) -> Self {
+        Self(Secret::new(token))
     }
 
     /// Return the [`Token`] as a byte slice.
-    fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
-    /// Convert the [`Token`] into its underlying [`Vec<u8>`].
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.0
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.0.expose()
     }
 
     /// Return whether the [`Token`] is empty.
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_slice().is_empty()
     }
 }
 
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "****")
-    }
-}
 impl Credentials {
     /// Create a set of HTTP Basic Authentication credentials.
     #[allow(dead_code)]
     pub fn basic(username: Option<String>, password: Option<String>) -> Self {
         Self::Basic {
             username: Username::new(username),
-            password: password.map(Password),
+            password: password.map(Password::new),
         }
     }
 
@@ -218,7 +202,7 @@ impl Credentials {
 
         Some(Self::Basic {
             username: Username::new(Some(entry.login.clone())),
-            password: Some(Password(entry.password.clone())),
+            password: Some(Password::new(entry.password.clone())),
         })
     }
 
@@ -247,7 +231,7 @@ impl Credentials {
             .map(|password| {
                 percent_encoding::percent_decode_str(password)
                     .decode_utf8()
-                    .map(|password| Password(password.into_owned()))
+                    .map(|password| Password::new(password.into_owned()))
                     .map_err(CredentialsFromUrlError::InvalidPasswordUtf8)
             })
             .transpose()?;
@@ -317,16 +301,13 @@ impl Credentials {
             } else {
                 Some(password.to_string())
             };
-            return Some(Self::Basic {
-                username: Username::new(username),
-                password: password.map(Password),
-            });
+            return Some(Self::basic(username, password));
         }
 
         // Parse a `Bearer` authentication header.
         if let Some(token) = header.as_bytes().strip_prefix(b"Bearer ") {
             return Some(Self::Bearer {
-                token: Token::new(token.to_vec()),
+                token: Token::new(token),
             });
         }
 
@@ -862,7 +843,7 @@ mod tests {
     fn test_password_redaction() {
         let credentials =
             Credentials::basic(Some(String::from("user")), Some(String::from("password")));
-        insta::assert_compact_debug_snapshot!(credentials, @r#"Basic { username: Username(Some("user")), password: Some(****) }"#);
+        insta::assert_compact_debug_snapshot!(credentials, @r#"Basic { username: Username(Some("user")), password: Some(Password(****)) }"#);
     }
 
     /// Bearer credentials should be redacted in debug output.
@@ -870,6 +851,6 @@ mod tests {
     fn test_bearer_token_redaction() {
         let token = "super_secret_token";
         let credentials = Credentials::bearer(token.into());
-        insta::assert_compact_debug_snapshot!(credentials, @"Bearer { token: **** }");
+        insta::assert_compact_debug_snapshot!(credentials, @"Bearer { token: Token(****) }");
     }
 }
