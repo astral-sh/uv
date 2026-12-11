@@ -6019,6 +6019,7 @@ dependencies = [
  "test-case",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "uv-distribution-filename",
@@ -6038,6 +6039,7 @@ dependencies = [
  "uv-version",
  "uv-warnings",
  "walkdir",
+ "zip-codec",
 ]
 
 [[package]]
@@ -8243,8 +8245,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uv-fs",
+ "uv-preview",
  "which",
  "windows",
+ "zip-codec",
 ]
 
 [[package]]
