@@ -250,6 +250,7 @@ pub async fn sync_from_lock<'a>(
         maybe_check_malware(
             &target,
             &resolution,
+            installation_plan.retained(),
             &malware_check_client_builder,
             concurrency,
             cache,
@@ -332,6 +333,7 @@ pub async fn sync_from_lock<'a>(
     maybe_check_malware(
         &target,
         &resolution,
+        installation_plan.retained(),
         &malware_check_client_builder,
         concurrency,
         cache,

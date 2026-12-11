@@ -137,7 +137,8 @@ impl RemovalPolicy<'_> {
 
 /// Keep distributions matching the predicate installed by excluding them from the uninstall plan.
 fn keep_installed(mut plan: Plan, keep: impl Fn(&InstalledDist) -> bool) -> Plan {
-    plan.extraneous.retain(|dist| !keep(dist));
+    plan.retained
+        .extend(plan.extraneous.extract_if(.., |dist| keep(dist)));
     plan
 }
 

@@ -328,7 +328,6 @@ impl<'a> Planner<'a> {
         let mut cached = vec![];
         let mut remote = vec![];
         let mut reinstalls = vec![];
-        let mut extraneous = vec![];
 
         // TODO(charlie): There are a few assumptions here that are hard to spot:
         //
@@ -802,27 +801,25 @@ impl<'a> Planner<'a> {
             remote.push(dist.clone());
         }
 
-        // Remove any unnecessary packages.
-        if site_packages.any() {
-            // Retain seed packages unless: (1) the virtual environment was created by uv and
-            // (2) the `--seed` argument was not passed to `uv venv`.
-            let seed_packages = !venv.cfg().is_ok_and(|cfg| cfg.is_uv() && !cfg.is_seed());
-            for dist_info in site_packages {
-                if seed_packages && is_seed_package(&dist_info, venv) {
-                    debug!("Preserving seed package: {dist_info}");
-                    continue;
-                }
-
-                debug!("Unnecessary package: {dist_info}");
-                extraneous.push(dist_info);
+        // Retain seed packages in seeded and externally managed environments.
+        let preserve_seeds =
+            site_packages.any() && !venv.cfg().is_ok_and(|cfg| cfg.is_uv() && !cfg.is_seed());
+        let (retained, extraneous) = site_packages.into_iter().partition(|dist| {
+            if preserve_seeds && is_seed_package(dist, venv) {
+                debug!("Preserving seed package: {dist}");
+                true
+            } else {
+                debug!("Unnecessary package: {dist}");
+                false
             }
-        }
+        });
 
         Ok(Plan {
             cached,
             remote,
             reinstalls,
             extraneous,
+            retained,
         })
     }
 }
@@ -887,10 +884,13 @@ pub struct Plan {
     /// Any distributions that are already installed in the current environment, and are
     /// _not_ necessary to satisfy the requirements.
     pub extraneous: Vec<InstalledDist>,
+
+    /// Installed distributions outside the selected resolution that the plan keeps.
+    pub retained: Vec<InstalledDist>,
 }
 
 impl Plan {
-    /// Returns `true` if the plan is empty.
+    /// Returns `true` if the plan has no distributions to install or remove.
     pub fn is_empty(&self) -> bool {
         self.cached.is_empty()
             && self.remote.is_empty()
@@ -915,6 +915,7 @@ impl Plan {
             remote,
             reinstalls,
             extraneous,
+            retained,
         } = self;
 
         // Partition the remote distributions based on the predicate function.
@@ -947,6 +948,7 @@ impl Plan {
             remote: left_remote,
             reinstalls: left_reinstalls,
             extraneous: left_extraneous,
+            retained,
         };
 
         // The right plan will only contain the remote distributions that did not match the predicate,
@@ -956,6 +958,7 @@ impl Plan {
             remote: right_remote,
             reinstalls: right_reinstalls,
             extraneous: right_extraneous,
+            retained: Vec::new(),
         };
 
         (left_plan, right_plan)
