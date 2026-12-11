@@ -1010,13 +1010,7 @@ impl RegistryClient {
 
         let cache_key = format!(
             "variants-json-{}",
-            cache_digest(&(
-                url.as_str(),
-                file.hashes
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            ))
+            metadata_cache_digest(&url, &file.hashes)
         );
         let cache_entry = self.cache.entry(
             CacheBucket::Wheels,
@@ -1195,10 +1189,15 @@ impl RegistryClient {
             let path = format!("{}.metadata", url.path());
             url.set_path(&path);
 
+            let cache_key = if hashes.is_empty() {
+                filename.cache_key()
+            } else {
+                format!("metadata-{}", metadata_cache_digest(&url, hashes))
+            };
             let cache_entry = self.cache.entry(
                 CacheBucket::Wheels,
                 WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
-                format!("{}.msgpack", filename.cache_key()),
+                format!("{cache_key}.msgpack"),
             );
             // Select the sidecar policy through the original index, even if another index shares
             // the proxy's URL. The cache entry itself belongs to the effective endpoint.
@@ -1211,7 +1210,7 @@ impl RegistryClient {
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
             let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
+                let lock_entry = cache_entry.with_file(format!("{cache_key}.lock"));
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
@@ -1554,6 +1553,13 @@ impl FlatIndexCache {
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
+}
+
+fn metadata_cache_digest(url: &SafeUrl, hashes: &HashDigests) -> String {
+    cache_digest(&(
+        url.as_str(),
+        hashes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    ))
 }
 
 /// Verify all hashes advertised for a metadata file.
