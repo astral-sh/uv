@@ -442,6 +442,7 @@ impl NetworkSettings {
 #[derive(Debug, Clone)]
 pub struct CacheSettings {
     pub no_cache: bool,
+    pub centralized_project_envs: bool,
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -458,6 +459,9 @@ impl CacheSettings {
                 .then_some(true)
                 .combine(environment.no_cache.value)
                 .combine(workspace.and_then(|workspace| workspace.globals.no_cache))
+                .unwrap_or(false),
+            centralized_project_envs: workspace
+                .and_then(|options| options.centralized_project_envs)
                 .unwrap_or(false),
             cache_dir: args
                 .cache_dir

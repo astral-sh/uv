@@ -1064,7 +1064,8 @@ dependencies = [
 
 #[test]
 fn workspace_metadata_sync_centralized_environment() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
 
     context.temp_dir.child("pyproject.toml").write_str(
         r#"

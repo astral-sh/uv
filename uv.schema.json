@@ -84,6 +84,13 @@
         "$ref": "#/definitions/CacheKey"
       }
     },
+    "centralized-project-envs": {
+      "description": "Whether to store default project environments in the uv cache and link them from\n`.venv`. This feature is in preview.\n\nSet this in a user or system `uv.toml`, or in a file selected with `--config-file`.\nuv ignores this setting in automatically discovered project configuration.\n\nThe `centralized-project-envs` preview feature silences the experimental warning.\nIt does not enable this setting.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "check-url": {
       "description": "Check an index URL for existing files to skip duplicate uploads.\n\nThis option allows retrying publishing that failed after only some, but not all files have\nbeen uploaded, and handles error due to parallel uploads of the same file.\n\nBefore uploading, the index is checked. If the exact same file already exists in the index,\nthe file will not be uploaded. If an error occurred during the upload, the index is checked\nagain, to handle cases where the identical file was uploaded twice in parallel.\n\nThe exact behavior will vary based on the index. When uploading to PyPI, uploading the same\nfile succeeds even without `--check-url`, while most other indexes error.\n\nThe index must provide one of the supported hashes (SHA-256, SHA-384, or SHA-512).",
       "anyOf": [

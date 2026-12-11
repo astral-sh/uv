@@ -172,6 +172,8 @@ pub struct Cache {
     /// Included to ensure that the temporary directory exists for the length of the operation, but
     /// is dropped at the end as appropriate.
     temp_dir: Option<Arc<tempfile::TempDir>>,
+    /// Whether to store default project environments in the cache.
+    centralized_project_envs: bool,
     /// The storage accounting used when removing cache entries.
     removal_accounting: RemovalAccounting,
 }
@@ -184,6 +186,7 @@ impl Cache {
             refresh: Refresh::None(Timestamp::now()),
             temp_dir: None,
             lock_file: None,
+            centralized_project_envs: false,
             removal_accounting: RemovalAccounting::Coarse,
         }
     }
@@ -196,6 +199,7 @@ impl Cache {
             refresh: Refresh::None(Timestamp::now()),
             temp_dir: Some(Arc::new(temp_dir)),
             lock_file: None,
+            centralized_project_envs: false,
             removal_accounting: RemovalAccounting::Coarse,
         })
     }
@@ -204,6 +208,20 @@ impl Cache {
     #[must_use]
     pub fn with_refresh(self, refresh: Refresh) -> Self {
         Self { refresh, ..self }
+    }
+
+    /// Set whether to store default project environments in the cache.
+    #[must_use]
+    pub fn with_centralized_project_envs(self, enabled: bool) -> Self {
+        Self {
+            centralized_project_envs: enabled,
+            ..self
+        }
+    }
+
+    /// Whether the user requested storing default project environments in the cache.
+    pub fn centralized_project_envs(&self) -> bool {
+        self.centralized_project_envs
     }
 
     /// Set the storage accounting used when removing cache entries.
@@ -235,6 +253,7 @@ impl Cache {
             refresh,
             temp_dir,
             lock_file,
+            centralized_project_envs,
             removal_accounting,
         } = self;
 
@@ -258,6 +277,7 @@ impl Cache {
             refresh,
             temp_dir,
             lock_file: Some(Arc::new(lock_file)),
+            centralized_project_envs,
             removal_accounting,
         })
     }
@@ -271,6 +291,7 @@ impl Cache {
             refresh,
             temp_dir,
             lock_file,
+            centralized_project_envs,
             removal_accounting,
         } = self;
 
@@ -284,6 +305,7 @@ impl Cache {
                 refresh,
                 temp_dir,
                 lock_file: Some(Arc::new(lock_file)),
+                centralized_project_envs,
                 removal_accounting,
             }),
             None => Err(Self {
@@ -291,6 +313,7 @@ impl Cache {
                 refresh,
                 lock_file,
                 temp_dir,
+                centralized_project_envs,
                 removal_accounting,
             }),
         }
