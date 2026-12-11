@@ -290,8 +290,10 @@ fn install_http_wheel_hashes_trailing_bytes() -> Result<()> {
             server.url(),
         ))?;
 
-    // Disable ZIP validation so extraction succeeds without consuming the trailing bytes.
+    // Disabling validation selects the streaming reader even with the ZIP preview enabled.
+    // The hash must cover the trailing bytes that the reader leaves behind.
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "zip-codec"])
         .arg("--no-index")
         .arg("--require-hashes")
         .arg("-r")

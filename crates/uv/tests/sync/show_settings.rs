@@ -4125,6 +4125,7 @@ fn preview_features() {
     +            Http2KeepAlive,
     +            ProxyIndex,
     +            PypiAttestations,
+    +            ZipCodec,
     +        ],
          },
          python_preference: Managed,

@@ -16,4 +16,6 @@ exclusions = [
   { name = "astral_async_zip", reason = "Maintained by Astral." },
   { name = "tar-codec", reason = "Maintained by Astral." },
   { name = "tar-framing", reason = "Maintained by Astral." },
+  { name = "zip-codec", reason = "Maintained by Astral." },
+  { name = "zip-framing", reason = "Maintained by Astral." },
 ]

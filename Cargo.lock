@@ -6703,9 +6703,11 @@ dependencies = [
  "tracing",
  "uv-distribution-filename",
  "uv-macros",
+ "uv-preview",
  "uv-pypi-types",
  "uv-static",
  "uv-threads",
+ "zip-codec",
 ]
 
 [[package]]
@@ -7310,7 +7312,6 @@ version = "0.0.106"
 dependencies = [
  "anstream",
  "anyhow",
- "astral_async_zip",
  "clap",
  "ctrlc",
  "fs-err",
@@ -7345,6 +7346,7 @@ dependencies = [
  "uv-distribution-types",
  "uv-environment-operations",
  "uv-errors",
+ "uv-extract",
  "uv-fs",
  "uv-git",
  "uv-git-types",
@@ -9148,6 +9150,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "zip-codec"
+version = "0.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3817c97e14d65b69e3cc7ef33fb412ab0d840c00b7c9a5b6d53c66fb584a25a"
+dependencies = [
+ "archive-trait",
+ "flate2",
+ "thiserror",
+ "tokio",
+ "zip-framing",
+]
+
+[[package]]
+name = "zip-framing"
+version = "0.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc26edca18543a5bb81158cb3655721a0a3ba1976e120d6036231c0b697384ec"
+dependencies = [
+ "crc32fast",
+ "memchr",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

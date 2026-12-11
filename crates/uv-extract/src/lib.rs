@@ -1,7 +1,9 @@
 pub use error::{Error, is_transport_error};
 use regex::regex;
 pub use sync::*;
+use uv_preview::ZipBackend;
 use uv_static::EnvVars;
+use zip_codec::{DecodeError, DecodePolicy, ExtraFieldPolicy, ExtraHeaderId, ZipArchive};
 
 mod archive_path;
 pub mod dirhash;
@@ -12,6 +14,28 @@ mod sync;
 mod vendor;
 
 static REPLACEMENT_CHARACTER: &str = "\u{FFFD}";
+
+/// Select `async-zip` when validation is disabled because `zip-codec` always checks framing.
+pub(crate) fn zip_reader_backend() -> ZipBackend {
+    match ZipBackend::current() {
+        ZipBackend::ZipCodec if insecure_no_validate() => ZipBackend::AsyncZip,
+        backend => backend,
+    }
+}
+
+/// Open a ZIP archive with uv's validation policy.
+pub(crate) async fn open_zip<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+    reader: R,
+) -> Result<ZipArchive<R>, DecodeError> {
+    // Info-ZIP includes timestamps and ownership metadata in wheels such as PyTorch's.
+    let fields = [
+        ExtraHeaderId::ExtendedTimestamp,
+        ExtraHeaderId::InfoZipOwnership,
+    ];
+    let policy =
+        DecodePolicy::default().extra_field_policy(ExtraFieldPolicy::AllowListed(fields.into()));
+    ZipArchive::open_with_policy(reader, policy).await
+}
 
 /// Validate that a given filename (e.g. reported by a ZIP archive's
 /// local file entries or central directory entries) is "safe" to use.
