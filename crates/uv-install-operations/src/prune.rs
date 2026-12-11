@@ -60,7 +60,7 @@ impl RemovalPolicy<'_> {
             .map(|dist| (dist.name(), dist))
             .collect();
         let modifiers = lock.dependency_modifiers();
-        let installed = InstalledGraph::new(&site_packages, &selected, &markers, &modifiers);
+        let mut installed = InstalledGraph::new(&site_packages, &selected, &markers, &modifiers);
         let candidates = {
             // Virtual packages and distributions with unreadable metadata can use the
             // previous lock. An absent distribution owns no installed dependencies.
@@ -116,6 +116,16 @@ impl RemovalPolicy<'_> {
             .iter()
             .map(|dist| (dist.name().clone(), None))
             .filter(|state| !candidates.contains(state));
+        // Installed requirements identify candidates even if the project now excludes
+        // them. Apply exclusions only when deciding what the new environment needs.
+        for ((name, extra), dependencies) in &mut installed.edges {
+            if extra.is_some()
+                && let Some(version) = selected.get(name).and_then(|dist| dist.version())
+            {
+                dependencies.retain(|(dep, _)| !modifiers.is_excluded_for(name, version, dep));
+            }
+        }
+
         // The resolution covers selected base requirements. Extras may only have
         // been requested by an unselected group or another installed package.
         let retained = |(name, extra): &State| {
@@ -269,19 +279,7 @@ impl InstalledGraph {
                 }
             };
             installed.readable.insert(distribution.name().clone());
-            // Use the installed wheel's requirements for extras, including indirect
-            // requests. For selected packages, workspace exclusions still apply.
-            let managed = selected.contains_key(distribution.name());
             for dependency in &requirements {
-                if managed
-                    && modifiers.is_excluded_for(
-                        distribution.name(),
-                        distribution.version(),
-                        &dependency.name,
-                    )
-                {
-                    continue;
-                }
                 let would_break = if let Some(VersionOrUrl::VersionSpecifier(specifier)) =
                     &dependency.version_or_url
                 {
@@ -293,6 +291,12 @@ impl InstalledGraph {
                             .get_packages(&dependency.name)
                             .iter()
                             .any(|dist| specifier.contains(dist.version()))
+                        && !(selected.contains_key(distribution.name())
+                            && modifiers.is_excluded_for(
+                                distribution.name(),
+                                distribution.version(),
+                                &dependency.name,
+                            ))
                 } else {
                     false
                 };
