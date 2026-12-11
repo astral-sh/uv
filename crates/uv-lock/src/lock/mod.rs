@@ -1734,6 +1734,7 @@ struct DependencySources<'lock> {
     requirements: Constraints,
     indexes: DependencyIndexes,
     package_markers: PackageMarkers<'lock>,
+    later_indexes: FxHashSet<Source>,
 }
 
 /// Index declarations shared across dependency sections.
@@ -2878,7 +2879,7 @@ impl Lock {
             lock
         };
         Ok(if metadata_free {
-            lock.without_package_metadata()
+            lock.without_package_metadata(&Source::later_indexes(index_locations, root))
         } else {
             lock
         })
@@ -3124,7 +3125,7 @@ impl Lock {
     /// Local declarations can be reread from disk. Remote URL and Git declarations remain in the
     /// lockfile so freshness checks can determine offline whether a source is requested or stale.
     #[must_use]
-    fn without_package_metadata(mut self) -> Self {
+    fn without_package_metadata(mut self, later_indexes: &FxHashSet<Source>) -> Self {
         let workspace_root = self.root().map(|package| package.id.clone());
         let mut omitted_metadata = false;
         for package in &mut self.packages {
@@ -3161,6 +3162,14 @@ impl Lock {
                 {
                     continue;
                 }
+            }
+            // Keep the declarations for a genuine fallback. The locked
+            // registry alone cannot distinguish it from a removed pin.
+            if self.manifest.members.is_empty()
+                && package
+                    .needs_group_index_metadata(&package.metadata.dependency_groups, later_indexes)
+            {
+                continue;
             }
             omitted_metadata |= package.has_metadata();
             package.metadata = PackageMetadata::default();
@@ -4246,6 +4255,18 @@ impl Lock {
             .collect::<Vec<_>>();
 
         let normalizer = RequirementNormalizer::new(root, &self.requires_python);
+
+        // Without declarations, a removed pin looks like an unpinned fallback.
+        // Treat the lock as stale even if an older lock recorded a genuine fallback.
+        if missing_metadata
+            && self.members().is_empty()
+            && package
+                .needs_group_index_metadata(&dependency_groups, &source_requirements.later_indexes)
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MissingIndexMetadata(package.id.name.clone()),
+            ));
+        }
 
         // Dynamic metadata may contain flattened recursive extras.
         let flattened = if package.is_dynamic() || missing_metadata {
@@ -6473,6 +6494,7 @@ impl Lock {
             indexes,
             requirements: Constraints::from_requirements(source_requirements.into_iter()),
             package_markers: reachability.package_markers,
+            later_indexes: Source::later_indexes(database.client().index_locations(), root),
         })
     }
 
@@ -6851,6 +6873,9 @@ pub enum LockSatisfactionError {
         BTreeSet<ExtraName>,
         BTreeSet<ExtraName>,
     ),
+    /// The lock cannot distinguish a group dependency's fallback from a removed index pin.
+    #[error("Could not verify the index for a dependency group of `{0}`")]
+    MissingIndexMetadata(PackageName),
     /// A package in the lockfile contains different `dependency-groups` metadata than expected.
     #[error("{}", dependency_group_changes(Some(&package_label(.0, .1.as_ref())), .2, .3))]
     MismatchedPackageDependencyGroups(
@@ -8360,6 +8385,35 @@ impl Package {
         &self.dependencies
     }
 
+    /// Does an unpinned group dependency use a later searchable registry?
+    fn needs_group_index_metadata(
+        &self,
+        groups: &BTreeMap<GroupName, Box<[Requirement]>>,
+        later_indexes: &FxHashSet<Source>,
+    ) -> bool {
+        // A backend can expand recursive extras before uv applies sources,
+        // so comparing saved declarations can force a build for a dynamic version.
+        if self.is_dynamic() || !self.id.source.is_implicit_root() || later_indexes.is_empty() {
+            return false;
+        }
+        groups.iter().any(|(group, requirements)| {
+            let context = DependencyContext::Group(group);
+            context.dependencies(self).iter().any(|dependency| {
+                later_indexes.contains(&dependency.package_id.source)
+                    && requirements.iter().any(|requirement| {
+                        &requirement.name == dependency.package_name()
+                            && matches!(
+                                requirement.source,
+                                RequirementSource::Registry { index: None, .. }
+                            )
+                            && !context
+                                .requirement_marker(requirement.marker)
+                                .is_disjoint(dependency.complexified_marker.pep508())
+                    })
+            })
+        })
+    }
+
     /// Returns all production, optional, and development dependencies of the [`Package`].
     fn all_dependencies(&self) -> impl Iterator<Item = &Dependency> {
         self.dependencies
@@ -8842,6 +8896,25 @@ impl Source {
         } else {
             Ok(Self::Directory(path.into_boxed_path()))
         }
+    }
+
+    /// Return named searchable registries after the first, ignoring its aliases.
+    /// With the default index strategy, removing a pin to the first registry
+    /// still selects it when it supplies the package.
+    fn later_indexes(indexes: &IndexLocations, root: &Path) -> FxHashSet<Self> {
+        // A file index for another platform may not have a usable local path.
+        // It still occupies its position in the search order.
+        let mut sources = indexes.indexes();
+        let first = sources
+            .next()
+            .and_then(|index| Self::from_index_url(index.url(), root).ok());
+        // Adding an index before unnamed default PyPI shouldn't invalidate
+        // every dependency that came from PyPI.
+        sources
+            .filter(|index| index.name.is_some())
+            .filter_map(|index| Self::from_index_url(index.url(), root).ok())
+            .filter(|source| Some(source) != first.as_ref())
+            .collect()
     }
 
     fn from_index_url(index_url: &IndexUrl, root: &Path) -> Result<Self, LockError> {
