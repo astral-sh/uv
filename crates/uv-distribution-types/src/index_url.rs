@@ -57,7 +57,7 @@ impl IndexUrl {
     }
 
     /// Return whether this URL and `other` refer to the same package index.
-    pub(crate) fn is_same_index(&self, other: &Self) -> bool {
+    pub fn is_same_index(&self, other: &Self) -> bool {
         RealmRef::from(self.url()) == RealmRef::from(other.url())
             && CanonicalUrl::new(self.url().clone()) == CanonicalUrl::new(other.url().clone())
     }
@@ -126,10 +126,21 @@ impl IndexUrl {
         }
     }
 
+    /// Return the credential specificity of this index URL (`2` for username and password, `1` for
+    /// username only, `0` for none).
+    pub fn credential_specificity(&self) -> u8 {
+        let url = self.url();
+        match (!url.username().is_empty(), url.password().is_some()) {
+            (_, true) => 2,
+            (true, false) => 1,
+            (false, false) => 0,
+        }
+    }
+
     /// Return the redacted URL for the index, omitting any sensitive credentials.
     pub fn without_credentials(&self) -> Cow<'_, SafeUrl> {
         let url = self.url();
-        if url.username().is_empty() && url.password().is_none() {
+        if self.credential_specificity() == 0 {
             Cow::Borrowed(url)
         } else {
             let mut url = url.clone();

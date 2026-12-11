@@ -757,6 +757,11 @@ pub async fn add(
         let mut indexes = locations.defined_indexes().collect::<Vec<_>>();
         indexes.reverse();
         for index in indexes {
+            if let EditTarget::Project(project) = &target
+                && is_inherited_workspace_index(project, &toml, index, root_dir)
+            {
+                continue;
+            }
             toml.add_index(index, root_dir)?;
         }
     }
@@ -1374,6 +1379,28 @@ fn resolve_requirement(
     processed_requirement.clear_url();
 
     Ok((processed_requirement, source))
+}
+
+/// Returns `true` if `index` is already inherited cleanly from the workspace root and `toml`
+/// does not define a matching local entry on the workspace member.
+fn is_inherited_workspace_index(
+    project: &VirtualProject,
+    toml: &PyProjectTomlMut,
+    index: &Index,
+    root_dir: &Path,
+) -> bool {
+    let workspace = project.workspace();
+    if project.root() == workspace.install_path() || toml.has_index(index, root_dir) {
+        return false;
+    }
+
+    workspace.indexes().iter().any(|ws_index| {
+        ws_index.format == index.format
+            && ws_index.default == index.default
+            && ws_index.explicit == index.explicit
+            && ws_index.url.is_same_index(&index.url)
+            && (index.name.is_none() || ws_index.name == index.name)
+    })
 }
 
 #[derive(Debug, Clone)]

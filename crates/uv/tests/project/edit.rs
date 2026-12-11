@@ -15767,3 +15767,96 @@ async fn add_malware_detected() {
     error: Malware detected in one or more dependencies that would be installed; aborting sync. Set `UV_MALWARE_CHECK=0` to bypass this check.
     ");
 }
+
+#[test]
+fn add_workspace_member_deduplicates_inherited_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [tool.uv.workspace]
+        members = ["packages/*"]
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple/"
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "https://priv.example.com/simple/"
+    "#})?;
+
+    let member = context.temp_dir.child("packages").child("a");
+    member.create_dir_all()?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "pkg-a"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
+
+    // Unnamed CLI `--index` with credentials matching a workspace index should not duplicate it.
+    context
+        .add()
+        .arg("foo")
+        .arg("--frozen")
+        .arg("--index")
+        .arg("https://aws:secret@example.com/simple/")
+        .current_dir(member.path())
+        .assert()
+        .success();
+
+    // Named CLI `--index` with credentials matching a named workspace index should keep the
+    // source pin without duplicating `[[tool.uv.index]]`.
+    context
+        .add()
+        .arg("bar")
+        .arg("--frozen")
+        .arg("--index")
+        .arg("private=https://aws:secret@priv.example.com/simple/")
+        .current_dir(member.path())
+        .assert()
+        .success();
+
+    // A genuinely new index is still recorded on the workspace member.
+    context
+        .add()
+        .arg("baz")
+        .arg("--frozen")
+        .arg("--index")
+        .arg("custom=https://aws:secret@other.example.com/simple/")
+        .current_dir(member.path())
+        .assert()
+        .success();
+
+    let member_toml = context.read("packages/a/pyproject.toml");
+    assert_snapshot!(member_toml, @r#"
+    [project]
+    name = "pkg-a"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = [
+        "bar",
+        "baz",
+        "foo",
+    ]
+
+    [tool.uv.sources]
+    bar = { index = "private" }
+    baz = { index = "custom" }
+
+    [[tool.uv.index]]
+    name = "custom"
+    url = "https://other.example.com/simple/"
+    "#);
+
+    Ok(())
+}
