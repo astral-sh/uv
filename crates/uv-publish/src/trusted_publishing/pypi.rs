@@ -12,14 +12,14 @@ use crate::trusted_publishing::{
 };
 
 pub(crate) struct PyPIPublishingService<'a> {
-    client: &'a ClientWithMiddleware,
+    client: ClientWithMiddleware,
     registry: &'a SafeUrl,
 }
 
 impl<'a> PyPIPublishingService<'a> {
-    pub(crate) fn new(registry: &'a SafeUrl, client: &'a BaseClient) -> Self {
+    pub(crate) fn new(registry: &'a SafeUrl, client: &BaseClient) -> Self {
         Self {
-            client: client.for_host(registry).raw_client(),
+            client: client.for_all_hosts(),
             registry,
         }
     }
@@ -27,7 +27,7 @@ impl<'a> PyPIPublishingService<'a> {
 
 impl TrustedPublishingService for PyPIPublishingService<'_> {
     fn client(&self) -> &ClientWithMiddleware {
-        self.client
+        &self.client
     }
 
     async fn burn_token(
