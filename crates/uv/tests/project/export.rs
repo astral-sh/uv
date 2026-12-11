@@ -6848,6 +6848,77 @@ fn pep_751_multi_use_overlapping_transitive_conflicts() -> Result<()> {
 
     Ok(())
 }
+
+/// Selecting both app extras would install conflicting workspace projects, even
+/// though neither backend is an export root.
+#[test]
+fn pep_751_multi_use_conflicting_transitive_projects() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ package = "cpu-backend" }, { package = "gpu-backend" }]]
+
+            [tool.uv.workspace]
+            members = ["cpu-backend", "gpu-backend"]
+
+            [tool.uv.sources]
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("conflicting workspace projects");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `cpu-backend` and `gpu-backend` may be active together");
+
+    Ok(())
+}
+
 /// The app requests conflicting extras of `renderer` on disjoint platforms.
 /// An unrelated member's conflict must not prevent exporting the app either.
 #[test]

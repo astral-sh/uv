@@ -562,11 +562,24 @@ fn conflict_marker_reachability<'lock>(
         solver.nodes[source].outgoing.push(edge.id());
     }
 
+    // A dependency on a workspace project can be guarded by that project's own
+    // conflict marker. Link the package node to its fact so the incoming edge
+    // satisfies the guard and its full path determines when the project is active.
+    let check_conflicts = mode == ExportMode::MultiUse && !lock.conflicts().is_empty();
+    if check_conflicts {
+        for (index, node) in graph.node_references() {
+            if let Node::Package(package) = node {
+                let item = ConflictItem::from(package.name().clone());
+                solver.nodes[index.index()].conflict_fact = variables.by_item.get(&item).copied();
+            }
+        }
+    }
+
     // Link package-local extra nodes to their global facts, and seed the selected root items.
     for ((package_index, extra), extra_index) in extra_nodes {
         if let Node::Package(package) = graph[package_index] {
             let item = ConflictItem::from((package.name().clone(), extra.clone()));
-            solver.nodes[extra_index].extra_fact = variables.by_item.get(&item).copied();
+            solver.nodes[extra_index].conflict_fact = variables.by_item.get(&item).copied();
             if let Some(&marker) = root_selection_markers.get(&item) {
                 solver.add_reachability(extra_index, marker);
             }
@@ -579,7 +592,7 @@ fn conflict_marker_reachability<'lock>(
     }
     solver.add_reachability(root.index(), MarkerTree::TRUE);
 
-    let multi_use_conflicts = (mode == ExportMode::MultiUse).then_some(lock.conflicts());
+    let multi_use_conflicts = check_conflicts.then_some(lock.conflicts());
     resolve_marker_bindings(graph, root, &mut solver, &variables, multi_use_conflicts);
     solver.simplify_unconditional_activations(&variables);
     solver.solve();
@@ -587,7 +600,7 @@ fn conflict_marker_reachability<'lock>(
     // Recursive activations may remain uncertain, but only emitted packages need
     // determined reachability. Omitted packages still participate in the analysis.
     let bounds = ExportActivationBounds::new(&solver.activations, &variables).solve();
-    if mode == ExportMode::MultiUse && !lock.conflicts().is_empty() {
+    if check_conflicts {
         validate_multi_use_conflicts(lock, &variables, &bounds, root_selection_markers)?;
     }
     let mut resolved = FxHashMap::default();
@@ -658,6 +671,15 @@ fn validate_multi_use_conflicts(
 }
 
 /// Global conflict variables, indexed by both their conflict item and encoded marker name.
+///
+/// A "fact" is a Boolean variable representing whether a particular project, extra,
+/// or dependency group is active. Both maps return the fact's index, which the solver
+/// uses to look up the marker that determines when the fact is true.
+///
+/// For example, suppose the workspace project `cpu-backend` is part of a declared
+/// conflict. If `app[cpu]` always requires `cpu-backend` and nothing else does, then
+/// in a multi-use export of `app` the marker for "`cpu-backend` is active" is
+/// `'cpu' in extras`.
 #[derive(Default)]
 struct ConflictVariables {
     by_item: FxHashMap<ConflictItem, usize>,
@@ -768,14 +790,14 @@ fn resolve_marker_bindings(
     let mut requests = vec![Vec::new(); variables.len()];
     for (index, edge) in solver.edges.iter().enumerate() {
         for &target in &edge.targets {
-            if let Some(fact) = solver.nodes[target].extra_fact {
+            if let Some(fact) = solver.nodes[target].conflict_fact {
                 requests[fact].push(EdgeIndex::new(index));
             }
         }
     }
 
     // For multi-use exports, `(edge, fact)` is present exactly when the edge requests
-    // an extra that shares a declared conflict set with a different item indexed by
+    // a project or extra that shares a declared conflict set with a different item indexed by
     // `fact` in `variables`. For single-use exports the vector is empty. At lookup,
     // the pairs are unique and sorted by edge, then by fact, for binary search.
     //
@@ -905,7 +927,7 @@ struct SymbolicExportReachability {
 struct ReachabilityNode {
     marker: MarkerTree,
     outgoing: Vec<EdgeIndex>,
-    extra_fact: Option<usize>,
+    conflict_fact: Option<usize>,
     queued: bool,
 }
 
@@ -915,7 +937,7 @@ impl ReachabilityNode {
         Self {
             marker: MarkerTree::FALSE,
             outgoing: Vec::new(),
-            extra_fact: None,
+            conflict_fact: None,
             queued: false,
         }
     }
@@ -967,7 +989,7 @@ impl SymbolicExportReachability {
             if mem::replace(&mut reached[source], true) {
                 continue;
             }
-            if let Some(fact) = self.nodes[source].extra_fact {
+            if let Some(fact) = self.nodes[source].conflict_fact {
                 active[fact] = true;
             }
             for &edge in &self.nodes[source].outgoing {
@@ -1003,7 +1025,7 @@ impl SymbolicExportReachability {
         }
 
         for node in &self.nodes {
-            if let Some(fact) = node.extra_fact {
+            if let Some(fact) = node.conflict_fact {
                 self.activations[fact] = self.activations[fact].or(node.marker);
             }
         }
