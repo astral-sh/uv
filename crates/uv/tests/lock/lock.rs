@@ -35710,6 +35710,133 @@ fn lock_multiple_sources_index_overlapping_extras() -> Result<()> {
     Ok(())
 }
 
+/// Narrowing an extra's index to Linux must invalidate a lock that uses it
+/// everywhere. The updated lock uses the default index for the `torch` extra
+/// outside Linux and must pass `--check` offline.
+/// An unrelated version constraint supplies no index and must not prevent this check.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_extra_index_platform_fallback() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        torch = ["torch==1.0.0"]
+        cuda = ["torch==1.0.0"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "torch" }}, {{ extra = "cuda" }}]]
+        constraint-dependencies = ["unrelated<2"]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu", marker = "extra == 'torch'" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    context.lock().assert().success();
+
+    pyproject_toml.write_str(&project.replace(
+        "extra == 'torch'",
+        "extra == 'torch' and sys_platform == 'linux'",
+    ))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated torch v1.0.0+cpu -> v1.0.0, v1.0.0+cpu
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// `--check` must accept the CPU-only lock even though neither extra alone
+/// pulls in `provider`. Lookahead requests both extras together, so it finds
+/// the pin from `provider` that covers `torch` outside Linux.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_extra_index_fallback_from_combined_extras() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        torch = ["torch", "provider ; extra == 'cuda'"]
+        cuda = ["torch"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "torch" }}, {{ extra = "cuda" }}]]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        provider = {{ path = "provider" }}
+        torch = {{ index = "cpu", marker = "extra == 'torch' and sys_platform == 'linux'" }}
+
+        {index}
+    "#})?;
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Sources will be ignored when an `extra` is applied, but references a non-existent extra.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -35866,8 +35993,9 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     Ok(())
 }
 
-/// The base dependency can select an index before uv processes the group. The group's
-/// Linux pin must still leave the base dependency on the default index elsewhere.
+/// The project and its `cpu` group both require `torch`. After narrowing the
+/// group's index pin to Linux, uv must select the CPU build on Linux and
+/// the default build on macOS, then accept the updated lock offline.
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_metadata_free_group_index_platform() -> Result<()> {
@@ -35877,10 +36005,8 @@ fn lock_metadata_free_group_index_platform() -> Result<()> {
         .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
         .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
 
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(&formatdoc! {r#"
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
@@ -35891,14 +36017,21 @@ fn lock_metadata_free_group_index_platform() -> Result<()> {
         cpu = ["torch"]
 
         [tool.uv.sources]
-        torch = {{ index = "cpu", group = "cpu", marker = "sys_platform == 'linux'" }}
+        torch = {{ index = "cpu", group = "cpu" }}
 
         [[tool.uv.index]]
         name = "cpu"
         url = "{}"
         explicit = true
-    "#, cpu.index_url()})?;
+    "#, cpu.index_url()};
+    pyproject_toml.write_str(&project)?;
 
+    context.lock().assert().success();
+
+    pyproject_toml.write_str(&project.replace(
+        r#"group = "cpu""#,
+        r#"group = "cpu", marker = "sys_platform == 'linux'""#,
+    ))?;
     context.lock().assert().success();
 
     uv_snapshot!(context.filters(), context.lock()
@@ -36062,7 +36195,8 @@ fn lock_metadata_free_conditional_extra_index() -> Result<()> {
 /// The member requests torch on Windows in its CPU group, but its unscoped pin
 /// also applies to the base dependency. The root's CPU extra pins Linux, and its
 /// direct extra uses a local wheel. Outside the pins the base dependency needs
-/// the default index.
+/// the default index. The member's `test` group activates no extras, so
+/// `torch; extra == 'gpu'` must not extend the CPU pin to other platforms.
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_metadata_free_registry_and_path() -> Result<()> {
@@ -36118,8 +36252,12 @@ fn lock_metadata_free_registry_and_path() -> Result<()> {
         version = "1.0.0"
         requires-python = ">=3.12"
 
+        [project.optional-dependencies]
+        gpu = []
+
         [dependency-groups]
         cpu = ["torch; sys_platform == 'win32'"]
+        test = ["torch; extra == 'gpu'"]
 
         [tool.uv.sources]
         torch = { index = "cpu" }
