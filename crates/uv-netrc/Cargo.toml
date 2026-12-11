@@ -17,6 +17,8 @@ doctest = false
 workspace = true
 
 [dependencies]
+uv-secret = { workspace = true }
+
 shellexpand = { workspace = true }
 thiserror = { workspace = true }
 

@@ -1,7 +1,10 @@
 //! This parser and the tests are a translation of the official Python netrc library.
 
-use crate::lex::Lex;
 use std::collections::HashMap;
+
+use uv_secret::Secret;
+
+use crate::lex::Lex;
 
 #[derive(Debug)]
 pub struct ParsingError {
@@ -22,10 +25,10 @@ pub struct Authenticator {
     pub login: String,
 
     /// Supply an additional account password.
-    pub account: String,
+    pub account: Secret<String>,
 
     /// Supply a password
-    pub password: String,
+    pub password: Secret<String>,
 }
 
 impl Authenticator {
@@ -33,13 +36,15 @@ impl Authenticator {
     pub(crate) fn new(login: &str, account: &str, password: &str) -> Self {
         Self {
             login: login.to_owned(),
-            account: account.to_owned(),
-            password: password.to_owned(),
+            account: Secret::new(account),
+            password: Secret::new(password),
         }
     }
 }
 
 /// Represents the netrc file.
+///
+/// [`std::fmt::Display`] writes the account and password fields in plaintext.
 #[derive(Debug, Default)]
 pub struct Netrc {
     /// Dictionary mapping host names to the authenticators.
@@ -54,10 +59,11 @@ impl std::fmt::Display for Netrc {
         for (host, attrs) in &self.hosts {
             writeln!(f, "machine {host}")?;
             writeln!(f, "\tlogin {}", attrs.login)?;
-            if !attrs.account.is_empty() {
-                writeln!(f, "\taccount  {}", attrs.account)?;
+            let account = attrs.account.expose();
+            if !account.is_empty() {
+                writeln!(f, "\taccount  {account}")?;
             }
-            writeln!(f, "\tpassword  {}", attrs.password)?;
+            writeln!(f, "\tpassword  {}", attrs.password.expose())?;
         }
         for (macro_, lines) in &self.macros {
             writeln!(f, "macdef {macro_}")?;
@@ -143,10 +149,10 @@ impl std::str::FromStr for Netrc {
                         auth.login = lexer.get_token();
                     }
                     "account" => {
-                        auth.account = lexer.get_token();
+                        auth.account = Secret::from(lexer.get_token());
                     }
                     "password" => {
-                        auth.password = lexer.get_token();
+                        auth.password = Secret::from(lexer.get_token());
                     }
                     _ => {
                         return Err(ParsingError {
@@ -173,6 +179,17 @@ mod tests {
     use indoc::indoc;
 
     use super::*;
+
+    #[test]
+    fn test_credential_formatting() -> Result<(), ParsingError> {
+        let netrc: Netrc = "machine example.com login user account acct password pass".parse()?;
+        assert_eq!(
+            format!("{:?}", netrc.hosts["example.com"]),
+            r#"Authenticator { login: "user", account: ****, password: **** }"#
+        );
+        assert_eq!(netrc.to_string().parse::<Netrc>()?.hosts, netrc.hosts);
+        Ok(())
+    }
 
     #[test]
     fn test_toplevel_non_ordered_tokens() {
