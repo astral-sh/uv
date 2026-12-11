@@ -1686,8 +1686,10 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .build()
     }
 
-    /// Resume at `offset` with the original strong `ETag` in `If-Range` so the server
-    /// returns the entire wheel if its bytes have changed.
+    /// Build a GET request with a `Range: bytes=<offset>-` header.
+    ///
+    /// Set `If-Range` to `strong_etag` so the server sends the full file if the tag
+    /// no longer matches.
     fn request_with_offset(
         &self,
         url: SafeUrl,
