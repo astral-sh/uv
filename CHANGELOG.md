@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.15
+
+Released on 2026-12-11.
+
+### Other changes
+
+- Sync latest Python releases, including Pyython 3.15.3 and 3.14.11 ([#23535](https://github.com/astral-sh/uv/pull/23535))
+
 ## 0.13.14
 
 Released on 2026-12-10.
