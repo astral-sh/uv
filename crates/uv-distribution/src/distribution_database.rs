@@ -1178,7 +1178,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let progress_size_hint = progress_size_hint.or_else(|| content_length(&response));
         let mut download_size = content_length(&response).or(expected_size);
-        let etag = strong_etag(&response).cloned();
+        let etag = response
+            .headers()
+            .get(ETAG)
+            .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
+            .cloned();
 
         let progress = self.reporter.as_ref().map(|reporter| {
             (
@@ -1882,23 +1886,6 @@ impl<'a> ManagedClient<'a> {
     {
         f(self.unmanaged, &self.control).await
     }
-}
-
-/// Return a strong `ETag` suitable for `If-Range`. Check the opaque tag against the
-/// `etagc` grammar in RFC 9110 §8.8.3 to exclude malformed tags and lists.
-fn strong_etag(response: &reqwest::Response) -> Option<&HeaderValue> {
-    let mut tags = response.headers().get_all(ETAG).iter();
-    let etag = tags.next()?;
-    if tags.next().is_some() {
-        return None;
-    }
-    let [b'"', opaque @ .., b'"'] = etag.as_bytes() else {
-        return None;
-    };
-    opaque
-        .iter()
-        .all(|byte| matches!(byte, 0x21 | 0x23..=0x7e | 0x80..=0xff))
-        .then_some(etag)
 }
 
 /// Returns the value of the `Content-Length` header from the [`reqwest::Response`], if present.
