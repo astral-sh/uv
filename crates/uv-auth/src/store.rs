@@ -8,7 +8,7 @@ use fs_err as fs;
 #[cfg(unix)]
 use fs_err::os::unix::fs::OpenOptionsExt;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_preview::{Preview, PreviewFeature};
@@ -156,7 +156,24 @@ struct TomlCredentialWire {
     /// The password to use. Only allowed with [`AuthScheme::Basic`].
     password: Option<Password>,
     /// The token to use. Only allowed with [`AuthScheme::Bearer`].
-    token: Option<String>,
+    token: Option<TomlToken>,
+}
+
+/// A bearer token stored as a UTF-8 string in the credentials file.
+#[derive(Debug, Clone)]
+struct TomlToken(Token);
+
+impl Serialize for TomlToken {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let token = str::from_utf8(self.0.as_slice()).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(token)
+    }
+}
+
+impl<'de> Deserialize<'de> for TomlToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(Token::new(String::deserialize(deserializer)?)))
+    }
 }
 
 impl From<TomlCredential> for TomlCredentialWire {
@@ -174,7 +191,7 @@ impl From<TomlCredential> for TomlCredentialWire {
                 username: Username::new(None),
                 scheme: AuthScheme::Bearer,
                 password: None,
-                token: Some(String::from_utf8(token.into_bytes()).expect("Token is valid UTF-8")),
+                token: Some(TomlToken(token)),
             },
         }
     }
@@ -216,14 +233,8 @@ impl TryFrom<TomlCredentialWire> for TomlCredential {
                         BearerAuthError::UnexpectedPassword,
                     ));
                 }
-                if value.token.is_none() {
-                    return Err(TomlCredentialError::BearerAuthError(
-                        BearerAuthError::MissingToken,
-                    ));
-                }
-                let credentials = Credentials::Bearer {
-                    token: Token::new(value.token.unwrap().into_bytes()),
-                };
+                let TomlToken(token) = value.token.ok_or(BearerAuthError::MissingToken)?;
+                let credentials = Credentials::Bearer { token };
                 Ok(Self {
                     service: value.service,
                     credentials,
@@ -490,6 +501,33 @@ mod tests {
             parsed.credentials[1].service.to_string(),
             "https://test.org/"
         );
+    }
+
+    #[test]
+    fn test_bearer_token_toml_round_trip() -> anyhow::Result<()> {
+        let credential = TomlCredential {
+            service: Service::from_str("https://example.com")?,
+            credentials: Credentials::bearer(b"secret".to_vec()),
+        };
+        let serialized = toml::to_string_pretty(&credential)?;
+        insta::assert_snapshot!(serialized, @r#"
+        service = "https://example.com/"
+        scheme = "bearer"
+        token = "secret"
+        "#);
+        let parsed: TomlCredential = toml::from_str(&serialized)?;
+        assert_eq!(parsed.credentials, credential.credentials);
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_utf8_bearer_token_toml_error() -> anyhow::Result<()> {
+        let credential = TomlCredential {
+            service: Service::from_str("https://example.com")?,
+            credentials: Credentials::bearer(vec![0xff]),
+        };
+        assert!(toml::to_string_pretty(&credential).is_err());
+        Ok(())
     }
 
     #[test]
