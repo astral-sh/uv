@@ -4956,6 +4956,40 @@ async fn remove_uncached_url() -> Result<()> {
     Ok(())
 }
 
+/// Worker threads in the preliminary resolution must not log a removed URL.
+#[test]
+fn remove_cached_private_url() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context = uv_test::test_context!("3.12");
+    let url = format!(
+        "{}?token=example",
+        server.file_url("candidate-1.0.0-py3-none-any.whl")
+    );
+    context
+        .pip_install()
+        .args(["--target", "vendor", &url])
+        .assert()
+        .success();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["candidate @ {url}"]
+    "#})?;
+
+    let output = context
+        .remove()
+        .args(["--preview-features", "remove-subset", "-vv", "candidate"])
+        .assert()
+        .success();
+    assert!(!String::from_utf8_lossy(&output.get_output().stderr).contains("token=example"));
+    Ok(())
+}
+
 /// The lock on disk can describe the installed version when its metadata is unreadable
 /// and the declaration now requires a different version.
 #[test]

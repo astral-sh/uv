@@ -585,9 +585,11 @@ impl CachedClient {
         cache_entry: &CacheEntry,
     ) -> (Request, Result<Option<Payload::Target>, Error>) {
         let path = cache_entry.path().to_path_buf();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         self.0
             .cache_read_runtime()
             .spawn_blocking(move || {
+                let _guard = tracing::dispatcher::set_default(&dispatch);
                 let cached = DataWithCachePolicy::from_path_sync(&path).and_then(|cached| {
                     if cached.cache_policy().matches_stale_request(&req) {
                         Payload::from_aligned_bytes(cached.into_data()).map(Some)
