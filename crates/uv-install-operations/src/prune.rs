@@ -3,12 +3,13 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
-use uv_configuration::Modifications;
-use uv_distribution_types::{InstalledDist, InstalledDistKind, Name, Resolution, ResolvedDist};
-use uv_installer::{Plan, PlanError, SitePackages};
+use uv_configuration::{DependencyModifiers, Modifications};
+use uv_distribution_types::{InstalledDist, Name, Resolution, ResolvedDist};
+use uv_installer::{BuildSettings, Plan, PlanError, SitePackages, satisfies_locked};
 use uv_lock::{Lock, Package};
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::{Requirement, VersionOrUrl};
+use uv_platform_tags::Tags;
 use uv_pypi_types::ResolverMarkerEnvironment;
 
 /// How to handle distributions outside the selected resolution.
@@ -40,6 +41,8 @@ impl RemovalPolicy<'_> {
         self,
         site_packages: SitePackages,
         resolution: &Resolution,
+        tags: &Tags,
+        build_settings: BuildSettings<'_>,
         build: impl FnOnce(SitePackages) -> Result<Plan, PlanError>,
     ) -> Result<Plan, PlanError> {
         let (lock, previous, requirements) = match self {
@@ -56,7 +59,8 @@ impl RemovalPolicy<'_> {
             .distributions()
             .map(|dist| (dist.name(), dist))
             .collect();
-        let installed = InstalledGraph::new(&site_packages, &selected, &markers);
+        let modifiers = lock.dependency_modifiers();
+        let mut installed = InstalledGraph::new(&site_packages, &selected, &markers, &modifiers);
         let candidates = {
             // Virtual packages and distributions with unreadable metadata can use the
             // previous lock. An absent distribution owns no installed dependencies.
@@ -78,17 +82,16 @@ impl RemovalPolicy<'_> {
             return Ok(plan);
         }
 
-        // Reinstalling the same registry release can still require extras
-        // requested by other installed packages and absent from the lock.
+        // An unchanged wheel can still provide extras requested by other installed
+        // packages. A rebuilt source tree can change its requirements at the same version.
         let replaced: FxHashSet<_> = plan
             .reinstalls
             .iter()
             .filter(|dist| {
-                !(matches!(dist.kind, InstalledDistKind::Registry(_))
-                    && selected.get(dist.name()).is_some_and(|replacement| {
-                        replacement.index().is_some()
-                            && replacement.version() == Some(dist.version())
-                    }))
+                selected.get(dist.name()).is_none_or(|replacement| {
+                    replacement.source_tree().is_some()
+                        || !satisfies_locked(dist, replacement, tags, build_settings)
+                })
             })
             .map(Name::name)
             .collect();
@@ -104,23 +107,36 @@ impl RemovalPolicy<'_> {
 
         // The environment is shared by all workspace members, with their groups and
         // extras. Packages installed independently contribute their base dependencies.
-        let declarations = lock.workspace_dependencies(&markers);
+        let declarations = lock.workspace_dependencies(&markers, &modifiers);
         let workspace = declarations
             .iter()
             .flat_map(|(name, extras)| extras.iter().flat_map(move |extras| states(name, extras)));
-        let selected_roots = selected.keys().map(|&name| (name.clone(), None));
         let unrelated = plan
             .extraneous
             .iter()
             .map(|dist| (dist.name().clone(), None))
             .filter(|state| !candidates.contains(state));
-        let incompatible = installed.incompatible_dependents(|(name, _)| use_installed(name));
+        // Installed requirements identify candidates even if the project now excludes
+        // them. Apply exclusions only when deciding what the new environment needs.
+        for ((name, extra), dependencies) in &mut installed.edges {
+            if extra.is_some()
+                && let Some(version) = selected.get(name).and_then(|dist| dist.version())
+            {
+                dependencies.retain(|(dep, _)| !modifiers.is_excluded_for(name, version, dep));
+            }
+        }
+
+        // The resolution covers selected base requirements. Extras may only have
+        // been requested by an unselected group or another installed package.
+        let retained = |(name, extra): &State| {
+            use_installed(name) && (extra.is_some() || !selected.contains_key(name))
+        };
+        let incompatible = installed.incompatible_dependents(retained);
         let roots = workspace
-            .chain(selected_roots)
             .chain(unrelated)
             .filter(|root| !incompatible.contains(root));
         let required = reachable(roots, |state| {
-            if use_installed(&state.0) {
+            if retained(state) {
                 installed.edges.get(state)
             } else {
                 fallback.get(state)
@@ -175,7 +191,7 @@ fn reachable<'a>(
     seen
 }
 
-/// Locked dependency edges for distributions without applicable installed metadata.
+/// Collect dependency edges from lockfile packages whose requirements may be needed.
 fn locked_edges(
     lock: Option<&Lock>,
     markers: &ResolverMarkerEnvironment,
@@ -187,6 +203,14 @@ fn locked_edges(
         .flat_map(Lock::packages)
         .filter(|package| include(package))
     {
+        if !package.fork_markers().is_empty()
+            && !package
+                .fork_markers()
+                .iter()
+                .any(|fork| fork.pep508().evaluate(markers, &[]))
+        {
+            continue;
+        }
         for (extra, dependencies) in std::iter::once((None, package.dependencies())).chain(
             package
                 .optional_dependencies()
@@ -214,7 +238,7 @@ fn removed_roots(
     // Resolved edges include the effects of overrides and group Python requirements.
     // Fall back to the declarations in pyproject.toml if the previous lock lacks them.
     let declarations = previous
-        .map(|lock| lock.workspace_dependencies(markers))
+        .map(|lock| lock.workspace_dependencies(markers, &lock.dependency_modifiers()))
         .unwrap_or_default();
     let mut roots = Vec::new();
     for requirement in requirements {
@@ -243,6 +267,7 @@ impl InstalledGraph {
         site_packages: &SitePackages,
         selected: &FxHashMap<&PackageName, &ResolvedDist>,
         markers: &ResolverMarkerEnvironment,
+        modifiers: &DependencyModifiers,
     ) -> Self {
         let mut installed = Self::default();
         for distribution in site_packages.iter() {
@@ -266,6 +291,12 @@ impl InstalledGraph {
                             .get_packages(&dependency.name)
                             .iter()
                             .any(|dist| specifier.contains(dist.version()))
+                        && !(selected.contains_key(distribution.name())
+                            && modifiers.is_excluded_for(
+                                distribution.name(),
+                                distribution.version(),
+                                &dependency.name,
+                            ))
                 } else {
                     false
                 };
@@ -299,16 +330,18 @@ impl InstalledGraph {
 
     /// Find packages whose installed requirements would be broken by a version
     /// change, including their dependents in the planned environment.
-    fn incompatible_dependents(&self, include: impl Fn(&State) -> bool) -> FxHashSet<State> {
+    fn incompatible_dependents(&self, retained: impl Fn(&State) -> bool) -> FxHashSet<State> {
         if self.incompatible.is_empty() {
             return FxHashSet::default();
         }
         let mut dependents = Graph::default();
         for (parent, dependencies) in &self.edges {
-            if !include(parent) {
+            if !retained(parent) {
                 continue;
             }
-            for dependency in dependencies {
+            // An extra also depends on its base package.
+            let base = parent.1.as_ref().map(|_| (parent.0.clone(), None));
+            for dependency in dependencies.iter().chain(&base) {
                 dependents
                     .entry(dependency.clone())
                     .or_default()
@@ -318,7 +351,7 @@ impl InstalledGraph {
         let roots = self
             .incompatible
             .iter()
-            .filter(|state| include(state))
+            .filter(|state| retained(state))
             .cloned();
         reachable(roots, |state| dependents.get(state))
     }

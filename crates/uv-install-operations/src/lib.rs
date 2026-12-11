@@ -22,7 +22,7 @@ use uv_distribution_types::{
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
 use uv_install_wheel::{FormatError, LinkMode, installed_dist_info_path, read_record_into_iter};
-use uv_installer::{InstallationStrategy, Plan, Planner, Preparer, SitePackages};
+use uv_installer::{BuildSettings, InstallationStrategy, Plan, Planner, Preparer, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_pep508::VerbatimUrl;
@@ -241,24 +241,36 @@ impl InstallationPlan {
         tags: &Tags,
     ) -> Result<Self, Error> {
         let start = Instant::now();
+        let build_settings = BuildSettings {
+            config_settings,
+            config_settings_package,
+            extra_build_requires,
+            extra_build_variables,
+        };
         let plan = removals
-            .plan(site_packages, resolution, |site_packages| {
-                Planner::new(resolution).build(
-                    site_packages,
-                    installation,
-                    reinstall,
-                    build_options,
-                    hasher,
-                    index_locations,
-                    config_settings,
-                    config_settings_package,
-                    extra_build_requires,
-                    extra_build_variables,
-                    cache,
-                    venv,
-                    tags,
-                )
-            })
+            .plan(
+                site_packages,
+                resolution,
+                tags,
+                build_settings,
+                |site_packages| {
+                    Planner::new(resolution).build(
+                        site_packages,
+                        installation,
+                        reinstall,
+                        build_options,
+                        hasher,
+                        index_locations,
+                        config_settings,
+                        config_settings_package,
+                        extra_build_requires,
+                        extra_build_variables,
+                        cache,
+                        venv,
+                        tags,
+                    )
+                },
+            )
             .map_err(Error::Plan)?;
 
         Ok(Self {

@@ -9,8 +9,8 @@ use uv_cache_key::{CanonicalUrl, GitUpstreamUrl};
 use uv_distribution_filename::ExpandedTags;
 use uv_distribution_types::{
     BuildInfo, BuildVariables, ConfigSettings, ExtraBuildRequirement, ExtraBuildRequires,
-    ExtraBuildVariables, InstalledDirectUrlDist, InstalledDist, InstalledDistKind,
-    PackageConfigSettings, RequirementSource,
+    ExtraBuildVariables, InstalledDirectUrlDist, InstalledDist, InstalledDistKind, Name,
+    PackageConfigSettings, RequirementSource, ResolvedDist,
 };
 use uv_git_types::GitLfs;
 use uv_normalize::PackageName;
@@ -35,6 +35,27 @@ pub(crate) enum RequirementSatisfaction {
     Satisfied,
     OutOfDate,
     CacheInvalid,
+}
+
+/// Whether the installer would reuse this distribution for the locked requirement.
+pub fn satisfies_locked(
+    installed: &InstalledDist,
+    locked: &ResolvedDist,
+    tags: &Tags,
+    build_settings: BuildSettings<'_>,
+) -> bool {
+    matches!(
+        RequirementSatisfaction::check(
+            installed.name(),
+            installed,
+            &RequirementSource::from(locked),
+            locked.version(),
+            InstallationStrategy::Strict,
+            tags,
+            Some(build_settings),
+        ),
+        RequirementSatisfaction::Satisfied
+    )
 }
 
 impl RequirementSatisfaction {

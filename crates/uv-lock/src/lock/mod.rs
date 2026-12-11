@@ -3357,18 +3357,23 @@ impl Lock {
             .is_some_and(|&index| self.package(index).id == package.id)
     }
 
+    /// The dependency exclusions and overrides recorded in this lock.
+    pub fn dependency_modifiers(&self) -> DependencyModifiers {
+        DependencyModifiers::new(
+            Overrides::from_entries(self.manifest.overrides.iter().cloned().collect())
+                .unwrap_or_default(),
+            Excludes::from_entries(self.manifest.excludes.iter().cloned()),
+        )
+    }
+
     /// The direct dependencies declared across the shared workspace environment, including
     /// all groups and extras. A missing value indicates a declaration that has no resolved
     /// edge for this interpreter.
     pub fn workspace_dependencies(
         &self,
         markers: &MarkerEnvironment,
+        modifiers: &DependencyModifiers,
     ) -> FxHashMap<PackageName, Option<FxHashSet<ExtraName>>> {
-        let modifiers = DependencyModifiers::new(
-            Overrides::from_entries(self.manifest.overrides.iter().cloned().collect())
-                .unwrap_or_default(),
-            Excludes::from_entries(self.manifest.excludes.iter().cloned()),
-        );
         let mut roots: FxHashMap<_, Option<FxHashSet<_>>> = FxHashMap::default();
         for package in self.workspace_packages() {
             for dependency in package.all_dependencies() {
