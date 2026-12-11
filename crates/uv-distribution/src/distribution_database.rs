@@ -779,7 +779,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         if output != HashOutput::None {
             url_hashes = match source {
                 BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
+                BuildableSource::Dist(SourceDist::Path(dist)) => parse_url_hashes(&dist.url),
                 BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
+                BuildableSource::Url(SourceUrl::Path(url)) => parse_url_hashes(url.url),
                 _ => None,
             };
             if let Some(digests) = &url_hashes {
@@ -1699,7 +1701,8 @@ fn wheel_output_hash(dist: &BuiltDist, hashes: &ArchiveHashOptions<'_>) -> Optio
             output == HashOutput::All && dist.best_wheel().file.hashes.is_empty()
         }
         BuiltDist::DirectUrl(dist) => parse_url_hashes(&dist.url).is_none(),
-        BuiltDist::Path(_) | BuiltDist::GitPath(_) => true,
+        BuiltDist::Path(dist) => parse_url_hashes(&dist.url).is_none(),
+        BuiltDist::GitPath(_) => true,
     };
     missing.then_some(HashAlgorithm::Sha256)
 }
