@@ -10,10 +10,11 @@ use fs_err::os::unix::fs::OpenOptionsExt;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
+
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_preview::{Preview, PreviewFeature};
 use uv_redacted::SafeUrl;
-
+use uv_secret::Secret;
 use uv_state::{StateBucket, StateStore};
 use uv_static::EnvVars;
 
@@ -307,8 +308,10 @@ impl TextCredentialStore {
 
     /// Read credentials from a file.
     fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, TomlCredentialError> {
-        let content = fs::read_to_string(path)?;
-        let credentials: TomlCredentials = toml::from_str(&content)?;
+        let credentials: TomlCredentials = {
+            let content = Secret::from(fs::read_to_string(path)?);
+            toml::from_str(content.expose())?
+        };
 
         let credentials: FxHashMap<(Service, Username), Credentials> = credentials
             .credentials
@@ -360,7 +363,7 @@ impl TextCredentialStore {
             .collect::<Vec<_>>();
 
         let toml_creds = TomlCredentials { credentials };
-        let content = toml::to_string_pretty(&toml_creds)?;
+        let content = Secret::from(toml::to_string_pretty(&toml_creds)?);
         let path = path.as_ref();
         #[cfg(unix)]
         {
@@ -374,10 +377,11 @@ impl TextCredentialStore {
                 fs::set_permissions(parent, Permissions::from_mode(0o700))?;
             }
             let permissions = Some(Permissions::from_mode(0o600));
-            uv_fs::write_atomic_with_permissions(path, content.as_bytes(), permissions).await?;
+            uv_fs::write_atomic_with_permissions(path, content.expose().as_bytes(), permissions)
+                .await?;
         }
         #[cfg(not(unix))]
-        fs::tokio::write(path, content).await?;
+        fs::tokio::write(path, content.expose().as_bytes()).await?;
         Ok(())
     }
 
