@@ -644,11 +644,13 @@ impl ManagedPythonInstallation {
             if !matches!(launcher.kind, LauncherKind::Python) {
                 return false;
             }
-            // We canonicalize the target path of the launcher in case it includes a minor version
-            // junction directory. If canonicalization fails, we check against the launcher path
-            // directly.
-            dunce::canonicalize(&launcher.python_path).unwrap_or(launcher.python_path)
-                == self.executable(false)
+            // We canonicalize both paths in case either traverses a symlink or junction directory
+            // (such as a minor version junction directory). If canonicalization fails, we check
+            // against the uncanonicalized path.
+            let target = dunce::canonicalize(&launcher.python_path).unwrap_or(launcher.python_path);
+            let executable = self.executable(false);
+            target == executable
+                || dunce::canonicalize(&executable).ok().as_deref() == Some(target.as_path())
         } else {
             unreachable!("Only Windows and Unix are supported")
         }
