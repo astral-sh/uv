@@ -90,7 +90,7 @@ jobs:
             exit 0
           fi
 
-          uv run --script scripts/collect-workflow-failure-logs.py
+          uv run --no-config --script scripts/collect-workflow-failure-logs.py
 
           {
             printf 'Workflow failure diagnosis automation for run %s\n\n' "$RUN_ID"

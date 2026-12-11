@@ -124,8 +124,7 @@ jobs:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
-        run: uv run --script scripts/cargo-vet-workspaces.py >> "$GITHUB_OUTPUT"
+        run: uv run --no-config --script scripts/cargo-vet-workspaces.py >> "$GITHUB_OUTPUT"
 
       - name: "Plan"
         id: plan
