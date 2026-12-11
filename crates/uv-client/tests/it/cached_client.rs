@@ -174,6 +174,67 @@ async fn flat_indexes_with_sensitive_queries_are_cached_separately() -> Result<(
     Ok(())
 }
 
+/// Send the stored ETag verbatim in `If-None-Match`. Reuse the cached body
+/// when a weak ETag on a 304 matches, but refetch if the 304
+/// supplies a strong tag for a weakly tagged body or a different tag with the same timestamp.
+#[test_case("W/\"abc\"", "W/\"abc\"", false, "cached"; "weak match")]
+#[test_case("\"abc\"", "W/\"abc\"", false, "cached"; "weak response for strong tag")]
+#[test_case("W/\"abc\"", "\"abc\"", true, "fresh"; "strong response for weak tag")]
+#[test_case("W/\"abc\"", "W/\"def\"", true, "fresh"; "different tags with the same timestamp")]
+#[tokio::test]
+async fn revalidate_weak_etag(
+    stored: &str,
+    returned: &str,
+    same_last_modified: bool,
+    expected: &str,
+) -> Result<()> {
+    let server = MockServer::start().await;
+    let client = CachedClient::new(BaseClientBuilder::default().build()?);
+    let temp_dir = tempfile::tempdir()?;
+    let entry = CacheEntry::new(temp_dir.path(), "response");
+    let modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+    Mock::given(method("GET"))
+        .and(path("/metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", stored)
+                .insert_header("last-modified", modified)
+                .set_body_string("cached"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        cached_text(&client, &server, &entry, CacheControl::None).await?,
+        "cached"
+    );
+    server.verify().await;
+    server.reset().await;
+
+    let mut response = ResponseTemplate::new(304).insert_header("etag", returned);
+    if same_last_modified {
+        response = response.insert_header("last-modified", modified);
+    }
+    Mock::given(method("GET"))
+        .and(header("if-none-match", stored))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(|request: &Request| !request.headers.contains_key("if-none-match"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("fresh"))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        cached_text(&client, &server, &entry, CacheControl::MustRevalidate).await?,
+        expected
+    );
+    server.verify().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn revalidation_updates_only_policy() -> Result<()> {
     let server = MockServer::start().await;
