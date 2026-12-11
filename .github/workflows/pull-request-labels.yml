@@ -27,11 +27,13 @@ jobs:
     if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
       pull-requests: read
     uses: $/.github/workflows/codex-pull-request-labels.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       head_sha: ${{ inputs.head_sha }}
       pull_request: ${{ inputs.pull_request }}
