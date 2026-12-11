@@ -4540,8 +4540,7 @@ impl Lock {
 
             // Verify that the member is virtual (or not).
             let expected_virtual = !member.pyproject_toml().is_package(!is_required_member);
-            let actual_virtual =
-                source.map(|package| matches!(package.id.source, Source::Virtual(..)));
+            let actual_virtual = source.map(Package::is_virtual);
             if actual_virtual != Some(expected_virtual) {
                 return Ok(LockSatisfaction::Mismatch(if expected_virtual {
                     LockSatisfactionError::ExpectedVirtual(name.clone())
@@ -7994,7 +7993,15 @@ impl Package {
 
     /// Whether this package contributes dependencies without being installed itself.
     pub fn is_virtual(&self) -> bool {
-        matches!(self.id.source, Source::Virtual(_))
+        match self.id.source {
+            Source::Virtual(..) => true,
+            Source::Registry(..)
+            | Source::Git(..)
+            | Source::Direct(..)
+            | Source::Path(..)
+            | Source::Directory(..)
+            | Source::Editable(..) => false,
+        }
     }
 
     /// Returns the extras the package provides, if any.
