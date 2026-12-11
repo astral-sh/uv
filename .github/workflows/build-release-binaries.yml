@@ -112,6 +112,7 @@ jobs:
     name: "uv on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
+      - uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -167,6 +168,7 @@ jobs:
     name: "uv-build on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
+      - uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -204,6 +206,7 @@ jobs:
     name: "uv on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
+      - uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -276,6 +279,7 @@ jobs:
     name: "uv-build on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
+      - uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
