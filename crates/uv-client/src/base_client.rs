@@ -901,6 +901,12 @@ impl Middleware for PerHostClient {
         extensions: &mut Extensions,
         _next: Next<'_>,
     ) -> reqwest_middleware::Result<Response> {
+        // TODO(konsti): There's still a gap here: If you use `--allow-insecure-host` with a
+        // sigstore domain, and then sigstore redirects you to another domain, we'll also not
+        // validate the cert for that domain. That does however require an unlikely event
+        // sequence, namely using `--allow-insecure-host` with a sigstore domain, sigstore doing
+        // a redirect and then only the second connection being attacked, while the first
+        // `--allow-insecure-host` was fine.
         self.0
             .for_host(SafeUrl::ref_cast(request.url()))
             .raw_client()
