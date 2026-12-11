@@ -1167,7 +1167,9 @@ impl RegistryClient {
         let metadata_path = metadata_path.to_string_lossy().into_owned();
         let filename = filename.clone();
         let built_dist = built_dist.to_string();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         tokio::task::spawn_blocking(move || {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
             let file = fs_err::File::open(path).map_err(ErrorKind::Io)?;
             let contents = read_archive_metadata(&filename, BufReader::new(file))
                 .map_err(|err| ErrorKind::Metadata(metadata_path, err))?;
