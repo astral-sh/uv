@@ -2,6 +2,7 @@ use std::{io::Write, process::Stdio};
 use tokio::process::Command;
 use tracing::{debug, instrument, trace, warn};
 use uv_redacted::SafeUrl;
+use uv_secret::Secret;
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 
 use crate::credentials::Credentials;
@@ -294,6 +295,7 @@ impl KeyringProvider {
             .await
             .inspect_err(|err| warn!("Failed to wait for `keyring` output: {err}"))
             .ok()?;
+        let stdout = Secret::from(output.stdout);
 
         if output.status.success() {
             // If we captured stderr, display it in case it's helpful to the user
@@ -304,7 +306,7 @@ impl KeyringProvider {
             std::io::stderr().write_all(&output.stderr).ok();
 
             // On success, parse the newline terminated credentials
-            let output = String::from_utf8(output.stdout)
+            let output = str::from_utf8(stdout.expose())
                 .inspect_err(|err| warn!("Failed to parse response from `keyring` command: {err}"))
                 .ok()?;
 
@@ -313,7 +315,7 @@ impl KeyringProvider {
                 let password = output
                     .strip_suffix("\r\n")
                     .or_else(|| output.strip_suffix('\n'))
-                    .unwrap_or(&output);
+                    .unwrap_or(output);
                 (username, password)
             } else {
                 // We're expecting a username and password
