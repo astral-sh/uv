@@ -950,6 +950,11 @@ impl<'a> LockedDependencyBuilder<'a> {
                 context.conflict_item(&expected.package.id.name, &expected.lock.conflicts);
             let candidates = expected.lock.packages_for_name(&requirement.name);
             let has_source_forks = Lock::has_source_forks(candidates);
+            let check_indexes = has_source_forks
+                && matches!(
+                    requirement.source,
+                    RequirementSource::Registry { index: None, .. }
+                );
             let mut covered_marker = MarkerTree::FALSE;
             for dependency in candidates {
                 let Some(mut source_marker) = expected.package_requirement_marker(
@@ -974,14 +979,20 @@ impl<'a> LockedDependencyBuilder<'a> {
                     source_marker = source_context.pep508();
                 }
 
-                if selected_conflict.is_none()
-                    && matches!(dependency.id.source, Source::Registry(..))
-                    && let Some(package_marker) = expected
-                        .source_requirements
-                        .package_markers
-                        .get(&dependency.id)
-                {
-                    source_marker = source_marker.and(package_marker.only_extras());
+                if let Source::Registry(_) = dependency.id.source {
+                    let sources = expected.source_requirements;
+                    let inherited = if selected_conflict.is_none() {
+                        sources.package_markers.get(&dependency.id)
+                    } else {
+                        None
+                    };
+                    if check_indexes {
+                        source_marker =
+                            source_marker.and(sources.indexes.marker(&dependency.id, inherited));
+                    }
+                    if let Some(package_marker) = inherited {
+                        source_marker = source_marker.and(package_marker.only_extras());
+                    }
                 }
 
                 let mut marker = UniversalMarker::from_combined(required_marker);
@@ -1693,7 +1704,73 @@ struct DependencySourceChanges<'lock> {
 #[derive(Default)]
 struct DependencySources<'lock> {
     requirements: Constraints,
+    indexes: DependencyIndexes,
     package_markers: PackageMarkers<'lock>,
+}
+
+/// Index declarations shared across dependency sections.
+#[derive(Default)]
+struct DependencyIndexes {
+    implicit: Option<FxHashSet<Source>>,
+    pins: FxHashMap<PackageName, Vec<ScopedIndexPin>>,
+}
+
+struct ScopedIndexPin {
+    /// The matching locked registry, if the lock still contains it.
+    source: Option<Source>,
+    marker: MarkerTree,
+    in_conflict: bool,
+    is_group: bool,
+}
+
+impl DependencyIndexes {
+    /// Return where an unpinned requirement can use this package's registry.
+    /// Outside a conflict, `inherited` describes where the locked package is reachable.
+    fn marker(&self, package: &PackageId, inherited: Option<MarkerTree>) -> MarkerTree {
+        let Some(pins) = self.pins.get(&package.name) else {
+            return MarkerTree::TRUE;
+        };
+
+        let mut selected = MarkerTree::FALSE;
+        let mut competing = MarkerTree::FALSE;
+        let mut has_conflict = false;
+        for pin in pins {
+            has_conflict |= pin.in_conflict;
+            if pin.source.as_ref() == Some(&package.source) {
+                // A group can select its index before the resolver forks by group.
+                // Also allow the index outside the group where the package is
+                // reachable and the pin's platform marker holds.
+                if pin.is_group
+                    && let Some(marker) = inherited
+                {
+                    selected = selected.or(pin.marker.without_extras().and(marker));
+                }
+                // Both extras and groups can select an index before a platform
+                // fork. Keep the selector so an extra's pin still requires that extra.
+                selected = selected.or(if inherited.is_some() && pin.in_conflict {
+                    pin.marker.only_extras()
+                } else {
+                    pin.marker
+                });
+            } else {
+                competing = competing.or(pin.marker);
+            }
+        }
+        // Pins outside a conflict can cover other platforms for the same package.
+        // Without any conflicting selections, the package markers suffice.
+        if !has_conflict {
+            return MarkerTree::TRUE;
+        }
+        if self
+            .implicit
+            .as_ref()
+            .is_none_or(|indexes| indexes.contains(&package.source))
+        {
+            competing.negate()
+        } else {
+            selected.and(competing.negate())
+        }
+    }
 }
 
 /// Marker environments compared for each locked dependency identity.
@@ -4746,6 +4823,7 @@ impl Lock {
             Box::pin(self.collect_dependency_sources(
                 normalized_constraints,
                 &root_requirements,
+                indexes,
                 dependency_metadata,
                 &dependency_modifiers,
                 root,
@@ -5358,6 +5436,7 @@ impl Lock {
         dependency_modifiers: &DependencyModifiers,
         root: &Path,
         source_requirements: &mut BTreeSet<Requirement>,
+        indexes: &mut DependencyIndexes,
         pending_sources: &mut Vec<Requirement>,
     ) -> Result<(), LockError> {
         let Some(package_marker) = package_markers.get(&package.id) else {
@@ -5403,10 +5482,49 @@ impl Lock {
                 requirement_marker
             };
 
-            // Registry requirements do not select a reusable direct source.
-            if requirement_marker.is_false()
-                || matches!(requirement.source, RequirementSource::Registry { .. })
+            if let RequirementSource::Registry {
+                index, conflict, ..
+            } = &requirement.source
             {
+                if index.is_none() {
+                    continue;
+                }
+                let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
+                let candidates = self.packages_for_name(&requirement.name);
+                if !self.conflicts.is_empty()
+                    && !requirement_marker.is_false()
+                    && !candidates
+                        .iter()
+                        .map(|candidate| &candidate.id.source)
+                        .filter(|source| matches!(source, Source::Registry(_)))
+                        .all_equal()
+                {
+                    let conflict = conflict.as_ref().filter(|item| {
+                        self.conflicts
+                            .contains(item.package(), item.kind().as_ref())
+                    });
+                    let mut source = None;
+                    for candidate in candidates {
+                        if candidate
+                            .id
+                            .source
+                            .satisfies_requirement_source(&requirement.source, root)?
+                        {
+                            source = Some(candidate.id.source.clone());
+                            break;
+                        }
+                    }
+                    let pin = ScopedIndexPin {
+                        source,
+                        marker: requirement_marker,
+                        in_conflict: conflict.is_some(),
+                        is_group: conflict.is_some_and(|item| item.group().is_some()),
+                    };
+                    indexes.pins.entry(requirement.name).or_default().push(pin);
+                }
+                continue;
+            }
+            if requirement_marker.is_false() {
                 continue;
             }
 
@@ -5748,6 +5866,7 @@ impl Lock {
         &self,
         mut source_requirements: BTreeSet<Requirement>,
         root_requirements: &[Cow<'_, Requirement>],
+        locations: Option<&IndexLocations>,
         dependency_metadata: &DependencyMetadata,
         dependency_modifiers: &DependencyModifiers,
         root: &Path,
@@ -5759,6 +5878,17 @@ impl Lock {
         database: &DistributionDatabase<'_, Context>,
         source_tree_metadata: &mut FxHashMap<PackageId, Option<SourceTreeRequiresDist>>,
     ) -> Result<DependencySources<'_>, LockError> {
+        let mut indexes = DependencyIndexes {
+            implicit: locations.map(|locations| {
+                locations
+                    .indexes()
+                    .chain(locations.flat_indexes())
+                    .filter_map(|index| Source::from_index_url(index.url(), root).ok())
+                    .collect()
+            }),
+            ..DependencyIndexes::default()
+        };
+
         // Global URL overrides authorize sources and replace competing URL constraints.
         // Scoped overrides cannot grant this privilege, and excluded packages stay inactive.
         let global_source_overrides = dependency_modifiers
@@ -6105,6 +6235,7 @@ impl Lock {
                 dependency_modifiers,
                 root,
                 &mut source_requirements,
+                &mut indexes,
                 &mut pending_sources,
             )?;
             for (group, requirements) in dependency_groups.into_iter().filter(|(group, _)| {
@@ -6119,13 +6250,44 @@ impl Lock {
                     dependency_modifiers,
                     root,
                     &mut source_requirements,
+                    &mut indexes,
                     &mut pending_sources,
                 )?;
             }
             source_candidates.extend(pending_sources[pending_sources_start..].iter().cloned());
         }
 
+        // A projectless group or constraint can supply an index that package
+        // declarations don't cover. In that case, rely on the manifest and
+        // package markers instead of restricting the index to the package pins.
+        'requirements: for requirement in source_requirements
+            .iter()
+            .chain(root_requirements.iter().map(Cow::as_ref))
+        {
+            if let RequirementSource::Registry { index: Some(_), .. } = &requirement.source
+                && let Some(pins) = indexes.pins.get_mut(&requirement.name)
+                && !requirement.marker.for_dependency_extra(None).is_false()
+                && self.source_is_reachable(requirement, &reachability.package_markers, root)?
+            {
+                // If the group or constraint repeats a platform pin declared on
+                // an extra, that index applies even without the extra. Drop the
+                // extra restriction only for the matching index and marker.
+                for pin in pins.iter_mut() {
+                    if !pin.in_conflict
+                        && pin.marker.without_extras() == requirement.marker
+                        && let Some(source) = &pin.source
+                        && source.satisfies_requirement_source(&requirement.source, root)?
+                    {
+                        pin.marker = requirement.marker;
+                        continue 'requirements;
+                    }
+                }
+                pins.clear();
+            }
+        }
+
         Ok(DependencySources {
+            indexes,
             requirements: Constraints::from_requirements(source_requirements.into_iter()),
             package_markers: reachability.package_markers,
         })
