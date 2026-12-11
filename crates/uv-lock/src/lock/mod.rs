@@ -1733,6 +1733,7 @@ struct DependencySourceChanges<'lock> {
 struct DependencySources<'lock> {
     requirements: Constraints,
     indexes: DependencyIndexes,
+    can_match_workspace_members: bool,
     package_markers: PackageMarkers<'lock>,
     later_indexes: FxHashSet<Source>,
 }
@@ -1975,6 +1976,29 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                 RequirementSource::Registry { index: None, .. }
             )
         {
+            source_marker = MarkerTree::TRUE;
+        }
+
+        // The resolver includes workspace members as local requirements even when
+        // `--no-sources` leaves dependencies between them in registry form.
+        if source_marker.is_false()
+            && let RequirementSource::Registry {
+                index: None,
+                specifier,
+                ..
+            } = &requirement.source
+            && self.lock.is_workspace_member(self.package)
+            && self.lock.is_workspace_member(package)
+            && self.source_requirements.can_match_workspace_members
+        {
+            // The lock omits dynamic versions, so leave version bounds and constraints
+            // on these members to the resolver.
+            let constraints = &self.source_requirements.requirements;
+            if package.is_dynamic()
+                && (!specifier.is_empty() || constraints.get(&requirement.name).is_some())
+            {
+                return Ok(None);
+            }
             source_marker = MarkerTree::TRUE;
         }
         let version_matches = requirement
@@ -4733,6 +4757,19 @@ impl Lock {
                     LockSatisfactionError::UnexpectedEditable(name.clone())
                 }));
             }
+
+            // Before matching dependencies by workspace membership, check the locked directories.
+            // A member's old directory can still contain matching metadata after a move.
+            if allow_missing_package_metadata
+                && let Some(package) = source
+                && package.id.source.as_source_tree().is_none_or(|path| {
+                    normalize_path(root.join(path)) != normalize_path(member.root().as_path())
+                })
+            {
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedMemberPath(name.clone()),
+                ));
+            }
         }
 
         let normalizer = RequirementNormalizer::new(root, &self.requires_python);
@@ -6490,8 +6527,25 @@ impl Lock {
             }
         }
 
+        // Disabling sources can also remove an index pin in another workspace member.
+        // An earlier index may then win, or an explicit index may no longer be eligible.
+        // Matching a local dependency can let uv reuse the whole lock, so require
+        // all locked registry packages to come from the sole searchable source (PyPI by default).
+        let mut registries = self
+            .packages
+            .iter()
+            .map(|package| &package.id.source)
+            .filter(|source| matches!(source, Source::Registry(_)));
+        let can_match_workspace_members = match &indexes.implicit {
+            Some(indexes) => {
+                indexes.len() <= 1 && registries.all(|source| indexes.contains(source))
+            }
+            None => registries.all(Source::is_pypi_registry),
+        };
+
         Ok(DependencySources {
             indexes,
+            can_match_workspace_members,
             requirements: Constraints::from_requirements(source_requirements.into_iter()),
             package_markers: reachability.package_markers,
             later_indexes: Source::later_indexes(database.client().index_locations(), root),
@@ -6768,6 +6822,9 @@ pub enum LockSatisfactionError {
     /// A workspace member should no longer be editable.
     #[error("Workspace member `{name}` is no longer editable", name = .0.cyan())]
     UnexpectedEditable(PackageName),
+    /// The locked source does not match the workspace member's directory.
+    #[error("Workspace member `{name}` has a different path in the lockfile", name = .0.cyan())]
+    MismatchedMemberPath(PackageName),
     /// A source tree should have a static version.
     #[error("Package `{name}` is expected to have a static version", name = .0.cyan())]
     ExpectedStaticVersion(PackageName),
