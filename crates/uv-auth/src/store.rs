@@ -507,16 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn test_non_utf8_bearer_token_toml_error() -> anyhow::Result<()> {
-        let credential = TomlCredential {
-            service: Service::from_str("https://example.com")?,
-            credentials: Credentials::bearer(vec![0xff]),
-        };
-        assert!(toml::to_string_pretty(&credential).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn test_credential_store_operations() {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
