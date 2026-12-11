@@ -4706,8 +4706,8 @@ fn remove_handles_cycles() -> Result<()> {
     Ok(())
 }
 
-/// Overrides activate `other` and disable the extra, and an exclusion drops the remaining
-/// transitive requirement on `candidate`.
+/// Overrides activate `other` and disable `b[foo]`. Exclusions apply to both the
+/// base requirements of `external` and the requirements of its `foo` extra.
 #[test]
 fn remove_uses_effective_declarations() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
@@ -4724,7 +4724,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
             "marker-candidate; python_version < '3.12'",
             "b[foo]==1.0.0",
             "candidate",
-            "external",
+            "external[foo]",
             "other; python_version < '3.12'",
         ]
 
@@ -4735,7 +4735,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
             { package = { name = "project" }, dependencies = ["bridge[foo]==2.0.0"] },
         ]
         exclude-dependencies = [
-            { package = { name = "external" }, dependencies = ["candidate"] },
+            { package = { name = "external" }, dependencies = ["candidate", "other"] },
         ]
     "#})?;
 
@@ -5274,7 +5274,8 @@ fn remove_uninstalled_group_dependency() -> Result<()> {
 }
 
 /// The default resolution switches versions of `remaining`. Remove installed dependents
-/// that require the old version, keeping the independent `other` package from the same extra.
+/// that require the old version. Once `consumer` is removed, `consumer[foo]` must no longer
+/// keep `candidate` installed. The independent `other` package stays installed.
 #[test]
 fn remove_switches_conflicting_versions() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
@@ -5290,7 +5291,7 @@ fn remove_switches_conflicting_versions() -> Result<()> {
         dependencies = ["candidate", "remaining"]
 
         [project.optional-dependencies]
-        legacy = ["consumer", "other"]
+        legacy = ["consumer[foo]", "other"]
         modern = ["remaining>=2"]
 
         [tool.uv]

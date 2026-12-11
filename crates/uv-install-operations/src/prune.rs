@@ -96,8 +96,13 @@ impl RemovalPolicy<'_> {
             .collect();
         let use_installed =
             |name: &PackageName| installed.readable.contains(name) && !replaced.contains(name);
+        let declarations = lock.workspace_dependencies(&markers);
+        let locked_extras = |name: &PackageName| {
+            let extras = declarations.get(name)?.as_ref()?;
+            (!extras.is_empty() && selected.contains_key(name)).then_some(extras)
+        };
         let fallback = locked_edges(Some(lock), &markers, |package| {
-            !use_installed(package.name())
+            (!use_installed(package.name()) || locked_extras(package.name()).is_some())
                 && selected
                     .get(package.name())
                     .and_then(|dist| dist.version())
@@ -106,7 +111,6 @@ impl RemovalPolicy<'_> {
 
         // The environment is shared by all workspace members, with their groups and
         // extras. Packages installed independently contribute their base dependencies.
-        let declarations = lock.workspace_dependencies(&markers);
         let workspace = declarations
             .iter()
             .flat_map(|(name, extras)| extras.iter().flat_map(move |extras| states(name, extras)));
@@ -117,8 +121,16 @@ impl RemovalPolicy<'_> {
             .filter(|state| !candidates.contains(state));
         // The resolution covers base dependencies of every selected package.
         let needs_edges = |(name, extra): &State| extra.is_some() || !selected.contains_key(name);
-        let incompatible = installed
-            .incompatible_dependents(|state| needs_edges(state) && use_installed(&state.0));
+        // Use locked requirements for workspace extras on selected packages so exclusions
+        // apply. Other installed packages can request extras absent from the lock.
+        let installed_edges = |(name, extra): &State| {
+            use_installed(name)
+                && !extra.as_ref().is_some_and(|extra| {
+                    locked_extras(name).is_some_and(|extras| extras.contains(extra))
+                })
+        };
+        let incompatible =
+            installed.incompatible_dependents(|state| needs_edges(state) && installed_edges(state));
         let roots = workspace
             .chain(unrelated)
             .filter(|root| !incompatible.contains(root));
@@ -126,7 +138,7 @@ impl RemovalPolicy<'_> {
             if !needs_edges(state) {
                 return None;
             }
-            if use_installed(&state.0) {
+            if installed_edges(state) {
                 installed.edges.get(state)
             } else {
                 fallback.get(state)
@@ -181,7 +193,7 @@ fn reachable<'a>(
     seen
 }
 
-/// Locked dependency edges for distributions without applicable installed metadata.
+/// Collect dependency edges from lockfile packages whose requirements may be needed.
 fn locked_edges(
     lock: Option<&Lock>,
     markers: &ResolverMarkerEnvironment,
@@ -322,7 +334,9 @@ impl InstalledGraph {
             if !include(parent) {
                 continue;
             }
-            for dependency in dependencies {
+            // An extra also depends on its base package.
+            let base = parent.1.as_ref().map(|_| (parent.0.clone(), None));
+            for dependency in dependencies.iter().chain(&base) {
                 dependents
                     .entry(dependency.clone())
                     .or_default()

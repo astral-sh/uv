@@ -25,6 +25,9 @@ requires = ["candidate", "orphan"]
 [packages.external.versions."1.0.0"]
 requires = ["candidate"]
 
+[packages.external.versions."1.0.0".extras]
+foo = ["other"]
+
 [packages.remaining.versions."1.0.0"]
 requires = ["candidate"]
 
@@ -91,3 +94,6 @@ requires = ["remaining<2"]
 
 [packages.consumer.versions."1.0.0"]
 requires = ["legacy"]
+
+[packages.consumer.versions."1.0.0".extras]
+foo = ["candidate"]

@@ -45,9 +45,12 @@ remove-prune-graph
 │           ├── satisfied by remaining-1.0.0
 │           └── satisfied by remaining-2.0.0
 ├── consumer
-│   └── consumer-1.0.0
-│       └── requires legacy
-│           └── satisfied by legacy-1.0.0
+│   ├── consumer-1.0.0
+│   │   └── requires legacy
+│   │       └── satisfied by legacy-1.0.0
+│   └── consumer-1.0.0[foo]
+│       └── requires candidate
+│           └── satisfied by candidate-1.0.0
 ├── cycle-a
 │   └── cycle-a-1.0.0
 │       └── requires cycle-b
@@ -70,9 +73,12 @@ remove-prune-graph
 │           ├── satisfied by bridge-1.0.0
 │           └── satisfied by bridge-1.0.0[foo]
 ├── external
-│   └── external-1.0.0
-│       └── requires candidate
-│           └── satisfied by candidate-1.0.0
+│   ├── external-1.0.0
+│   │   └── requires candidate
+│   │       └── satisfied by candidate-1.0.0
+│   └── external-1.0.0[foo]
+│       └── requires other
+│           └── satisfied by other-1.0.0
 ├── legacy
 │   └── legacy-1.0.0
 │       └── requires remaining<2
