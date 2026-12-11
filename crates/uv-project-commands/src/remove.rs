@@ -164,7 +164,10 @@ pub async fn remove(
 
     // Pruning needs the original project's effective declarations. Use local metadata
     // to avoid fetching or building a dependency just to remove it.
+    // On Windows, even offline resolution can access a network share when parsing
+    // a file reference from wheel metadata. Use the recorded lock there.
     let refreshed = if remove_subset
+        && cfg!(not(windows))
         && !no_sync
         && frozen.is_none()
         && matches!(lock_check, LockCheck::Disabled)

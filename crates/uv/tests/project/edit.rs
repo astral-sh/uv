@@ -4896,6 +4896,7 @@ fn remove_preserves_base_dependencies_with_edge_extras() -> Result<()> {
 
 /// An unconditional declaration added with `--frozen` can be active even when
 /// the previous lock only records an inactive declaration for the same package.
+#[cfg(not(windows))]
 #[test]
 fn remove_with_stale_marker() -> Result<()> {
     let context = uv_test::test_context!("3.12");
