@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::str::{FromStr, Utf8Error};
@@ -87,7 +86,7 @@ impl From<Option<String>> for Username {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Password(Secret<String>);
 
@@ -102,13 +101,7 @@ impl Password {
     }
 }
 
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Default, Deserialize)]
 #[serde(transparent)]
 pub struct Token(Secret<Vec<u8>>);
 
@@ -125,12 +118,6 @@ impl Token {
     /// Return whether the [`Token`] is empty.
     fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
     }
 }
 
@@ -856,7 +843,7 @@ mod tests {
     fn test_password_redaction() {
         let credentials =
             Credentials::basic(Some(String::from("user")), Some(String::from("password")));
-        insta::assert_compact_debug_snapshot!(credentials, @r#"Basic { username: Username(Some("user")), password: Some(****) }"#);
+        insta::assert_compact_debug_snapshot!(credentials, @r#"Basic { username: Username(Some("user")), password: Some(Password(****)) }"#);
     }
 
     /// Bearer credentials should be redacted in debug output.
@@ -864,6 +851,6 @@ mod tests {
     fn test_bearer_token_redaction() {
         let token = "super_secret_token";
         let credentials = Credentials::bearer(token.into());
-        insta::assert_compact_debug_snapshot!(credentials, @"Bearer { token: **** }");
+        insta::assert_compact_debug_snapshot!(credentials, @"Bearer { token: Token(****) }");
     }
 }
