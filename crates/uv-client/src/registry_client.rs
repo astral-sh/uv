@@ -2324,10 +2324,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changed_metadata_hash_invalidates_cached_sidecar() -> Result<(), Error> {
+    async fn adding_metadata_hash_invalidates_unverified_sidecar() -> Result<(), Error> {
         let server = MockServer::start().await;
         let filename = "example-1.0.0-py3-none-any.whl";
-        let metadata = "Metadata-Version: 2.1\nName: example\nVersion: 1.0.0\n";
+        let wheel_metadata = "Metadata-Version: 2.1\nName: example\nVersion: 1.0.0\n";
+        let sidecar = format!("{wheel_metadata}Requires-Dist: unexpected\n");
         Mock::given(method("GET"))
             .and(path(format!("/{filename}.metadata")))
             .respond_with(move |request: &wiremock::Request| {
@@ -2337,7 +2338,7 @@ mod tests {
                     ResponseTemplate::new(200)
                         .insert_header("etag", "\"metadata\"")
                         .insert_header("cache-control", "no-cache")
-                        .set_body_string(metadata)
+                        .set_body_string(sidecar.clone())
                 }
             })
             .expect(2)
@@ -2347,15 +2348,10 @@ mod tests {
         let client =
             RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?).build()?;
         let url = SafeUrl::parse(&server.uri())?.join(filename)?;
-        let sha256 = |bytes: &[u8]| {
-            let mut hasher = Hasher::from(HashAlgorithm::Sha256);
-            hasher.update(bytes);
-            HashDigests::from(HashDigest::from(hasher))
-        };
         let mut wheel = RegistryBuiltWheel {
             filename: filename.parse()?,
             file: Box::new(File {
-                dist_info_metadata: Some(sha256(metadata.as_bytes())),
+                dist_info_metadata: Some(HashDigests::empty()),
                 filename: filename.into(),
                 hashes: HashDigests::empty(),
                 requires_python: None,
@@ -2376,8 +2372,12 @@ mod tests {
         };
         fetch(&wheel).await?;
 
-        wheel.file.dist_info_metadata = Some(sha256(b"changed metadata"));
-        let err = fetch(&wheel).await.expect_err("the metadata hash changed");
+        let mut hasher = Hasher::from(HashAlgorithm::Sha256);
+        hasher.update(wheel_metadata.as_bytes());
+        wheel.file.dist_info_metadata = Some(HashDigests::from(HashDigest::from(hasher)));
+        let err = fetch(&wheel)
+            .await
+            .expect_err("the sidecar does not match the advertised hash");
         assert!(matches!(
             err.kind(),
             crate::ErrorKind::MetadataHashMismatch { .. }
