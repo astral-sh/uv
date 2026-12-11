@@ -174,8 +174,10 @@ async fn flat_indexes_with_sensitive_queries_are_cached_separately() -> Result<(
     Ok(())
 }
 
+#[test_case("\"cached\""; "strong etag")]
+#[test_case("W/\"cached\""; "weak etag")]
 #[tokio::test]
-async fn revalidation_updates_only_policy() -> Result<()> {
+async fn revalidation_updates_only_policy(etag: &str) -> Result<()> {
     let server = MockServer::start().await;
     let client = CachedClient::new(BaseClientBuilder::default().build()?);
     let temp_dir = tempfile::tempdir()?;
@@ -187,7 +189,7 @@ async fn revalidation_updates_only_policy() -> Result<()> {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("cache-control", "public, max-age=0")
-                .insert_header("etag", "\"cached\"")
+                .insert_header("etag", etag)
                 .set_body_string(&body),
         )
         .expect(1)
@@ -215,10 +217,10 @@ async fn revalidation_updates_only_policy() -> Result<()> {
 
     Mock::given(method("GET"))
         .and(path("/metadata"))
-        .and(header("if-none-match", "\"cached\""))
+        .and(header("if-none-match", etag))
         .respond_with(
             ResponseTemplate::new(304)
-                .insert_header("etag", "\"cached\"")
+                .insert_header("etag", etag)
                 .insert_header("cache-control", "public, max-age=3600"),
         )
         .expect(1)

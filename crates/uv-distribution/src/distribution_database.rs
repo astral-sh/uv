@@ -11,6 +11,7 @@ use futures::{FutureExt, TryStreamExt};
 use http_content_range::{ContentRange, ContentRangeBytes, ContentRangeUnbound};
 use rayon::in_place_scope;
 use rayon::prelude::*;
+use reqwest::header::{ETAG, HeaderValue, IF_RANGE};
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::Semaphore;
@@ -1177,6 +1178,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let progress_size_hint = progress_size_hint.or_else(|| content_length(&response));
         let mut download_size = content_length(&response).or(expected_size);
+        let strong_etag = response
+            .headers()
+            .get(ETAG)
+            .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
+            .cloned();
 
         let progress = self.reporter.as_ref().map(|reporter| {
             (
@@ -1331,6 +1337,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             if !supports_range_requests {
                 return Err(err);
             }
+            // A weak ETag can stay the same even if the wheel bytes change. Without a strong
+            // ETag for `If-Range`, let the outer retry restart the download.
+            let Some(strong_etag) = &strong_etag else {
+                return Err(err);
+            };
             let previous_offset = match response_kind {
                 WheelResponse::Initial => 0,
                 WheelResponse::Resumed(range) => range.first_byte,
@@ -1363,7 +1374,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             // Finally our resumption, which is a range request.
             debug!("Resuming download of `{url}` at byte {offset}");
             let resumed_response = retry_state
-                .send(self.request_with_offset(url.clone(), offset))
+                .send(self.request_with_offset(url.clone(), offset, strong_etag))
                 .await?;
 
             // A chunked response can fail after all wheel bytes arrive, leaving no satisfiable
@@ -1385,6 +1396,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
 
             response_kind = if resumed_response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                if resumed_response
+                    .headers()
+                    .get_all(ETAG)
+                    .iter()
+                    .any(|value| value != strong_etag)
+                {
+                    return Err(err);
+                }
                 let Some(range) = content_range(&resumed_response, offset, download_size) else {
                     warn!(
                         "Invalid range request response from server that declares HTTP range \
@@ -1669,8 +1688,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
     /// Build a GET request with a `Range: bytes=<offset>-` header.
     ///
-    /// Used to resume an interrupted download from `offset` bytes into the file.
-    fn request_with_offset(&self, url: SafeUrl, offset: u64) -> RequestBuilder<'_> {
+    /// Set `If-Range` to `strong_etag` so the server sends the full file if the tag
+    /// no longer matches.
+    fn request_with_offset(
+        &self,
+        url: SafeUrl,
+        offset: u64,
+        strong_etag: &HeaderValue,
+    ) -> RequestBuilder<'_> {
         self.client
             .unmanaged
             .uncached_client(&url)
@@ -1680,6 +1705,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 reqwest::header::HeaderValue::from_static("identity"),
             )
             .header(reqwest::header::RANGE, format!("bytes={offset}-"))
+            .header(IF_RANGE, strong_etag)
     }
 
     /// Return the [`ManagedClient`] used by this resolver.
