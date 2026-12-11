@@ -13391,7 +13391,7 @@ async fn lock_core_metadata_hash() -> Result<()> {
         Version: 0.1.0
         Summary: forged metadata
     "};
-    let mut simple_index = json!({
+    let simple_index = json!({
         "meta": {
             "api-version": "1.1"
         },
@@ -13409,14 +13409,10 @@ async fn lock_core_metadata_hash() -> Result<()> {
 
     Mock::given(method("GET"))
         .and(path("/simple/basic-package/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("cache-control", "max-age=3600")
-                .set_body_raw(
-                    simple_index.to_string(),
-                    "application/vnd.pypi.simple.v1+json",
-                ),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
         .expect(1)
         .mount(&index_server)
         .await;
@@ -13439,6 +13435,7 @@ async fn lock_core_metadata_hash() -> Result<()> {
         name = "test-registry"
         url = "{}/simple"
         default = true
+        cache-control = {{ api = "max-age=3600, immutable", files = "max-age=3600, immutable" }}
     "#, index_server.uri()})?;
 
     // Reject sidecar bytes that do not match the index's advertised hash.
@@ -13473,12 +13470,7 @@ async fn lock_core_metadata_hash() -> Result<()> {
 
     Mock::given(method("GET"))
         .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("cache-control", "max-age=3600")
-                .insert_header("etag", "W/\"metadata\"")
-                .set_body_string(metadata),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(metadata))
         .expect(1)
         .mount(&artifact_server)
         .await;
@@ -13491,47 +13483,6 @@ async fn lock_core_metadata_hash() -> Result<()> {
     context.lock().assert().success();
     // The verified metadata must be reused without another download.
     artifact_server.verify().await;
-
-    // When the index changes the sidecar digest, reject the unchanged bytes even if
-    // the artifact server would return a 304 for the cached tag.
-    index_server.verify().await;
-    index_server.reset().await;
-    simple_index["files"][0]["core-metadata"]["sha256"] =
-        json!(hex::encode(Sha256::digest(forged_metadata.as_bytes())));
-    Mock::given(method("GET"))
-        .and(path("/simple/basic-package/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            simple_index.to_string(),
-            "application/vnd.pypi.simple.v1+json",
-        ))
-        .expect(1)
-        .mount(&index_server)
-        .await;
-    artifact_server.reset().await;
-    Mock::given(method("GET"))
-        .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
-        .respond_with(move |request: &wiremock::Request| {
-            if request.headers.contains_key("if-none-match") {
-                ResponseTemplate::new(304).insert_header("etag", "W/\"metadata\"")
-            } else {
-                ResponseTemplate::new(200).set_body_string(metadata)
-            }
-        })
-        .expect(1)
-        .mount(&artifact_server)
-        .await;
-    fs_err::remove_file(context.temp_dir.join("uv.lock"))?;
-    uv_snapshot!(context.filters(), context.lock().arg("--refresh"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/basic_package-0.1.0-py3-none-any.whl.metadata`
-
-    Expected:
-      sha256:987ad54f0d53537fb7157c700260deaa18346f43db7968cf0327de594d631205
-
-    Computed:
-      sha256:1c9f243a45631766eacd673ad9f6a1672ad847c7495a387c3b8d6c9b0572e00b
-    ");
 
     Ok(())
 }

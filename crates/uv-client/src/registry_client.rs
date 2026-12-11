@@ -2062,7 +2062,7 @@ mod tests {
     use tokio::sync::Semaphore;
     use uv_auth::AuthPolicy;
     use uv_normalize::PackageName;
-    use uv_pypi_types::{HashDigest, HashDigests, PypiSimpleDetail};
+    use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, PypiSimpleDetail};
     use uv_redacted::SafeUrl;
     use uv_redacted::policy::Stripped;
     use uv_torch::{TorchBackend, TorchStrategy};
@@ -2073,10 +2073,11 @@ mod tests {
     };
     use uv_cache::Cache;
     use uv_distribution_types::{
-        CanonicalFileLocation, FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations,
-        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ProxyIndexUpstream, ToUrlError,
-        VariantsJsonFilename,
+        CanonicalFileLocation, File, FileLocation, Index, IndexCapabilities, IndexFormat,
+        IndexLocations, IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ProxyIndexUpstream,
+        RegistryBuiltWheel, ToUrlError, VariantsJsonFilename,
     };
+    use uv_extract::hash::Hasher;
     use uv_small_str::SmallString;
     use wiremock::matchers::{basic_auth, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2319,6 +2320,68 @@ mod tests {
             assert_eq!(requests[0].url.path(), "/simple/example/");
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_metadata_hash_invalidates_cached_sidecar() -> Result<(), Error> {
+        let server = MockServer::start().await;
+        let filename = "example-1.0.0-py3-none-any.whl";
+        let metadata = "Metadata-Version: 2.1\nName: example\nVersion: 1.0.0\n";
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}.metadata")))
+            .respond_with(move |request: &wiremock::Request| {
+                if request.headers.contains_key("if-none-match") {
+                    ResponseTemplate::new(304).insert_header("etag", "W/\"metadata\"")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", "W/\"metadata\"")
+                        .insert_header("cache-control", "no-cache")
+                        .set_body_string(metadata)
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client =
+            RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?).build()?;
+        let url = SafeUrl::parse(&server.uri())?.join(filename)?;
+        let sha256 = |bytes: &[u8]| {
+            let mut hasher = Hasher::from(HashAlgorithm::Sha256);
+            hasher.update(bytes);
+            HashDigests::from(HashDigest::from(hasher))
+        };
+        let mut wheel = RegistryBuiltWheel {
+            filename: filename.parse()?,
+            file: Box::new(File {
+                dist_info_metadata: Some(sha256(metadata.as_bytes())),
+                filename: filename.into(),
+                hashes: HashDigests::empty(),
+                requires_python: None,
+                size: None,
+                upload_time_utc_ms: None,
+                location: CanonicalFileLocation::from_lockfile(url.into()),
+                yanked: None,
+            }),
+            index: IndexUrl::from_str(&server.uri())?,
+            size_is_authoritative: false,
+        };
+        let capabilities = IndexCapabilities::default();
+        let fetch = async |wheel: &RegistryBuiltWheel| {
+            let request = super::RegistryWheelRequest::for_wheel(wheel, &client.indexes)?;
+            client
+                .wheel_metadata_registry(wheel, request, &capabilities)
+                .await
+        };
+        fetch(&wheel).await?;
+
+        wheel.file.dist_info_metadata = Some(sha256(b"changed metadata"));
+        let err = fetch(&wheel).await.expect_err("the metadata hash changed");
+        assert!(matches!(
+            err.kind(),
+            crate::ErrorKind::MetadataHashMismatch { .. }
+        ));
         Ok(())
     }
 
