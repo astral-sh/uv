@@ -34,13 +34,13 @@ jobs:
       id-token: write # for the credential broker
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: 3.15
           cache: ""
@@ -86,7 +86,7 @@ jobs:
 
       - name: "Get docs token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/simple-token-service@2026.11.30.0
         with:
           exchange-url: ${{ secrets.RELEASES_STS_API_URL }}/exchange
           audience: ${{ secrets.RELEASES_STS_API_URL }}
@@ -96,7 +96,7 @@ jobs:
             pull_requests: write
 
       - name: "Checkout docs repo"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: astral-sh/docs
           ref: main

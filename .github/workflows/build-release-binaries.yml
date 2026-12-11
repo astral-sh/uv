@@ -40,11 +40,11 @@ jobs:
     name: "uv sdist"
     runs-on: depot-ubuntu-24.04-4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -55,7 +55,7 @@ jobs:
         # `maturin sdist` resolves the workspace without --locked.
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: "Build sdist"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -67,7 +67,7 @@ jobs:
           git diff --exit-code -- Cargo.lock
           python scripts/repair-sdist-cargo-lock.py dist/${PACKAGE_NAME}-*.tar.gz
       - name: "Upload sdist"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-sdist-uv
           path: dist
@@ -76,11 +76,11 @@ jobs:
     name: "uv-build sdist"
     runs-on: depot-ubuntu-24.04-4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -91,7 +91,7 @@ jobs:
         # `maturin sdist` resolves the workspace without --locked.
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: "Build sdist"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -103,7 +103,7 @@ jobs:
           git diff --exit-code -- Cargo.lock
           python scripts/repair-sdist-cargo-lock.py crates/uv-build/dist/${PACKAGE_NAME}_build-*.tar.gz
       - name: "Upload sdist"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-sdist-uv_build
           path: crates/uv-build/dist
@@ -112,12 +112,12 @@ jobs:
     name: "uv on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/github-actions/demudhra@2026.11.30.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -129,7 +129,7 @@ jobs:
         run: scripts/install-cargo-extensions.sh
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -141,7 +141,7 @@ jobs:
           # ICF reduces the macOS x86_64 uv binary size by ~2%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-x86_64-apple-darwin
           path: dist
@@ -157,7 +157,7 @@ jobs:
           tar czvf $ARCHIVE_FILE $ARCHIVE_NAME
           shasum -a 256 $ARCHIVE_FILE > $ARCHIVE_FILE.sha256
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-x86_64-apple-darwin
           path: |
@@ -168,12 +168,12 @@ jobs:
     name: "uv-build on x86_64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/github-actions/demudhra@2026.11.30.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -185,7 +185,7 @@ jobs:
         run: scripts/install-cargo-extensions.sh
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -197,7 +197,7 @@ jobs:
           # ICF reduces the macOS x86_64 uv-build binary size by ~0.7%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-x86_64-apple-darwin
           path: crates/uv-build/dist
@@ -206,12 +206,12 @@ jobs:
     name: "uv on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/github-actions/demudhra@2026.11.30.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -237,7 +237,7 @@ jobs:
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -252,7 +252,7 @@ jobs:
           CFLAGS: "-fno-profile-generate -fno-profile-use"
           CXXFLAGS: "-fno-profile-generate -fno-profile-use"
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-aarch64-apple-darwin
           path: dist
@@ -268,7 +268,7 @@ jobs:
           tar czvf $ARCHIVE_FILE $ARCHIVE_NAME
           shasum -a 256 $ARCHIVE_FILE > $ARCHIVE_FILE.sha256
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-aarch64-apple-darwin
           path: |
@@ -279,12 +279,12 @@ jobs:
     name: "uv-build on aarch64-apple-darwin"
     runs-on: namespace-profile-macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/github-actions/demudhra@2026.11.30.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -296,7 +296,7 @@ jobs:
         run: scripts/install-cargo-extensions.sh
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -308,7 +308,7 @@ jobs:
           # ICF reduces the macOS aarch64 uv-build binary size by ~0.7%.
           RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=--icf=safe"
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-aarch64-apple-darwin
           path: crates/uv-build/dist
@@ -327,11 +327,11 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: x64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -377,7 +377,7 @@ jobs:
           CARGO: ${{ github.workspace }}/scripts/cargo.cmd
           AWS_LC_SYS_PREBUILT_NASM: "0"
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -390,7 +390,7 @@ jobs:
           # Target-specific flags preserve the static CRT configured in .cargo/config.toml.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ${{ matrix.platform.target == 'x86_64-pc-windows-msvc' && format('-Cprofile-use={0}/target/uv-pgo/uv.profdata', github.workspace) || '' }}
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -405,7 +405,7 @@ jobs:
         env:
           PLATFORM_TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -426,11 +426,11 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: x64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -441,7 +441,7 @@ jobs:
         shell: bash
         run: scripts/install-cargo-extensions.sh
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -450,7 +450,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.cmd
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
@@ -465,11 +465,11 @@ jobs:
           - { target: "i686-unknown-linux-gnu", cc: "gcc -m32" }
           - { target: "x86_64-unknown-linux-gnu", cc: "gcc" }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -478,7 +478,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -535,7 +535,7 @@ jobs:
           CC: ${{ matrix.cc }}
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.target }}
           path: dist
@@ -553,7 +553,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.target }}
           path: |
@@ -570,11 +570,11 @@ jobs:
           - { target: "i686-unknown-linux-gnu", cc: "gcc -m32" }
           - { target: "x86_64-unknown-linux-gnu", cc: "gcc" }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -583,7 +583,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -610,7 +610,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
@@ -649,11 +649,11 @@ jobs:
             manylinux: auto
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -661,7 +661,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -689,7 +689,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -707,7 +707,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -744,11 +744,11 @@ jobs:
             # "auto" instead of "off" to get the cross container
             manylinux: auto
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -756,7 +756,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -769,7 +769,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
@@ -787,11 +787,11 @@ jobs:
             arch: s390x
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -799,7 +799,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -817,7 +817,7 @@ jobs:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -835,7 +835,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -853,11 +853,11 @@ jobs:
           - target: s390x-unknown-linux-gnu
             arch: s390x
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -865,7 +865,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -878,7 +878,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
@@ -900,11 +900,11 @@ jobs:
             maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16 -e AWS_LC_SYS_CFLAGS_powerpc64le_unknown_linux_gnu=-DAT_HWCAP2=26
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -912,7 +912,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -931,7 +931,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -949,7 +949,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -971,11 +971,11 @@ jobs:
             # https://github.com/aws/aws-lc/pull/3429
             maturin_docker_options: -e JEMALLOC_SYS_WITH_LG_PAGE=16 -e AWS_LC_SYS_CFLAGS_powerpc64le_unknown_linux_gnu=-DAT_HWCAP2=26
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -983,7 +983,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1002,7 +1002,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
@@ -1020,11 +1020,11 @@ jobs:
             arch: riscv64
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1032,7 +1032,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1045,7 +1045,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -1063,7 +1063,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -1081,11 +1081,11 @@ jobs:
           - target: riscv64gc-unknown-linux-gnu
             arch: riscv64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1093,7 +1093,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1106,7 +1106,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist
@@ -1121,11 +1121,11 @@ jobs:
           - x86_64-unknown-linux-musl
           - i686-unknown-linux-musl
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1134,7 +1134,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1147,7 +1147,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.target }}
           path: dist
@@ -1165,7 +1165,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.target }}
           path: |
@@ -1182,11 +1182,11 @@ jobs:
           - x86_64-unknown-linux-musl
           - i686-unknown-linux-musl
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1195,7 +1195,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1208,7 +1208,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.target }}
           path: crates/uv-build/dist
@@ -1231,11 +1231,11 @@ jobs:
             arch: riscv64
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1243,7 +1243,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1258,7 +1258,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv-${{ matrix.platform.target }}
           path: dist
@@ -1277,7 +1277,7 @@ jobs:
           TARGET: ${{ matrix.platform.target }}
           PROFILE: ${{ matrix.platform.arch == 'ppc64le' && 'release-no-lto' || 'release' }}
       - name: "Upload binary"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-github-archives-${{ matrix.platform.target }}
           path: |
@@ -1301,11 +1301,11 @@ jobs:
           - target: riscv64gc-unknown-linux-musl
             arch: riscv64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           cache: ""
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1313,7 +1313,7 @@ jobs:
         run: python scripts/transform_readme.py --target pypi
 
       - name: "Build wheels"
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        uses: PyO3/maturin-action@v1.51.0
         with:
           sccache: false
           maturin-version: v1.16.0
@@ -1327,7 +1327,7 @@ jobs:
         env:
           CARGO: ${{ github.workspace }}/scripts/cargo.sh
       - name: "Upload wheels"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: build-wheels-uv_build-${{ matrix.platform.target }}
           path: crates/uv-build/dist

@@ -42,7 +42,7 @@ jobs:
     steps:
       - name: "Get policy token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/simple-token-service@2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -52,7 +52,7 @@ jobs:
             pull_requests: write
 
       - name: "Apply AI policy"
-        uses: astral-sh/github-actions/ai-policy@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/ai-policy@2026.11.30.0
         with:
           token: ${{ steps.token.outputs.token }}
           number: ${{ inputs.issue || inputs.pull_request }}
