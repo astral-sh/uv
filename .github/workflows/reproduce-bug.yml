@@ -77,7 +77,7 @@ jobs:
       thread-artifact-id: ${{ steps.upload-thread.outputs.artifact-id }}
     steps:
       - if: runner.os == 'macOS'
-        uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -241,7 +241,7 @@ jobs:
       result: ${{ steps.create-test.outputs.final-message }}
     steps:
       - if: runner.os == 'macOS'
-        uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
