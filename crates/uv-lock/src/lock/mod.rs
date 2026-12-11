@@ -3163,7 +3163,7 @@ impl Lock {
         self
     }
 
-    /// Omit package metadata except for remote URL and Git dependencies.
+    /// Omit package metadata when we can check the lock without it.
     ///
     /// Local declarations can be reread from disk. Remote URL and Git declarations remain in the
     /// lockfile so freshness checks can determine offline whether a source is requested or stale.
@@ -3186,6 +3186,24 @@ impl Lock {
             {
                 for group in package.metadata.dependency_groups.keys() {
                     package.dependency_groups.entry(group.clone()).or_default();
+                }
+                // Lookahead requests all extras of a standalone project together. Checking
+                // them individually can select a different index, so keep the declarations
+                // to compare the pins directly.
+                // Overrides, exclusions and extra-specific constraints apply before recursive
+                // extras expand. Compare the resolved dependencies in that case, since
+                // flattened declarations can hide changes to inherited dependencies.
+                if self.manifest.members.is_empty()
+                    && self.manifest.overrides.is_empty()
+                    && self.manifest.excludes.is_empty()
+                    && self
+                        .manifest
+                        .constraints
+                        .iter()
+                        .all(|constraint| constraint.marker == constraint.marker.without_extras())
+                    && package.has_competing_extra_indexes()
+                {
+                    continue;
                 }
             }
             omitted_metadata |= package.has_metadata();
@@ -8286,6 +8304,62 @@ impl Package {
         self.optional_dependencies
             .get(extra)
             .is_some_and(|dependencies| !dependencies.is_empty())
+    }
+
+    /// Return whether checking a resolved dependency for one extra could select
+    /// a different index than requesting all extras together.
+    fn has_competing_extra_indexes(&self) -> bool {
+        #[derive(Clone, Copy)]
+        struct IndexPin<'a> {
+            name: &'a PackageName,
+            index: &'a IndexUrl,
+            active_with_all_extras: bool,
+        }
+
+        let pins = self
+            .metadata
+            .requires_dist
+            .iter()
+            .filter_map(|requirement| {
+                let RequirementSource::Registry {
+                    index: Some(index),
+                    conflict: None,
+                    ..
+                } = &requirement.source
+                else {
+                    return None;
+                };
+                if requirement.evaluate_markers(None, &[]) {
+                    return None;
+                }
+                let active_with_all_extras =
+                    requirement.evaluate_markers(None, &self.metadata.provides_extra);
+                if !active_with_all_extras
+                    && !self
+                        .optional_dependencies
+                        .iter()
+                        .any(|(extra, dependencies)| {
+                            let marker = requirement.marker.for_dependency_extra(Some(extra));
+                            dependencies.iter().any(|dependency| {
+                                dependency.package_name() == &requirement.name
+                                    && !marker.is_disjoint(dependency.complexified_marker.pep508())
+                            })
+                        })
+                {
+                    return None;
+                }
+                Some(IndexPin {
+                    name: &requirement.name,
+                    index: &index.url,
+                    active_with_all_extras,
+                })
+            });
+
+        pins.array_combinations().any(|[left, right]| {
+            left.name == right.name
+                && left.index != right.index
+                && left.active_with_all_extras != right.active_with_all_extras
+        })
     }
 
     /// Returns the dependency groups the package provides, if any.
