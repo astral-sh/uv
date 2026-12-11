@@ -664,6 +664,7 @@ impl<'a> LockedDependencyBuilder<'a> {
         dependencies: &mut Vec<Dependency>,
         expected: &ExpectedPackageDependencies<'_>,
         context: DependencyContext<'_>,
+        extra_pins: &FxHashMap<&PackageName, FxHashMap<&Source, MarkerTree>>,
         activated_extras: &mut FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>>,
     ) -> Result<bool, LockError> {
         let empty_requirements = BTreeSet::new();
@@ -688,6 +689,15 @@ impl<'a> LockedDependencyBuilder<'a> {
                 .collect::<FxHashSet<_>>(),
             DependencyContext::Production | DependencyContext::Extra(_) => FxHashSet::default(),
         };
+
+        let selected_conflict =
+            context.conflict_item(&expected.package.id.name, &expected.lock.conflicts);
+        let selected_extra = selected_conflict
+            .as_ref()
+            .and_then(ConflictItem::extra)
+            .is_some();
+        let parent_has_selected_conflict =
+            selected_extra || matches!(context, DependencyContext::Group(_));
 
         for requirement in requirements {
             let mut requirement_marker = context.requirement_marker(requirement.marker);
@@ -753,13 +763,6 @@ impl<'a> LockedDependencyBuilder<'a> {
                         )),
                     )
                 });
-            let parent_has_selected_conflict = match context {
-                DependencyContext::Production => false,
-                DependencyContext::Extra(_) => context
-                    .selected_conflict(&expected.package.id.name, &expected.lock.conflicts)
-                    .is_some(),
-                DependencyContext::Group(_) => true,
-            };
             let selected_context_has_project_compatible_alternative = parent_has_selected_conflict
                 && requirement.extras.iter().any(|extra| {
                     expected
@@ -946,14 +949,18 @@ impl<'a> LockedDependencyBuilder<'a> {
             }
 
             let required_marker = required_marker.combined();
-            let selected_conflict =
-                context.conflict_item(&expected.package.id.name, &expected.lock.conflicts);
             let candidates = expected.lock.packages_for_name(&requirement.name);
             let has_source_forks = Lock::has_source_forks(candidates);
             let check_indexes = matches!(
                 requirement.source,
                 RequirementSource::Registry { index: None, .. }
             );
+            // Narrowing a pin can expose a fallback even if the lock has only one source.
+            let pins = if selected_extra && check_indexes {
+                extra_pins.get(&requirement.name)
+            } else {
+                None
+            };
             let mut covered_marker = MarkerTree::FALSE;
             for dependency in candidates {
                 let Some(mut source_marker) = expected.package_requirement_marker(
@@ -980,17 +987,39 @@ impl<'a> LockedDependencyBuilder<'a> {
 
                 if let Source::Registry(_) = dependency.id.source {
                     let sources = expected.source_requirements;
-                    let inherited = if selected_conflict.is_none() {
-                        sources.package_markers.get(&dependency.id)
-                    } else {
-                        None
-                    };
+                    let package_marker = sources.package_markers.get(&dependency.id);
+                    let inherited = package_marker.filter(|_| selected_conflict.is_none());
                     if check_indexes {
                         source_marker =
                             source_marker.and(sources.indexes.marker(&dependency.id, inherited));
                     }
                     if let Some(package_marker) = inherited {
                         source_marker = source_marker.and(package_marker.only_extras());
+                    } else if let Some(pins) = pins
+                        && let Some(package_marker) = package_marker
+                        && let Some(selected) = &selected_conflict
+                    {
+                        if has_source_forks
+                            && requirement_marker.is_true()
+                            && !pins.contains_key(&dependency.id.source)
+                        {
+                            // Keep the platforms where an unconditional request inherited the
+                            // fallback without hiding a newly applicable index pin.
+                            source_marker = source_marker.and(package_marker);
+                        } else if !requirement_marker.is_true()
+                            && !sources.indexes.missing_provider
+                            && let Some(pin) = pins.get(&dependency.id.source)
+                            && context.requirement_marker(*pin) == requirement_marker.negate()
+                        {
+                            // An earlier request or a provider seen only by lookahead can
+                            // select this index before the extra forks by platform.
+                            let mut outside = UniversalMarker::from_combined(package_marker);
+                            outside.assume_not_conflict_item(selected);
+                            expected.exclude_conflicting_items(&mut outside, selected);
+                            if outside.is_false() {
+                                source_marker = source_marker.and(pin.without_extras());
+                            }
+                        }
                     }
                 }
 
@@ -4370,6 +4399,62 @@ impl Lock {
             }
         }
 
+        let sources = expected.source_requirements;
+        let mut extra_pins = FxHashMap::<_, FxHashMap<_, _>>::default();
+        // Another workspace member or a direct source can supply its own index.
+        if self.members().is_empty()
+            && !self.conflicts.is_empty()
+            && self.is_workspace_package(package)
+            && sources.requirements.specifications().all(|specification| {
+                matches!(
+                    specification.requirement.source,
+                    RequirementSource::Registry { index: None, .. }
+                )
+            })
+            && let Some(implicit) = &sources.indexes.implicit
+        {
+            // A group or explicit extra selector can supply its own index for the same name.
+            let mut scoped = expected
+                .dependency_groups
+                .values()
+                .flatten()
+                .map(|requirement| &requirement.name)
+                .collect::<FxHashSet<_>>();
+            // Lookahead requests all workspace extras together. A marker can match that
+            // request even when it matches none of the extras separately.
+            for pin in &expected.declarations {
+                let RequirementSource::Registry {
+                    index: Some(_),
+                    conflict,
+                    ..
+                } = &pin.source
+                else {
+                    continue;
+                };
+                // A recursive request can activate a pin that the joint request skips.
+                if conflict.is_some() || !pin.evaluate_markers(None, expected.provides_extra) {
+                    scoped.insert(&pin.name);
+                    continue;
+                }
+                for candidate in self.packages_for_name(&pin.name) {
+                    let source = &candidate.id.source;
+                    if !implicit.contains(source)
+                        && source
+                            .satisfies_requirement_source(&pin.source, expected.workspace_root)?
+                    {
+                        let pins = extra_pins.entry(&pin.name).or_default();
+                        let marker = pins.entry(source).or_insert(MarkerTree::FALSE);
+                        *marker = marker.or(pin.marker);
+                        break;
+                    }
+                }
+            }
+            // Only unscoped indexes with limited coverage can restrict the fallback.
+            extra_pins.retain(|name, pins| {
+                !scoped.contains(name) && pins.values().any(|pin| !pin.without_extras().is_true())
+            });
+        }
+
         for context in expected.contexts() {
             if let DependencyContext::Extra(extra) = context
                 && !expected.provides_extra.contains(extra)
@@ -4408,8 +4493,13 @@ impl Lock {
                 parent_marker,
                 simplification_parent_marker,
             );
-            let complete =
-                builder.add_requirements(&mut generated, expected, context, activated_extras)?;
+            let complete = builder.add_requirements(
+                &mut generated,
+                expected,
+                context,
+                &extra_pins,
+                activated_extras,
+            )?;
             generated.sort();
             if !missing_metadata {
                 continue;

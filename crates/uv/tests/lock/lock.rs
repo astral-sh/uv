@@ -35779,6 +35779,151 @@ fn lock_multiple_sources_index_overlapping_extras() -> Result<()> {
     Ok(())
 }
 
+/// Narrowing an extra's index to Linux must invalidate a lock that uses it
+/// everywhere. The fresh lock uses the default index for the `torch` extra
+/// outside Linux and must pass `--check` offline.
+/// An unrelated version constraint supplies no index and must not prevent this check.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_extra_index_platform_fallback() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        torch = ["torch==1.0.0"]
+        cuda = ["torch==1.0.0"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "torch" }}, {{ extra = "cuda" }}]]
+        constraint-dependencies = ["unrelated<2"]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu", marker = "extra == 'torch'" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    pyproject_toml.write_str(&project.replace(
+        "extra == 'torch'",
+        "extra == 'torch' and sys_platform == 'linux'",
+    ))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: torch==1.0.0+cpu
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    fs_err::remove_file(context.temp_dir.child("uv.lock"))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// `--check` must accept the CPU-only lock even though neither extra alone
+/// pulls in `provider`. Lookahead requests both extras together, so it finds
+/// the pin from `provider` that covers `torch` outside Linux.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_extra_index_fallback_from_combined_extras() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        torch = ["torch", "provider ; extra == 'cuda'"]
+        cuda = ["torch"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "torch" }}, {{ extra = "cuda" }}]]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        provider = {{ path = "provider" }}
+        torch = {{ index = "cpu", marker = "extra == 'torch' and sys_platform == 'linux'" }}
+
+        {index}
+    "#})?;
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Sources will be ignored when an `extra` is applied, but references a non-existent extra.
 #[cfg(feature = "test-universal")]
 #[test]
