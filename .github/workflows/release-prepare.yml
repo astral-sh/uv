@@ -13,7 +13,6 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
-  UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
 
 jobs:
   prepare-release:
@@ -66,6 +65,7 @@ jobs:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUMP: ${{ inputs.bump }}
+          UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
 
       - name: "Prepare Codex prompt"
         run: |
@@ -96,7 +96,7 @@ jobs:
 
       - name: "Apply changelog rewrite"
         run: |
-          uv run scripts/update-latest-changelog-section.py \
+          uv run --no-config --script scripts/update-latest-changelog-section.py \
             CHANGELOG.md \
             "$RUNNER_TEMP/changelog-section.md"
 

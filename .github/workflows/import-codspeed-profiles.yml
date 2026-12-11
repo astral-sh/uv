@@ -48,7 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN: ${{ inputs.source-run }}
-        run: uv run --script scripts/codspeed-profiles.py find "$SOURCE_SHA" --run-id "$SOURCE_RUN" >> "$GITHUB_OUTPUT"
+        run: uv run --no-config --script scripts/codspeed-profiles.py find "$SOURCE_SHA" --run-id "$SOURCE_RUN" >> "$GITHUB_OUTPUT"
 
       - name: Get public benchmark artifact token
         id: token
@@ -75,4 +75,4 @@ jobs:
         if: ${{ steps.source.outputs.run-id != '' }}
         env:
           SOURCE_RUN: ${{ steps.source.outputs.run-id }}
-        run: uv run --script scripts/codspeed-profiles.py import "$RUNNER_TEMP/codspeed-profiles" "$SOURCE_RUN" "$SOURCE_SHA"
+        run: uv run --no-config --script scripts/codspeed-profiles.py import "$RUNNER_TEMP/codspeed-profiles" "$SOURCE_RUN" "$SOURCE_SHA"
