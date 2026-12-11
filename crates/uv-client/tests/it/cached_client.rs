@@ -174,8 +174,8 @@ async fn flat_indexes_with_sensitive_queries_are_cached_separately() -> Result<(
     Ok(())
 }
 
-/// Send the stored ETag verbatim in `If-None-Match`. Reuse the cached body
-/// when a weak ETag on a 304 matches, but refetch if the 304
+/// Send the stored `ETag` verbatim in `If-None-Match`. Reuse the cached body
+/// when a weak `ETag` on a 304 matches, but refetch if the 304
 /// supplies a strong tag for a weakly tagged body or a different tag with the same timestamp.
 #[test_case("W/\"abc\"", "W/\"abc\"", false, "cached"; "weak match")]
 #[test_case("\"abc\"", "W/\"abc\"", false, "cached"; "weak response for strong tag")]

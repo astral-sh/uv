@@ -1682,7 +1682,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .build()
     }
 
-    /// Resume at `offset` with the original strong ETag in `If-Range` so the server
+    /// Resume at `offset` with the original strong `ETag` in `If-Range` so the server
     /// returns the entire wheel if its bytes have changed.
     fn request_with_offset(
         &self,
@@ -1884,7 +1884,7 @@ impl<'a> ManagedClient<'a> {
     }
 }
 
-/// Return a strong ETag suitable for `If-Range`. Check the opaque tag against the
+/// Return a strong `ETag` suitable for `If-Range`. Check the opaque tag against the
 /// `etagc` grammar in RFC 9110 §8.8.3 to exclude malformed tags and lists.
 fn strong_etag(response: &reqwest::Response) -> Option<&HeaderValue> {
     let mut tags = response.headers().get_all(ETAG).iter();

@@ -1693,7 +1693,7 @@ fn direct_url_range_resume() -> Result<()> {
     assert_wheel_download(RangeResponse::Supported, 1, 3, 1)
 }
 
-/// A weak ETag allows the wheel bytes to change, so retry the entire download after a timeout.
+/// A weak `ETag` allows the wheel bytes to change, so retry the entire download after a timeout.
 #[test]
 fn direct_url_weak_etag_retries_in_full() -> Result<()> {
     let context = uv_test::test_context!("3.12");
