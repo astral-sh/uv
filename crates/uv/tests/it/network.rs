@@ -9,7 +9,9 @@ use anyhow::Result;
 use assert_fs::fixture::{ChildPath, FileWriteStr, PathChild};
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE,
+};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -1364,6 +1366,7 @@ async fn retry_read_timeout_stream() {
 #[derive(Clone, Copy)]
 enum RangeResponse {
     Supported,
+    WeakEtag,
     Limited { known_length: bool },
     Interrupted,
     LimitedThenInterrupted,
@@ -1420,8 +1423,19 @@ fn wheel_response(
         let mut body_end = None;
         if resuming {
             let resumed_request = requests.resumed.fetch_add(1, Ordering::Relaxed);
+            if request
+                .headers()
+                .get(IF_RANGE)
+                .is_none_or(|value| value != "\"wheel\"")
+            {
+                return response
+                    .status(StatusCode::PRECONDITION_FAILED)
+                    .body(http_body_util::Empty::new().boxed());
+            }
             match range_response {
-                RangeResponse::Supported | RangeResponse::NotAdvertised => {}
+                RangeResponse::Supported
+                | RangeResponse::WeakEtag
+                | RangeResponse::NotAdvertised => {}
                 RangeResponse::Ignored => {
                     return response
                         .header(CONTENT_LENGTH, size)
@@ -1491,6 +1505,11 @@ fn wheel_response(
             .header(CONTENT_LENGTH, size)
             .body(http_body_util::Full::new(wheel.clone()).boxed());
     }
+    response = if let RangeResponse::WeakEtag = range_response {
+        response.header(ETAG, "W/\"wheel\"")
+    } else {
+        response.header(ETAG, "\"wheel\"")
+    };
     if !matches!(range_response, RangeResponse::NotAdvertised) {
         response = response.header(ACCEPT_RANGES, "bytes");
     }
@@ -1672,6 +1691,34 @@ fn direct_url_content_length_mismatch() -> Result<()> {
 #[test]
 fn direct_url_range_resume() -> Result<()> {
     assert_wheel_download(RangeResponse::Supported, 1, 3, 1)
+}
+
+/// A weak ETag allows the wheel bytes to change, so retry the entire download after a timeout.
+#[test]
+fn direct_url_weak_etag_retries_in_full() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard, requests, hash) = wheel_server(&context, RangeResponse::WeakEtag, 1);
+    write_wheel_lockfile(&context, &server, 932, &hash)?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_sync()
+        .arg("--preview")
+        .arg("pylock.toml")
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
+        .env(EnvVars::RUST_LOG, "warn"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + build-tag==1.0.0 (from http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    // Two streaming attempts, one timed-out download to disk, then a full retry.
+    assert_eq!(requests.full.load(Ordering::Relaxed), 4);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 0);
+    Ok(())
 }
 
 #[test]
