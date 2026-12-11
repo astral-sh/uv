@@ -259,6 +259,15 @@ pub(crate) struct CachePolicy {
     vary: Vary,
 }
 
+/// How the cached value relates to the HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePayload {
+    /// A partial response would yield an incomplete value.
+    Response,
+    /// The callback can produce a complete value from partial responses.
+    CompleteDerivedValue,
+}
+
 impl CachePolicy {
     /// Convert this to an owned archive value.
     ///
@@ -283,8 +292,12 @@ impl ArchivedCachePolicy {
     /// This applies only the conditions from [`Self::before_request`] that produce
     /// [`BeforeRequest::NoMatch`]. It intentionally skips freshness, `Vary`, and `no-cache`
     /// checks because those produce [`BeforeRequest::Stale`], which an allow-stale caller accepts.
-    pub(crate) fn matches_stale_request(&self, request: &reqwest::Request) -> bool {
-        self.is_storable()
+    pub(crate) fn matches_stale_request(
+        &self,
+        request: &reqwest::Request,
+        payload: CachePayload,
+    ) -> bool {
+        self.is_storable(payload)
             && self.request.uri == request.url().as_str()
             && (request.method() == http::Method::GET || request.method() == http::Method::HEAD)
     }
@@ -314,11 +327,15 @@ impl ArchivedCachePolicy {
     /// it is suitable as a revalidation request.
     ///
     /// [RFC 9111 S4]: https://www.rfc-editor.org/rfc/rfc9111.html#section-4
-    pub(crate) fn before_request(&self, request: &mut reqwest::Request) -> BeforeRequest {
+    pub(crate) fn before_request(
+        &self,
+        request: &mut reqwest::Request,
+        payload: CachePayload,
+    ) -> BeforeRequest {
         let now = SystemTime::now();
         // If the response was never storable, then we just bail out
         // completely.
-        if !self.is_storable() {
+        if !self.is_storable(payload) {
             tracing::trace!(
                 "Request `{}` does not match cache request `{}` because it isn't storable",
                 request.url(),
@@ -547,7 +564,7 @@ impl ArchivedCachePolicy {
     /// [RFC 9111 S3].
     ///
     /// [RFC 9111 S3]: https://www.rfc-editor.org/rfc/rfc9111.html#section-3
-    pub(crate) fn is_storable(&self) -> bool {
+    pub(crate) fn is_storable(&self, payload: CachePayload) -> bool {
         // In the absence of other signals, we are limited to caching responses
         // with a code that is heuristically cacheable as per [RFC 9110 S15.1].
         //
@@ -590,10 +607,11 @@ impl ArchivedCachePolicy {
         // cache directive (see Section 5.2.2.3) is present: the cache
         // understands the response status code"
         //
-        // We don't currently support `must-understand`. We also don't support
-        // partial content (206). And 304 not modified shouldn't be cached
-        // itself.
-        if self.response.status == 206 || self.response.status == 304 {
+        // A 206 can only supply a complete derived value. We don't cache
+        // partial response bodies or standalone 304 responses.
+        if (self.response.status == 206 && payload == CachePayload::Response)
+            || self.response.status == 304
+        {
             tracing::trace!(
                 "Response from {} is not storable because it has \
                 an unsupported status code {:?}",
@@ -1570,6 +1588,35 @@ mod tests {
     }
 
     #[test]
+    fn partial_content_requires_a_complete_derived_value() {
+        let mut request = http_request(http::Method::GET, "https://example.com/");
+        let archived = archived_cache_policy(
+            &request,
+            http::Response::builder()
+                .status(http::StatusCode::PARTIAL_CONTENT)
+                .header(http::header::CACHE_CONTROL, "max-age=3600"),
+        );
+        assert_matches!(
+            archived.before_request(&mut request, CachePayload::Response),
+            BeforeRequest::NoMatch
+        );
+        assert!(!archived.matches_stale_request(&request, CachePayload::Response));
+        assert_matches!(
+            archived.before_request(&mut request, CachePayload::CompleteDerivedValue),
+            BeforeRequest::Fresh
+        );
+        assert!(archived.matches_stale_request(&request, CachePayload::CompleteDerivedValue));
+
+        let unstorable = archived_cache_policy(
+            &request,
+            http::Response::builder()
+                .status(http::StatusCode::PARTIAL_CONTENT)
+                .header(http::header::CACHE_CONTROL, "no-store"),
+        );
+        assert!(!unstorable.is_storable(CachePayload::CompleteDerivedValue));
+    }
+
+    #[test]
     fn stale_request_ignores_freshness_and_vary() {
         let mut original = http_request(http::Method::GET, "https://example.com/");
         original
@@ -1588,14 +1635,14 @@ mod tests {
             .headers_mut()
             .insert(http::header::ACCEPT, "text/html".parse().unwrap());
 
-        assert!(archived.matches_stale_request(&request));
+        assert!(archived.matches_stale_request(&request, CachePayload::Response));
         assert_matches!(
-            archived.before_request(&mut request),
+            archived.before_request(&mut request, CachePayload::Response),
             BeforeRequest::Stale(_)
         );
 
         let request = http_request(http::Method::HEAD, "https://example.com/");
-        assert!(archived.matches_stale_request(&request));
+        assert!(archived.matches_stale_request(&request, CachePayload::Response));
     }
 
     #[test]
@@ -1607,10 +1654,10 @@ mod tests {
         );
 
         let different_uri = http_request(http::Method::GET, "https://example.com/other");
-        assert!(!archived.matches_stale_request(&different_uri));
+        assert!(!archived.matches_stale_request(&different_uri, CachePayload::Response));
 
         let unsupported_method = http_request(http::Method::POST, "https://example.com/");
-        assert!(!archived.matches_stale_request(&unsupported_method));
+        assert!(!archived.matches_stale_request(&unsupported_method, CachePayload::Response));
 
         let unstorable = archived_cache_policy(
             &original,
@@ -1618,6 +1665,6 @@ mod tests {
                 .status(http::StatusCode::OK)
                 .header(http::header::CACHE_CONTROL, "no-store"),
         );
-        assert!(!unstorable.matches_stale_request(&original));
+        assert!(!unstorable.matches_stale_request(&original, CachePayload::Response));
     }
 }
