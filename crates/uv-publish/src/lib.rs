@@ -403,7 +403,7 @@ pub struct PublishSession<'a> {
     oidc_client: &'a BaseClient,
     retry_policy: ExponentialBackoff,
     tar_backend: TarBackend,
-    signing_client: Option<&'a ClientWithMiddleware>,
+    signing_client: Option<ClientWithMiddleware>,
     check_url_client: Option<CheckUrlClient<'a>>,
     download_concurrency: Semaphore,
 }
@@ -744,8 +744,7 @@ impl<'a> PublishSession<'a> {
             }
             Attestations::Always => true,
         };
-        self.signing_client =
-            sign.then(|| self.oidc_client.for_host(&self.publish_url).raw_client());
+        self.signing_client = sign.then(|| self.oidc_client.for_all_hosts());
         Ok(())
     }
 
@@ -809,7 +808,11 @@ impl<'a> PublishSession<'a> {
         reporter: Arc<impl Reporter>,
     ) -> Result<UploadOutcome, PublishError> {
         let (form_metadata, attestations, size) = prepared
-            .read_metadata(reporter.clone(), self.tar_backend, self.signing_client)
+            .read_metadata(
+                reporter.clone(),
+                self.tar_backend,
+                self.signing_client.as_ref(),
+            )
             .await?;
         reporter.on_upload_ready(&prepared.filename, size)?;
 

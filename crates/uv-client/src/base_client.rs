@@ -9,9 +9,9 @@ use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
-use reqwest_middleware::{ClientWithMiddleware, Middleware};
+use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
 use reqwest_retry::Jitter;
 use reqwest_retry::policies::ExponentialBackoff;
 use thiserror::Error;
@@ -819,6 +819,16 @@ impl BaseClient {
         self.cache_read_runtime.get()
     }
 
+    /// Adapt to libraries that share one [`ClientWithMiddleware`] across multiple hosts.
+    pub fn for_all_hosts(&self) -> ClientWithMiddleware {
+        if self.allow_insecure_host.is_empty() {
+            return self.client.raw_client().clone();
+        }
+        reqwest_middleware::ClientBuilder::new(self.raw_client.clone())
+            .with(PerHostClient(self.clone()))
+            .build()
+    }
+
     /// Selects the appropriate client based on the host's trustworthiness.
     pub fn for_host(&self, url: &SafeUrl) -> &RedirectClientWithMiddleware {
         if self.disable_ssl(url) {
@@ -877,6 +887,31 @@ impl BaseClient {
     /// a middleware-enabled client isn't possible.
     pub fn raw_client(&self) -> &Client {
         &self.raw_client
+    }
+}
+
+/// Select the TLS policy once the library has built the request and we know its destination.
+struct PerHostClient(BaseClient);
+
+#[async_trait::async_trait]
+impl Middleware for PerHostClient {
+    async fn handle(
+        &self,
+        request: Request,
+        extensions: &mut Extensions,
+        _next: Next<'_>,
+    ) -> reqwest_middleware::Result<Response> {
+        // TODO(konsti): There's still a gap here: If you use `--allow-insecure-host` with a
+        // sigstore domain, and then sigstore redirects you to another domain, we'll also not
+        // validate the cert for that domain. That does however require an unlikely event
+        // sequence, namely using `--allow-insecure-host` with a sigstore domain, sigstore doing
+        // a redirect and then only the second connection being attacked, while the first
+        // `--allow-insecure-host` was fine.
+        self.0
+            .for_host(SafeUrl::ref_cast(request.url()))
+            .raw_client()
+            .execute_with_extensions(request, extensions)
+            .await
     }
 }
 
