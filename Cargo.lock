@@ -7055,6 +7055,7 @@ dependencies = [
  "shellexpand",
  "temp-env",
  "thiserror",
+ "uv-secret",
 ]
 
 [[package]]
