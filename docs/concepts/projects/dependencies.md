@@ -103,6 +103,20 @@ table.
 If a [source](#dependency-sources) is defined for the removed dependency, and there are no other
 references to the dependency, it will also be removed.
 
+By default, `uv remove` updates the lockfile and performs an
+[exact sync](./sync.md#handling-of-extraneous-packages). This can uninstall packages installed with
+`uv pip install` or from extras and non-default dependency groups.
+
+To keep unrelated packages that are compatible with the updated resolution, enable the
+[`remove-subset`](../preview.md#remove-subset) preview feature.
+
+```console
+$ uv remove --preview-features remove-subset httpx
+```
+
+uv removes `httpx` from `pyproject.toml`. It uninstalls `httpx` and its transitive dependencies
+unless another workspace requirement or installed package still needs them.
+
 ## Changing dependencies
 
 To change an existing dependency, e.g., to use a different constraint for `httpx`:

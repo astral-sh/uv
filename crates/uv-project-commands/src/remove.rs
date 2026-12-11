@@ -2,6 +2,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::Result;
+use itertools::Itertools;
 use owo_colors::OwoColorize;
 use tracing::warn;
 
@@ -21,9 +22,9 @@ use uv_environment_operations::{
 use uv_fs::Simplified;
 use uv_install_operations::RemovalPolicy;
 use uv_install_operations::loggers::DefaultInstallLogger;
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockResult, LockTarget};
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
-use uv_preview::Preview;
+use uv_preview::{Preview, PreviewFeature};
 use uv_project_edit::{DependencyTarget, PyProjectTomlMut};
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::ProjectPythonRequest;
@@ -124,19 +125,24 @@ pub async fn remove(
         ),
     }?;
 
-    let mut removed_requirements = Vec::new();
-    for package in packages {
-        let requirements = toml.remove_dependencies(&package, &dependency_type)?;
-        if requirements.is_empty() {
-            return Err(DependencyNotFoundError {
-                package: package.clone(),
-                dependency_type: dependency_type.clone(),
-                found_in: toml.find_dependency(&package, None),
+    let remove_subset = preview.is_enabled(PreviewFeature::RemoveSubset);
+    let removed_requirements = packages
+        .into_iter()
+        .map(|package| {
+            let requirements = toml.remove_dependencies(&package, &dependency_type)?;
+            if requirements.is_empty() {
+                return Err(DependencyNotFoundError {
+                    found_in: toml.find_dependency(&package, None),
+                    package,
+                    dependency_type: dependency_type.clone(),
+                }
+                .into());
             }
-            .into());
-        }
-        removed_requirements.extend(requirements);
-    }
+            Ok(requirements)
+        })
+        .filter_ok(|_| remove_subset)
+        .flatten_ok()
+        .collect::<Result<Vec<_>>>()?;
 
     let content = toml.to_string();
 
@@ -286,7 +292,7 @@ pub async fn remove(
     let state = UniversalState::default();
 
     // Lock and sync the environment, if necessary.
-    let lock_result = match Box::pin(
+    let (previous, lock) = match Box::pin(
         LockOperation::new(
             mode,
             &settings.resolver,
@@ -303,7 +309,8 @@ pub async fn remove(
     )
     .await
     {
-        Ok(result) => result,
+        Ok(LockResult::Updated(previous, lock)) if remove_subset => (Some(previous), lock),
+        Ok(result) => (None, result.into_lock()),
         Err(err) => return Err(UvError::from(err).into()),
     };
 
@@ -319,10 +326,18 @@ pub async fn remove(
         return Ok(ExitStatus::Success);
     };
 
-    let previous = lock_result.changes().and_then(|(previous, _)| previous);
+    let removals = if remove_subset {
+        RemovalPolicy::Prune {
+            lock: &lock,
+            previous: previous.as_ref(),
+            requirements: &removed_requirements,
+        }
+    } else {
+        RemovalPolicy::Exact
+    };
     let target = InstallTarget::from_project(
         &project,
-        lock_result.lock(),
+        &lock,
         PackageSelection::from_args(false, &[], project.project_name()),
     );
 
@@ -335,11 +350,7 @@ pub async fn remove(
         &groups,
         None,
         InstallOptions::default(),
-        RemovalPolicy::Prune {
-            lock: lock_result.lock(),
-            previous,
-            requirements: &removed_requirements,
-        },
+        removals,
         None,
         (&settings).into(),
         &client_builder,

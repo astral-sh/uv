@@ -109,6 +109,10 @@ installed but not removing extraneous packages. To enable exact syncing with `uv
 $ uv run --exact ...
 ```
 
+`uv remove` also performs an exact sync by default. See
+[removing dependencies](./dependencies.md#removing-dependencies) for how to keep unrelated
+packages with the `remove-subset` preview feature.
+
 ### Syncing optional dependencies
 
 uv reads optional dependencies from the `[project.optional-dependencies]` table. These are

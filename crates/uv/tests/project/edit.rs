@@ -4362,7 +4362,7 @@ fn remove_ignores_extras_of_extraneous_packages() -> Result<()> {
     Installed 1 package in [TIME]
      + b==1.0.0
     ");
-    uv_snapshot!(context.filters(), context.remove().arg("candidate"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -4396,7 +4396,7 @@ fn remove_preserves_explicit_extras_on_installed_edges() -> Result<()> {
     context.sync().assert().success();
     context.pip_install().arg("edge-root").assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().args(["removed", "--reinstall-package", "bridge"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--reinstall-package", "bridge"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4437,7 +4437,7 @@ fn remove_prunes_only_unshared_branches() -> Result<()> {
     context.sync().assert().success();
     context.pip_install().arg("external").assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -4480,7 +4480,7 @@ fn remove_uses_active_environment_markers() -> Result<()> {
 
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("marker-root"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "marker-root"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4516,7 +4516,7 @@ fn remove_preserves_unselected_group_overlap() -> Result<()> {
 
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4558,7 +4558,7 @@ fn remove_preserves_installed_dependencies_of_unselected_group() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4600,7 +4600,7 @@ fn remove_ignores_replaced_package_dependencies() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4645,7 +4645,7 @@ fn remove_preserves_unselected_extra_overlap() -> Result<()> {
 
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -4685,7 +4685,7 @@ fn remove_handles_cycles() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("cycle-root"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "cycle-root"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -4737,7 +4737,7 @@ fn remove_uses_effective_declarations() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().args(["marker-candidate", "other", "candidate"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "marker-candidate", "other", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -4794,7 +4794,7 @@ fn remove_preserves_workspace_dependencies() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().args(["removed", "--package", "child"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--package", "child"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
@@ -4838,7 +4838,7 @@ fn remove_unions_conflicting_project_extras() -> Result<()> {
 
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -4878,7 +4878,7 @@ fn remove_preserves_base_dependencies_with_edge_extras() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("base-removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "base-removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -4918,7 +4918,7 @@ fn remove_uses_previous_lock_for_removed_extra() -> Result<()> {
         b"invalid metadata",
     )?;
 
-    uv_snapshot!(context.filters(), context.remove().arg("bridge"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "bridge"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -4957,7 +4957,7 @@ fn remove_prunes_selected_optional_dependency() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--optional", "cleanup"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--optional", "cleanup"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -5001,7 +5001,7 @@ fn remove_prunes_selected_group_dependency() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--group", "cleanup"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--group", "cleanup"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -5039,7 +5039,7 @@ fn remove_prunes_virtual_workspace_group() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed").args(["--group", "cleanup"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed", "--group", "cleanup"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
@@ -5081,7 +5081,7 @@ fn remove_preserves_root_required_by_external_package() -> Result<()> {
         .assert()
         .success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -5113,7 +5113,7 @@ fn remove_prunes_orphan_cycle() -> Result<()> {
     "#})?;
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("cycle-root"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "cycle-root"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -5147,7 +5147,7 @@ fn remove_preserves_production_overlap() -> Result<()> {
     "#})?;
     context.sync().assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -5185,7 +5185,7 @@ fn remove_uses_markers_on_installed_edges() -> Result<()> {
     context.sync().assert().success();
     context.pip_install().arg("candidate").assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().arg("marker-removed"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "marker-removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -5217,7 +5217,7 @@ fn remove_uses_installed_extra_without_previous_lock() -> Result<()> {
     context.sync().assert().success();
     fs_err::remove_file(context.temp_dir.join("uv.lock"))?;
 
-    uv_snapshot!(context.filters(), context.remove().arg("bridge"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "bridge"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -5254,7 +5254,7 @@ fn remove_uninstalled_group_dependency() -> Result<()> {
     context.sync().assert().success();
     context.pip_install().arg("candidate").assert().success();
 
-    uv_snapshot!(context.filters(), context.remove().args(["--group", "unused", "removed"]), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "--group", "unused", "removed"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -5296,7 +5296,7 @@ fn remove_switches_conflicting_versions() -> Result<()> {
     context.assert_installed("remaining", "1.0.0");
     context.assert_installed("consumer", "1.0.0");
 
-    uv_snapshot!(context.filters(), context.remove().arg("candidate"), @"
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 7 packages in [TIME]
@@ -7615,8 +7615,12 @@ fn add_group_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
-    Uninstalled 1 package in [TIME]
+    Uninstalled 5 packages in [TIME]
+     - anyio==3.7.0
+     - idna==3.6
      - iniconfig==2.0.0
+     - sniffio==1.3.1
+     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -7641,8 +7645,7 @@ fn add_group_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    Uninstalled 1 package in [TIME]
-     - typing-extensions==4.10.0
+    Checked in [TIME]
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -15708,8 +15711,12 @@ fn add_optional_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
-    Uninstalled 1 package in [TIME]
+    Uninstalled 5 packages in [TIME]
+     - anyio==3.7.0
+     - idna==3.6
      - iniconfig==2.0.0
+     - sniffio==1.3.1
+     - typing-extensions==4.10.0
     ");
 
     let pyproject_toml = context.read("pyproject.toml");
@@ -15734,8 +15741,7 @@ fn add_optional_normalize() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    Uninstalled 1 package in [TIME]
-     - typing-extensions==4.10.0
+    Checked in [TIME]
     ");
 
     let pyproject_toml = context.read("pyproject.toml");

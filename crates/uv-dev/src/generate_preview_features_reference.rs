@@ -395,6 +395,12 @@ mod tests {
         those scripts, although arbitrary binaries and nonstandard scripts are not guaranteed to be
         relocatable. Use `uv venv --no-relocatable` to opt out.
 
+        ### `remove-subset` {#remove-subset}
+
+        `uv remove` uninstalls the removed dependencies and their transitive dependencies unless
+        another workspace requirement or installed package still needs them. It keeps unrelated
+        packages that are compatible with the updated resolution.
+
         ### `resolution-inputs` {#resolution-inputs}
 
         uv omits redundant runtime constraints and unused overrides, exclusions, dependency

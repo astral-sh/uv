@@ -936,9 +936,9 @@ pub enum ProjectCommand {
     /// If any of the requested dependencies are not present in the project, uv will exit with an
     /// error.
     ///
-    /// The requested packages and their transitive dependencies are removed from the environment
-    /// unless they are required by another workspace dependency or installed package. Other
-    /// installed packages are kept when compatible with the updated resolution.
+    /// By default, uv performs an exact sync, which can uninstall unrelated packages. To keep
+    /// compatible packages installed manually or from unselected groups and extras, use
+    /// `--preview-features remove-subset`.
     ///
     /// uv will search for a project in the current directory or any parent directory. If a project
     /// cannot be found, uv will exit with an error.
