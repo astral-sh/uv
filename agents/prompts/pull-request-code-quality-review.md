@@ -76,12 +76,25 @@ platform contract, or deliberate tradeoff. For design findings, distinguish guar
 the API from required call ordering. Traits, clones, globals, duplication, and small helpers are
 contextual choices, not automatic findings.
 
-If the PR could introduce, expose, worsen, or fix a suspected defect, trace the same input or
-sequence from the same starting state at the merge base (`base` in `revisions.json`) and head. Skip
-issues already present at the merge base unless the PR exposes them, makes them worse, or is
-intended to fix them but leaves the fix incomplete. Report these exceptions and newly broken
-behavior even in unchanged code. Explain what changes for the user and identify any reported issue
-that already existed at the merge base.
+For every potential finding, explicitly check whether the same problem exists on `main`. If the PR
+targets `main`, use `base_tip` in `revisions.json`. Otherwise, use the GitHub API to resolve the tip
+of `main` and inspect the relevant files at that commit. Compare the PR head with both `main` and
+the merge base (`base` in `revisions.json`).
+
+Use the code, tests, and documented contracts on `main` to identify the assumptions and invariants
+the affected paths rely on, including implicit ones. Skip failures that require violating those
+assumptions. Check whether the PR itself breaks an invariant, requires a stronger assumption, or
+applies an assumption outside its original scope. In those cases, show how a scenario allowed by
+the model on `main` now fails.
+
+For behavior defects, trace the same input or sequence from the same starting state on each
+revision. Check whether other inputs or callers can already trigger the same failure on `main`.
+Report a latent defect if the PR makes it reachable for the first time, even if the faulty code
+is unchanged. If users can already trigger the same failure on `main`, skip additional instances,
+even when the PR adds a new way to trigger it.
+
+Report only problems the PR introduces or makes reachable for the first time. Include evidence
+from the comparison with `main` in each finding. Omit unverified findings.
 
 Once you've investigated the change, decide which findings to return before assigning priorities.
 
@@ -93,10 +106,9 @@ Once you've investigated the change, decide which findings to return before assi
   causes the problem, consider removing it or splitting it out. Keep changes together when
   correctness or compatibility requires it. Don't request independent work, even as a follow-up.
 - Compare the cause and consequence with earlier feedback. Omit repeats, including unanswered
-  suggestions. Respect corrections, withdrawals, and deferrals. Report a missed regression, a failed
-  fix, or a defect that has returned. To reopen a decision, explain what new evidence changes it,
-  such as a newly affected caller. Another example of an accepted limitation or a cheaper workaround
-  alone is insufficient.
+  suggestions. Respect corrections, withdrawals, and deferrals. To reopen a decision, explain what
+  new evidence changes it, such as a newly affected caller. Another example of an accepted
+  limitation or a cheaper workaround alone is insufficient.
 
 Return only JSON matching `$REVIEW_CONFIG/schema.json`. Each finding needs a precise diff location,
 triggering condition or concrete maintenance cost, evidence, and the smallest useful correction.
