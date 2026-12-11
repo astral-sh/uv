@@ -803,6 +803,14 @@ impl std::ops::Deref for UniversalState {
 }
 
 impl UniversalState {
+    /// Use known Git revisions without preparing checkouts.
+    pub fn without_git_fetches() -> Self {
+        Self(SharedState {
+            git: GitResolver::without_fetches(),
+            ..SharedState::default()
+        })
+    }
+
     /// Return mutable access to the index owner between lock operations.
     pub fn index_mut(&mut self) -> &mut InMemoryIndex {
         self.0.index_mut()

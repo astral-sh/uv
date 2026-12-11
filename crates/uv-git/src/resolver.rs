@@ -84,25 +84,38 @@ impl GitHttpSettings {
 
 /// A resolver for Git repositories.
 #[derive(Clone)]
-pub struct GitResolver(Arc<HashMap<RepositoryReference, GitOid>>);
+pub struct GitResolver {
+    references: Arc<HashMap<RepositoryReference, GitOid>>,
+    allow_fetch: bool,
+}
 
 impl Default for GitResolver {
     fn default() -> Self {
-        Self(Arc::new(
-            HashMap::builder().resize_mode(ResizeMode::Blocking).build(),
-        ))
+        Self {
+            references: Arc::new(HashMap::builder().resize_mode(ResizeMode::Blocking).build()),
+            allow_fetch: true,
+        }
     }
 }
 
 impl GitResolver {
+    /// Restrict resolution to known revisions. Preparing even a local checkout can fetch
+    /// remote submodules or LFS objects.
+    pub fn without_fetches() -> Self {
+        Self {
+            allow_fetch: false,
+            ..Self::default()
+        }
+    }
+
     /// Inserts a new [`GitOid`] for the given [`RepositoryReference`].
     pub fn insert(&self, reference: RepositoryReference, sha: GitOid) {
-        self.0.pin().insert(reference, sha);
+        self.references.pin().insert(reference, sha);
     }
 
     /// Returns the [`GitOid`] for the given [`RepositoryReference`], if it exists.
     fn get(&self, reference: &RepositoryReference) -> Option<GitOid> {
-        self.0.pin().get(reference).copied()
+        self.references.pin().get(reference).copied()
     }
 
     /// Return the [`GitOid`] for the given [`GitUrl`], if it is already known.
@@ -137,6 +150,10 @@ impl GitResolver {
         // If the URL is already precise or we know the precise commit, return it.
         if let Some(precise) = self.get_precise(url) {
             return Ok(Some(precise));
+        }
+
+        if !self.allow_fetch {
+            return Ok(None);
         }
 
         // If the URL is a GitHub URL, attempt to resolve it via the GitHub API.
@@ -212,6 +229,11 @@ impl GitResolver {
         cache: PathBuf,
         reporter: Option<Arc<dyn Reporter>>,
     ) -> Result<Fetch, GitResolverError> {
+        if !self.allow_fetch {
+            return Err(GitResolverError::Git(anyhow::anyhow!(
+                "Git fetch is disabled"
+            )));
+        }
         debug!("Fetching source distribution from Git: {url}");
 
         let reference = RepositoryReference::from(url);

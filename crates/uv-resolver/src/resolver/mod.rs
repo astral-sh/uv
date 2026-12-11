@@ -330,11 +330,13 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
 
         // Spawn the PubGrub solver on a dedicated thread.
         let solver = state.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let (tx, rx) = oneshot::channel();
         thread::Builder::new()
             .name("uv-resolver".into())
             .spawn(move || {
-                let result = solver.solve(&requests);
+                let result =
+                    tracing::dispatcher::with_default(&dispatch, || solver.solve(&requests));
 
                 // This may fail if the main thread returned early due to an error.
                 let _ = tx.send(result);

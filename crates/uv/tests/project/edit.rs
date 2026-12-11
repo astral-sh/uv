@@ -4894,8 +4894,104 @@ fn remove_preserves_base_dependencies_with_edge_extras() -> Result<()> {
     Ok(())
 }
 
-/// The previous lock should preserve extras on the removed declaration edge when installed
-/// metadata for the removed root cannot be read.
+/// An unconditional declaration added with `--frozen` can be active even when
+/// the previous lock only records an inactive declaration for the same package.
+#[cfg(not(windows))]
+#[test]
+fn remove_with_stale_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig; python_version < '3.12'"]
+    "#})?;
+    context.sync().assert().success();
+    context
+        .add()
+        .args(["--frozen", "iniconfig"])
+        .assert()
+        .success();
+    context.pip_install().arg("iniconfig").assert().success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "iniconfig"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+     - iniconfig==2.0.0
+    ");
+    context.assert_not_installed("iniconfig");
+    Ok(())
+}
+
+/// Removing an uncached URL should not contact its server to resolve the original project.
+#[tokio::test]
+async fn remove_uncached_url() -> Result<()> {
+    let server = MockServer::start().await;
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["candidate @ {}/candidate-1.0.0-py3-none-any.whl"]
+    "#, server.uri()})?;
+
+    context
+        .remove()
+        .args(["--preview-features", "remove-subset", "candidate"])
+        .assert()
+        .success();
+    let requests = server.received_requests().await.expect("request recording");
+    assert!(requests.is_empty());
+
+    Ok(())
+}
+
+/// Worker threads in the preliminary resolution must not log a removed URL.
+#[test]
+fn remove_cached_private_url() -> Result<()> {
+    let server = PackseServer::new("extras/remove-prune-extra.toml");
+    let context = uv_test::test_context!("3.12");
+    let url = format!(
+        "{}?token=example",
+        server.file_url("candidate-1.0.0-py3-none-any.whl")
+    );
+    context
+        .pip_install()
+        .args(["--target", "vendor", &url])
+        .assert()
+        .success();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["candidate @ {url}"]
+    "#})?;
+
+    let output = context
+        .remove()
+        .args(["--preview-features", "remove-subset", "-vv", "candidate"])
+        .assert()
+        .success();
+    assert!(!String::from_utf8_lossy(&output.get_output().stderr).contains("token=example"));
+    Ok(())
+}
+
+/// The lock on disk can describe the installed version when its metadata is unreadable
+/// and the declaration now requires a different version.
 #[test]
 fn remove_uses_previous_lock_for_removed_extra() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
@@ -4910,7 +5006,18 @@ fn remove_uses_previous_lock_for_removed_extra() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["bridge[foo]==1.0.0"]
     "#})?;
+    // Cache the replacement for the offline resolution of the frozen edit.
+    context
+        .pip_install()
+        .arg("bridge==2.0.0")
+        .assert()
+        .success();
     context.sync().assert().success();
+    context
+        .add()
+        .args(["--frozen", "bridge[foo]==2.0.0"])
+        .assert()
+        .success();
     fs_err::write(
         context
             .site_packages()
@@ -5199,9 +5306,9 @@ fn remove_uses_markers_on_installed_edges() -> Result<()> {
     Ok(())
 }
 
-/// Installed metadata should preserve extras on the removed root when no previous lock exists.
+/// Installed metadata should preserve extras when the original project cannot be resolved.
 #[test]
-fn remove_uses_installed_extra_without_previous_lock() -> Result<()> {
+fn remove_with_unresolvable_original_project() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
     let context =
         uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
@@ -5212,12 +5319,17 @@ fn remove_uses_installed_extra_without_previous_lock() -> Result<()> {
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["bridge[foo]==1.0.0"]
-    "#})?;
-    context.sync().assert().success();
-    fs_err::remove_file(context.temp_dir.join("uv.lock"))?;
 
-    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "bridge"]), @"
+        [dependency-groups]
+        dev = ["bridge[foo] @ https://example.invalid/download"]
+    "#})?;
+    context
+        .pip_install()
+        .arg("bridge[foo]==1.0.0")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "--group", "dev", "bridge"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
