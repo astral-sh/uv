@@ -1758,6 +1758,7 @@ struct DependencySourceChanges<'lock> {
 struct DependencySources<'lock> {
     requirements: Constraints,
     indexes: DependencyIndexes,
+    can_match_workspace_members: bool,
     package_markers: PackageMarkers<'lock>,
     later_indexes: FxHashSet<Source>,
 }
@@ -2029,6 +2030,29 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                 RequirementSource::Registry { index: None, .. }
             )
         {
+            source_marker = MarkerTree::TRUE;
+        }
+
+        // The resolver includes workspace members as local requirements even when
+        // `--no-sources` leaves dependencies between them in registry form.
+        if source_marker.is_false()
+            && let RequirementSource::Registry {
+                index: None,
+                specifier,
+                ..
+            } = &requirement.source
+            && self.lock.is_workspace_member(self.package)
+            && self.lock.is_workspace_member(package)
+            && self.source_requirements.can_match_workspace_members
+        {
+            // The lock omits dynamic versions, so leave version bounds and constraints
+            // on these members to the resolver.
+            let constraints = &self.source_requirements.requirements;
+            if package.is_dynamic()
+                && (!specifier.is_empty() || constraints.get(&requirement.name).is_some())
+            {
+                return Ok(None);
+            }
             source_marker = MarkerTree::TRUE;
         }
         let version_matches = requirement
@@ -4718,6 +4742,19 @@ impl Lock {
                     LockSatisfactionError::UnexpectedEditable(name.clone())
                 }));
             }
+
+            // Before matching dependencies by workspace membership, check the locked directories.
+            // A member's old directory can still contain matching metadata after a move.
+            if allow_missing_package_metadata
+                && let Some(package) = source
+                && package.id.source.as_source_tree().is_none_or(|path| {
+                    normalize_path(root.join(path)) != normalize_path(member.root().as_path())
+                })
+            {
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedMemberPath(name.clone()),
+                ));
+            }
         }
 
         let normalizer = RequirementNormalizer::new(root, &self.requires_python);
@@ -6225,6 +6262,7 @@ impl Lock {
             .iter()
             .filter(|package| self.is_workspace_package(package))
             .collect::<Vec<_>>();
+        let mut git_provides_direct_source = false;
         let mut visited_packages = FxHashSet::default();
 
         loop {
@@ -6438,7 +6476,17 @@ impl Lock {
                     &mut pending_sources,
                 )?;
             }
-            source_candidates.extend(pending_sources[pending_sources_start..].iter().cloned());
+
+            // A Git checkout's locked metadata can't tell a literal URL from a
+            // source override disabled by `--no-sources`.
+            let added = &pending_sources[pending_sources_start..];
+            if !added.is_empty()
+                && let Source::Git(_, git) = &package.id.source
+                && git.path.is_none()
+            {
+                git_provides_direct_source = true;
+            }
+            source_candidates.extend(added.iter().cloned());
         }
 
         // Constraints, overrides and projectless groups can select indexes that the pins
@@ -6490,8 +6538,33 @@ impl Lock {
             }
         }
 
+        // Matching a workspace dependency can let uv reuse the whole lock. Require
+        // `--no-sources` because selectively disabling sources leaves other pins active.
+        // A direct file URL can still select a local directory. If its version is
+        // dynamic, the lock omits it and uv cannot check the version bounds.
+        //
+        // Disabling a pin can change which index supplies a package. Allow at most
+        // one searchable index and check that all registry packages come from it.
+        let mut registries = self
+            .packages
+            .iter()
+            .map(|package| &package.id.source)
+            .filter(|source| matches!(source, Source::Registry(_)));
+        let can_match_workspace_members = indexes.no_sources.all()
+            && !git_provides_direct_source
+            && !source_requirements.iter().any(|requirement| {
+                matches!(requirement.source, RequirementSource::Directory { .. })
+            })
+            && match &indexes.implicit {
+                Some(indexes) => {
+                    indexes.len() <= 1 && registries.all(|source| indexes.contains(source))
+                }
+                None => registries.all(Source::is_pypi_registry),
+            };
+
         Ok(DependencySources {
             indexes,
+            can_match_workspace_members,
             requirements: Constraints::from_requirements(source_requirements.into_iter()),
             package_markers: reachability.package_markers,
             later_indexes: Source::later_indexes(database.client().index_locations(), root),
@@ -6768,6 +6841,9 @@ pub enum LockSatisfactionError {
     /// A workspace member should no longer be editable.
     #[error("Workspace member `{name}` is no longer editable", name = .0.cyan())]
     UnexpectedEditable(PackageName),
+    /// The locked source does not match the workspace member's directory.
+    #[error("Workspace member `{name}` has a different path in the lockfile", name = .0.cyan())]
+    MismatchedMemberPath(PackageName),
     /// A source tree should have a static version.
     #[error("Package `{name}` is expected to have a static version", name = .0.cyan())]
     ExpectedStaticVersion(PackageName),
