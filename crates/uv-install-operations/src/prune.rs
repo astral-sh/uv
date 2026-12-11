@@ -3,7 +3,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
-use uv_configuration::Modifications;
+use uv_configuration::{DependencyModifiers, Modifications};
 use uv_distribution_types::{InstalledDist, Name, Resolution, ResolvedDist};
 use uv_installer::{BuildSettings, Plan, PlanError, SitePackages, satisfies_locked};
 use uv_lock::{Lock, Package};
@@ -59,7 +59,8 @@ impl RemovalPolicy<'_> {
             .distributions()
             .map(|dist| (dist.name(), dist))
             .collect();
-        let installed = InstalledGraph::new(&site_packages, &selected, &markers);
+        let modifiers = lock.dependency_modifiers();
+        let installed = InstalledGraph::new(&site_packages, &selected, &markers, &modifiers);
         let candidates = {
             // Virtual packages and distributions with unreadable metadata can use the
             // previous lock. An absent distribution owns no installed dependencies.
@@ -96,13 +97,8 @@ impl RemovalPolicy<'_> {
             .collect();
         let use_installed =
             |name: &PackageName| installed.readable.contains(name) && !replaced.contains(name);
-        let declarations = lock.workspace_dependencies(&markers);
-        let locked_extras = |name: &PackageName| {
-            let extras = declarations.get(name)?.as_ref()?;
-            (!extras.is_empty() && selected.contains_key(name)).then_some(extras)
-        };
         let fallback = locked_edges(Some(lock), &markers, |package| {
-            (!use_installed(package.name()) || locked_extras(package.name()).is_some())
+            !use_installed(package.name())
                 && selected
                     .get(package.name())
                     .and_then(|dist| dist.version())
@@ -111,6 +107,7 @@ impl RemovalPolicy<'_> {
 
         // The environment is shared by all workspace members, with their groups and
         // extras. Packages installed independently contribute their base dependencies.
+        let declarations = lock.workspace_dependencies(&markers, &modifiers);
         let workspace = declarations
             .iter()
             .flat_map(|(name, extras)| extras.iter().flat_map(move |extras| states(name, extras)));
@@ -119,29 +116,22 @@ impl RemovalPolicy<'_> {
             .iter()
             .map(|dist| (dist.name().clone(), None))
             .filter(|state| !candidates.contains(state));
-        let edges = |state: &State| {
-            let (name, extra) = state;
-            // The resolution covers selected base dependencies. For workspace extras,
-            // the locked edges reflect exclusions. Independently requested extras may
-            // only appear in the installed metadata.
-            if selected.contains_key(name) {
-                let extra = extra.as_ref()?;
-                if locked_extras(name).is_some_and(|extras| extras.contains(extra)) {
-                    return fallback.get(state);
-                }
-            }
-            if use_installed(name) {
+        // The resolution covers selected base requirements. Extras may only have
+        // been requested by an unselected group or another installed package.
+        let retained = |(name, extra): &State| {
+            use_installed(name) && (extra.is_some() || !selected.contains_key(name))
+        };
+        let incompatible = installed.incompatible_dependents(retained);
+        let roots = workspace
+            .chain(unrelated)
+            .filter(|root| !incompatible.contains(root));
+        let required = reachable(roots, |state| {
+            if retained(state) {
                 installed.edges.get(state)
             } else {
                 fallback.get(state)
             }
-        };
-        let incompatible = installed
-            .incompatible_dependents(|state| edges(state).filter(|_| use_installed(&state.0)));
-        let roots = workspace
-            .chain(unrelated)
-            .filter(|root| !incompatible.contains(root));
-        let required = reachable(roots, edges);
+        });
 
         Ok(keep_installed(plan, |dist| {
             let state = (dist.name().clone(), None);
@@ -238,7 +228,7 @@ fn removed_roots(
     // Resolved edges include the effects of overrides and group Python requirements.
     // Fall back to the declarations in pyproject.toml if the previous lock lacks them.
     let declarations = previous
-        .map(|lock| lock.workspace_dependencies(markers))
+        .map(|lock| lock.workspace_dependencies(markers, &lock.dependency_modifiers()))
         .unwrap_or_default();
     let mut roots = Vec::new();
     for requirement in requirements {
@@ -259,7 +249,7 @@ fn removed_roots(
 struct InstalledGraph {
     edges: Graph,
     readable: FxHashSet<PackageName>,
-    incompatible: FxHashMap<State, FxHashSet<PackageName>>,
+    incompatible: FxHashSet<State>,
 }
 
 impl InstalledGraph {
@@ -267,6 +257,7 @@ impl InstalledGraph {
         site_packages: &SitePackages,
         selected: &FxHashMap<&PackageName, &ResolvedDist>,
         markers: &ResolverMarkerEnvironment,
+        modifiers: &DependencyModifiers,
     ) -> Self {
         let mut installed = Self::default();
         for distribution in site_packages.iter() {
@@ -278,7 +269,19 @@ impl InstalledGraph {
                 }
             };
             installed.readable.insert(distribution.name().clone());
+            // Use the installed wheel's requirements for extras, including indirect
+            // requests. For selected packages, workspace exclusions still apply.
+            let managed = selected.contains_key(distribution.name());
             for dependency in &requirements {
+                if managed
+                    && modifiers.is_excluded_for(
+                        distribution.name(),
+                        distribution.version(),
+                        &dependency.name,
+                    )
+                {
+                    continue;
+                }
                 let would_break = if let Some(VersionOrUrl::VersionSpecifier(specifier)) =
                     &dependency.version_or_url
                 {
@@ -296,11 +299,7 @@ impl InstalledGraph {
                 let mut add = |extra: Option<&ExtraName>| {
                     let parent = (distribution.name().clone(), extra.cloned());
                     if would_break {
-                        installed
-                            .incompatible
-                            .entry(parent.clone())
-                            .or_default()
-                            .insert(dependency.name.clone());
+                        installed.incompatible.insert(parent.clone());
                     }
                     installed
                         .edges
@@ -327,18 +326,15 @@ impl InstalledGraph {
 
     /// Find packages whose installed requirements would be broken by a version
     /// change, including their dependents in the planned environment.
-    fn incompatible_dependents<'a>(
-        &self,
-        edges: impl Fn(&State) -> Option<&'a Vec<State>>,
-    ) -> FxHashSet<State> {
+    fn incompatible_dependents(&self, retained: impl Fn(&State) -> bool) -> FxHashSet<State> {
         if self.incompatible.is_empty() {
             return FxHashSet::default();
         }
         let mut dependents = Graph::default();
-        for parent in self.edges.keys() {
-            let Some(dependencies) = edges(parent) else {
+        for (parent, dependencies) in &self.edges {
+            if !retained(parent) {
                 continue;
-            };
+            }
             // An extra also depends on its base package.
             let base = parent.1.as_ref().map(|_| (parent.0.clone(), None));
             for dependency in dependencies.iter().chain(&base) {
@@ -348,16 +344,11 @@ impl InstalledGraph {
                     .push(parent.clone());
             }
         }
-        // A broken installed pin only matters if its dependency survives exclusions.
         let roots = self
             .incompatible
             .iter()
-            .filter(|(state, broken)| {
-                edges(state).is_some_and(|dependencies| {
-                    dependencies.iter().any(|(name, _)| broken.contains(name))
-                })
-            })
-            .map(|(state, _)| state.clone());
+            .filter(|state| retained(state))
+            .cloned();
         reachable(roots, |state| dependents.get(state))
     }
 }
