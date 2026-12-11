@@ -1,5 +1,4 @@
-# STS authorizes the publishing workflow by job_workflow_ref. Keep this
-# workflow outside that policy, including all steps before and after Codex.
+# Keep Codex in a separate workflow so it cannot obtain PR write access through STS.
 on:
   workflow_call:
     secrets:
