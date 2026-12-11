@@ -36,7 +36,7 @@ jobs:
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       head_sha: ${{ inputs.head_sha }}
-      pull_request: ${{ inputs.pull_request }}
+      pull_request: ${{ fromJSON(inputs.pull_request) }}
 
   report:
     needs: labels
