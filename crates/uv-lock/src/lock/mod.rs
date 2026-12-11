@@ -2068,6 +2068,19 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         Ok(Some(source_marker))
     }
 
+    /// A workspace package can retain its bound on a member even in a metadata-free
+    /// lock. Matching that declaration alone can hide a changed source or an
+    /// unsatisfied version bound elsewhere. If we can't match dependencies by
+    /// workspace membership, recheck the package's dependency edges too.
+    fn needs_member_edge_check(&self) -> bool {
+        !self.source_requirements.can_match_workspace_members
+            && self.lock.members().contains(self.package.name())
+            && self
+                .lock
+                .requires_preview_features
+                .contains(&PreviewFeature::LockWithoutMetadata.to_string())
+    }
+
     /// Include recorded sections so removing their dependency edges invalidates the lock.
     fn contexts(&self) -> impl Iterator<Item = DependencyContext<'_>> + '_ {
         let is_workspace_package = self.lock.is_workspace_package(self.package);
@@ -3195,6 +3208,30 @@ impl Lock {
     #[must_use]
     fn without_package_metadata(mut self, later_indexes: &FxHashSet<Source>) -> Self {
         let workspace_root = self.root().map(|package| package.id.clone());
+        let lock_marker = self.fork_markers_union();
+        let dynamic_members = self
+            .workspace_packages()
+            .filter(|package| package.is_dynamic())
+            .map(|package| package.name().clone())
+            .collect::<FxHashSet<_>>();
+        // Overrides, exclusions and extra-specific constraints apply before recursive
+        // extras expand. Compare the resolved dependencies in that case, since
+        // flattened declarations can hide changes to inherited dependencies.
+        let can_compare_declarations = self.manifest.overrides.is_empty()
+            && self.manifest.excludes.is_empty()
+            && self
+                .manifest
+                .constraints
+                .iter()
+                .all(|constraint| constraint.marker == constraint.marker.without_extras());
+        // A constraint on a dynamic member can add a bound absent from the declarations.
+        let can_check_bounds = !dynamic_members.is_empty()
+            && can_compare_declarations
+            && !self
+                .manifest
+                .constraints
+                .iter()
+                .any(|constraint| dynamic_members.contains(&constraint.name));
         let mut omitted_metadata = false;
         for package in &mut self.packages {
             if matches!(package.id.source, Source::Direct(..) | Source::Git(..)) {
@@ -3206,26 +3243,16 @@ impl Lock {
                     .entry(extra.clone())
                     .or_default();
             }
-            if self.manifest.members.contains(&package.id.name)
-                || workspace_root.as_ref().is_some_and(|id| id == &package.id)
-            {
+            let is_member = self.manifest.members.contains(package.name());
+            if is_member || workspace_root.as_ref().is_some_and(|id| id == &package.id) {
                 for group in package.metadata.dependency_groups.keys() {
                     package.dependency_groups.entry(group.clone()).or_default();
                 }
                 // Lookahead requests all extras of a standalone project together. Checking
                 // them individually can select a different index, so keep the declarations
                 // to compare the pins directly.
-                // Overrides, exclusions and extra-specific constraints apply before recursive
-                // extras expand. Compare the resolved dependencies in that case, since
-                // flattened declarations can hide changes to inherited dependencies.
                 if self.manifest.members.is_empty()
-                    && self.manifest.overrides.is_empty()
-                    && self.manifest.excludes.is_empty()
-                    && self
-                        .manifest
-                        .constraints
-                        .iter()
-                        .all(|constraint| constraint.marker == constraint.marker.without_extras())
+                    && can_compare_declarations
                     && package.has_competing_extra_indexes()
                 {
                     continue;
@@ -3236,6 +3263,38 @@ impl Lock {
             if self.manifest.members.is_empty()
                 && package
                     .needs_group_index_metadata(&package.metadata.dependency_groups, later_indexes)
+            {
+                continue;
+            }
+            // With `--no-sources`, a workspace dependency can retain a version bound.
+            // The lock omits dynamic versions, so keep the consumer's declarations
+            // to check for changed bounds without rebuilding the member.
+            if can_check_bounds
+                && is_member
+                && package
+                    .metadata
+                    .requires_dist
+                    .iter()
+                    .chain(package.metadata.dependency_groups.values().flatten())
+                    .any(|requirement| {
+                        let RequirementSource::Registry {
+                            index: None,
+                            specifier,
+                            ..
+                        } = &requirement.source
+                        else {
+                            return false;
+                        };
+                        !specifier.is_empty()
+                            && dynamic_members.contains(&requirement.name)
+                            && !marker_is_unreachable(
+                                &self.requires_python,
+                                requirement.marker.and(lock_marker),
+                            )
+                            && package
+                                .all_dependencies()
+                                .any(|dependency| dependency.package_name() == &requirement.name)
+                    })
             {
                 continue;
             }
@@ -4459,6 +4518,8 @@ impl Lock {
         expected: &ExpectedPackageDependencies<'_>,
     ) -> Result<LockSatisfaction, LockError> {
         let package = expected.package;
+        let check_edges = missing_metadata || expected.needs_member_edge_check();
+
         if missing_metadata && self.is_workspace_package(package) {
             let expected_extras = expected.provides_extra.iter().collect::<BTreeSet<_>>();
             if !expected_extras
@@ -4547,7 +4608,7 @@ impl Lock {
             let complete =
                 builder.add_requirements(&mut generated, expected, context, activated_extras)?;
             generated.sort();
-            if !missing_metadata {
+            if !check_edges {
                 continue;
             }
             let actual = context.dependencies(package);
