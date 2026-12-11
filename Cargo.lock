@@ -7096,6 +7096,7 @@ dependencies = [
  "astral_async_zip",
  "fs-err",
  "futures",
+ "tempfile",
  "test-case",
  "thiserror",
  "tokio",
@@ -7103,8 +7104,11 @@ dependencies = [
  "tracing",
  "uv-distribution-filename",
  "uv-distribution-types",
+ "uv-extract",
  "uv-normalize",
+ "uv-preview",
  "uv-pypi-types",
+ "zip-codec",
 ]
 
 [[package]]
