@@ -174,6 +174,46 @@ async fn flat_indexes_with_sensitive_queries_are_cached_separately() -> Result<(
     Ok(())
 }
 
+/// Return the new redirect target's body even if both targets use the same weak `ETag`.
+#[tokio::test]
+async fn revalidate_changed_redirect_target() -> Result<()> {
+    let server = MockServer::start().await;
+    let client = CachedClient::new(BaseClientBuilder::default().build()?);
+    let temp_dir = tempfile::tempdir()?;
+    let entry = CacheEntry::new(temp_dir.path(), "response");
+
+    Mock::given(path("/metadata"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/old"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/metadata"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/new"))
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let response = if request.headers.contains_key("if-none-match") {
+                ResponseTemplate::new(304)
+            } else {
+                ResponseTemplate::new(200).set_body_string(request.url.path().to_owned())
+            };
+            response.insert_header("etag", "W/\"same\"")
+        })
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        cached_text(&client, &server, &entry, CacheControl::None).await?,
+        "/old"
+    );
+    assert_eq!(
+        cached_text(&client, &server, &entry, CacheControl::MustRevalidate).await?,
+        "/new"
+    );
+    Ok(())
+}
+
 #[test_case("\"cached\""; "strong etag")]
 #[test_case("W/\"cached\""; "weak etag")]
 #[tokio::test]
