@@ -1395,7 +1395,11 @@ fn wheel_response(
     retries: usize,
     requests: &DownloadRequests,
 ) -> Result<StreamingResponse, http::Error> {
-    let etag = HeaderValue::from_static("\"wheel\"");
+    let etag = if let RangeResponse::WeakEtag = range_response {
+        HeaderValue::from_static("W/\"wheel\"")
+    } else {
+        HeaderValue::from_static("\"wheel\"")
+    };
     let streaming_attempts = 1 + retries;
     let resuming = requests.full.load(Ordering::Relaxed) > streaming_attempts;
     let size = wheel.len();
@@ -1503,11 +1507,7 @@ fn wheel_response(
             .header(CONTENT_LENGTH, size)
             .body(http_body_util::Full::new(wheel.clone()).boxed());
     }
-    response = if let RangeResponse::WeakEtag = range_response {
-        response.header(ETAG, "W/\"wheel\"")
-    } else {
-        response.header(ETAG, etag)
-    };
+    response = response.header(ETAG, etag);
     if !matches!(range_response, RangeResponse::NotAdvertised) {
         response = response.header(ACCEPT_RANGES, "bytes");
     }
