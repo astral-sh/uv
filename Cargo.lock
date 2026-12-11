@@ -5878,6 +5878,7 @@ dependencies = [
  "uv-once-map",
  "uv-preview",
  "uv-redacted",
+ "uv-secret",
  "uv-small-str",
  "uv-state",
  "uv-static",
