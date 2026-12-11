@@ -40,10 +40,15 @@ remove-prune-graph
 ├── candidate
 │   └── candidate-1.0.0
 ├── client
-│   └── client-1.0.0
-│       └── requires remaining
-│           ├── satisfied by remaining-1.0.0
-│           └── satisfied by remaining-2.0.0
+│   ├── client-1.0.0
+│   │   └── requires remaining
+│   │       ├── satisfied by remaining-1.0.0
+│   │       └── satisfied by remaining-2.0.0
+│   └── client-1.0.0[foo]
+│       ├── requires candidate
+│       │   └── satisfied by candidate-1.0.0
+│       └── requires remaining<2
+│           └── satisfied by remaining-1.0.0
 ├── consumer
 │   ├── consumer-1.0.0
 │   │   └── requires legacy

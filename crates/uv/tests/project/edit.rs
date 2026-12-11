@@ -5274,8 +5274,8 @@ fn remove_uninstalled_group_dependency() -> Result<()> {
 }
 
 /// The default resolution switches versions of `remaining`. Remove installed dependents
-/// that require the old version. Once `consumer` is removed, `consumer[foo]` must no longer
-/// keep `candidate` installed. The independent `other` package stays installed.
+/// that require the old version. Neither the removed `consumer` nor the incompatible extra
+/// on the selected `client` should keep `candidate` installed.
 #[test]
 fn remove_switches_conflicting_versions() -> Result<()> {
     let server = PackseServer::new("extras/remove-prune-extra.toml");
@@ -5288,10 +5288,10 @@ fn remove_switches_conflicting_versions() -> Result<()> {
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["candidate", "remaining"]
+        dependencies = ["candidate", "client", "remaining"]
 
         [project.optional-dependencies]
-        legacy = ["consumer[foo]", "other"]
+        legacy = ["consumer[foo]", "client[foo]", "other"]
         modern = ["remaining>=2"]
 
         [tool.uv]
@@ -5309,7 +5309,7 @@ fn remove_switches_conflicting_versions() -> Result<()> {
     uv_snapshot!(context.filters(), context.remove().args(["--preview-features", "remove-subset", "candidate"]), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 7 packages in [TIME]
+    Resolved 8 packages in [TIME]
     Prepared 1 package in [TIME]
     Uninstalled 4 packages in [TIME]
     Installed 1 package in [TIME]
@@ -5319,6 +5319,7 @@ fn remove_switches_conflicting_versions() -> Result<()> {
      - remaining==1.0.0
      + remaining==2.0.0
     ");
+    context.assert_installed("client", "1.0.0");
     context.assert_installed("remaining", "2.0.0");
     context.assert_installed("other", "1.0.0");
     context.pip_check().assert().success();

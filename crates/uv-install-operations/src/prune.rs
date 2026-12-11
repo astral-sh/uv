@@ -119,31 +119,29 @@ impl RemovalPolicy<'_> {
             .iter()
             .map(|dist| (dist.name().clone(), None))
             .filter(|state| !candidates.contains(state));
-        // The resolution covers base dependencies of every selected package.
-        let needs_edges = |(name, extra): &State| extra.is_some() || !selected.contains_key(name);
-        // Use locked requirements for workspace extras on selected packages so exclusions
-        // apply. Other installed packages can request extras absent from the lock.
-        let installed_edges = |(name, extra): &State| {
-            use_installed(name)
-                && !extra.as_ref().is_some_and(|extra| {
-                    locked_extras(name).is_some_and(|extras| extras.contains(extra))
-                })
-        };
-        let incompatible =
-            installed.incompatible_dependents(|state| needs_edges(state) && installed_edges(state));
-        let roots = workspace
-            .chain(unrelated)
-            .filter(|root| !incompatible.contains(root));
-        let required = reachable(roots, |state| {
-            if !needs_edges(state) {
-                return None;
+        let edges = |state: &State| {
+            let (name, extra) = state;
+            // The resolution covers selected base dependencies. For workspace extras,
+            // the locked edges reflect exclusions. Independently requested extras may
+            // only appear in the installed metadata.
+            if selected.contains_key(name) {
+                let extra = extra.as_ref()?;
+                if locked_extras(name).is_some_and(|extras| extras.contains(extra)) {
+                    return fallback.get(state);
+                }
             }
-            if installed_edges(state) {
+            if use_installed(name) {
                 installed.edges.get(state)
             } else {
                 fallback.get(state)
             }
-        });
+        };
+        let incompatible = installed
+            .incompatible_dependents(|state| edges(state).filter(|_| use_installed(&state.0)));
+        let roots = workspace
+            .chain(unrelated)
+            .filter(|root| !incompatible.contains(root));
+        let required = reachable(roots, edges);
 
         Ok(keep_installed(plan, |dist| {
             let state = (dist.name().clone(), None);
@@ -261,7 +259,7 @@ fn removed_roots(
 struct InstalledGraph {
     edges: Graph,
     readable: FxHashSet<PackageName>,
-    incompatible: FxHashSet<State>,
+    incompatible: FxHashMap<State, FxHashSet<PackageName>>,
 }
 
 impl InstalledGraph {
@@ -298,7 +296,11 @@ impl InstalledGraph {
                 let mut add = |extra: Option<&ExtraName>| {
                     let parent = (distribution.name().clone(), extra.cloned());
                     if would_break {
-                        installed.incompatible.insert(parent.clone());
+                        installed
+                            .incompatible
+                            .entry(parent.clone())
+                            .or_default()
+                            .insert(dependency.name.clone());
                     }
                     installed
                         .edges
@@ -325,15 +327,18 @@ impl InstalledGraph {
 
     /// Find packages whose installed requirements would be broken by a version
     /// change, including their dependents in the planned environment.
-    fn incompatible_dependents(&self, include: impl Fn(&State) -> bool) -> FxHashSet<State> {
+    fn incompatible_dependents<'a>(
+        &self,
+        edges: impl Fn(&State) -> Option<&'a Vec<State>>,
+    ) -> FxHashSet<State> {
         if self.incompatible.is_empty() {
             return FxHashSet::default();
         }
         let mut dependents = Graph::default();
-        for (parent, dependencies) in &self.edges {
-            if !include(parent) {
+        for parent in self.edges.keys() {
+            let Some(dependencies) = edges(parent) else {
                 continue;
-            }
+            };
             // An extra also depends on its base package.
             let base = parent.1.as_ref().map(|_| (parent.0.clone(), None));
             for dependency in dependencies.iter().chain(&base) {
@@ -343,11 +348,16 @@ impl InstalledGraph {
                     .push(parent.clone());
             }
         }
+        // A broken installed pin only matters if its dependency survives exclusions.
         let roots = self
             .incompatible
             .iter()
-            .filter(|state| include(state))
-            .cloned();
+            .filter(|(state, broken)| {
+                edges(state).is_some_and(|dependencies| {
+                    dependencies.iter().any(|(name, _)| broken.contains(name))
+                })
+            })
+            .map(|(state, _)| state.clone());
         reachable(roots, |state| dependents.get(state))
     }
 }
