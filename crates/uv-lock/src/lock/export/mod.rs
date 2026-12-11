@@ -14,7 +14,10 @@ use uv_configuration::{
     DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
 };
 use uv_normalize::{ExtraName, GroupName, PackageName};
-use uv_pep508::{ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra};
+use uv_pep440::VersionSpecifiers;
+use uv_pep508::{
+    ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra, MarkerValueVersion,
+};
 use uv_pypi_types::{ConflictItem, ConflictSet, Conflicts};
 
 use uv_resolver_types::universal_marker::encode_conflict_item;
@@ -26,7 +29,7 @@ pub(crate) use crate::lock::export::metadata::{
 };
 pub use crate::lock::export::pylock_toml::{PylockToml, PylockTomlError, PylockTomlErrorKind};
 pub use crate::lock::export::requirements_txt::RequirementsTxtExport;
-use crate::lock::{LockErrorKind, PackageIndex, Source};
+use crate::lock::{LockErrorKind, PackageIndex, Source, implicit_constraints_marker};
 use crate::{Installable, InstallableRootKind, Lock, LockError, Package};
 
 pub mod cyclonedx_json;
@@ -632,6 +635,28 @@ fn conflict_marker_reachability<'lock>(
     Ok(reachability)
 }
 
+/// Build a marker from every `requires-python` specifier to preserve exclusions like
+/// `!=3.13.*` that fall between the outer bounds used by
+/// [`RequiresPython::to_marker_tree`](uv_distribution_types::RequiresPython::to_marker_tree).
+fn requires_python_marker(specifiers: &VersionSpecifiers) -> MarkerTree {
+    specifiers
+        .iter()
+        .fold(MarkerTree::TRUE, |marker, specifier| {
+            marker.and(MarkerTree::expression(MarkerExpression::Version {
+                key: MarkerValueVersion::PythonFullVersion,
+                specifier: specifier.clone(),
+            }))
+        })
+}
+
+/// Combine the lockfile's Python requirement with its supported environments.
+fn supported_environments_marker(lock: &Lock) -> MarkerTree {
+    implicit_constraints_marker(
+        requires_python_marker(lock.requires_python().specifiers()),
+        lock.supported_environments(),
+    )
+}
+
 /// Pylock cannot enforce mutual exclusion between selections. Require the possible
 /// activations of each declared pair to be disjoint in the environments the lock supports.
 fn validate_multi_use_conflicts(
@@ -640,13 +665,7 @@ fn validate_multi_use_conflicts(
     bounds: &[(MarkerTree, MarkerTree)],
     root_selection_markers: &FxHashMap<ConflictItem, MarkerTree>,
 ) -> Result<(), LockError> {
-    let environments = lock
-        .supported_environments()
-        .iter()
-        .copied()
-        .reduce(MarkerTree::or)
-        .unwrap_or(MarkerTree::TRUE)
-        .and(lock.requires_python().to_marker_tree());
+    let environments = supported_environments_marker(lock);
 
     for set in lock.conflicts().iter() {
         let active = set.iter().filter_map(|item| {

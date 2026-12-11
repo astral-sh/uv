@@ -7037,6 +7037,109 @@ fn pep_751_multi_use_disjoint_transitive_conflicts() -> Result<()> {
     Ok(())
 }
 
+/// The requests for `renderer[cpu]` and `renderer[gpu]` overlap only on Python 3.13.
+/// The conflict check previously used only the outer bounds of `requires-python`,
+/// so it ignored `!=3.13.*` and incorrectly rejected the multi-use export.
+#[test]
+fn pep_751_multi_use_conflicts_on_excluded_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12,!=3.13.*"
+            dependencies = [
+                "renderer[cpu] ; python_version < '3.14'",
+                "renderer[gpu] ; python_version >= '3.13'",
+            ]
+
+            [tool.uv.workspace]
+            members = ["renderer", "cpu-backend", "gpu-backend"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12, !=3.13.*"
+    extras = []
+    dependency-groups = []
+
+    [[packages]]
+    name = "cpu-backend"
+    marker = "python_full_version < '3.14'"
+    directory = { path = "cpu-backend", editable = true }
+
+    [[packages]]
+    name = "gpu-backend"
+    marker = "python_full_version >= '3.13'"
+    directory = { path = "gpu-backend", editable = true }
+
+    [[packages]]
+    name = "renderer"
+    directory = { path = "renderer", editable = true }
+    "#);
+
+    Ok(())
+}
+
 /// The member can select the workspace root's `dev` group, but the implicit `dev`
 /// default applies only to groups declared by the member itself.
 #[test]
