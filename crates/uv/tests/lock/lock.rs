@@ -25547,6 +25547,462 @@ fn lock_metadata_free_workspace_index_precedence() -> Result<()> {
     Ok(())
 }
 
+/// Reuse the lock without rebuilding a dynamic member when its bounds are unchanged.
+/// Adding the extra's bound to the dev group must force resolution even though both
+/// still point to `member`.
+/// After locking at 1.0.0, change the backend to return 0.9 so resolution rejects `member>=1`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_dynamic_workspace_member_no_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        feature = ["member>=1.0.0"]
+        unused = []
+
+        [dependency-groups]
+        dev = ["member"]
+        unused = []
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        dynamic = ["version"]
+
+        [dependency-groups]
+        test = []
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+    "#})?;
+    let backend = context.temp_dir.child("member/backend.py");
+    let backend_py = indoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_editable(metadata_directory, config_settings=None):
+            dist_info = Path(metadata_directory, "member-1.0.0.dist-info")
+            dist_info.mkdir()
+            dist_info.joinpath("METADATA").write_text(
+                "Metadata-Version: 2.1\nName: member\nVersion: 1.0.0\n"
+            )
+            return dist_info.name
+    "#};
+    backend.write_str(backend_py)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // `uv workspace metadata` reads empty extras and groups from the resolved
+    // dependencies even when the lock also records the declarations.
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+    requires-preview-features = ["lock-without-metadata"]
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [manifest]
+    members = [
+        "member",
+        "project",
+    ]
+
+    [[package]]
+    name = "member"
+    source = { editable = "member" }
+
+    [package.dev-dependencies]
+    test = []
+
+    [[package]]
+    name = "project"
+    version = "1.0.0"
+    source = { virtual = "." }
+
+    [package.optional-dependencies]
+    feature = [
+        { name = "member" },
+    ]
+    unused = []
+
+    [package.dev-dependencies]
+    dev = [
+        { name = "member" },
+    ]
+    unused = []
+
+    [package.metadata]
+    requires-dist = [{ name = "member", marker = "extra == 'feature'", specifier = ">=1.0.0" }]
+    provides-extras = ["feature", "unused"]
+
+    [package.metadata.requires-dev]
+    dev = [{ name = "member" }]
+    unused = []
+    "#);
+
+    // Remove the backend to catch rebuilds since `--no-build` allows editable builds.
+    fs_err::remove_file(&backend)?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-cache")
+        .arg("--no-build"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    backend.write_str(&backend_py.replace("1.0.0", "0.9"))?;
+    pyproject_toml
+        .write_str(&pyproject.replace(r#"dev = ["member"]"#, r#"dev = ["member>=1"]"#))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because project[feature] depends on member and your workspace requires project[feature], we can conclude that your workspace's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
+/// Disabling the dynamic member's pin on `six` and adding a higher-priority index
+/// must update `six` even though `member>=1` is unchanged.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_dynamic_member_index_pin() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    let first = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let second = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member>=1"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = {{ workspace = true }}
+
+        [[tool.uv.index]]
+        name = "second"
+        url = "{}"
+        default = true
+    "#, second.index_url()})?;
+    let member = context.temp_dir.child("member");
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        dynamic = ["version"]
+        dependencies = ["six"]
+
+        [tool.uv.sources]
+        six = { index = "second" }
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+    "#})?;
+    member.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_editable(metadata_directory, config_settings=None):
+            dist_info = Path(metadata_directory, "member-1.0.0.dist-info")
+            dist_info.mkdir()
+            dist_info.joinpath("METADATA").write_text(
+                "Metadata-Version: 2.1\nName: member\nVersion: 1.0.0\nRequires-Dist: six\n"
+            )
+            return dist_info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "member"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "member", "--no-sources-package", "six"])
+        .arg("--index")
+        .arg(first.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated six v2.0.0 -> v1.0.0
+    ");
+
+    Ok(())
+}
+
+/// Recheck the dynamic member's version when extra `b` switches from `member>=1`
+/// to `project[a]`. The overrides remove the bound from `b`'s direct requirement
+/// but keep it on `a`. Expanding `project[a]` before applying the overrides makes
+/// both declarations look like `member>=1` and hides the change.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_dynamic_member_override_recursive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        dynamic = ["version"]
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        a = ["member>=1"]
+        b = ["member>=1"]
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.setuptools]
+        packages = []
+
+        [tool.setuptools.dynamic]
+        version = { file = "VERSION" }
+
+        [tool.uv]
+        override-dependencies = ["member", "member>=1; extra == 'a'"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    context.temp_dir.child("VERSION").write_str("1.0")?;
+    let member = context.temp_dir.child("member");
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.setuptools]
+        packages = []
+
+        [tool.setuptools.dynamic]
+        version = { file = "VERSION" }
+    "#})?;
+    member.child("VERSION").write_str("1.0")?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    pyproject_toml
+        .write_str(&pyproject.replace(r#"b = ["member>=1"]"#, r#"b = ["project[a]"]"#))?;
+    member.child("VERSION").write_str("0.9")?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--no-cache")
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because project[a] depends on member and your workspace requires project[a], we can conclude that your workspace's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
+/// Reject the stale lock when `b` starts including `a`. Both forms of `b` expand to
+/// `iniconfig`, but the applicable constraint changes from 2.0.0 to 1.1.1. The bound
+/// on the dynamic `member` would otherwise let uv rely on the expanded declarations.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_dynamic_member_constraint_recursive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        dynamic = ["version"]
+        requires-python = ">=3.12"
+        dependencies = ["member>=1"]
+
+        [project.optional-dependencies]
+        a = ["iniconfig"]
+        b = ["iniconfig"]
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.setuptools]
+        packages = []
+
+        [tool.setuptools.dynamic]
+        version = { file = "VERSION" }
+
+        [tool.uv]
+        conflicts = [[{ extra = "a" }, { extra = "b" }]]
+        constraint-dependencies = [
+            "iniconfig==1.1.1; extra == 'a'",
+            "iniconfig==2.0.0; extra == 'b'",
+        ]
+
+        [tool.uv.workspace]
+        members = ["member"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    context.temp_dir.child("VERSION").write_str("1.0")?;
+    let member = context.temp_dir.child("member");
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.setuptools.dynamic]
+        version = { file = "VERSION" }
+    "#})?;
+    member.child("VERSION").write_str("1.0")?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    pyproject_toml
+        .write_str(&pyproject.replace(r#"b = ["iniconfig"]"#, r#"b = ["project[a]"]"#))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project` differ; removed: member
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Changing the bound on an excluded dependency must leave the lock usable offline.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_excluded_dynamic_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        requires-python = ">=3.12"
+        dependencies = ["member>=1"]
+
+        [tool.uv]
+        exclude-dependencies = [{ package = { name = "project" }, dependencies = ["member"] }]
+
+        [tool.uv.workspace]
+        members = ["member"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    let member = context.temp_dir.child("member");
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.setuptools.dynamic]
+        version = { file = "VERSION" }
+    "#})?;
+    member.child("VERSION").write_str("1.0")?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    pyproject_toml.write_str(&pyproject.replace("member>=1", "member>=2"))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Root extras do not select a workspace extra that conflicts with its own project node.
 #[cfg(feature = "test-universal")]
 #[test]
