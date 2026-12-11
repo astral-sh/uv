@@ -220,18 +220,10 @@ impl CachePolicyBuilder {
     /// was created with.
     pub(crate) fn build(self, response: &reqwest::Response) -> CachePolicy {
         let vary = Vary::from_request_response_headers(&self.request_headers, response.headers());
-        let mut stored = Response::from(response);
-        if response.url().as_str() != self.request.uri {
-            // We resolve relative links against the final URL but only store the original
-            // URL in the policy. A 304 from a different target could reuse the old links.
-            stored.headers.etag = None;
-            stored.headers.timing.presence &=
-                !ResponseTimingFlags::LAST_MODIFIED_UNIX_TIMESTAMP.bits();
-        }
         CachePolicy {
             config: self.config,
             request: self.request,
-            response: stored,
+            response: Response::from(response),
             vary,
         }
     }
@@ -417,7 +409,7 @@ impl ArchivedCachePolicy {
         response: &reqwest::Response,
     ) -> AfterResponse {
         let mut new_policy = cache_policy_builder.build(response);
-        if response.url().as_str() != self.request.uri || self.is_modified(&new_policy) {
+        if self.is_modified(&new_policy) {
             AfterResponse::Modified(new_policy)
         } else {
             new_policy.response.status = self.response.status.into();
