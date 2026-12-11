@@ -136,6 +136,7 @@ pub enum LookupError {
 
 /// A single credential entry in a TOML credentials file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(try_from = "TomlCredentialWire", into = "TomlCredentialWire")]
 struct TomlCredential {
     /// The service URL for this credential.
@@ -469,54 +470,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_toml_serialization() {
+    fn test_toml_serialization() -> anyhow::Result<()> {
         let credentials = TomlCredentials {
             credentials: vec![
                 TomlCredential {
-                    service: Service::from_str("https://example.com").unwrap(),
-                    credentials: Credentials::Basic {
-                        username: Username::new(Some("user1".to_string())),
-                        password: Some(Password::new("pass1".to_string())),
-                    },
+                    service: Service::from_str("https://example.com")?,
+                    credentials: Credentials::basic(
+                        Some("user1".to_string()),
+                        Some("pass1".to_string()),
+                    ),
                 },
                 TomlCredential {
-                    service: Service::from_str("https://test.org").unwrap(),
-                    credentials: Credentials::Basic {
-                        username: Username::new(Some("user2".to_string())),
-                        password: Some(Password::new("pass2".to_string())),
-                    },
+                    service: Service::from_str("https://test.org")?,
+                    credentials: Credentials::bearer(b"secret".to_vec()),
                 },
             ],
         };
 
-        let toml_str = toml::to_string_pretty(&credentials).unwrap();
-        let parsed: TomlCredentials = toml::from_str(&toml_str).unwrap();
-
-        assert_eq!(parsed.credentials.len(), 2);
-        assert_eq!(
-            parsed.credentials[0].service.to_string(),
-            "https://example.com/"
-        );
-        assert_eq!(
-            parsed.credentials[1].service.to_string(),
-            "https://test.org/"
-        );
-    }
-
-    #[test]
-    fn test_bearer_token_toml_round_trip() -> anyhow::Result<()> {
-        let credential = TomlCredential {
-            service: Service::from_str("https://example.com")?,
-            credentials: Credentials::bearer(b"secret".to_vec()),
-        };
-        let serialized = toml::to_string_pretty(&credential)?;
-        insta::assert_snapshot!(serialized, @r#"
+        let toml_str = toml::to_string_pretty(&credentials)?;
+        insta::assert_snapshot!(toml_str, @r#"
+        [[credential]]
         service = "https://example.com/"
+        username = "user1"
+        scheme = "basic"
+        password = "pass1"
+
+        [[credential]]
+        service = "https://test.org/"
         scheme = "bearer"
         token = "secret"
         "#);
-        let parsed: TomlCredential = toml::from_str(&serialized)?;
-        assert_eq!(parsed.credentials, credential.credentials);
+        let parsed: TomlCredentials = toml::from_str(&toml_str)?;
+
+        assert_eq!(parsed.credentials, credentials.credentials);
         Ok(())
     }
 
