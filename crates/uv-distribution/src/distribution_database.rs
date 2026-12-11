@@ -1178,7 +1178,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let progress_size_hint = progress_size_hint.or_else(|| content_length(&response));
         let mut download_size = content_length(&response).or(expected_size);
-        let etag = response
+        let strong_etag = response
             .headers()
             .get(ETAG)
             .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
@@ -1339,7 +1339,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
             // A weak ETag can stay the same even if the wheel bytes change. Without a strong
             // ETag for `If-Range`, let the outer retry restart the download.
-            let Some(etag) = &etag else {
+            let Some(strong_etag) = &strong_etag else {
                 return Err(err);
             };
             let previous_offset = match response_kind {
@@ -1374,7 +1374,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             // Finally our resumption, which is a range request.
             debug!("Resuming download of `{url}` at byte {offset}");
             let resumed_response = retry_state
-                .send(self.request_with_offset(url.clone(), offset, etag))
+                .send(self.request_with_offset(url.clone(), offset, strong_etag))
                 .await?;
 
             // A chunked response can fail after all wheel bytes arrive, leaving no satisfiable
@@ -1400,7 +1400,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     .headers()
                     .get_all(ETAG)
                     .iter()
-                    .any(|value| value != etag)
+                    .any(|value| value != strong_etag)
                 {
                     return Err(err);
                 }
@@ -1692,7 +1692,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         &self,
         url: SafeUrl,
         offset: u64,
-        etag: &HeaderValue,
+        strong_etag: &HeaderValue,
     ) -> RequestBuilder<'_> {
         self.client
             .unmanaged
@@ -1703,7 +1703,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 reqwest::header::HeaderValue::from_static("identity"),
             )
             .header(reqwest::header::RANGE, format!("bytes={offset}-"))
-            .header(IF_RANGE, etag)
+            .header(IF_RANGE, strong_etag)
     }
 
     /// Return the [`ManagedClient`] used by this resolver.
