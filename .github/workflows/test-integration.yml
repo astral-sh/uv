@@ -105,7 +105,6 @@ jobs:
     timeout-minutes: 10
     runs-on: macos-15-intel # github-macos-15-x86_64-4
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1239,7 +1238,6 @@ jobs:
     timeout-minutes: 10
     runs-on: macos-15
     steps:
-      - uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
