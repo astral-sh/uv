@@ -1,0 +1,94 @@
+# Keep Codex in a separate workflow so it cannot obtain PR write access through STS.
+on:
+  workflow_call:
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
+        required: true
+    inputs:
+      head_sha:
+        type: string
+        required: false
+      pull_request:
+        type: number
+        required: true
+    outputs:
+      result:
+        value: ${{ jobs.labels.outputs.result }}
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  labels:
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+      issues: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.labels.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head_sha || format('refs/pull/{0}/head', inputs.pull_request) }}
+          path: pull-request
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
+      - name: "Collect pull request context"
+        working-directory: pull-request
+        run: |
+          # Remove potential PR-controlled paths for label configuration.
+          rm -f .pull-request-labels-event.json .pull-request-labels.json
+          gh pr view "$PULL_REQUEST_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json number,title,body,author,baseRefName,headRefName,isDraft,labels,files,additions,deletions,changedFiles \
+            > .pull-request-labels-event.json
+          gh label list \
+            --repo "$GITHUB_REPOSITORY" \
+            --limit 1000 \
+            --json name,description \
+            | jaq --slurpfile allowed "$GITHUB_WORKSPACE/.github/allowed-pull-request-labels.json" \
+              '[.[] | select(.name as $label | $allowed[0] | index($label))]' \
+            > .pull-request-labels.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+
+      - name: "Determine pull request labels"
+        id: labels
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+          working-directory: "${{ github.workspace }}/pull-request"
+          codex-home: "${{ github.workspace }}/agents/codex"
+          model: gpt-6.2-sol
+          effort: low
+          permission-profile: "pull-request-labels"
+          safety-strategy: drop-sudo
+          allow-bot-users: "astral-automations-bot[bot]"
+          prompt-file: "${{ github.workspace }}/agents/prompts/pull-request-labels.md"
+          output-schema-file: "${{ github.workspace }}/agents/schemas/pull-request-labels.json"
