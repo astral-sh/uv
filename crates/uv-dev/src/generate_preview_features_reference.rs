@@ -188,11 +188,10 @@ mod tests {
 
         ### `centralized-project-envs` {#centralized-project-envs}
 
-        uv stores default [project virtual
-        environments](./projects/layout.md#centralized-project-environments) in its cache and
-        attempts to link `.venv` to the cached environment. Switching interpreters selects separate
-        cached environments that can be reused later. Explicit environment paths and environments
-        selected with `--active` are not centralized.
+        Enabling this feature silences the preview warning for the
+        [`centralized-project-envs`](../reference/settings.md#centralized-project-envs) setting.
+        See [centralized project environments](./projects/layout.md#centralized-project-environments)
+        for details.
 
         ### `check-command` {#check-command}
 

@@ -40,14 +40,14 @@ use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_environment_operations::{
-    LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
-    centralized_environments_enabled, lock_project_environment, resolve_project_env,
-    update_project_environment_link,
+    LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget, lock_project_environment,
+    resolve_project_env, update_project_environment_link,
 };
 use uv_install_operations::Changelog;
 use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger};
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::PythonDownloadReporter;
+use uv_python_discovery::centralized_environments_enabled;
 use uv_python_discovery::report_interpreter;
 
 #[derive(Error, Debug)]

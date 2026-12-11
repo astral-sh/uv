@@ -727,6 +727,7 @@ fn sync_frozen_project_build_sources() -> Result<()> {
 #[test]
 fn sync_lockfile_centralized_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir

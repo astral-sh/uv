@@ -381,11 +381,10 @@ pub enum PreviewFeature {
     /// build system, and a script entry point. This gives new applications an installable package
     /// structure without requiring `--package`.
     PackagedInit,
-    /// uv stores default [project virtual
-    /// environments](./projects/layout.md#centralized-project-environments) in its cache and
-    /// attempts to link `.venv` to the cached environment. Switching interpreters selects separate
-    /// cached environments that can be reused later. Explicit environment paths and environments
-    /// selected with `--active` are not centralized.
+    /// Enabling this feature silences the preview warning for the
+    /// [`centralized-project-envs`](../reference/settings.md#centralized-project-envs) setting.
+    /// See [centralized project environments](./projects/layout.md#centralized-project-environments)
+    /// for details.
     CentralizedProjectEnvs,
     /// uv stores a `uv.lock` file alongside each installed tool and reuses it for subsequent
     /// installations and upgrades. The lockfile records the tool's resolved dependencies and also

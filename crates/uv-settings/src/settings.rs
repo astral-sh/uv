@@ -88,6 +88,24 @@ pub struct Options {
     #[option_group]
     pub pip: Option<PipOptions>,
 
+    /// Whether to store default project environments in the uv cache and link them from
+    /// `.venv`.
+    ///
+    /// Set this in a user or system `uv.toml`, or in a file selected with `--config-file`.
+    /// uv ignores this setting in automatically discovered project configuration.
+    ///
+    /// This option is in preview and may change in any future release. Enable the
+    /// `centralized-project-envs` preview feature to disable the warning.
+    #[option(
+        default = "false",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            centralized-project-envs = true
+        "#
+    )]
+    pub centralized_project_envs: Option<bool>,
+
     /// The keys to consider when caching builds for the project.
     ///
     /// Cache keys enable you to specify the files or directories that should trigger a rebuild when
@@ -2838,6 +2856,7 @@ struct OptionsWire {
 
     audit: Option<AuditOptions>,
     pip: Option<PipOptions>,
+    centralized_project_envs: Option<bool>,
     cache_keys: Option<Vec<CacheKey>>,
 
     // NOTE(charlie): These fields are shared with `ToolUv` in
@@ -2929,6 +2948,7 @@ impl TryFrom<OptionsWire> for Options {
             torch_backend,
             audit,
             pip,
+            centralized_project_envs,
             cache_keys,
             override_dependencies,
             exclude_dependencies,
@@ -3013,6 +3033,7 @@ impl TryFrom<OptionsWire> for Options {
                 torch_backend,
             },
             pip,
+            centralized_project_envs,
             cache_keys,
             build_backend,
             override_dependencies,
