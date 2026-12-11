@@ -39,13 +39,18 @@ impl WheelExtractor {
     pub(crate) async fn extract_streaming<R>(
         self,
         reader: R,
+        ranges: Option<uv_extract::stream::ZipRanges>,
     ) -> Result<ExtractedWheel, uv_extract::Error>
     where
         R: AsyncRead + Unpin,
     {
-        let (temp_dir, files) =
-            uv_extract::stream::unzip_streaming(reader, self.temp_dir, self.content_addressed)
-                .await?;
+        let (temp_dir, files) = uv_extract::stream::unzip_streaming(
+            reader,
+            self.temp_dir,
+            self.content_addressed,
+            ranges,
+        )
+        .await?;
         Ok(ExtractedWheel { temp_dir, files })
     }
 

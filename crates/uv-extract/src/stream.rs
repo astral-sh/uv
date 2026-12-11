@@ -18,7 +18,6 @@ use tokio::io::{AsyncRead, AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt};
 use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
-use tokio_util::io::SyncIoBridge;
 use tracing::{debug, warn};
 
 use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
@@ -31,8 +30,12 @@ use crate::dirhash::{
 };
 use crate::{Error, insecure_no_validate};
 
+mod zip_download;
+pub use zip_download::{FetchedRange, ZipRange, ZipRanges};
+
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
+const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalHeaderEntry {
@@ -80,7 +83,8 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: TempDir,
 ) -> Result<(TempDir, Vec<UnhashedFile>), Error> {
-    let (target, UnzipOutput::Unhashed(files)) = unzip_streaming(reader, target, false).await?
+    let (target, UnzipOutput::Unhashed(files)) =
+        unzip_streaming(reader, target, false, None).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was unexpectedly computed",
@@ -94,24 +98,16 @@ pub async fn unzip_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     target: TempDir,
     hash_contents: bool,
+    ranges: Option<ZipRanges>,
 ) -> Result<(TempDir, UnzipOutput), Error> {
-    const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
-
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
     let backend = crate::zip_reader_backend();
+    // Dropping the download also interrupts a worker waiting on a range request.
+    let (_guard, cancelled) = tokio::sync::oneshot::channel::<()>();
     let mut extraction = tokio::task::spawn_blocking(move || {
         if backend == ZipBackend::ZipCodec {
-            // The decoder needs a seekable archive to read the central directory.
-            let parent = target
-                .path()
-                .parent()
-                .ok_or_else(|| Error::Io(io::Error::other("missing temporary directory parent")))?;
-            let mut file = tempfile::tempfile_in(parent).map_err(Error::Io)?;
-            io::copy(&mut SyncIoBridge::new(receiver), &mut file).map_err(Error::Io)?;
-            let file = fs_err::File::from_parts(file, parent);
-            let output = crate::dirhash::unzip_codec(file, target.path(), hash_contents)?;
-            return Ok((target, output));
+            return zip_download::extract(receiver, target, hash_contents, ranges, cancelled);
         }
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
