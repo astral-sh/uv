@@ -8,7 +8,7 @@ use uv_cache::Cache;
 use uv_distribution_types::{CachedDist, Resolution};
 use uv_install_wheel::{Layout, LinkMode};
 use uv_normalize::PackageName;
-use uv_preview::Preview;
+use uv_preview::{Preview, PreviewFeature};
 use uv_python_interpreter::PythonEnvironment;
 use uv_threads::initialize_rayon_once;
 
@@ -92,11 +92,14 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Use the dependencies in this [`Resolution`] to order wheel installation.
+    /// Use this [`Resolution`] to order wheel installation when `install-ordered` is enabled.
     #[must_use]
     pub fn with_resolution(self, resolution: &'a Resolution) -> Self {
         Self {
-            resolution: Some(resolution),
+            resolution: self
+                .preview
+                .is_enabled(PreviewFeature::InstallOrdered)
+                .then_some(resolution),
             ..self
         }
     }
@@ -273,6 +276,7 @@ pub trait Reporter: Send + Sync {
 #[cfg(test)]
 mod tests {
     use uv_cache::Cache;
+    use uv_distribution_types::Resolution;
     use uv_preview::Preview;
     use uv_python_discovery::find_environment;
     use uv_python_interpreter::PythonEnvironment;
@@ -291,6 +295,16 @@ mod tests {
             &cache,
         )
         .expect("Python environment should be available")
+    }
+
+    #[test]
+    fn install_order_is_disabled_by_default() {
+        let environment = environment();
+        let resolution = Resolution::default();
+        let installer =
+            Installer::new(&environment, Preview::default()).with_resolution(&resolution);
+
+        assert!(installer.resolution.is_none());
     }
 
     #[test]

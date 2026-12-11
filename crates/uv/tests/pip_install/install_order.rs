@@ -60,6 +60,7 @@ fn install_dependencies_before_dependents() -> Result<()> {
         .success();
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "install-ordered"])
         .args(["--no-index", "--find-links", ".", "alpha"])
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "1"), @"
     exit_code: 0 (success)
@@ -82,6 +83,7 @@ fn install_cycles_in_name_order_after_their_dependencies() -> Result<()> {
     write_wheel(&context, "beta", &["alpha", "zulu"])?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "install-ordered"])
         .args(["--no-index", "--find-links", ".", "alpha"])
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "4"), @"
     exit_code: 0 (success)
@@ -115,6 +117,7 @@ fn sync_preserves_dependency_paths_through_excluded_packages() -> Result<()> {
     "#})?;
 
     uv_snapshot!(context.filters(), context.sync()
+        .args(["--preview-features", "install-ordered"])
         .args(["--no-index", "--find-links", ".", "--no-install-package", "bridge"])
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "4"), @"
     exit_code: 0 (success)
@@ -148,6 +151,7 @@ fn sync_group_member_depends_on_project() -> Result<()> {
     write_wheel(&context, "alpha", &["shared"])?;
 
     uv_snapshot!(context.filters(), context.sync()
+        .args(["--preview-features", "install-ordered"])
         .args(["--no-index", "--find-links", ".", "--no-editable"]), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -192,6 +196,7 @@ fn install_build_environment_dependencies_in_order() -> Result<()> {
     "#})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "install-ordered"])
         .args(["--no-index", "--find-links", ".", "."])
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "4"), @"
     exit_code: 0 (success)

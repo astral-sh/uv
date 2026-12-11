@@ -263,6 +263,10 @@ pub enum PreviewFeature {
     /// environment. These conflicts can cause imports to depend on installation order, even when
     /// the packages have different distribution names.
     DetectModuleConflicts,
+    /// uv installs packages after their dependencies within each batch of wheels. Independent
+    /// packages can still install concurrently. See
+    /// [installation order](../reference/package-installer.md#installation-order) for details.
+    InstallOrdered,
     /// The `uv format` command formats Python code with Ruff, downloading the formatter when
     /// needed. It can also check formatting with `--check` or show proposed changes with `--diff`;
     /// enabling this feature silences the preview warning.
