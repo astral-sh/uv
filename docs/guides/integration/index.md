@@ -19,6 +19,7 @@ Learn how to integrate uv with other software:
 - [Using with Dependabot](./dependabot.md)
 - [Using with AWS Lambda](./aws-lambda.md)
 - [Using with Coiled](./coiled.md)
+- [Using with pyenv](./pyenv.md)
 
 Or, explore the [concept documentation](../../concepts/index.md) for a comprehensive breakdown of
 each feature.
