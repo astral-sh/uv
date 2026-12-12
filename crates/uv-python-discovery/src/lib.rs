@@ -6,7 +6,7 @@ use uv_python_types::PythonRequest;
 #[cfg(test)]
 use uv_static::EnvVars;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use crate::discovery::find_python_installations;
 pub use discovery::{Error as DiscoveryError, PythonNotFound, find_all_python_installations};
 pub use installation::{PythonInstallation, find_environment};
@@ -20,6 +20,8 @@ mod discovery;
 mod installation;
 #[cfg(windows)]
 mod microsoft_store;
+#[cfg(all(test, windows))]
+mod mock_python;
 mod project;
 mod reporter;
 mod script;
@@ -203,9 +205,7 @@ impl From<PythonEnvironmentError> for Error {
     }
 }
 
-// The mock interpreters are not valid on Windows so we don't have unit test coverage there
-// TODO(zanieb): We should write a mock interpreter script that works on Windows
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     fn parse_request(value: &str) -> PythonRequest {
         PythonRequest::parse_with_working_directory(
@@ -214,20 +214,52 @@ mod tests {
         )
     }
 
+    /// The path to the file the mock interpreter at `path` reads its response from.
+    ///
+    /// On Unix, the mock is a shell script which contains the response. On Windows, the mock is a
+    /// real executable which reads the response from a sidecar file next to it.
+    fn mock_response_path(path: &Path) -> PathBuf {
+        if cfg!(windows) {
+            let mut response = path.as_os_str().to_os_string();
+            response.push(".json");
+            PathBuf::from(response)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    /// The path to the mock interpreter executable, ensuring it has the executable suffix.
+    ///
+    /// Callers may provide paths without a suffix (e.g. `bin/python3.12`), which are not valid
+    /// executables on Windows.
+    fn mock_executable_path(path: &Path) -> PathBuf {
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(env::consts::EXE_EXTENSION))
+        {
+            path.to_path_buf()
+        } else {
+            let mut executable = path.as_os_str().to_os_string();
+            executable.push(env::consts::EXE_SUFFIX);
+            PathBuf::from(executable)
+        }
+    }
+
     use std::assert_matches;
     use std::{
         env,
         ffi::{OsStr, OsString},
-        fs::Permissions,
-        io,
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         str::FromStr,
     };
+    #[cfg(unix)]
+    use std::{fs::Permissions, io, os::unix::fs::PermissionsExt};
 
     use anyhow::Result;
     use assert_fs::{TempDir, fixture::ChildPath, prelude::*};
-    use indoc::{formatdoc, indoc};
+    #[cfg(unix)]
+    use indoc::formatdoc;
+    use indoc::indoc;
     use temp_env::with_vars;
     use test_log::test;
     use uv_client::BaseClientBuilder;
@@ -355,7 +387,7 @@ mod tests {
             implementation: ImplementationName,
             system: bool,
             free_threaded: bool,
-        ) -> Result<()> {
+        ) -> Result<PathBuf> {
             let json = indoc! {r##"
                 {
                     "result": "success",
@@ -421,11 +453,15 @@ mod tests {
                 json.replace("{PREFIX}", "/home/ferris/projects/uv/.venv")
             };
 
+            // On Windows, the mock interpreter substitutes its own path for `{PATH}` at runtime, so
+            // the response can be reused if the mock is copied to a different location.
+            #[cfg(unix)]
+            let json = json.replace(
+                "{PATH}",
+                path.to_str().expect("Path can be represented as string"),
+            );
+
             let json = json
-                .replace(
-                    "{PATH}",
-                    path.to_str().expect("Path can be represented as string"),
-                )
                 .replace("{FULL_VERSION}", &version.to_string())
                 .replace(
                     "{VERSION}",
@@ -434,21 +470,13 @@ mod tests {
                 .replace("{FREE_THREADED}", &free_threaded.to_string())
                 .replace("{IMPLEMENTATION}", implementation.long_name());
 
-            fs_err::create_dir_all(path.parent().unwrap())?;
-            fs_err::write(
-                path,
-                formatdoc! {r"
-                #!/bin/sh
-                echo '{json}'
-                "},
-            )?;
-
-            fs_err::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o770))?;
-
-            Ok(())
+            Self::write_mock_interpreter(path, &json, false)
         }
 
-        fn create_mock_pyodide_interpreter(path: &Path, version: &PythonVersion) -> Result<()> {
+        fn create_mock_pyodide_interpreter(
+            path: &Path,
+            version: &PythonVersion,
+        ) -> Result<PathBuf> {
             let json = indoc! {r##"
                 {
                     "result": "success",
@@ -511,51 +539,74 @@ mod tests {
                 }
             "##};
 
+            #[cfg(unix)]
+            let json = json.replace(
+                "{PATH}",
+                path.to_str().expect("Path can be represented as string"),
+            );
+
             let json = json
-                .replace(
-                    "{PATH}",
-                    path.to_str().expect("Path can be represented as string"),
-                )
                 .replace("{FULL_VERSION}", &version.to_string())
                 .replace(
                     "{VERSION}",
                     &format!("{}.{}", version.major(), version.minor()),
                 );
 
-            fs_err::create_dir_all(path.parent().unwrap())?;
-            fs_err::write(
-                path,
-                formatdoc! {r"
-                #!/bin/sh
-                echo '{json}'
-                "},
+            Self::write_mock_interpreter(path, &json, false)
+        }
+
+        /// Write a mock interpreter executable which responds with the given output.
+        ///
+        /// On Unix, the mock is a shell script which echoes the output. On Windows, interpreters
+        /// must be real executables, so we copy the mock executable built by [`mock_python`] and
+        /// write the output to the sidecar file it reads.
+        ///
+        /// If `to_stderr` is set, the output is written to stderr instead of stdout.
+        fn write_mock_interpreter(path: &Path, output: &str, to_stderr: bool) -> Result<PathBuf> {
+            let path = mock_executable_path(path);
+            fs_err::create_dir_all(
+                path.parent()
+                    .expect("A mock interpreter path should always have a parent"),
             )?;
 
-            fs_err::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o770))?;
+            #[cfg(windows)]
+            {
+                fs_err::copy(crate::mock_python::executable(), &path)?;
+                let output = if to_stderr {
+                    // The mock interpreter writes responses with this prefix to stderr.
+                    format!("stderr:{output}")
+                } else {
+                    output.to_string()
+                };
+                fs_err::write(mock_response_path(&path), output)?;
+            }
 
-            Ok(())
+            #[cfg(unix)]
+            {
+                let redirect = if to_stderr { " 1>&2" } else { "" };
+                fs_err::write(
+                    &path,
+                    formatdoc! {r"
+                    #!/bin/sh
+                    echo '{output}'{redirect}
+                    "},
+                )?;
+                fs_err::set_permissions(&path, Permissions::from_mode(0o770))?;
+            }
+
+            Ok(path)
         }
 
         /// Create a mock Python 2 interpreter executable which returns a fixed error message mocking
         /// invocation of Python 2 with the `-I` flag as done by our query script.
-        fn create_mock_python2_interpreter(path: &Path) -> Result<()> {
+        fn create_mock_python2_interpreter(path: &Path) -> Result<PathBuf> {
             let output = indoc! { r"
                 Unknown option: -I
                 usage: /usr/bin/python [option] ... [-c cmd | -m mod | file | -] [arg] ...
                 Try `python -h` for more information.
             "};
 
-            fs_err::write(
-                path,
-                formatdoc! {r"
-                #!/bin/sh
-                echo '{output}' 1>&2
-                "},
-            )?;
-
-            fs_err::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o770))?;
-
-            Ok(())
+            Self::write_mock_interpreter(path, output, true)
         }
 
         /// Create child directories in a temporary directory.
@@ -580,7 +631,8 @@ mod tests {
                 ImplementationName::default(),
                 true,
                 false,
-            )
+            )?;
+            Ok(())
         }
 
         fn add_pyodide_version(&mut self, version: &'static str) -> Result<()> {
@@ -684,10 +736,10 @@ mod tests {
         let version = PythonVersion::from_str("3.14.1").expect("valid Python version");
         let x86_64 = context
             .new_search_path_directory("x86_64")?
-            .join("python3.14");
+            .join(format!("python3.14{}", env::consts::EXE_SUFFIX));
         let aarch64 = context
             .new_search_path_directory("aarch64")?
-            .join("python3.14");
+            .join(format!("python3.14{}", env::consts::EXE_SUFFIX));
         for executable in [&x86_64, &aarch64] {
             TestContext::create_mock_interpreter(
                 executable,
@@ -697,8 +749,9 @@ mod tests {
                 false,
             )?;
         }
-        let script = fs_err::read_to_string(&aarch64)?;
-        fs_err::write(&aarch64, script.replace("x86_64", "aarch64"))?;
+        let response = mock_response_path(&aarch64);
+        let json = fs_err::read_to_string(&response)?;
+        fs_err::write(&response, json.replace("x86_64", "aarch64"))?;
         let arch = Some("aarch64".parse()?);
 
         let installation = context.run(|| {
@@ -806,6 +859,9 @@ mod tests {
         Ok(())
     }
 
+    // On Unix, an executable file without the executable bit is skipped. On Windows, there is no
+    // equivalent: a file named `python.exe` that cannot be spawned is a critical error.
+    #[cfg(unix)]
     #[test]
     fn find_python_unexecutable_file() -> Result<()> {
         let mut context = TestContext::new()?;
@@ -914,20 +970,17 @@ mod tests {
         ])?;
 
         // An executable file with a bad response
-        #[cfg(unix)]
-        fs_err::write(
-            children[0].join(format!("python{}", env::consts::EXE_SUFFIX)),
-            formatdoc! {r"
-        #!/bin/sh
-        echo 'foo'
-        "},
-        )?;
-        fs_err::set_permissions(
-            children[0].join(format!("python{}", env::consts::EXE_SUFFIX)),
-            std::os::unix::fs::PermissionsExt::from_mode(0o770),
+        TestContext::write_mock_interpreter(
+            &children[0].join(format!("python{}", env::consts::EXE_SUFFIX)),
+            "foo",
+            false,
         )?;
 
         // A non-executable file
+        //
+        // On Windows, a file that cannot be executed is a critical error instead of a candidate
+        // that is skipped, so this case is only covered on Unix.
+        #[cfg(unix)]
         ChildPath::new(children[1].join(format!("python{}", env::consts::EXE_SUFFIX))).touch()?;
 
         // An empty directory at `children[2]`
@@ -1021,6 +1074,9 @@ mod tests {
         Ok(())
     }
 
+    // The marker file is written by a shell script that wraps the mock interpreter, which is not
+    // possible on Windows.
+    #[cfg(unix)]
     #[test]
     fn find_python_installation_queries_lazily() -> Result<()> {
         let mut context = TestContext::new()?;
@@ -1088,14 +1144,7 @@ mod tests {
 
         let broken_directory = context.new_search_path_directory("broken")?;
         let broken = broken_directory.join(format!("python{}", env::consts::EXE_SUFFIX));
-        fs_err::write(
-            &broken,
-            formatdoc! {r"
-                #!/bin/sh
-                echo 'not interpreter metadata'
-            "},
-        )?;
-        fs_err::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o770))?;
+        TestContext::write_mock_interpreter(&broken, "not interpreter metadata", false)?;
 
         let cpython_311_directory = context.new_search_path_directory("cpython-3.11")?;
         let cpython_311 = cpython_311_directory.join(format!("python{}", env::consts::EXE_SUFFIX));
@@ -1106,22 +1155,25 @@ mod tests {
             true,
             false,
         )?;
-        let cpython_311_target =
-            cpython_311_directory.join(format!("python-real{}", env::consts::EXE_SUFFIX));
-        fs_err::rename(&cpython_311, &cpython_311_target)?;
-        fs_err::write(
-            &cpython_311,
-            formatdoc! {r#"
-                #!/bin/sh
-                sleep 1
-                exec "{target}" "$@"
-            "#,
-            target = cpython_311_target.display()},
-        )?;
-        fs_err::set_permissions(
-            &cpython_311,
-            std::os::unix::fs::PermissionsExt::from_mode(0o770),
-        )?;
+
+        // Delaying one of the queries with a shell script wrapper ensures that the parallel
+        // strategy observes a different ordering than the sequential one.
+        #[cfg(unix)]
+        {
+            let cpython_311_target =
+                cpython_311_directory.join(format!("python-real{}", env::consts::EXE_SUFFIX));
+            fs_err::rename(&cpython_311, &cpython_311_target)?;
+            fs_err::write(
+                &cpython_311,
+                formatdoc! {r#"
+                    #!/bin/sh
+                    sleep 1
+                    exec "{target}" "$@"
+                "#,
+                target = cpython_311_target.display()},
+            )?;
+            fs_err::set_permissions(&cpython_311, Permissions::from_mode(0o770))?;
+        }
 
         let cpython_312_directory = context.new_search_path_directory("cpython-3.12")?;
         let cpython_312 = cpython_312_directory.join(format!("python{}", env::consts::EXE_SUFFIX));
@@ -2132,9 +2184,8 @@ mod tests {
     fn find_python_from_parent_interpreter() -> Result<()> {
         let mut context = TestContext::new()?;
 
-        let parent = context.tempdir.child("python").to_path_buf();
-        TestContext::create_mock_interpreter(
-            &parent,
+        let parent = TestContext::create_mock_interpreter(
+            &context.tempdir.child("python"),
             &PythonVersion::from_str("3.12.0").unwrap(),
             ImplementationName::CPython,
             // Note we mark this as a system interpreter instead of a virtual environment
@@ -2273,9 +2324,8 @@ mod tests {
     fn find_python_from_parent_interpreter_prerelease() -> Result<()> {
         let mut context = TestContext::new()?;
         context.add_python_versions(&["3.12.0"])?;
-        let parent = context.tempdir.child("python").to_path_buf();
-        TestContext::create_mock_interpreter(
-            &parent,
+        let parent = TestContext::create_mock_interpreter(
+            &context.tempdir.child("python"),
             &PythonVersion::from_str("3.13.0rc2").unwrap(),
             ImplementationName::CPython,
             // Note we mark this as a system interpreter instead of a virtual environment
@@ -2439,6 +2489,9 @@ mod tests {
         Ok(())
     }
 
+    // The error relies on removing the read permission of a directory, which has no effect on
+    // Windows.
+    #[cfg(unix)]
     #[test]
     fn find_python_propagates_virtualenv_metadata_errors() -> Result<()> {
         let context = TestContext::new()?;
@@ -2728,6 +2781,8 @@ mod tests {
         Ok(())
     }
 
+    // Creating a directory symlink requires elevated privileges or Developer Mode on Windows.
+    #[cfg(unix)]
     #[test]
     fn find_python_venv_symlink() -> Result<()> {
         let context = TestContext::new()?;
