@@ -703,6 +703,58 @@ fn virtual_dependency_group() {
     ");
 }
 
+/// A workspace member uses the selected interpreter even when both `.venv` paths point elsewhere.
+#[test]
+fn python_find_centralized_project_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let workspace = context.temp_dir.child("project");
+    let member = workspace.child("member");
+    member.create_dir_all()?;
+    workspace.child("pyproject.toml").write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["member"]
+    "#})?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.11"
+    "#})?;
+
+    context
+        .venv()
+        .current_dir(&member)
+        .args(["--python", "3.11"])
+        .assert()
+        .success();
+    context
+        .venv()
+        .current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs"])
+        .args(["--python", "3.12"])
+        .assert()
+        .success();
+    uv_fs::replace_symlink(member.child(".venv"), workspace.child(".venv"))?;
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--preview-features", "centralized-project-envs", "--project"])
+        .arg(member.path()), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/[PYTHON]
+    "#);
+    // An explicit request still filters the selected interpreter.
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs", "3.11"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+    "#);
+    Ok(())
+}
+
 #[test]
 fn python_find_venv() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
