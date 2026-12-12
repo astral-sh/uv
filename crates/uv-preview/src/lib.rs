@@ -485,6 +485,8 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
+    /// Enables [system certificates](../concepts/authentication/certificates.md) by default.
+    SystemCertsDefault,
 }
 
 impl Display for PreviewFeature {
