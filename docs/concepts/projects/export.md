@@ -112,6 +112,17 @@ dependencies of the selected extras and groups.
 With `uv pip sync`, `--group` replaces the lockfile's default groups. To include both `dev` and
 `docs`, pass `--group dev --group docs`.
 
+To replace the project's default groups for a multi-use export, pass `--default-group` once for each
+group you want to enable by default.
+
+```console
+$ uv export --default-group docs -o pylock.toml
+```
+
+Now a plain `uv pip sync pylock.toml` includes `docs` and omits `dev`. All extras and groups remain
+selectable at install time. You can't combine `--default-group` with `--single-use` or with options
+that imply it, such as `--extra`, `--group`, or `--no-default-groups`.
+
 Installing from `pylock.toml` with uv is in [preview](../preview.md).
 
 ### Selecting extras and groups at export time

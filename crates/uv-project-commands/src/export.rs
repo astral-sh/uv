@@ -156,6 +156,7 @@ pub async fn export(
     project_dir: &Path,
     format: Option<ExportFormat>,
     single_use: bool,
+    default_group: Vec<GroupName>,
     all_packages: bool,
     package: Vec<PackageName>,
     prune: Vec<PackageName>,
@@ -241,6 +242,21 @@ pub async fn export(
     };
     let format = output_format(output_file.as_deref());
     let multi_use = is_multi_use(format, &extras, &groups);
+    let groups = if default_group.is_empty() {
+        groups
+    } else {
+        if format != ExportFormat::PylockToml {
+            bail!("`--default-group` requires the `pylock.toml` export format");
+        }
+        if !multi_use {
+            bail!(
+                "`--default-group` cannot be combined with `--single-use` or options that select or exclude extras or groups"
+            );
+        }
+        // Treat the exported defaults as explicit requests so members can inherit
+        // workspace groups. Ignore the project's defaults for this selection.
+        DependencyGroups::from_args(None, default_group, vec![], true, vec![], false)
+    };
 
     // Identify the target.
     let manifest_target;

@@ -7041,6 +7041,207 @@ fn pep_751_synthetic_default_group_marker_respects_ownership() -> Result<()> {
     Ok(())
 }
 
+/// The exported defaults replace `dev` with the member's `test` group and the inherited
+/// `docs` group. The root's shadowed `test` group must not restrict the Python
+/// version used to lock the workspace. The installer can still select `dev` on its own.
+#[test]
+fn pep_751_multi_use_default_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = ["doc-builder"]
+            test = []
+
+            [tool.uv.dependency-groups]
+            test = { requires-python = ">=3.13" }
+
+            [tool.uv.workspace]
+            members = ["app"]
+
+            [tool.uv.sources]
+            doc-builder = { path = "doc-builder" }
+            linter = { path = "linter" }
+            test-runner = { path = "test-runner" }
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            pdf = []
+
+            [dependency-groups]
+            dev = ["linter"]
+            test = ["test-runner"]
+        "#})?;
+    context
+        .temp_dir
+        .child("doc-builder/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "doc-builder"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("test-runner/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "test-runner"
+            version = "1.0"
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--no-header", "--package", "app", "-o", "pylock.toml"])
+        .args(["--python", "3.12", "--default-group", "docs", "--default-group", "test"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = [
+        "pdf",
+    ]
+    dependency-groups = [
+        "dev",
+        "docs",
+        "test",
+    ]
+    default-groups = [
+        "uv-default",
+    ]
+
+    [[packages]]
+    name = "doc-builder"
+    marker = "'docs' in dependency_groups or 'uv-default' in dependency_groups"
+    directory = { path = "doc-builder", editable = false }
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups"
+    directory = { path = "linter", editable = false }
+
+    [[packages]]
+    name = "test-runner"
+    marker = "'test' in dependency_groups or 'uv-default' in dependency_groups"
+    directory = { path = "test-runner", editable = false }
+
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    "#);
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "pylock.toml"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 2 packages
+    Would install 2 packages
+     + doc-builder @ file://[TEMP_DIR]/doc-builder
+     + test-runner @ file://[TEMP_DIR]/test-runner
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--offline", "--preview", "--dry-run", "pylock.toml", "--group", "dev"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + linter @ file://[TEMP_DIR]/linter
+    ");
+
+    Ok(())
+}
+
+/// A default must be available in the export, even if the project declares it.
+#[test]
+fn pep_751_multi_use_unavailable_default_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--default-group", "missing", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Group `missing` is not defined in the project's `dependency-groups` table
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--offline", "--default-group", "docs", "--prune", "app", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Default group `docs` is not available in the exported `pylock.toml`
+    ");
+
+    Ok(())
+}
+
+/// Reject incompatible options before discovering or locking a project.
+#[test]
+fn pep_751_multi_use_default_group_requires_multi_use() {
+    let context = uv_test::test_context!("3.12");
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--default-group", "docs"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--default-group` requires the `pylock.toml` export format
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--default-group", "docs", "--single-use", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--default-group` cannot be combined with `--single-use` or options that select or exclude extras or groups
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--default-group", "docs", "--extra", "pdf", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--default-group` cannot be combined with `--single-use` or options that select or exclude extras or groups
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--default-group", "docs", "--no-default-groups", "-o", "pylock.toml"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: `--default-group` cannot be combined with `--single-use` or options that select or exclude extras or groups
+    ");
+}
+
 /// The app always needs `renderer`, but only `app[pdf]` requests `renderer[fonts]`.
 /// The marker on `font-files` must refer to the app's public `pdf` extra.
 /// When syncing the same pylock, selecting `pdf` keeps the default `dev` group,
