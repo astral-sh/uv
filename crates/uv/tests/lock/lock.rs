@@ -35935,6 +35935,238 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     Ok(())
 }
 
+/// The project and its torch extra pin the CPU index on Linux. Check that their
+/// fallback elsewhere can inherit the selected index. The cpu extra requests
+/// torch only on macOS and the rocm group only below Python 3.15, but the
+/// resolver can select either index before splitting by platform or Python.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_inherited_group_index() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let rocm = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+rocm"]"#)?;
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [project.optional-dependencies]
+        torch = ["torch"]
+        cpu = ["torch; sys_platform == 'darwin'"]
+
+        [dependency-groups]
+        plain = ["torch"]
+        rocm = ["torch; sys_platform != 'linux' and python_version < '3.15'"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "cpu" }}, {{ group = "rocm" }}, {{ group = "plain" }}]]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = [
+            {{ index = "cpu", marker = "sys_platform == 'linux'" }},
+            {{ index = "cpu", extra = "cpu", marker = "sys_platform != 'linux'" }},
+            {{ index = "rocm", group = "rocm", marker = "sys_platform != 'linux' and python_version < '3.15'" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+
+        [[tool.uv.index]]
+        name = "rocm"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url(), rocm.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    // Narrowing the requirement and its pin changes the group's dependency marker
+    // even though the project and its extra still inherit the same index.
+    pyproject_toml.write_str(&project.replace("3.15", "3.14"))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: torch==1.0.0+rocm
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Both extras and the constraint use the CPU index on macOS. On Linux, only
+/// the CPU extra uses that index, so the other extra must get the default build.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_conditional_extra_index() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        torch = ["torch"]
+        torch-cpu = ["torch"]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "torch" }}, {{ extra = "torch-cpu" }}]]
+        constraint-dependencies = ["torch>=1"]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = [
+            {{ index = "cpu", extra = "torch-cpu", marker = "sys_platform == 'linux'" }},
+            {{ index = "cpu", marker = "sys_platform == 'darwin'" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+        "#, cpu.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(default.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(default.index_url())
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    pyproject_toml.write_str(&project.replace("linux", "win32"))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(default.index_url())
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: `torch==1.0.0`, `torch==1.0.0+cpu`
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// The project requires torch on every platform, but only the Linux extra and
+/// Windows group pin the CPU index. The direct extra selects a local wheel, so
+/// there's no competing registry. The offline check must accept the inherited
+/// CPU build on other platforms too.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_registry_and_path() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let (filename, wheel) = WheelBuilder::new(&"torch".parse()?, &"1.0.0+direct".parse()?).build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["torch"]
+
+        [project.optional-dependencies]
+        cpu = ["torch; sys_platform == 'linux'"]
+        direct = ["torch"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv]
+        conflicts = [[
+            {{ extra = "cpu" }},
+            {{ extra = "direct" }},
+            {{ package = "member", group = "cpu" }},
+        ]]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = [
+            {{ index = "cpu", extra = "cpu" }},
+            {{ path = "{filename}", extra = "direct" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        cpu = ["torch; sys_platform == 'win32'"]
+
+        [tool.uv.sources]
+        torch = { index = "cpu" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// A group index that only applies outside `requires-python` must not pin the base dependency.
 #[cfg(feature = "test-universal")]
 #[test]
