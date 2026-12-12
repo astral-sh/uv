@@ -278,7 +278,7 @@ impl RequirementsSpecification {
                 let requirements_txt =
                     RequirementsTxt::parse_with_cache(input.clone(), &*CWD, client_builder, cache)
                         .await
-                        .map_err(|error| requirements_txt_error(input, cache, error))?;
+                        .map_err(|error| diagnose_uv_lockfile(input, cache, error))?;
 
                 if requirements_txt == RequirementsTxt::default() {
                     warn_user!(
@@ -393,7 +393,7 @@ impl RequirementsSpecification {
                         cache,
                     )
                     .await
-                    .map_err(|error| requirements_txt_error(input, cache, error))?;
+                    .map_err(|error| diagnose_uv_lockfile(input, cache, error))?;
 
                     if requirements_txt == RequirementsTxt::default() {
                         match input {
@@ -741,14 +741,15 @@ pub struct GroupsSpecification {
     pub groups: Vec<PipGroupName>,
 }
 
-fn requirements_txt_error(
+fn diagnose_uv_lockfile(
     input: &RequirementsInput,
     cache: &SourceCache,
     error: RequirementsTxtFileError,
 ) -> anyhow::Error {
+    // Inspect only the top-level input so errors in included files retain their context.
     if cache
         .get(input)
-        .is_some_and(|content| Lock::from_toml(content).is_ok())
+        .is_some_and(|content| Lock::from_toml_for_inspection(content).is_ok())
     {
         let source = match input {
             RequirementsInput::Stdin => "stdin (`-`)".to_owned(),
@@ -757,7 +758,9 @@ fn requirements_txt_error(
             }
         };
         anyhow::anyhow!(
-            "The input {source} appears to be a uv lockfile, but `requirements.txt` format is expected. For a script, use `uv export --script <script> --format requirements-txt -o requirements.txt`. For a project, run `uv export --format requirements-txt -o requirements.txt` in the project directory."
+            "Expected `requirements.txt` format, but {source} appears to be a uv lockfile. \
+             Run `uv export -o requirements.txt` in the project directory or \
+             `uv export --script <script> -o requirements.txt` for a script."
         )
     } else {
         error.into()
