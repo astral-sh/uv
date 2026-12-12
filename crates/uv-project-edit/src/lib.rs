@@ -1727,17 +1727,35 @@ fn reformat_array_multiline(deps: &mut Array) {
         Box::new(iter)
     }
 
-    // Without a trailing comma, `toml_edit` stores comments after the final item in its
-    // suffix. Once we add a trailing comma, those comments must follow the comma instead.
-    if !deps.trailing_comma()
-        && let Some(last) = deps.iter_mut().last()
-        && let Some(suffix) = last.decor().suffix().and_then(RawString::as_str)
-        && suffix.contains('#')
-    {
-        let suffix = suffix.to_string();
-        last.decor_mut().set_suffix("");
-        let trailing = deps.trailing().as_str().unwrap_or_default();
-        deps.set_trailing(format!("{suffix}{trailing}"));
+    // `toml_edit` stores a comment between an item and its comma in the item's suffix. This
+    // happens for the final item of an array without a trailing comma, and for that same item
+    // after a new item is appended. Once every item is followed by a comma, the comment must
+    // follow the comma instead, so it moves to the prefix of the next item, or to the array
+    // trailing after the final item.
+    for index in 0..deps.len() {
+        if let Some(item) = deps.get_mut(index)
+            && let Some(suffix) = item
+                .decor()
+                .suffix()
+                .and_then(RawString::as_str)
+                .filter(|suffix| suffix.contains('#'))
+                .map(ToString::to_string)
+        {
+            item.decor_mut().set_suffix("");
+            if let Some(next) = deps.get_mut(index + 1) {
+                let prefix = format!(
+                    "{suffix}{}",
+                    next.decor()
+                        .prefix()
+                        .and_then(RawString::as_str)
+                        .unwrap_or_default()
+                );
+                next.decor_mut().set_prefix(prefix);
+            } else {
+                let trailing = deps.trailing().as_str().unwrap_or_default();
+                deps.set_trailing(format!("{suffix}{trailing}"));
+            }
+        }
     }
 
     let mut indentation_prefix = None;
