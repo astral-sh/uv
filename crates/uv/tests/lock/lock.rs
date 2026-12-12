@@ -24493,6 +24493,93 @@ fn lock_writes_without_package_metadata() -> Result<()> {
     Ok(())
 }
 
+/// Reuse a metadata-free lock when a group selects one index for different version
+/// ranges and unrelated extras conflict.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_without_metadata_non_conflicting_group_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("extras/lock-without-metadata.toml");
+    let default = PackseServer::new("extras/lock-without-metadata.toml");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.8"
+
+        [project.optional-dependencies]
+        cpu = []
+        cuda = []
+
+        [dependency-groups]
+        demos = [
+            "six>=1; sys_platform == 'linux'",
+            "six<2; sys_platform != 'linux'",
+        ]
+
+        [tool.uv]
+        conflicts = [[{{ extra = "cpu" }}, {{ extra = "cuda" }}]]
+
+        [tool.uv.dependency-groups]
+        demos = {{ requires-python = ">=3.12" }}
+
+        [tool.uv.sources]
+        six = {{ index = "custom", group = "demos" }}
+
+        [[tool.uv.index]]
+        name = "custom"
+        url = "{}"
+        explicit = true
+
+        [[tool.uv.index]]
+        name = "default"
+        url = "{}"
+        default = true
+    "#, server.index_url(), default.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // Outside Linux, six must now come from the default index even though the version is the same.
+    pyproject_toml.write_str(&project.replace(
+        r#"group = "demos""#,
+        r#"group = "demos", marker = "sys_platform == 'linux'""#,
+    ))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: six==1.0.0
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
 /// Reuse a metadata-free lock when a conflicting group contains a package with and without an extra.
 #[cfg(feature = "test-universal")]
 #[test]

@@ -710,7 +710,7 @@ impl<'a> LockedDependencyBuilder<'a> {
             let mut base_marker = UniversalMarker::from_combined(requirement_marker);
             base_marker.and(self.parent_marker);
             if let Some(conflict_marker) =
-                expected.requirement_conflict_marker(context, requirement, false)
+                expected.requirement_conflict_marker(context, requirement)
             {
                 base_marker.and(conflict_marker);
             }
@@ -907,12 +907,18 @@ impl<'a> LockedDependencyBuilder<'a> {
                 requested_base_marker.and(package_conflict_marker);
             }
 
+            // The base dependency can remain active when a conflicting extra is excluded.
             let mut required_marker = base_marker;
-            if project_conflict_marker.is_none()
-                && let Some(conflict_marker) =
-                    expected.requirement_conflict_marker(context, requirement, true)
-            {
-                required_marker.and(conflict_marker);
+            if project_conflict_marker.is_none() && !expected.lock.conflicts.is_empty() {
+                for conflict in requirement.extras.iter().filter_map(|extra| {
+                    DependencyContext::Extra(extra)
+                        .selected_conflict(&requirement.name, &expected.lock.conflicts)
+                }) {
+                    required_marker.and(UniversalMarker::new(
+                        MarkerTree::TRUE,
+                        ConflictMarker::from_conflict_item(&conflict),
+                    ));
+                }
             }
             if required_marker.is_false() {
                 continue;
@@ -1893,28 +1899,45 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             .chain(groups.into_iter().map(DependencyContext::Group))
     }
 
-    /// Preserve source, requested-extra, and workspace-project conflicts on resolved edges.
+    /// Preserve source and workspace-project conflicts on resolved edges.
     fn requirement_conflict_marker(
         &self,
         context: DependencyContext<'_>,
         requirement: &Requirement,
-        include_requested_extras: bool,
     ) -> Option<UniversalMarker> {
         if self.lock.conflicts.is_empty() {
             return None;
         }
 
+        // A non-conflicting group needs no conflict marker if every requirement for
+        // this package uses the same index and selector, even with different version
+        // bounds. Keep the marker if narrowing the pin to one platform or group
+        // leaves another requirement on the default index.
         let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
+            RequirementSource::Registry {
+                index, conflict, ..
+            } => conflict.as_ref().filter(|item| {
+                let Some(group) = item.group() else {
+                    return true;
+                };
+                if self.lock.conflicts.contains(item.package(), group) {
+                    return true;
+                }
+                self.declarations
+                    .iter()
+                    .chain(self.dependency_groups.values().flatten())
+                    .filter(|other| other.name == requirement.name)
+                    .any(|other| match &other.source {
+                        RequirementSource::Registry {
+                            index: other_index,
+                            conflict: other_conflict,
+                            ..
+                        } => other_index != index || other_conflict != conflict,
+                        _ => true,
+                    })
+            }),
             _ => None,
         };
-        let requested_conflicts = requirement
-            .extras
-            .iter()
-            .filter(|extra| {
-                include_requested_extras && self.lock.conflicts.contains(&requirement.name, *extra)
-            })
-            .map(|extra| ConflictItem::from((requirement.name.clone(), extra.clone())));
         let requested_project = (requirement.extras.is_empty()
             && self
                 .lock
@@ -1924,7 +1947,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         let mut conflicts = source_conflict
             .cloned()
             .into_iter()
-            .chain(requested_conflicts)
             .chain(requested_project)
             .peekable();
         let selected = context.selected_conflict(&self.package.id.name, &self.lock.conflicts);
