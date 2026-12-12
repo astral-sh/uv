@@ -1304,7 +1304,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 && (!uv_preview::is_enabled(PreviewFeature::WheelVariants)
                     || env.marker_environment().is_none())
             {
-                // Universal lockfiles cannot yet record wheel variants.
+                // Universal lockfiles cannot yet record wheel variants from direct URLs.
                 Some(IncompatibleTag::Variant)
             } else if !python_requirement.target().matches_wheel_tag(filename) {
                 Some(IncompatibleTag::AbiPythonVersion)
