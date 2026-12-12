@@ -2227,9 +2227,15 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         &self,
         dependencies: &[Dependency],
         context: DependencyContext<'_>,
-        activation: UniversalMarker,
+        mut activation: UniversalMarker,
         conflicts: ConflictMarker,
     ) -> BTreeMap<(PackageId, BTreeSet<ExtraName>), DependencyMarkers> {
+        // Exclude invalid selections before assuming an extra is active. Otherwise,
+        // assuming `a` turns `a and b` into `b` even when `a` and `b` conflict.
+        if !conflicts.is_true() {
+            activation.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
+        }
+
         let mut comparable: BTreeMap<_, DependencyMarkers> = BTreeMap::new();
         for dependency in dependencies {
             let mut forbidden_conflict = UniversalMarker::FALSE;
@@ -2251,6 +2257,8 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                 forbidden_conflict.or(self.conflicting_alternatives(&selected));
             }
             let mut marker = dependency.complexified_marker;
+            marker.and(activation);
+
             let package = &dependency.package_id.name;
             for extra in dependency
                 .extra
@@ -2259,9 +2267,24 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             {
                 let selected = ConflictItem::from((package.clone(), extra.clone()));
                 forbidden_conflict.or(self.conflicting_alternatives(&selected));
+
+                // A group requesting `foo[a,b]` can have separate edges for `foo[a]`
+                // and `foo[b]`. Where the group requests `foo[a]`, it activates `a`,
+                // so the generated and locked markers need only agree when `a` is
+                // active. Elsewhere, keep the original marker so we can detect a
+                // stale `foo[a]` edge that applies only when `a` is inactive.
+                if let DependencyContext::Group(group) = context
+                    && let Some(requirements) = self.dependency_groups.get(group)
+                {
+                    let requested = context.requested_extra_marker(requirements, package, extra);
+                    let mut unexpected = marker;
+                    unexpected.and(UniversalMarker::from_combined(requested.negate()));
+                    marker.assume_conflict_item(&selected);
+                    marker.and(UniversalMarker::from_combined(requested));
+                    marker.or(unexpected);
+                }
             }
 
-            marker.and(activation);
             let target = self.lock.package(self.lock.by_id[&dependency.package_id]);
             for alternative in self
                 .lock
@@ -2292,9 +2315,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             marker.and(UniversalMarker::from_combined(
                 self.lock.requires_python.to_marker_tree(),
             ));
-            if !conflicts.is_true() {
-                marker.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
-            }
             if matches!(context, DependencyContext::Extra(_))
                 && (self
                     .lock
@@ -2316,26 +2336,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                             extra.clone(),
                         )));
                     }
-                }
-            }
-            if matches!(context, DependencyContext::Group(_)) {
-                let selected = dependencies
-                    .iter()
-                    .filter(|existing| existing.package_id == dependency.package_id)
-                    .flat_map(|existing| existing.extra.iter())
-                    .filter(|extra| {
-                        self.lock
-                            .conflicts
-                            .contains(&dependency.package_id.name, *extra)
-                    })
-                    .collect::<BTreeSet<_>>();
-                if selected.len() == 1
-                    && let Some(extra) = selected.iter().next()
-                {
-                    marker.assume_conflict_item(&ConflictItem::from((
-                        dependency.package_id.name.clone(),
-                        (*extra).clone(),
-                    )));
                 }
             }
             if marker_is_unreachable(&self.lock.requires_python, marker.combined()) {
