@@ -37,7 +37,7 @@ use uv_test::package_server::PackageServer;
 #[cfg(feature = "test-universal")]
 use uv_test::packse::{PackseServer, WheelBuilder};
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
-use uv_test::{READ_ONLY_GITHUB_TOKEN, decode_token};
+use uv_test::{READ_ONLY_GITHUB_TOKEN, TestContext, decode_token};
 use uv_test::{diff_snapshot, uv_snapshot};
 #[cfg(feature = "test-universal")]
 use uv_test::{download_to_disk, venv_bin_path};
@@ -36162,6 +36162,590 @@ fn lock_metadata_free_registry_and_path() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Disabling sources for torch must invalidate the locked CPU build. Even
+/// a project omitted from the lock cannot supply a pin for torch in this case.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_disabled_explicit_index_pin() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+    "#})?;
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch", "provider ; python_version < '3.13'"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+        provider = {{ path = "provider" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "torch", "--check"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: torch==1.0.0+cpu
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+#[cfg(all(feature = "test-universal", feature = "test-git"))]
+fn git_index_provider(context: &TestContext, index: &str) -> Result<SafeUrl> {
+    let repository = context.temp_dir.child("provider");
+    repository
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+    context
+        .external_command("git")
+        .current_dir(repository.path())
+        .args(["init", "--template="])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .current_dir(repository.path())
+        .args(["add", "pyproject.toml"])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .current_dir(repository.path())
+        .args(["-c", "user.name=Example"])
+        .args(["-c", "user.email=example@example.com"])
+        .args(["commit", "--no-gpg-sign", "-m", "Initial commit"])
+        .assert()
+        .success();
+
+    SafeUrl::from_directory_path(repository.path())
+        .map_err(|()| anyhow!("failed to convert repository path to file URL"))
+}
+
+/// The offline check must accept the pin that lookahead found for torch even
+/// when a Python marker excludes its Git provider from the lock.
+#[cfg(all(feature = "test-universal", feature = "test-git"))]
+#[test]
+fn lock_metadata_free_git_index_provider() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+    let repository_url = git_index_provider(&context, &index)?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch", "provider ; python_version < '3.13'"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        provider = {{ git = "{repository_url}" }}
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// When the root and a Git dependency both pin torch to the CPU index,
+/// `--no-sources-package torch` must also disable the pin retained from Git.
+#[cfg(all(feature = "test-universal", feature = "test-git"))]
+#[test]
+fn lock_metadata_free_disabled_git_index_pin() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+    let repository_url = git_index_provider(&context, &index)?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch", "provider"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        provider = {{ git = "{repository_url}" }}
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "torch", "--check"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: torch==1.0.0+cpu
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// The offline check must accept the index pin that lookahead found through
+/// `child[cpu]`. The lock includes `child` but omits `provider` because the
+/// request for the extra falls outside `requires-python`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_from_extra_outside_requires_python() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch", "child", "child[cpu] ; python_version < '3.13'"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        child = {{ path = "child" }}
+
+        {index}
+    "#})?;
+    context
+        .temp_dir
+        .child("child/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "child"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        cpu = ["provider"]
+
+        [tool.uv.sources]
+        provider = { path = "../provider" }
+    "#})?;
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The offline check must accept torch from the explicit index even though
+/// only `provider` pins it there. Lookahead reaches `provider` through the
+/// `bridge` wheel, but the root's Python marker excludes both from the lock.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_through_excluded_wheel() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let provider = context.temp_dir.child("provider");
+    let provider_url = SafeUrl::from_directory_path(provider.path())
+        .map_err(|()| anyhow!("invalid provider path"))?;
+    let cpu = PackseServer::from_inline_toml(&formatdoc! {r#"
+        [packages.torch.versions."1.0.0+cpu"]
+        [packages.bridge.versions."1.0.0"]
+        requires = ["provider @ {provider_url}"]
+    "#})?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    provider.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+    let wheel = cpu.file_url("bridge-1.0.0-py3-none-any.whl");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch", "bridge @ {wheel} ; python_version < '3.13'"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The offline check must accept the pin that lookahead found with `a` and
+/// `b` active together. Locking checks each extra separately, omitting `provider`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_from_combined_extras() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [project.optional-dependencies]
+        a = ["provider ; extra == 'b'"]
+        b = []
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        provider = {{ path = "provider" }}
+
+        {index}
+    "#})?;
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        {index}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The offline check must accept the CPU pin from `provider[pin]` outside Linux.
+/// The lock includes `provider` without its extra, so the only visible pin
+/// belongs to the conflicting GPU extra on Linux.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_from_excluded_extra_with_conflict() -> Result<()> {
+    let default = PackseServer::empty();
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let cuda = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cuda"]"#)?;
+    let cpu_index = formatdoc! {r#"
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()};
+
+    context
+        .temp_dir
+        .child("provider/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "provider"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        pin = ["torch ; sys_platform != 'linux'"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu", marker = "sys_platform != 'linux'" }}
+
+        {cpu_index}
+    "#})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["provider", "provider[pin] ; python_version < '3.13'"]
+
+        [project.optional-dependencies]
+        cpu = ["torch ; sys_platform != 'linux'"]
+        gpu = ["torch ; sys_platform == 'linux'"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+        environments = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
+        conflicts = [[{{ extra = "cpu" }}, {{ extra = "gpu" }}]]
+
+        [tool.uv.sources]
+        provider = {{ path = "provider" }}
+        torch = {{ index = "cuda", extra = "gpu", marker = "sys_platform == 'linux'" }}
+
+        {cpu_index}
+
+        [[tool.uv.index]]
+        name = "cuda"
+        url = "{}"
+        explicit = true
+    "#, cuda.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Hatchling expands `all` to include six before uv applies the source marker.
+/// On Linux, `async` includes six even though its dependency marker also mentions `a`.
+/// The offline check must accept the pin that applies to `all` but excludes
+/// `async`, unless sources are disabled for six.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_from_recursive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_exclude_newer("2025-01-01T00:00:00Z");
+    let index = PackseServer::from_inline_toml(r#"[packages.six.versions."1.17.0"]"#)?;
+    context
+        .temp_dir
+        .child("src/project/__init__.py")
+        .write_str("__version__ = '1.0.0'")?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        dynamic = ["version"]
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        a = []
+        all = ["project[async]"]
+        async = ["six ; sys_platform == 'linux' or extra == 'a'"]
+
+        [dependency-groups]
+        dev = ["project[all]"]
+
+        [tool.uv]
+        environments = ["sys_platform == 'linux'"]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        six = {{ index = "private", marker = "extra != 'async'" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+
+        [build-system]
+        requires = ["hatchling"]
+        build-backend = "hatchling.build"
+
+        [tool.hatch.version]
+        path = "src/project/__init__.py"
+    "#, index.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "six", "--check"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project` differ; removed: six==1.17.0
+
+    hint: To update the lockfile, run `uv lock`.
     ");
 
     Ok(())

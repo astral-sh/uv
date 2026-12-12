@@ -24,6 +24,7 @@ use uv_client::{
     CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
     ErrorKind as ClientErrorKind, ProblemDetails, RegistryClient, RequestBuilder, RetryState,
 };
+use uv_configuration::NoSources;
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     ArchiveHashOptions, BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist,
@@ -115,6 +116,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     pub fn is_first_party(&self, name: &PackageName, path: &Path) -> bool {
         self.first_party_packages
             .is_some_and(|packages| packages.contains(name, path))
+    }
+
+    /// Return the policy for ignoring `tool.uv.sources` when reading project metadata.
+    pub fn sources(&self) -> &NoSources {
+        self.build_context.sources()
     }
 
     /// Record which static metadata entries are consulted while resolving runtime dependencies.
