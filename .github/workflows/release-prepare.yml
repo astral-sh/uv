@@ -62,6 +62,7 @@ jobs:
           else
             ./scripts/release.sh
           fi
+          uv run scripts/changelog-callouts.py collect > "$RUNNER_TEMP/callouts.txt"
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -72,6 +73,8 @@ jobs:
           {
             printf 'Release preparation for %s: Rewrite changelog\n\n' "$(uv version --short)"
             cat agents/prompts/editorialize-changelog.md
+            printf '\nPull requests labeled `callout` in this release:\n'
+            cat "$RUNNER_TEMP/callouts.txt"
           } > "$RUNNER_TEMP/editorialize-changelog-prompt.md"
 
       - name: "Rewrite changelog"
@@ -121,18 +124,21 @@ jobs:
               --base main \
               --head "$branch" \
               --state open \
-              --json url \
-              --jq '.[0].url'
+              --json url,isCrossRepository \
+              --jq 'map(select(.isCrossRepository == false))[0].url'
           )"
           if [ -n "$pull_request" ]; then
             gh pr edit "$pull_request" --add-assignee "$GITHUB_TRIGGERING_ACTOR"
-            printf '%s\n' "$pull_request"
           else
-            gh pr create \
-              --base main \
-              --head "$branch" \
-              --assignee "$GITHUB_TRIGGERING_ACTOR" \
-              --fill-first
+            pull_request="$(
+              gh pr create \
+                --base main \
+                --head "$branch" \
+                --assignee "$GITHUB_TRIGGERING_ACTOR" \
+                --fill-first
+            )"
           fi
+          printf '%s\n' "$pull_request"
+          uv run scripts/changelog-callouts.py publish "${pull_request##*/}" < "$RUNNER_TEMP/callouts.txt"
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
