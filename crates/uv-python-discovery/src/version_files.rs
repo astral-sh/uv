@@ -1,11 +1,10 @@
 use std::ops::Add;
 use std::path::{Path, PathBuf};
 
-use fs_err as fs;
 use itertools::Itertools;
 use tracing::debug;
 use uv_dirs::user_uv_config_dir;
-use uv_fs::Simplified;
+use uv_fs::{Simplified, read_to_string_transcode};
 use uv_warnings::warn_user_once;
 
 use uv_python_types::PythonRequest;
@@ -185,7 +184,9 @@ impl PythonVersionFile {
     ///
     /// If the file does not exist, `Ok(None)` is returned.
     async fn try_from_path(path: PathBuf) -> Result<Option<Self>, std::io::Error> {
-        match fs::tokio::read_to_string(&path).await {
+        // Windows PowerShell writes UTF-16 (`>`) or UTF-8 with a BOM (`Set-Content`) by default,
+        // so decode based on the BOM rather than requiring plain UTF-8.
+        match read_to_string_transcode(&path).await {
             Ok(content) => {
                 debug!(
                     "Reading Python requests from version file at `{}`",
