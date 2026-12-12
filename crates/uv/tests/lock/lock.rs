@@ -35643,6 +35643,197 @@ fn lock_extra_marker_preserves_production_platform() -> Result<()> {
     Ok(())
 }
 
+/// With `lock-without-metadata`, `uv lock --check` should reuse a fresh lock
+/// even when the user requests no extras.
+/// The `cpu` and `cuda` extras both require `torch`, but the CUDA marker excludes
+/// `cpu`. Lookahead requests both extras together, so only the CPU index applies.
+/// Its Python marker covers every supported version, leaving no fallback to PyPI.
+/// Reversing the markers to select the CUDA index must invalidate the lock.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_effective_extra_index() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let cuda = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cuda"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        cpu = ["torch>=1"]
+        cuda = ["torch"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.sources]
+        torch = [
+            {{ index = "cpu", marker = "extra == 'cpu' and python_version >= '3.13'" }},
+            {{ index = "cuda", marker = "extra != 'cpu' and extra == 'cuda'" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+
+        [[tool.uv.index]]
+        name = "cuda"
+        url = "{}"
+        explicit = true
+        "#, cpu.index_url(), cuda.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let project = project
+        .replace("extra == 'cpu'", "extra == 'cpu' and extra != 'cuda'")
+        .replace("extra != 'cpu' and extra == 'cuda'", "extra == 'cuda'");
+    pyproject_toml.write_str(&project)?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Updated torch v1.0.0+cpu -> v1.0.0+cuda
+    ");
+
+    Ok(())
+}
+
+/// Narrowing the default index pin to Linux must add `demo` 2.0 for non-Linux
+/// environments. Requesting `core` and `full` together disables the second pin.
+/// Outside Linux neither pin applies, so the higher-priority index supplies
+/// `demo` for `full`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_extra_index_fallback() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let first = PackseServer::from_inline_toml(r#"[packages.demo.versions."1.0.0"]"#)?;
+    let second = PackseServer::from_inline_toml(r#"[packages.demo.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        core = ["demo; sys_platform == 'linux'"]
+        full = ["demo"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+        environments = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
+
+        [tool.uv.sources]
+        demo = [
+            {{ index = "first", marker = "extra == 'core'" }},
+            {{ index = "second", marker = "extra == 'full' and extra != 'core'" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "first"
+        url = "{}"
+        default = true
+
+        [[tool.uv.index]]
+        name = "second"
+        url = "{}"
+        "#, first.index_url(), second.index_url()};
+    pyproject_toml.write_str(&project)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    pyproject_toml.write_str(&project.replace(
+        "extra == 'core'",
+        "extra == 'core' and sys_platform == 'linux'",
+    ))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated demo v1.0.0 -> v1.0.0, v2.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A Linux lock should omit metadata when both index pins are Windows-only.
+/// The `cuda` extra still has a `torch` dependency from the default index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_unused_extra_indexes() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [project.optional-dependencies]
+        cpu = ["torch ; sys_platform == 'win32'"]
+        cuda = ["torch"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+        environments = ["sys_platform == 'linux'"]
+
+        [[tool.uv.sources.torch]]
+        index = "cpu"
+        marker = "extra == 'cpu' and sys_platform == 'win32'"
+
+        [[tool.uv.sources.torch]]
+        index = "cuda"
+        marker = "extra != 'cpu' and extra == 'cuda' and sys_platform == 'win32'"
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "https://example.com/cpu"
+        explicit = true
+
+        [[tool.uv.index]]
+        name = "cuda"
+        url = "https://example.com/cuda"
+        explicit = true
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(default.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert!(!context.read("uv.lock").contains("[package.metadata]"));
+
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_multiple_sources_extra() -> Result<()> {
