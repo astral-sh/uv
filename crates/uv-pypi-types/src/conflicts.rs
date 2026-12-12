@@ -348,6 +348,16 @@ impl ConflictItem {
     }
 }
 
+impl fmt::Display for ConflictItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            ConflictKind::Project => write!(f, "{}", self.package),
+            ConflictKind::Extra(extra) => write!(f, "{}[{extra}]", self.package),
+            ConflictKind::Group(group) => write!(f, "{}:{group}", self.package),
+        }
+    }
+}
+
 impl From<PackageName> for ConflictItem {
     fn from(package: PackageName) -> Self {
         let kind = ConflictKind::Project;

@@ -18,6 +18,7 @@ use uv_environment_operations::install_target::{InstallTarget, PackageSelection}
 #[cfg(feature = "test-universal")]
 use uv_fs::Simplified;
 use uv_lock::{Lock, PylockToml};
+use uv_normalize::DefaultGroups;
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 #[cfg(feature = "test-universal")]
@@ -6708,6 +6709,428 @@ fn pep_751_multi_use() -> Result<()> {
     name = "linter"
     marker = "'dev' in dependency_groups or 'uv-default' in dependency_groups"
     directory = { path = "linter", editable = true }
+
+    [[packages]]
+    name = "renderer"
+    directory = { path = "renderer", editable = true }
+    "#);
+
+    Ok(())
+}
+
+/// Even empty extras are selectable, so a pylock would allow selecting both sides
+/// of the declared conflict.
+#[test]
+fn pep_751_multi_use_conflicting_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            cpu = []
+            gpu = []
+
+            [tool.uv]
+            conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("conflicting extras");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `app[cpu]` and `app[gpu]` may be active together");
+
+    Ok(())
+}
+
+/// Selecting both `pdf` and `docs` would activate conflicting extras of `renderer`.
+#[test]
+fn pep_751_multi_use_overlapping_transitive_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            pdf = ["renderer[cpu]"]
+
+            [dependency-groups]
+            docs = ["renderer[gpu]"]
+
+            [tool.uv.workspace]
+            members = ["renderer", "cpu-backend", "gpu-backend"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("conflicting transitive extras");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `renderer[cpu]` and `renderer[gpu]` may be active together");
+
+    Ok(())
+}
+
+/// Selecting both app extras would install conflicting workspace projects, even
+/// though neither backend is an export root.
+#[test]
+fn pep_751_multi_use_conflicting_transitive_projects() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ package = "cpu-backend" }, { package = "gpu-backend" }]]
+
+            [tool.uv.workspace]
+            members = ["cpu-backend", "gpu-backend"]
+
+            [tool.uv.sources]
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("conflicting workspace projects");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because conflicting selections `cpu-backend` and `gpu-backend` may be active together");
+
+    Ok(())
+}
+
+/// The app requests conflicting extras of `renderer` on disjoint platforms.
+/// An unrelated member's conflict must not prevent exporting the app either.
+#[test]
+fn pep_751_multi_use_disjoint_transitive_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+            dependencies = [
+                "renderer[cpu] ; sys_platform == 'linux'",
+                "renderer[gpu] ; sys_platform == 'win32'",
+            ]
+
+            [tool.uv.workspace]
+            members = ["renderer", "cpu-backend", "gpu-backend", "unrelated"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("unrelated/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "unrelated"
+            version = "1.0"
+
+            [dependency-groups]
+            test = []
+            docs = []
+
+            [tool.uv]
+            conflicts = [[{ group = "test" }, { group = "docs" }]]
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = []
+
+    [[packages]]
+    name = "cpu-backend"
+    marker = "sys_platform == 'linux'"
+    directory = { path = "cpu-backend", editable = true }
+
+    [[packages]]
+    name = "gpu-backend"
+    marker = "sys_platform == 'win32'"
+    directory = { path = "gpu-backend", editable = true }
+
+    [[packages]]
+    name = "renderer"
+    marker = "sys_platform == 'linux' or sys_platform == 'win32'"
+    directory = { path = "renderer", editable = true }
+    "#);
+
+    Ok(())
+}
+
+/// The requests for `renderer[cpu]` and `renderer[gpu]` overlap only on Python 3.13.
+/// The conflict check previously used only the outer bounds of `requires-python`,
+/// so it ignored `!=3.13.*` and incorrectly rejected the multi-use export.
+#[test]
+fn pep_751_multi_use_conflicts_on_excluded_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12,!=3.13.*"
+            dependencies = [
+                "renderer[cpu] ; python_version < '3.14'",
+                "renderer[gpu] ; python_version >= '3.13'",
+            ]
+
+            [tool.uv.workspace]
+            members = ["renderer", "cpu-backend", "gpu-backend"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+            cpu-backend = { workspace = true }
+            gpu-backend = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+
+            [project.optional-dependencies]
+            cpu = ["cpu-backend"]
+            gpu = ["gpu-backend"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+        "#})?;
+    context
+        .temp_dir
+        .child("cpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "cpu-backend"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("gpu-backend/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "gpu-backend"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let groups = DependencyGroups::default().with_defaults(DefaultGroups::default());
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12, !=3.13.*"
+    extras = []
+    dependency-groups = []
+
+    [[packages]]
+    name = "cpu-backend"
+    marker = "python_full_version < '3.14'"
+    directory = { path = "cpu-backend", editable = true }
+
+    [[packages]]
+    name = "gpu-backend"
+    marker = "python_full_version >= '3.13'"
+    directory = { path = "gpu-backend", editable = true }
 
     [[packages]]
     name = "renderer"
