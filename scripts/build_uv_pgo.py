@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import os
 import re
 import shlex
@@ -19,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
+from zipfile import ZipFile
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 DEPENDENCY_EXCLUDE_NEWER = "2026-06-30T00:00:00Z"
@@ -144,6 +148,12 @@ def main() -> None:
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--order-startup",
+        action="store_true",
+        help="Group startup functions in the final Linux, macOS or Windows MSVC release link. "
+        "Trace the final binary on x86-64 or ARM64 glibc Linux when QEMU user mode is available.",
+    )
+    mode.add_argument(
         "--train-only",
         action="store_true",
         help="Only produce <target-dir>/uv.profdata for a subsequent release build",
@@ -154,6 +164,8 @@ def main() -> None:
         help="Only prepare the pinned ecosystem training corpus",
     )
     args = parser.parse_args()
+    if args.order_startup and args.debug:
+        parser.error("--order-startup requires the final release build")
 
     target_dir = (
         args.target_dir
@@ -177,6 +189,23 @@ def main() -> None:
         parser.error(
             f"PGO training requires the host-native target {host}, got {target}"
         )
+    if args.order_startup and not (
+        "-linux-" in target or target.endswith(("-apple-darwin", "-pc-windows-msvc"))
+    ):
+        parser.error("--order-startup requires Linux, macOS or Windows (MSVC)")
+
+    # Tracing the final binary also captures uninstrumented functions, including
+    # the standard library. Elsewhere, collect first-use times during PGO.
+    qemu = None
+    if args.order_startup and target in (
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ):
+        qemu = shutil.which(f"qemu-{target.partition('-')[0]}")
+    temporal = args.order_startup and qemu is None
+    if args.order_startup:
+        method = f"final binary under {qemu}" if qemu else "LLVM temporal profiling"
+        print(f"Ordering startup with {method}", flush=True)
 
     profiler = find_llvm_profdata(host, args.llvm_profdata)
     prepare_corpus(corpus_directory)
@@ -211,9 +240,24 @@ def main() -> None:
         instrumented_environment["RUSTFLAGS"] = append_flags(
             instrumented_environment["RUSTFLAGS"], "-Clto=thin -Cembed-bitcode=yes"
         )
+    if temporal:
+        # LLVM records a timestamp the first time each function runs.
+        instrumented_environment["RUSTFLAGS"] = append_flags(
+            instrumented_environment["RUSTFLAGS"],
+            "-Cllvm-args=-pgo-temporal-instrumentation",
+        )
+    if args.order_startup and target.startswith("aarch64-") and "-linux-" in target:
+        # GNU ld cannot resolve long-range calls in the instrumented binary.
+        instrumented_environment["RUSTFLAGS"] = append_flags(
+            instrumented_environment["RUSTFLAGS"], " ".join(linux_lld_flags(target))
+        )
     profile = "debug" if args.debug else "release"
     print(f"Building instrumented {profile} uv and uvx", flush=True)
-    run(cargo_command(target, debug=args.debug), environment=instrumented_environment)
+    launchers = ["uvx"]
+    if target.endswith("-pc-windows-msvc"):
+        launchers.append("uvw")
+    build = cargo_command(target, ["uv", *launchers], debug=args.debug)
+    run(build, environment=instrumented_environment)
 
     binary_directory = instrumented_target_dir / target / profile
     executable_suffix = ".exe" if "windows" in target else ""
@@ -230,6 +274,7 @@ def main() -> None:
         corpus_directory,
         profile_dir,
         environment=instrumented_environment,
+        temporal=temporal,
     )
     merge_profiles(profiler, profiles, merged_profile, environment=environment)
     if args.train_only:
@@ -242,10 +287,215 @@ def main() -> None:
         ),
     }
     print(f"Building profile-guided {profile} uv and uvx", flush=True)
-    run(cargo_command(target, debug=args.debug), environment=optimized_environment)
+    if args.order_startup:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            prepare_startup_project(binary, directory)
+            if qemu:
+                if target.startswith("aarch64-"):
+                    optimized_environment["RUSTFLAGS"] = append_flags(
+                        optimized_environment["RUSTFLAGS"],
+                        " ".join(linux_lld_flags(target)),
+                    )
+                optimized_environment["UV_PGO_QEMU"] = qemu
+                optimized_environment["UV_PGO_PROJECT"] = str(directory)
+                cargo_target = target.upper().replace("-", "_")
+                optimized_environment[f"CARGO_TARGET_{cargo_target}_LINKER"] = str(
+                    REPOSITORY_ROOT / "scripts" / "link_uv_startup.py"
+                )
+                run(build, environment=optimized_environment)
+            else:
+                names = startup_order(binary, profiler, directory)
+                order = directory / "uv.order"
+                link_map = directory / "uv.map"
+                flags = startup_link_flags(target, names, order, link_map)
+                # Only uv uses the order file. Keep the launcher links independent.
+                run(
+                    cargo_command(target, launchers),
+                    environment=optimized_environment,
+                )
+                run(
+                    cargo_command(target, ["uv"], rustc_args=flags),
+                    environment=optimized_environment,
+                )
+                check_startup_layout(target, names, link_map)
+    else:
+        run(build, environment=optimized_environment)
     print(
         f"Profile-guided uv: {target_dir / target / profile / binary.name}", flush=True
     )
+
+
+def startup_environment(directory: Path) -> dict[str, str]:
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("UV_") and key not in ("VIRTUAL_ENV", "CONDA_PREFIX")
+    }
+    environment.update(
+        UV_OFFLINE="1",
+        UV_NO_CONFIG="1",
+        UV_CACHE_DIR=str(directory / "cache"),
+        UV_FIND_LINKS="wheels",
+        UV_NO_BUILD="1",
+        UV_PYTHON_DOWNLOADS="never",
+    )
+    return environment
+
+
+def prepare_startup_project(binary: Path, directory: Path) -> None:
+    """Sync an offline project whose wheels contain only distribution metadata."""
+    # uv probes the project interpreter during a locked run. Python processes
+    # .pth files on startup, so keep the PGO corpus wheels out of this environment.
+    wheels = directory / "wheels"
+    wheels.mkdir()
+    for name, requirements in (
+        ("client", "Requires-Dist: transport==1.0\n"),
+        ("transport", 'Requires-Dist: certificates==1.0; python_version >= "3.11"\n'),
+        ("certificates", ""),
+    ):
+        info = f"{name}-1.0.dist-info"
+        with ZipFile(wheels / f"{name}-1.0-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                f"{info}/METADATA",
+                f"Metadata-Version: 2.3\nName: {name}\nVersion: 1.0\n{requirements}",
+            )
+            wheel.writestr(
+                f"{info}/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: build_uv_pgo\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            records = []
+            for path in wheel.namelist():
+                data = wheel.read(path)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                records.append(
+                    f"{path},sha256={digest.decode().rstrip('=')},{len(data)}\n"
+                )
+            records.append(f"{info}/RECORD,,\n")
+            wheel.writestr(f"{info}/RECORD", "".join(records))
+    (directory / "pyproject.toml").write_text(
+        '[project]\nname = "startup"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
+        'dependencies = ["client==1.0"]\n\n[tool.uv.workspace]\nmembers = []\n'
+    )
+    environment = startup_environment(directory)
+    environment["LLVM_PROFILE_FILE"] = str(directory / "setup.profraw")
+    subprocess.run(
+        [binary, "sync", "--quiet", "--no-index", "--python", sys.executable],
+        cwd=directory,
+        env=environment,
+        check=True,
+        timeout=60,
+    )
+
+
+def startup_order(binary: Path, profiler: Path, directory: Path) -> list[str]:
+    """Keep the short version path first, then add functions from a locked run."""
+    environment = startup_environment(directory)
+    # Clap handles --version with process::exit, which skips the LLVM profile
+    # flush on Windows. The self version subcommand returns through main.
+    version = ["self", "version"] if binary.suffix == ".exe" else ["--version"]
+    names = {}
+    for label, args in (
+        ("version", version),
+        ("run", ["run", "--locked", "--no-index", "--", "python", "--version"]),
+    ):
+        profile = directory / f"{label}.profraw"
+        environment["LLVM_PROFILE_FILE"] = str(profile)
+        subprocess.run(
+            [binary, *args],
+            cwd=directory,
+            env=environment,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=120,
+        )
+        output = subprocess.check_output([profiler, "order", profile], encoding="utf-8")
+        before = len(names)
+        # llvm-profdata emits comments naming the source of local symbols.
+        for name in output.splitlines():
+            if name and not name.startswith("#"):
+                names[name] = None
+        if len(names) == before:
+            raise RuntimeError(f"No new startup symbols for uv {label}")
+    return list(names)
+
+
+def linux_lld_flags(target: str) -> list[str]:
+    # Keep the platform C driver for the sysroot, CRT and system libraries.
+    lld = rustc_sysroot() / "lib" / "rustlib" / target / "bin" / "gcc-ld"
+    return [f"-Clink-arg=-B{lld}", "-Clink-arg=-fuse-ld=lld"]
+
+
+def startup_link_flags(
+    target: str, names: list[str], order: Path, link_map: Path
+) -> list[str]:
+    """Pass the order and map only to the uv binary's final link."""
+    darwin = target.endswith("-apple-darwin")
+    prefix = "_" if darwin else ""
+    order.write_text("".join(f"{prefix}{name}\n" for name in names), encoding="utf-8")
+    if darwin:
+        return [
+            "-Clinker=rust-lld",
+            "-Clinker-flavor=ld64.lld",
+            "-Clink-arg=-order_file",
+            f"-Clink-arg={order}",
+            "-Clink-arg=-map",
+            f"-Clink-arg={link_map}",
+        ]
+    if target.endswith("-pc-windows-msvc"):
+        return [
+            "-Clinker=rust-lld",
+            "-Clinker-flavor=lld-link",
+            # /order sorts within each COFF subsection. PGO would split the
+            # functions across .text, .text$hot and .text$unlikely.
+            "-Cllvm-args=-profile-guided-section-prefix=false",
+            f"-Clink-arg=/order:@{order}",
+            f"-Clink-arg=/map:{link_map}",
+            "-Clink-arg=/ignore:4037",
+        ]
+    return [
+        *linux_lld_flags(target),
+        "-Clink-arg=-Xlinker",
+        f"-Clink-arg=--symbol-ordering-file={order}",
+        "-Clink-arg=-Wl,--no-warn-symbol-ordering,--no-demangle",
+        "-Clink-arg=-Xlinker",
+        f"-Clink-arg=--Map={link_map}",
+    ]
+
+
+def check_startup_layout(target: str, names: list[str], link_map: Path) -> None:
+    """Check the final addresses. LTO can inline or remove training symbols."""
+    darwin = target.endswith("-apple-darwin")
+    windows = target.endswith("-pc-windows-msvc")
+    prefix = "_" if darwin or target == "i686-pc-windows-msvc" else ""
+    wanted = {prefix + name for name in names}
+    addresses = {}
+    with link_map.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            fields = line.split()
+            if windows:
+                # MSVC-style maps list section:offset, symbol, and virtual address.
+                if len(fields) < 3 or ":" not in fields[0]:
+                    continue
+                name, address = fields[1:3]
+            else:
+                # ELF and Mach-O maps put the address first and the symbol last.
+                if len(fields) < 4:
+                    continue
+                address, name = fields[0], fields[-1]
+            if name in wanted and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", address):
+                addresses.setdefault(name, int(address, 16))
+    matched = [addresses[prefix + name] for name in names if prefix + name in addresses]
+    increasing = sum(a < b for a, b in pairwise(matched))
+    print(
+        f"Startup layout: {len(matched)}/{len(names)} symbols matched, "
+        f"{increasing} adjacent pairs in order",
+        flush=True,
+    )
+    # Require at least half the names to survive the switch from ThinLTO to fat LTO.
+    # Aliases and identical code folding can give adjacent names the same address.
+    if len(matched) < max(2, len(names) / 2) or increasing < 0.9 * (len(matched) - 1):
+        raise RuntimeError("uv startup order did not take effect")
 
 
 def train_uv(
@@ -255,6 +505,7 @@ def train_uv(
     profile_directory: Path,
     *,
     environment: dict[str, str],
+    temporal: bool = False,
 ) -> list[Path]:
     labels = run_workloads(
         binary,
@@ -262,9 +513,11 @@ def train_uv(
         corpus_directory,
         environment,
         profile_dir=profile_directory,
+        temporal=temporal,
     )
     profiles = sorted(profile_directory.glob("uv-*.profraw"))
-    for group in {profile_group(label) for label in labels}:
+    groups = labels if temporal else {profile_group(label) for label in labels}
+    for group in groups:
         workload_profiles = list(profile_directory.glob(f"uv-{group}-*.profraw"))
         if not workload_profiles or any(
             profile.stat().st_size == 0 for profile in workload_profiles
@@ -373,6 +626,8 @@ def run_workloads(
     corpus_directory: Path,
     environment: dict[str, str],
     profile_dir: Path | None = None,
+    *,
+    temporal: bool = False,
 ) -> tuple[str, ...]:
     if not binary.is_file():
         raise RuntimeError(f"uv binary not found: {binary}")
@@ -521,9 +776,9 @@ def run_workloads(
                 cache_directory /= "universal"
             workload_environment["UV_CACHE_DIR"] = str(cache_directory / project)
         if profile_dir is not None:
-            workload_environment["LLVM_PROFILE_FILE"] = str(
-                profile_dir / f"uv-{group}-%m.profraw"
-            )
+            # Temporal profiles cannot merge counters in place with LLVM's %m.
+            pattern = f"uv-{label}-%p.profraw" if temporal else f"uv-{group}-%m.profraw"
+            workload_environment["LLVM_PROFILE_FILE"] = str(profile_dir / pattern)
         print(f"Training uv workload: {label}", flush=True)
         run(command, environment=workload_environment)
 
@@ -573,24 +828,27 @@ def profile_group(label: str) -> str:
     return label
 
 
-def cargo_command(target: str, *, debug: bool = False) -> list[str]:
+def cargo_command(
+    target: str,
+    binaries: list[str],
+    *,
+    debug: bool = False,
+    rustc_args: list[str] | None = None,
+) -> list[str]:
     windows = target.endswith("-pc-windows-msvc")
     return [
         os.environ.get("CARGO", "cargo"),
-        "build",
+        "rustc" if rustc_args else "build",
         "--package",
         "uv",
-        "--bin",
-        "uv",
-        "--bin",
-        "uvx",
-        *(("--bin", "uvw") if windows else ()),
+        *(arg for binary in binaries for arg in ("--bin", binary)),
         *(() if debug else ("--release",)),
         "--locked",
         "--features",
         "self-update,windows-gui-bin" if windows else "self-update",
         "--target",
         target,
+        *(["--", *rustc_args] if rustc_args else ()),
     ]
 
 
@@ -608,19 +866,23 @@ def rustc_host() -> str:
     raise RuntimeError("Could not determine the active Rust compiler's host target")
 
 
+def rustc_sysroot() -> Path:
+    sysroot = subprocess.run(
+        ["rustc", "--print", "sysroot"],
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return Path(sysroot)
+
+
 def find_llvm_profdata(host: str, override: Path | None) -> Path:
     if override is not None:
         profiler = override.resolve()
     else:
-        sysroot = subprocess.run(
-            ["rustc", "--print", "sysroot"],
-            cwd=REPOSITORY_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
         binary = "llvm-profdata.exe" if "windows" in host else "llvm-profdata"
-        profiler = Path(sysroot) / "lib" / "rustlib" / host / "bin" / binary
+        profiler = rustc_sysroot() / "lib" / "rustlib" / host / "bin" / binary
 
     if not profiler.is_file() or not os.access(profiler, os.X_OK):
         raise RuntimeError(
