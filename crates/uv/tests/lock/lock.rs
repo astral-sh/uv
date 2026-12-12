@@ -1,4 +1,5 @@
 #[cfg(feature = "test-universal")]
+use std::fmt::Write;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use std::process::Command;
 
@@ -33823,6 +33824,75 @@ fn lock_unsupported_version() -> Result<()> {
     Ok(())
 }
 
+/// A newer revision can be reused, but rewriting it would discard fields uv doesn't understand.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let locked = indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.12"
+        future-field = true
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+
+    context.lock().assert().success();
+    assert_eq!(context.read("uv.lock"), locked);
+
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.2.0"
+        requires-python = ">=3.12"
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: The lockfile change would downgrade `uv.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+
+    uv_snapshot!(context.filters(), context.lock().arg("--refresh"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Updated project v0.1.0 -> v0.2.0
+    ");
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [[package]]
+    name = "project"
+    version = "0.2.0"
+    source = { virtual = "." }
+    "#);
+    Ok(())
+}
+
 /// See: <https://github.com/astral-sh/uv/issues/7618>
 #[cfg(feature = "test-universal")]
 #[test]
@@ -36630,6 +36700,45 @@ fn lock_group_include_cycle() -> Result<()> {
     ----- stderr -----
     error: Project `project` has malformed dependency groups
       cause: Detected a cycle in `dependency-groups`: `bar` -> `foobar` -> `foo` -> `bar`
+    ");
+
+    Ok(())
+}
+
+/// A long chain of group inclusions should fail before overflowing the stack.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_group_include_depth() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let mut pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+    "#}
+    .to_string();
+    // Zero-pad the names so uv resolves the outermost group first, before caching any includes.
+    for index in 0..33 {
+        writeln!(
+            pyproject,
+            "group{index:02} = [{{ include-group = \"group{:02}\" }}]",
+            index + 1
+        )?;
+    }
+    pyproject.push_str("group33 = []\n");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Project `project` has malformed dependency groups
+      cause: Exceeded the maximum recursion depth of 32 while including group `group33`
     ");
 
     Ok(())
@@ -41003,6 +41112,66 @@ fn lock_script() -> Result<()> {
     hint: To update the lockfile, run `uv lock`.
     ");
 
+    Ok(())
+}
+
+/// Refreshing a script lockfile must not downgrade the enclosing project's lockfile.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_script_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let script = context.temp_dir.child("tools/script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    let locked = indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.11"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+    context
+        .temp_dir
+        .child("tools/script.py.lock")
+        .write_str(locked)?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--script", "tools/script.py"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved in [TIME]
+    error: The lockfile change would downgrade `script.py.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --script tools/script.py --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("tools/script.py.lock"), locked);
+
+    context
+        .lock()
+        .args(["--script", "tools/script.py", "--refresh"])
+        .assert()
+        .success();
+    assert_snapshot!(context.read("tools/script.py.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+    "#);
+    assert_eq!(context.read("uv.lock"), locked);
     Ok(())
 }
 

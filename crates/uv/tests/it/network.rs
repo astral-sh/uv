@@ -1197,7 +1197,6 @@ async fn source_archive_read_timeout() {
     uv_snapshot!(context.filters(), context
         .pip_install()
         .arg(format!("demo @ {server}/source.tar.gz"))
-        .env_remove(EnvVars::UV_LEGACY_TAR_BACKEND)
         .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
     exit_code: 2 (failure)
     ----- stderr -----

@@ -21,7 +21,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
 use uv_auth::CredentialsCache;
-use uv_cache::{Cache, CacheBucket, CacheEntry, CacheShard, Removal, WheelCache};
+use uv_cache::{Cache, CacheBucket, CacheCleanup, CacheEntry, CacheShard, Removal, WheelCache};
 use uv_cache_info::CacheInfo;
 use uv_client::{
     BaseClientBuilder, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -2769,7 +2769,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             source,
             ext,
             self.build_context.cache(),
-            self.build_context.tar_backend(),
             ArchiveValidation {
                 extra_algorithms: &HTTP_DEFAULT_HASH_ALGORITHMS,
                 hash_policy,
@@ -2801,7 +2800,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             source,
             archive.ext(),
             self.build_context.cache(),
-            self.build_context.tar_backend(),
             ArchiveValidation {
                 extra_algorithms: self.output_hash.as_slice(),
                 hash_policy: ArtifactHashPolicy::required(hash_policy),
@@ -3137,7 +3135,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 }
 
 /// Prune any unused source distributions from the cache.
-pub fn prune(cache: &Cache) -> Result<Removal, Error> {
+pub fn prune(cache: &CacheCleanup) -> Result<Removal, Error> {
     let mut removal = cache.removal();
 
     let bucket = cache.bucket(CacheBucket::SourceDistributions);

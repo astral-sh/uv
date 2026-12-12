@@ -213,7 +213,10 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
                 // Attempt to read a `setup.cfg` from the directory.
                 if let Ok(contents) =
                     fs_err::read_to_string(parsed_directory_url.install_path.join("setup.cfg"))
-                    && let Ok(setup_cfg) = Options::default().case_sensitive(true).parse(&contents)
+                    && let Ok(setup_cfg) = Options::default()
+                        .case_sensitive(true)
+                        .universal_newlines(true)
+                        .parse(&contents)
                     && let Some(name) = setup_cfg.get("metadata", "name")
                     && let Ok(name) = PackageName::from_str(name)
                 {

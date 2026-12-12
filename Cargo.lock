@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "astral-ini"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24bfed807c1e54bfc16a9e45e0ed0d349622877055e96c92ba5756e2fab7445a"
+checksum = "5a671d9d254e3df4064b15d8c3c7c81be7d1deb1eb0030b1d474d688a144e582"
 dependencies = [
  "indexmap",
  "memchr",
@@ -308,22 +308,6 @@ dependencies = [
  "tokio",
  "tracing",
  "wasmtimer",
-]
-
-[[package]]
-name = "astral-tokio-tar"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "821ed36daf7c40d00a7b62759f9833fb279fb7c87dd989ec0a4d626dcd8d1dca"
-dependencies = [
- "futures-core",
- "libc",
- "portable-atomic",
- "rustc-hash",
- "rustix",
- "tokio",
- "tokio-stream",
- "zerocopy",
 ]
 
 [[package]]
@@ -5934,7 +5918,6 @@ dependencies = [
  "uv-resolver",
  "uv-resolver-types",
  "uv-settings",
- "uv-static",
  "uv-types",
  "uv-workspace",
 ]
@@ -5988,7 +5971,6 @@ name = "uv-build-backend"
 version = "0.0.106"
 dependencies = [
  "anstream",
- "astral-tokio-tar",
  "astral-version-ranges",
  "astral_async_zip",
  "base64 0.23.1",
@@ -6028,7 +6010,6 @@ dependencies = [
  "uv-platform-tags",
  "uv-preview",
  "uv-pypi-types",
- "uv-static",
  "uv-toml",
  "uv-version",
  "uv-warnings",
@@ -6138,6 +6119,7 @@ dependencies = [
  "uv-cache-key",
  "uv-dirs",
  "uv-distribution-types",
+ "uv-errors",
  "uv-fastid",
  "uv-fs",
  "uv-normalize",
@@ -6470,7 +6452,6 @@ dependencies = [
  "uv-python-interpreter",
  "uv-requirements",
  "uv-resolver",
- "uv-static",
  "uv-types",
  "uv-version",
  "uv-workspace",
@@ -6673,7 +6654,6 @@ name = "uv-extract"
 version = "0.0.106"
 dependencies = [
  "anyhow",
- "astral-tokio-tar",
  "astral_async_zip",
  "async-compression",
  "blake2",
@@ -7052,6 +7032,7 @@ dependencies = [
  "uv-resolver",
  "uv-scripts",
  "uv-settings",
+ "uv-shell",
  "uv-types",
  "uv-warnings",
  "uv-workspace",
@@ -7403,11 +7384,9 @@ dependencies = [
  "anstream",
  "astral-reqwest-middleware",
  "astral-reqwest-retry",
- "astral-tokio-tar",
  "async-compression",
  "fastrand",
  "fs-err",
- "futures",
  "glob",
  "insta",
  "itertools 0.14.0",
@@ -7417,7 +7396,6 @@ dependencies = [
  "serde_json",
  "tar-codec",
  "tempfile",
- "test-case",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -7464,7 +7442,6 @@ dependencies = [
  "uv-publish",
  "uv-redacted",
  "uv-settings",
- "uv-static",
  "uv-warnings",
 ]
 
@@ -7475,6 +7452,7 @@ dependencies = [
  "anyhow",
  "astral-mail-headers",
  "hashbrown 0.17.1",
+ "icu_properties",
  "indexmap",
  "indoc",
  "insta",
@@ -8260,7 +8238,6 @@ dependencies = [
  "uv-pypi-types",
  "uv-python-interpreter",
  "uv-redacted",
- "uv-static",
  "uv-workspace",
 ]
 
