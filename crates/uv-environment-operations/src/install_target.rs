@@ -22,7 +22,7 @@ use uv_python_discovery::ProjectPythonRequirement;
 use uv_python_discovery::PythonRequirementSource;
 use uv_scripts::Pep723Script;
 use uv_workspace::pyproject::{Source, Sources, ToolUvSources};
-use uv_workspace::{RequiresPythonDeclaration, RequiresPythonSources, VirtualProject, Workspace};
+use uv_workspace::{RequiresPythonSources, VirtualProject, Workspace};
 
 use crate::EnvironmentError;
 
@@ -306,54 +306,6 @@ impl<'lock> InstallTarget<'lock> {
         Ok(self
             .intersect_python_requirements(requirements)?
             .requires_python)
-    }
-
-    fn group_python_requirements(
-        &self,
-        groups: &DependencyGroupsWithDefaults,
-        prune: &[PackageName],
-    ) -> RequiresPythonSources {
-        let lock = self.lock();
-        let mut group_requirements = RequiresPythonSources::new();
-
-        if let Some(members) = lock.member_group_metadata() {
-            let group_root = self.group_root(groups);
-
-            for (member, member_groups) in members {
-                if prune.contains(member) {
-                    continue;
-                }
-                // The group root can contribute groups without being an install root.
-                let is_install_root = self.roots().any(|root| root == member);
-                if !is_install_root && group_root != Some(member) {
-                    continue;
-                }
-
-                for (group, metadata) in member_groups {
-                    if self.includes_group(Some(member), group, groups)
-                        && let Some(requires_python) = &metadata.requires_python
-                    {
-                        group_requirements.insert(
-                            RequiresPythonDeclaration::Member(member.clone(), Some(group.clone())),
-                            requires_python.clone(),
-                        );
-                    }
-                }
-            }
-        }
-
-        for (group, metadata) in lock.workspace_group_metadata() {
-            if self.includes_group(None, group, groups)
-                && let Some(requires_python) = &metadata.requires_python
-            {
-                group_requirements.insert(
-                    RequiresPythonDeclaration::Workspace(group.clone()),
-                    requires_python.clone(),
-                );
-            }
-        }
-
-        group_requirements
     }
 
     fn intersect_python_requirements(

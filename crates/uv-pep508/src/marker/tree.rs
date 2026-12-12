@@ -840,6 +840,22 @@ impl MarkerTree {
         Self(INTERNER.lock().expression(expr))
     }
 
+    /// Returns the PEP 751 marker `'<name>' in extras` for the given extra.
+    pub fn selected_extra(name: ExtraName) -> Self {
+        Self::expression(MarkerExpression::List {
+            pair: CanonicalMarkerListPair::Extras(name),
+            operator: ContainerOperator::In,
+        })
+    }
+
+    /// Returns the PEP 751 marker `'<name>' in dependency_groups` for the given group.
+    pub fn selected_group(name: GroupName) -> Self {
+        Self::expression(MarkerExpression::List {
+            pair: CanonicalMarkerListPair::DependencyGroup(name),
+            operator: ContainerOperator::In,
+        })
+    }
+
     /// Whether the marker always evaluates to `true`.
     ///
     /// If this method returns `true`, it is definitively known that the marker will
@@ -2440,6 +2456,23 @@ mod test {
 
         assert_eq!(marker.resolve_extras(replacements), marker);
         assert_eq!(replacements_built.get(), 0);
+    }
+
+    /// Resolving a package-local extra preserves PEP 751 selections with the same name.
+    #[test]
+    fn pep751_selection_markers_with_same_name() {
+        let name = ExtraName::from_str("test").expect("valid extra name");
+        let extra = MarkerTree::selected_extra(name.clone());
+        let group = MarkerTree::selected_group("test".parse().expect("valid group name"));
+        assert_eq!(extra, m("'test' in extras"));
+        assert_eq!(group, m("'test' in dependency_groups"));
+
+        let selections = extra.and(group);
+        let marker = selections.or(m("extra == 'test'"));
+        assert_eq!(
+            marker.resolve_extras([(name, MarkerTree::FALSE)]),
+            selections
+        );
     }
 
     /// Constructing a replacement can acquire the interner lock itself.

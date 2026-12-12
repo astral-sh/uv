@@ -12,8 +12,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(all(unix, feature = "test-universal"))]
 use std::thread;
+use uv_configuration::{DependencyGroups, InstallOptions};
+use uv_distribution_types::IndexLocations;
+use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 #[cfg(feature = "test-universal")]
 use uv_fs::Simplified;
+use uv_lock::{Lock, PylockToml};
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 #[cfg(feature = "test-universal")]
@@ -6600,6 +6604,240 @@ fn pep_751_sdist_url_subdirectory() -> Result<()> {
     ----- stderr -----
     Resolved 5 packages in [TIME]
     "#);
+
+    Ok(())
+}
+
+/// The app always needs `renderer`, but only `app[pdf]` requests `renderer[fonts]`.
+/// The marker on `font-files` must refer to the app's public `pdf` extra.
+#[test]
+fn pep_751_multi_use() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+            dependencies = ["renderer"]
+
+            [project.optional-dependencies]
+            pdf = ["renderer[fonts]"]
+
+            [dependency-groups]
+            dev = ["linter"]
+
+            [tool.uv.workspace]
+            members = ["renderer", "font-files", "linter"]
+
+            [tool.uv.sources]
+            renderer = { workspace = true }
+            font-files = { workspace = true }
+            linter = { workspace = true }
+        "#})?;
+    context
+        .temp_dir
+        .child("renderer/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "renderer"
+            version = "1.0"
+
+            [project.optional-dependencies]
+            fonts = ["font-files"]
+        "#})?;
+    context
+        .temp_dir
+        .child("font-files/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "font-files"
+            version = "1.0"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let defaults = lock.member_default_groups(&app).expect("locked member");
+    let groups = DependencyGroups::default().with_defaults(defaults);
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = [
+        "pdf",
+    ]
+    dependency-groups = [
+        "dev",
+    ]
+    default-groups = [
+        "uv-default",
+    ]
+
+    [[packages]]
+    name = "font-files"
+    marker = "'pdf' in extras"
+    directory = { path = "font-files", editable = true }
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups or 'uv-default' in dependency_groups"
+    directory = { path = "linter", editable = true }
+
+    [[packages]]
+    name = "renderer"
+    directory = { path = "renderer", editable = true }
+    "#);
+
+    Ok(())
+}
+
+/// The member can select the workspace root's `dev` group, but the implicit `dev`
+/// default applies only to groups declared by the member itself.
+#[test]
+fn pep_751_multi_use_inherited_dev_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "root"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            dev = ["linter"]
+
+            [tool.uv.workspace]
+            members = ["app"]
+
+            [tool.uv.sources]
+            linter = { path = "linter" }
+        "#})?;
+    context
+        .temp_dir
+        .child("app/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+        "#})?;
+    context
+        .temp_dir
+        .child("linter/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "linter"
+            version = "1.0"
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let defaults = lock.member_default_groups(&app).expect("locked member");
+    let groups = DependencyGroups::default().with_defaults(defaults);
+    let pylock = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )?;
+    assert_snapshot!(pylock.to_toml()?, @r#"
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+    extras = []
+    dependency-groups = [
+        "dev",
+    ]
+
+    [[packages]]
+    name = "linter"
+    marker = "'dev' in dependency_groups"
+    directory = { path = "linter", editable = false }
+    "#);
+
+    Ok(())
+}
+
+/// Even an empty, non-default group can exclude a Python version supported by the project.
+#[test]
+fn pep_751_multi_use_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "app"
+            version = "1.0"
+            requires-python = ">=3.12"
+
+            [dependency-groups]
+            docs = []
+
+            [tool.uv.dependency-groups]
+            docs = { requires-python = ">=3.13" }
+        "#})?;
+    context.lock().arg("--offline").assert().success();
+
+    let lock = Lock::from_canonical_toml(&context.read("uv.lock"))?;
+    let app = "app".parse()?;
+    let target = InstallTarget::Lockfile {
+        root: context.temp_dir.path(),
+        project_name: Some(&app),
+        selection: PackageSelection::Projects(std::slice::from_ref(&app)),
+        lock: &lock,
+    };
+    let defaults = lock.member_default_groups(&app).expect("locked member");
+    let groups = DependencyGroups::default().with_defaults(defaults);
+    let error = PylockToml::from_lock_multi_use(
+        &target,
+        &IndexLocations::default(),
+        context.temp_dir.path(),
+        &[],
+        &groups,
+        None,
+        &InstallOptions::default(),
+    )
+    .expect_err("docs requires a newer Python");
+    assert_snapshot!(error, @"Cannot export a multi-use pylock.toml because group `app:docs` requires Python `>=3.13`, which excludes versions supported by the lockfile (`>=3.12`)");
 
     Ok(())
 }
