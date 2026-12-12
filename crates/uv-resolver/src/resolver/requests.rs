@@ -5,6 +5,7 @@ use tokio::sync::oneshot;
 
 use uv_distribution_types::{
     BuiltDist, Dist, DistributionId, Identifier, IndexMetadata, IndexUrl, Name, ResolutionRecorder,
+    VariantsJsonContent,
 };
 use uv_normalize::PackageName;
 use uv_once_map::Registration;
@@ -14,7 +15,9 @@ use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
 use crate::resolved::ResolvedDistRef;
 use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
-use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
+use crate::resolver::{
+    InMemoryIndex, MetadataResponse, MetadataUnavailable, Request, VersionsResponse,
+};
 use crate::{PythonRequirement, ResolveError};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
@@ -71,6 +74,9 @@ impl PendingVersions<'_> {
     }
 }
 
+/// Embedded wheel metadata, when applicable, or a recoverable error for this candidate.
+pub(crate) type WheelVariantResponse = Option<Result<VariantsJsonContent, MetadataUnavailable>>;
+
 /// A distribution whose metadata was registered or supplied before resolution.
 ///
 /// Selected pins retain a registered entry that prevents cache removal while borrowed.
@@ -92,11 +98,11 @@ impl RegisteredMetadata<'_> {
 /// Index-level variant metadata registered for a selected package version.
 #[derive(Clone, Debug)]
 pub(crate) struct RegisteredVariantsJson<'index>(
-    FxRegisteredEntry<'index, RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>>,
+    FxRegisteredEntry<'index, RegistryVariantsJson, ParsedVariantsJsonResponse>,
 );
 
 impl RegisteredVariantsJson<'_> {
-    pub(crate) fn wait(&self) -> Arc<ParsedVariantsJsonResponse> {
+    pub(crate) fn wait(&self) -> ParsedVariantsJsonResponse {
         self.0.wait_blocking()
     }
 }
@@ -233,7 +239,7 @@ impl MetadataRequests {
     pub(crate) fn read_wheel_variant(
         &self,
         wheel: BuiltDist,
-    ) -> Result<Option<ParsedVariantsJsonResponse>, ResolveError> {
+    ) -> Result<WheelVariantResponse, ResolveError> {
         let (send, recv) = oneshot::channel();
         self.sender.blocking_send(Request::WheelVariant {
             wheel,
