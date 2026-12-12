@@ -4071,6 +4071,7 @@ fn preview_features() {
     +            JsonOutput,
     +            Pylock,
     +            AddBounds,
+    +            RemoveSubset,
     +            PackageConflicts,
     +            ExtraBuildDependencies,
     +            DetectModuleConflicts,

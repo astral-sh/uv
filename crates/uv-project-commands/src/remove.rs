@@ -2,6 +2,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::Result;
+use itertools::Itertools;
 use owo_colors::OwoColorize;
 use tracing::warn;
 
@@ -10,7 +11,6 @@ use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DryRun, ExtrasSpecification, InstallOptions,
-    Modifications,
 };
 use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
@@ -20,10 +20,11 @@ use uv_environment_operations::{
     ProjectInterpreter, sync_from_lock,
 };
 use uv_fs::Simplified;
+use uv_install_operations::RemovalPolicy;
 use uv_install_operations::loggers::DefaultInstallLogger;
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
-use uv_normalize::{DEV_DEPENDENCIES, DefaultExtras, DefaultGroups, PackageName};
-use uv_preview::Preview;
+use uv_lock_operations::{LockMode, LockOperation, LockResult, LockTarget};
+use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
+use uv_preview::{Preview, PreviewFeature};
 use uv_project_edit::{DependencyTarget, PyProjectTomlMut};
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::ProjectPythonRequest;
@@ -124,70 +125,24 @@ pub async fn remove(
         ),
     }?;
 
-    for package in packages {
-        match dependency_type {
-            DependencyType::Production => {
-                let deps = toml.remove_dependency(&package)?;
-                if deps.is_empty() {
-                    return Err(DependencyNotFoundError {
-                        package: package.clone(),
-                        dependency_type: dependency_type.clone(),
-                        found_in: toml.find_dependency(&package, None),
-                    }
-                    .into());
+    let remove_subset = preview.is_enabled(PreviewFeature::RemoveSubset);
+    let removed_requirements = packages
+        .into_iter()
+        .map(|package| {
+            let requirements = toml.remove_dependencies(&package, &dependency_type)?;
+            if requirements.is_empty() {
+                return Err(DependencyNotFoundError {
+                    found_in: toml.find_dependency(&package, None),
+                    package,
+                    dependency_type: dependency_type.clone(),
                 }
+                .into());
             }
-            DependencyType::Dev => {
-                let dev_deps = toml.remove_dev_dependency(&package)?;
-                let group_deps =
-                    toml.remove_dependency_group_requirement(&package, &DEV_DEPENDENCIES)?;
-                if dev_deps.is_empty() && group_deps.is_empty() {
-                    return Err(DependencyNotFoundError {
-                        package: package.clone(),
-                        dependency_type: dependency_type.clone(),
-                        found_in: toml.find_dependency(&package, None),
-                    }
-                    .into());
-                }
-            }
-            DependencyType::Optional(ref extra) => {
-                let deps = toml.remove_optional_dependency(&package, extra)?;
-                if deps.is_empty() {
-                    return Err(DependencyNotFoundError {
-                        package: package.clone(),
-                        dependency_type: dependency_type.clone(),
-                        found_in: toml.find_dependency(&package, None),
-                    }
-                    .into());
-                }
-            }
-            DependencyType::Group(ref group) => {
-                if group == &*DEV_DEPENDENCIES {
-                    let dev_deps = toml.remove_dev_dependency(&package)?;
-                    let group_deps =
-                        toml.remove_dependency_group_requirement(&package, &DEV_DEPENDENCIES)?;
-                    if dev_deps.is_empty() && group_deps.is_empty() {
-                        return Err(DependencyNotFoundError {
-                            package: package.clone(),
-                            dependency_type: dependency_type.clone(),
-                            found_in: toml.find_dependency(&package, None),
-                        }
-                        .into());
-                    }
-                } else {
-                    let deps = toml.remove_dependency_group_requirement(&package, group)?;
-                    if deps.is_empty() {
-                        return Err(DependencyNotFoundError {
-                            package: package.clone(),
-                            dependency_type: dependency_type.clone(),
-                            found_in: toml.find_dependency(&package, None),
-                        }
-                        .into());
-                    }
-                }
-            }
-        }
-    }
+            Ok(requirements)
+        })
+        .filter_ok(|_| remove_subset)
+        .flatten_ok()
+        .collect::<Result<Vec<_>>>()?;
 
     let content = toml.to_string();
 
@@ -337,7 +292,7 @@ pub async fn remove(
     let state = UniversalState::default();
 
     // Lock and sync the environment, if necessary.
-    let lock = match Box::pin(
+    let (previous, lock) = match Box::pin(
         LockOperation::new(
             mode,
             &settings.resolver,
@@ -354,7 +309,8 @@ pub async fn remove(
     )
     .await
     {
-        Ok(result) => result.into_lock(),
+        Ok(LockResult::Updated(previous, lock)) if remove_subset => (Some(previous), lock),
+        Ok(result) => (None, result.into_lock()),
         Err(err) => return Err(UvError::from(err).into()),
     };
 
@@ -370,7 +326,15 @@ pub async fn remove(
         return Ok(ExitStatus::Success);
     };
 
-    // Identify the installation target.
+    let removals = if remove_subset {
+        RemovalPolicy::Prune {
+            lock: &lock,
+            previous: previous.as_ref(),
+            requirements: &removed_requirements,
+        }
+    } else {
+        RemovalPolicy::Exact
+    };
     let target = InstallTarget::from_project(
         &project,
         &lock,
@@ -386,7 +350,7 @@ pub async fn remove(
         &groups,
         None,
         InstallOptions::default(),
-        Modifications::Exact,
+        removals,
         None,
         (&settings).into(),
         &client_builder,
