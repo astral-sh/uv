@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+
+set -e
+[ -n "${PYENV_DEBUG:-}" ] && set -x
+
+# Remove this directory from PATH to avoid infinite loops in `pyenv-which`
+# (pyenv/pyenv#146).
+_PATH=":${PATH}:"
+_HERE="$(dirname "${BASH_SOURCE[0]}")"
+_PATH="${_PATH//:${_HERE}:/:}"
+_PATH="${_PATH#:}"
+_PATH="${_PATH%:}"
+PATH="${_PATH}"
+
+PYENV_COMMAND_PATH="$(pyenv-which "${PYENV_REHASH_REAL_COMMAND}")"
+PYENV_BIN_PATH="${PYENV_COMMAND_PATH%/*}"
+
+export PATH="${PYENV_BIN_PATH}:${PATH}"
+
+STATUS=0
+"$PYENV_COMMAND_PATH" "$@" || STATUS="$?"
+
+# Run `pyenv-rehash` after a successful installation so that console scripts
+# added to (or removed from) the pyenv environment get shims. Only the
+# `uv pip` interface installs into an existing environment; other commands,
+# such as `uv tool install` and `uv python install`, do not write to the
+# pyenv environment's `bin` directory.
+if [ "$STATUS" == "0" ]; then
+  _SEEN_PIP=""
+  for uvarg in "$@"; do
+    if [ -n "$_SEEN_PIP" ]; then
+      case "$uvarg" in
+      "install" | "uninstall" | "sync")
+        pyenv-rehash
+        break
+        ;;
+      esac
+    elif [ "$uvarg" == "pip" ]; then
+      _SEEN_PIP=1
+    fi
+  done
+fi
+
+exit "$STATUS"
