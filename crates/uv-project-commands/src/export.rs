@@ -233,6 +233,15 @@ pub async fn export(
         }
     }
 
+    let is_multi_use = |format, extras: &ExtrasSpecification, groups: &DependencyGroups| {
+        format == ExportFormat::PylockToml
+            && !single_use
+            && !extras.has_explicit_selection()
+            && !groups.has_explicit_selection()
+    };
+    let format = output_format(output_file.as_deref());
+    let multi_use = is_multi_use(format, &extras, &groups);
+
     // Identify the target.
     let manifest_target;
     let frozen_workspace;
@@ -324,11 +333,11 @@ pub async fn export(
                     .await?
                     .into_interpreter(),
                     ExportTarget::Project(project) => {
-                        // Selected groups can impose additional Python requirements on a single export.
-                        // Batch entries may have incompatible group requirements, so choose the interpreter
-                        // for locking using only workspace requirements, as `uv lock` does. Each output's
-                        // groups and project defaults are applied separately when rendering below.
-                        let interpreter_groups = if batch.is_some() {
+                        // For batch and multi-use exports, lock using the workspace's Python
+                        // requirement. Batch entries can have incompatible group requirements.
+                        // Multi-use exports check every selectable group when rendering, after
+                        // excluding pruned and shadowed groups.
+                        let interpreter_groups = if batch.is_some() || multi_use {
                             DependencyGroupsWithDefaults::none()
                         } else {
                             groups.with_defaults(project.default_groups()?)
@@ -446,11 +455,13 @@ pub async fn export(
                 entry.all_extras,
             )
             .with_defaults(DefaultExtras::default());
+            let format = output_format(Some(&entry.output_file));
             writers.push(
                 render_export(
                     &source,
                     lock,
-                    output_format(Some(&entry.output_file)),
+                    format,
+                    is_multi_use(format, &extras, &groups),
                     entry.all_packages,
                     &entry.package,
                     &prune,
@@ -502,7 +513,8 @@ pub async fn export(
     render_export(
         &source,
         lock,
-        output_format(output_file.as_deref()),
+        format,
+        multi_use,
         all_packages,
         &package,
         &prune,
@@ -536,6 +548,7 @@ async fn render_export<'output>(
     source: &ExportSource<'_>,
     lock: &Lock,
     format: ExportFormat,
+    multi_use: bool,
     all_packages: bool,
     package: &[PackageName],
     prune: &[PackageName],
@@ -602,8 +615,9 @@ async fn render_export<'output>(
     };
     let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file, style);
 
-    // Skip conflict detection for CycloneDX exports, as SBOMs are meant to document all dependencies including conflicts.
-    if !matches!(format, ExportFormat::CycloneDX1_5) {
+    // Multi-use pylocks check for conflicts across all possible selections during export.
+    // CycloneDX documents all dependencies, including conflicts.
+    if !multi_use && format != ExportFormat::CycloneDX1_5 {
         detect_conflicts(&target, extras, groups)?;
     }
 
@@ -696,21 +710,33 @@ async fn render_export<'output>(
                 .as_deref()
                 .and_then(Path::parent)
                 .unwrap_or(&CWD);
-            // A group requirement applies to the entire installation even if none
-            // of the group's packages match the target environment.
-            let requires_python = target.export_python_requirement(groups, prune)?;
-            let mut export = PylockToml::from_lock(
-                &target,
-                &settings.index_locations,
-                output_dir,
-                prune,
-                extras,
-                groups,
-                requires_python,
-                include_annotations,
-                editable.as_ref(),
-                install_options,
-            )?;
+            let mut export = if multi_use {
+                PylockToml::from_lock_multi_use(
+                    &target,
+                    &settings.index_locations,
+                    output_dir,
+                    prune,
+                    groups,
+                    editable.as_ref(),
+                    install_options,
+                )?
+            } else {
+                // With a fixed selection, group requirements apply to the whole installation,
+                // even if none of the group's packages match the target environment.
+                let requires_python = target.export_python_requirement(groups, prune)?;
+                PylockToml::from_lock(
+                    &target,
+                    &settings.index_locations,
+                    output_dir,
+                    prune,
+                    extras,
+                    groups,
+                    requires_python,
+                    include_annotations,
+                    editable.as_ref(),
+                    install_options,
+                )?
+            };
 
             // Registries don't always provide hashes, but `packages.*.hashes` is a required
             // key in PEP 751, so we have to download and hash files with missing hashes.

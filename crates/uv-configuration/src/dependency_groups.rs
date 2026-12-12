@@ -183,6 +183,17 @@ impl DependencyGroupsInner {
         all_names.filter(move |name| self.contains(name))
     }
 
+    /// Returns `true` if any flag to include or exclude groups was supplied.
+    ///
+    /// This includes flags like `--dev` and `--no-default-groups`. Project defaults alone
+    /// do not count.
+    pub fn has_explicit_selection(&self) -> bool {
+        self.history.dev_mode.is_some()
+            || self.history.all_groups
+            || self.history.no_default_groups
+            || self.explicit_names().next().is_some()
+    }
+
     /// Iterate over all groups the user explicitly asked for on the CLI
     pub fn explicit_names(&self) -> impl Iterator<Item = &GroupName> {
         let DependencyGroupsHistory {
@@ -365,5 +376,35 @@ impl IncludeGroups {
 impl Default for IncludeGroups {
     fn default() -> Self {
         Self::Some(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_selection_of_default_group() {
+        let defaults = DefaultGroups::List(vec![DEV_DEPENDENCIES.clone()]);
+        let implicit = DependencyGroups::default().with_defaults(defaults.clone());
+        let explicit =
+            DependencyGroups::from_group(DEV_DEPENDENCIES.clone()).with_defaults(defaults);
+
+        assert!(implicit.contains(&DEV_DEPENDENCIES));
+        assert!(!implicit.has_explicit_selection());
+        assert!(explicit.contains(&DEV_DEPENDENCIES));
+        assert!(explicit.has_explicit_selection());
+    }
+
+    #[test]
+    fn explicit_selection_without_group_names() {
+        assert!(DependencyGroups::from_dev_mode(DevMode::Include).has_explicit_selection());
+        assert!(DependencyGroups::from_all_groups().has_explicit_selection());
+
+        let no_defaults = DependencyGroups::from_history(DependencyGroupsHistory {
+            no_default_groups: true,
+            ..Default::default()
+        });
+        assert!(no_defaults.has_explicit_selection());
     }
 }
