@@ -418,7 +418,7 @@ pub async fn upgrade(
             preview,
         )
         .with_refresh(&refresh)
-        .execute(LockTarget::Workspace(project.workspace())),
+        .execute(LockTarget::Workspace(project.workspace()), project_dir),
     )
     .await
     {

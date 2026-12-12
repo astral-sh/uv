@@ -2139,7 +2139,9 @@ async fn audit_script_frozen_missing_lockfile() {
         .arg(server.uri()), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile at `script.py.lock`, but `--frozen` was provided. To create a lockfile, run `uv lock` or `uv sync` without the flag.
+    error: Unable to find lockfile at `script.py.lock`, but `--frozen` was provided.
+
+    hint: To create the lockfile, run `uv lock --script [TEMP_DIR]/script.py --project [TEMP_DIR]/` with the same global and resolution options.
     ");
 }
 

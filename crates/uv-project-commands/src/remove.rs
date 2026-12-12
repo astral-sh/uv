@@ -350,12 +350,12 @@ pub async fn remove(
             printer,
             preview,
         )
-        .execute((&target).into()),
+        .execute((&target).into(), project_dir),
     )
     .await
     {
         Ok(result) => result.into_lock(),
-        Err(err) => return Err(UvError::from(err).into()),
+        Err(err) => return Err(UvError::from(err.for_edit()).into()),
     };
 
     let EditTarget::Project(project) = target else {

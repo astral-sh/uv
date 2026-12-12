@@ -243,7 +243,7 @@ pub async fn tree(
                     printer,
                     preview,
                 )
-                .execute(target),
+                .execute(target, project_dir),
             )
             .await
             {

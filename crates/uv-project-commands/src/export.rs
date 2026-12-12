@@ -356,7 +356,7 @@ pub async fn export(
                     printer,
                     preview,
                 )
-                .execute((*target).into()),
+                .execute((*target).into(), project_dir),
             )
             .await
             {

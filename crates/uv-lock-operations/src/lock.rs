@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
@@ -193,7 +194,11 @@ impl<'env> LockOperation<'env> {
     }
 
     /// Perform a [`LockOperation`].
-    pub async fn execute(self, target: LockTarget<'_>) -> Result<LockResult, LockError> {
+    pub async fn execute(
+        self,
+        target: LockTarget<'_>,
+        project_dir: &Path,
+    ) -> Result<LockResult, LockError> {
         if !matches!(&self.mode, LockMode::Frozen(_)) {
             target.validate_upgrade_groups(&self.settings.upgrade)?;
         }
@@ -201,17 +206,16 @@ impl<'env> LockOperation<'env> {
         match self.mode {
             LockMode::Frozen(source) => {
                 // Read the existing lockfile, but don't attempt to lock the project.
-                Ok(LockResult::Unchanged(target.read_frozen(source).await?))
+                Ok(LockResult::Unchanged(
+                    target.read_frozen(source, project_dir).await?,
+                ))
             }
             LockMode::Locked(interpreter, lock_source) => {
                 // Read the existing lockfile.
                 let lock_filename = target.lock_filename();
                 let Some((existing, existing_contents)) = target.read_with_contents(false).await?
                 else {
-                    return Err(LockError::MissingLockfile(
-                        lock_source.into(),
-                        lock_filename,
-                    ));
+                    return Err(target.missing_lockfile(lock_source.into(), project_dir));
                 };
 
                 if self.preview.is_enabled(PreviewFeature::LockfileFormatCheck)
