@@ -308,6 +308,38 @@ impl std::fmt::Debug for IndexLocations {
     }
 }
 
+/// Two different index names map to the same environment variables.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "Index names `{first}` and `{second}` use the same environment variable prefix `UV_INDEX_{}_`",
+    .first.to_env_var()
+)]
+pub struct IndexNameConflict {
+    first: IndexName,
+    second: IndexName,
+}
+
+/// Reject distinct index or proxy names that map to the same environment variable prefix.
+fn check_index_name_conflicts<'a>(
+    indexes: impl Iterator<Item = &'a Index>,
+    proxies: &'a [ProxyIndex],
+) -> Result<(), IndexNameConflict> {
+    let mut names = FxHashMap::default();
+    let indexes = indexes.filter_map(|index| index.name.as_ref());
+    let proxies = proxies.iter().filter_map(|proxy| proxy.name.as_ref());
+    for name in indexes.chain(proxies) {
+        if let Some(first) = names.insert(name.to_env_var(), name)
+            && first != name
+        {
+            return Err(IndexNameConflict {
+                first: first.clone(),
+                second: name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Return the first declaration of each named index, even when lookups are disabled.
 fn declared_indexes<'a>(
     indexes: impl Iterator<Item = &'a Index>,
@@ -360,6 +392,7 @@ impl IndexLocations {
         flat_index: Vec<Index>,
         no_index: bool,
     ) -> Result<Self, ProxyIndexConfigError> {
+        check_index_name_conflicts(indexes.iter(), &proxy_indexes)?;
         let mut locations = Self {
             indexes,
             flat_index,
@@ -381,6 +414,14 @@ impl IndexLocations {
         locations.proxy_indexes = selected.into_iter().map(|(_, proxy)| proxy).collect();
         locations.routes = routes;
         Ok(locations)
+    }
+
+    /// Check workspace or source tree indexes against the indexes and proxies retained by the command.
+    pub fn check_additional_indexes<'a>(
+        &'a self,
+        indexes: impl Iterator<Item = &'a Index>,
+    ) -> Result<(), IndexNameConflict> {
+        check_index_name_conflicts(self.indexes.iter().chain(indexes), &self.proxy_indexes)
     }
 
     /// All ordinary index declarations in their original order, including shadowed indexes.

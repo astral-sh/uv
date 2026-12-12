@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
 
 use thiserror::Error;
@@ -35,8 +35,6 @@ pub enum IndexSettingsError {
         "Ambiguous URL authority in `{0}`. Percent-encode special characters in the username and password"
     )]
     AmbiguousAuthority(String),
-    #[error("Indexes `{0}` and `{1}` share the environment variable `{2}`")]
-    AmbiguousName(IndexName, IndexName, String),
 }
 
 fn index_env_var(key: &str) -> Result<Option<String>, IndexSettingsError> {
@@ -177,27 +175,19 @@ impl EnvironmentOptions {
 }
 
 pub(crate) fn apply_artifact_base_urls(indexes: &mut [Index]) -> Result<(), IndexSettingsError> {
-    let mut overrides = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for index in indexes {
         let Some(name) = &index.name else {
             continue;
         };
-        let env_name = name.to_env_var();
-        let key = EnvVars::index_artifact_base_url(&env_name);
+        // Only the first declaration of an index name is active.
+        if !seen.insert(name) {
+            continue;
+        }
+        let key = EnvVars::index_artifact_base_url(&name.to_env_var());
         let Some(value) = index_env_var(&key)? else {
             continue;
         };
-        if let Some(other) = overrides.insert(env_name, name) {
-            // Only the first declaration of an index name is active.
-            if other == name {
-                continue;
-            }
-            return Err(IndexSettingsError::AmbiguousName(
-                other.clone(),
-                name.clone(),
-                key,
-            ));
-        }
         index.artifact_base_url = Some(parse_url(&key, &value)?);
     }
     Ok(())

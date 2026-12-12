@@ -9,7 +9,7 @@ use uv_configuration::{
 };
 use uv_dispatch::{BuildDispatch, PlatformState};
 use uv_distribution::LoweredExtraBuildDependencies;
-use uv_distribution_types::{Dist, Resolution, ResolvedDist, SourceDist};
+use uv_distribution_types::{Dist, IndexLocations, Resolution, ResolvedDist, SourceDist};
 use uv_install_operations::editable::apply_editable_mode;
 use uv_install_operations::loggers::InstallLogger;
 use uv_install_operations::{BytecodeCompilation, Changelog, InstallationPlan};
@@ -222,7 +222,7 @@ pub async fn sync_from_lock(
     let hasher = HashStrategy::from_resolution(&resolution, HashCheckingMode::Verify)?;
 
     // Populate credentials from the target.
-    store_credentials_from_target(target, &client_builder)?;
+    store_credentials_from_target(target, index_locations, &client_builder)?;
 
     let bytecode_compilation = compile_bytecode.then_some(BytecodeCompilation::All);
     let site_packages = SitePackages::from_environment(venv)?;
@@ -394,9 +394,11 @@ fn apply_no_virtual_project(resolution: Resolution) -> Resolution {
 /// `project.dependencies`, and `project.optional-dependencies`.
 pub fn store_credentials_from_target(
     target: InstallTarget<'_>,
+    index_locations: &IndexLocations,
     client_builder: &BaseClientBuilder,
 ) -> Result<(), EnvironmentError> {
     // Iterate over any indexes in the target.
+    index_locations.check_additional_indexes(target.indexes())?;
     for index in target.indexes() {
         if let Some(credentials) = index.credentials()? {
             if let Some(root_url) = index.root_url() {

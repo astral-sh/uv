@@ -8,10 +8,11 @@ use futures::future::join_all;
 use thiserror::Error;
 use uv_auth::CredentialsCache;
 use uv_cache::Cache;
+use uv_configuration::NoSources;
 use uv_distribution_filename::DistExtension;
 use uv_distribution_types::{
-    Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, Origin, ProxyIndex,
-    ProxyIndexUpstream, Requirement, RequirementScope, RequirementSource,
+    Index, IndexCredentialsError, IndexLocations, IndexMetadata, IndexName, IndexNameConflict,
+    Origin, ProxyIndex, ProxyIndexUpstream, Requirement, RequirementScope, RequirementSource,
 };
 use uv_fs::{Simplified, normalize_absolute_path, normalize_path};
 use uv_git_types::{GitLfs, GitReference, GitUrl, GitUrlParseError};
@@ -56,18 +57,23 @@ impl<'a> ProjectIndexes<'a> {
         pyproject: &'a PyProjectToml,
         workspace: &'a Workspace,
         global: &'a IndexLocations,
-    ) -> Self {
+        no_sources: &NoSources,
+    ) -> Result<Self, IndexNameConflict> {
         let project = pyproject
             .tool
             .as_ref()
             .and_then(|tool| tool.uv.as_ref())
             .and_then(|uv| uv.index.as_deref())
             .unwrap_or_default();
-        Self {
+        let indexes = Self {
             global,
             project,
             workspace: workspace.indexes(),
+        };
+        if !no_sources.all() && (!indexes.project.is_empty() || !indexes.workspace.is_empty()) {
+            global.check_additional_indexes(indexes.declared())?;
         }
+        Ok(indexes)
     }
 
     fn declared(&self) -> impl Iterator<Item = &'a Index> {

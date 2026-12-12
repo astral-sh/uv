@@ -887,14 +887,27 @@ fn proxy_index_rejects_invalid_artifact_override_without_proxy() {
 }
 
 #[test]
-fn proxy_index_rejects_ambiguous_artifact_override_without_proxy() {
+fn reject_ambiguous_index_names_without_credentials_or_proxies() {
     let context = uv_test::test_context!("3.12");
     uv_snapshot!(context.filters(), context.lock()
-        .env(EnvVars::UV_INDEX, "my-index=https://one.example.com/simple/ my_index=https://two.example.com/simple/")
-        .env(EnvVars::index_artifact_base_url("MY_INDEX"), "https://one.example.com/files/"), @"
+        .env(EnvVars::UV_INDEX, "My.Index=https://one.example.com/simple/ my_index=https://two.example.com/simple/"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Indexes `my-index` and `my_index` share the environment variable `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`
+    error: Index names `My.Index` and `my_index` use the same environment variable prefix `UV_INDEX_MY_INDEX_`
+    ");
+}
+
+/// Both proxies read the same companion variables, so the first would shadow the second.
+#[test]
+fn proxy_index_rejects_ambiguous_names_before_selecting_proxy() {
+    let context = uv_test::test_context!("3.12");
+    uv_snapshot!(context.filters(), context.pip_freeze()
+        .env(EnvVars::UV_PROXY_INDEX, "mirror=https://one.example.com/simple/ MIRROR=https://two.example.com/simple/")
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "https://pypi.org/simple/")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), "https://one.example.com/files/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Index names `mirror` and `MIRROR` use the same environment variable prefix `UV_INDEX_MIRROR_`
     ");
 }
 
@@ -1556,7 +1569,7 @@ fn proxy_index_late_extra_shadows_configured_default() -> Result<()> {
     Ok(())
 }
 
-/// The proxy and upstream have separate artifact URLs even when their names map to the same suffix.
+/// Resolve through the proxy and record the upstream artifact URLs in the lockfile.
 #[tokio::test]
 async fn proxy_index_from_env_locks_and_installs_by_url() -> Result<()> {
     let upstream = MockServer::start().await;
@@ -1573,14 +1586,14 @@ async fn proxy_index_from_env_locks_and_installs_by_url() -> Result<()> {
         )
         .with_env(
             EnvVars::UV_PROXY_INDEX,
-            format!("my-index={proxy_url}/simple/"),
+            format!("my-mirror={proxy_url}/simple/"),
         )
         .with_env(
-            EnvVars::proxy_index_proxy_for("MY_INDEX"),
+            EnvVars::proxy_index_proxy_for("MY_MIRROR"),
             index_url.as_str(),
         )
         .with_env(
-            EnvVars::proxy_index_artifact_base_url("MY_INDEX"),
+            EnvVars::proxy_index_artifact_base_url("MY_MIRROR"),
             format!("{proxy_url}/files/"),
         );
     let pyproject = context.temp_dir.child("pyproject.toml");

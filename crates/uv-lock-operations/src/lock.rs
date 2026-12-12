@@ -374,6 +374,8 @@ async fn do_lock(
         amd_gpu_architecture: _,
     } = settings;
 
+    index_locations.check_additional_indexes(target.indexes())?;
+
     // Collect the requirements, etc.
     let members = target.members();
     let packages = target.packages();
