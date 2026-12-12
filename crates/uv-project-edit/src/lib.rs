@@ -45,6 +45,33 @@ fn index_locations_equal(existing: &str, incoming: &IndexUrl, root_dir: &Path) -
     CanonicalUrl::new(existing.url().clone()) == CanonicalUrl::new(incoming.url().clone())
 }
 
+fn table_matches_index(table: &Table, index: &Index, root_dir: &Path) -> bool {
+    // If the index has the same name, reuse it.
+    if let Some(name_to_match) = index.name.as_deref()
+        && table
+            .get("name")
+            .and_then(|name| name.as_str())
+            .is_some_and(|name| name == name_to_match)
+    {
+        return true;
+    }
+
+    // If the index is the default, and there's another default index, reuse it.
+    if index.default
+        && table
+            .get("default")
+            .is_some_and(|default| default.as_bool() == Some(true))
+    {
+        return true;
+    }
+
+    // If there's another index with the same URL, reuse it.
+    table
+        .get("url")
+        .and_then(|item| item.as_str())
+        .is_some_and(|url| index_locations_equal(url, &index.url, root_dir))
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Failed to parse `pyproject.toml`")]
@@ -296,6 +323,22 @@ impl PyProjectTomlMut {
         Ok(edit)
     }
 
+    /// Returns `true` if `tool.uv.index` already declares an entry matching `index`.
+    pub fn has_index(&self, index: &Index, root_dir: &Path) -> bool {
+        self.doc
+            .get("tool")
+            .and_then(Item::as_table)
+            .and_then(|tool| tool.get("uv"))
+            .and_then(Item::as_table)
+            .and_then(|uv| uv.get("index"))
+            .and_then(Item::as_array_of_tables)
+            .is_some_and(|tables| {
+                tables
+                    .iter()
+                    .any(|table| table_matches_index(table, index, root_dir))
+            })
+    }
+
     /// Add an [`Index`] to `tool.uv.index`.
     pub fn add_index(&mut self, index: &Index, root_dir: &Path) -> Result<(), Error> {
         let size = self.doc.len();
@@ -317,37 +360,7 @@ impl PyProjectTomlMut {
         // If there's already an index with the same name or URL, update it (and move it to the top).
         let mut table = existing
             .iter()
-            .find(|table| {
-                // If the index has the same name, reuse it.
-                if let Some(index) = index.name.as_deref()
-                    && table
-                        .get("name")
-                        .and_then(|name| name.as_str())
-                        .is_some_and(|name| name == index)
-                {
-                    return true;
-                }
-
-                // If the index is the default, and there's another default index, reuse it.
-                if index.default
-                    && table
-                        .get("default")
-                        .is_some_and(|default| default.as_bool() == Some(true))
-                {
-                    return true;
-                }
-
-                // If there's another index with the same URL, reuse it.
-                if table
-                    .get("url")
-                    .and_then(|item| item.as_str())
-                    .is_some_and(|url| index_locations_equal(url, &index.url, root_dir))
-                {
-                    return true;
-                }
-
-                false
-            })
+            .find(|table| table_matches_index(table, index, root_dir))
             .cloned()
             .unwrap_or_default();
 
@@ -448,37 +461,7 @@ impl PyProjectTomlMut {
         }
 
         // Remove any replaced tables.
-        existing.retain(|table| {
-            // If the index has the same name, skip it.
-            if let Some(index) = index.name.as_deref()
-                && table
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .is_some_and(|name| name == index)
-            {
-                return false;
-            }
-
-            // If there's another default index, skip it.
-            if index.default
-                && table
-                    .get("default")
-                    .is_some_and(|default| default.as_bool() == Some(true))
-            {
-                return false;
-            }
-
-            // If there's another index with the same URL, skip it.
-            if table
-                .get("url")
-                .and_then(|item| item.as_str())
-                .is_some_and(|url| index_locations_equal(url, &index.url, root_dir))
-            {
-                return false;
-            }
-
-            true
-        });
+        existing.retain(|table| !table_matches_index(table, index, root_dir));
 
         // Set the position to the minimum, if it's not already the first element.
         if let Some(min) = existing.iter().filter_map(Table::position).min() {

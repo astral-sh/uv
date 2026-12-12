@@ -51886,3 +51886,133 @@ fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_deduplicates_indexes_with_different_credentials() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+
+    let wheel_path = "/files/demo_dep-1.0.0-py3-none-any.whl";
+    let digest = hex::encode(Sha256::digest(b"dummy wheel payload"));
+    let simple_index = json!({
+        "meta": { "api-version": "1.0" },
+        "name": "demo-dep",
+        "files": [{
+            "filename": "demo_dep-1.0.0-py3-none-any.whl",
+            "url": format!("{}{wheel_path}", server.uri()),
+            "hashes": { "sha256": digest },
+            "core-metadata": true,
+            "upload-time": "2024-01-01T00:00:00Z",
+        }],
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/simple/demo-dep/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{wheel_path}.metadata")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
+            Metadata-Version: 2.3
+            Name: demo-dep
+            Version: 1.0.0
+        "}))
+        .mount(&server)
+        .await;
+
+    let base_url = format!("{}/simple", server.uri());
+    let cred_url_a = base_url.replacen("://", "://aws:secret-a@", 1);
+    let cred_url_b = base_url.replacen("://", "://other:secret-b@", 1);
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [tool.uv.workspace]
+        members = ["packages/*"]
+    "#})?;
+
+    let member_a = context.temp_dir.child("packages").child("member-a");
+    member_a.create_dir_all()?;
+    member_a.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "member-a"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-dep==1.0.0"]
+
+        [tool.uv.sources]
+        demo-dep = {{ index = "idx-a" }}
+
+        [[tool.uv.index]]
+        name = "idx-a"
+        url = "{cred_url_a}"
+        explicit = true
+    "#})?;
+
+    let member_b = context.temp_dir.child("packages").child("member-b");
+    member_b.create_dir_all()?;
+    member_b.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "member-b"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-dep==1.0.0"]
+
+        [tool.uv.sources]
+        demo-dep = {{ index = "idx-b" }}
+
+        [[tool.uv.index]]
+        name = "idx-b"
+        url = "{base_url}"
+        explicit = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache").env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    let locked = context.read("uv.lock");
+    assert!(locked.contains("demo-dep"));
+    assert!(!locked.contains("secret-a"));
+
+    // Also verify conflicting non-empty credentials targeting the same endpoint deduplicate.
+    member_b.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "member-b"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-dep==1.0.0"]
+
+        [tool.uv.sources]
+        demo-dep = {{ index = "idx-b" }}
+
+        [[tool.uv.index]]
+        name = "idx-b"
+        url = "{cred_url_b}"
+        explicit = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache").env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    assert!(!context.read("uv.lock").contains("secret-b"));
+
+    Ok(())
+}
