@@ -98,8 +98,6 @@ impl Error {
 pub enum FormatError {
     #[error("The wheel is invalid: Missing .dist-info directory")]
     MissingDistInfo,
-    #[error("The wheel is invalid: Missing `RECORD` file in `{0}`")]
-    MissingWheelRecord(String),
     #[error(
         "The wheel is invalid: Multiple .dist-info directories found: {}",
         .0.iter()
