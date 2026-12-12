@@ -16,7 +16,7 @@ use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     BuiltDist, CachedDirectUrlDist, CachedDist, ConfigSettings, Dist, Error, ExtraBuildRequires,
     ExtraBuildVariables, Hashed, IndexLocations, InstalledDist, Name, PackageConfigSettings,
-    RequirementSource, Resolution, ResolvedDist, SourceDist,
+    RequirementSource, Resolution, ResolvedDist, SourceDist, SupportedVariantProperties,
 };
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
@@ -303,11 +303,13 @@ impl<'a> Planner<'a> {
         cache: &Cache,
         venv: &PythonEnvironment,
         tags: &Tags,
+        variants_target: Option<&SupportedVariantProperties>,
     ) -> Result<Plan, PlanError> {
         // Index all the already-downloaded wheels in the cache.
         let mut registry_index = RegistryWheelIndex::new(
             cache,
             tags,
+            variants_target,
             index_locations,
             hasher,
             config_settings,
@@ -503,6 +505,7 @@ impl<'a> Planner<'a> {
                                     &cached_dist.filename,
                                     &cached_dist.path,
                                     tags.python_platform(),
+                                    variants_target,
                                 )?;
                                 debug!("URL wheel requirement already cached: {cached_dist}");
                                 cached.push(CachedDist::Url(cached_dist));
@@ -577,6 +580,7 @@ impl<'a> Planner<'a> {
                                             &cached_dist.filename,
                                             &cached_dist.path,
                                             tags.python_platform(),
+                                            variants_target,
                                         )?;
                                         debug!(
                                             "Path wheel requirement already cached: {cached_dist}"
@@ -640,6 +644,7 @@ impl<'a> Planner<'a> {
                                     &cached_dist.filename,
                                     &cached_dist.path,
                                     tags.python_platform(),
+                                    variants_target,
                                 )?;
                                 debug!("Git wheel requirement already cached: {cached_dist}");
                                 cached.push(CachedDist::Url(cached_dist));

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::error::{ContextKind, ContextValue};
 use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
@@ -174,7 +174,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     };
 
     // Load environment variables not handled by Clap.
-    let environment = EnvironmentOptions::new()?;
+    let mut environment = EnvironmentOptions::new()?;
 
     // Resolve preview flags before config discovery for decisions that affect the discovery root.
     let early_preview = settings::resolve_preview(&cli.top_level.global_args, None, &environment)?;
@@ -511,6 +511,22 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         custom_certificate_file,
     )?;
 
+    if let Some(path) = &cli.top_level.global_args.variants_target {
+        if !globals.preview.is_enabled(PreviewFeature::WheelVariants) {
+            bail!(
+                "Variants target file `{}` requires `--preview-features wheel-variants`",
+                path.user_display()
+            );
+        }
+        let contents = fs_err::read_to_string(path)?;
+        environment.variants_target = Some(toml::from_str(&contents).with_context(|| {
+            format!(
+                "Failed to parse variants target file `{}`",
+                path.user_display()
+            )
+        })?);
+    }
+
     if global_initialization.needs_initialization() {
         // Set the global flags.
         uv_flags::init(EnvironmentFlags::from(&environment))
@@ -800,6 +816,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "compile".to_owned()]),
                 args.settings.config_setting,
@@ -889,6 +906,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "sync".to_owned()]),
                 args.settings.allow_empty_requirements,
@@ -1050,6 +1068,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "install".to_owned()]),
                 args.settings.reinstall,
@@ -1432,6 +1451,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["venv".to_owned()]),
                 uv_virtualenv::Prompt::from_args(prompt),
@@ -1461,6 +1481,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 run_command,
                 script,
                 globals,
+                environment,
                 config_discovery,
                 cli.top_level.global_args.project.is_some(),
                 client_builder,
@@ -2258,6 +2279,7 @@ async fn run_project(
     command: Option<RunCommand>,
     script: Option<Pep723Item>,
     globals: GlobalSettings,
+    environment: EnvironmentOptions,
     config_discovery: ConfigDiscovery,
     explicit_project: bool,
     client_builder: BaseClientBuilder<'_>,
@@ -2275,9 +2297,6 @@ async fn run_project(
             }
         };
     }
-
-    // Load environment variables not handled by Clap
-    let environment = EnvironmentOptions::new()?;
 
     match *project_command {
         ProjectCommand::Init(args) => {
