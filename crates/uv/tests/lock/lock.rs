@@ -25392,6 +25392,161 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     Ok(())
 }
 
+/// With `--no-sources`, reuse a metadata-free lock for a dependency between workspace
+/// members and reject it if the dependency moves to a different directory.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_workspace_member_no_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("extras/lock-without-metadata.toml");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member[feature]"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    let member_pyproject = indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        feature = ["six"]
+    "#};
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(member_pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Resolving `six` again would require access to the index or the cache.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-cache")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Leave the old directory in place so its metadata still matches the lock.
+    context
+        .temp_dir
+        .child("new/pyproject.toml")
+        .write_str(member_pyproject)?;
+    pyproject_toml.write_str(&pyproject.replace(r#"["member"]"#, r#"["new"]"#))?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sources")
+        .arg("--check")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Workspace member `member` has a different path in the lockfile
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Reject a workspace lock when `--no-sources` drops a member's pin to the second index.
+/// The project still depends on the local member, but `six` now comes from the first index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_workspace_index_precedence() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let first = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let second = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = {{ workspace = true }}
+
+        [[tool.uv.index]]
+        url = "{}"
+
+        [[tool.uv.index]]
+        name = "second"
+        url = "{}"
+        default = true
+    "#, first.index_url(), second.index_url()})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        dependencies = ["six"]
+
+        [tool.uv.sources]
+        six = { index = "second" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // The check reports `member` because matching it by workspace membership alone
+    // could hide the change of index for `six`.
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--no-sources"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==1.0.0` differ; removed: member==1.0.0
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
 /// Root extras do not select a workspace extra that conflicts with its own project node.
 #[cfg(feature = "test-universal")]
 #[test]
