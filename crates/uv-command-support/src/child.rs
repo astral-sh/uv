@@ -132,6 +132,7 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         use std::ops::Deref;
 
         use anyhow::Context;
+        use nix::errno::Errno;
         use nix::sys::signal;
         use nix::unistd::{Pid, getpgid};
         use tokio::select;
@@ -242,7 +243,13 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
                     };
 
                     // Check if the child pgid has changed
-                    let child_pgid = getpgid(Some(child_pid)).context("Failed to get PID of child process")?;
+                    let child_pgid = match getpgid(Some(child_pid)) {
+                        Ok(group) => group,
+                        // The terminal may have interrupted the child first.
+                        // Let wait() report its exit status.
+                        Err(Errno::ESRCH) => continue,
+                        Err(error) => return Err(error).context("Failed to get PID of child process"),
+                    };
 
                     // If the pgid _differs_ from the parent, the child will not receive a SIGINT
                     // and we should forward it. If we think we're not in an interactive terminal,
