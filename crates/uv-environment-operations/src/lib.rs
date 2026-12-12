@@ -342,7 +342,7 @@ pub fn centralized_environments_enabled(
     selection: &ProjectEnvironmentSelection,
     cache: &Cache,
 ) -> bool {
-    if !selection.is_default() || !uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs) {
+    if !selection.is_default() || !cache.centralized_project_envs() {
         return false;
     }
     if cache.is_temporary() {
@@ -350,6 +350,11 @@ pub fn centralized_environments_enabled(
             "The `centralized-project-envs` feature has no effect when `--no-cache` is enabled"
         );
         return false;
+    }
+    if !uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs) {
+        warn_user_once!(
+            "The `centralized-project-envs` setting is experimental and may change without warning. Pass `--preview-features centralized-project-envs` to disable this warning."
+        );
     }
     true
 }

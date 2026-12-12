@@ -215,6 +215,18 @@ impl TestContext {
         Ok(files)
     }
 
+    /// Write the user-level `uv.toml` for this test.
+    #[must_use]
+    pub fn with_user_config(self, contents: &str) -> Self {
+        let dir = self.user_config_dir.child("uv");
+        dir.create_dir_all()
+            .expect("Failed to create user config directory");
+        dir.child("uv.toml")
+            .write_str(contents)
+            .expect("Failed to write user configuration");
+        self
+    }
+
     /// Set an environment variable for all commands created from this context.
     #[must_use]
     pub fn with_env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {

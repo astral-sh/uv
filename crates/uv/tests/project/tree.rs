@@ -212,7 +212,8 @@ fn tree_reuses_settings_workspace_discovery() -> Result<()> {
 
 #[test]
 fn tree_centralized_environment_no_cache() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context =
+        uv_test::test_context!("3.12").with_user_config("centralized-project-envs = true");
     fs_err::remove_dir_all(&context.venv)?;
     context
         .temp_dir

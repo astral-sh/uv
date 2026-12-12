@@ -1,6 +1,7 @@
 use anyhow::Result;
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
+use indoc::indoc;
 use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
@@ -37,6 +38,7 @@ fn write_project(
 #[test]
 fn sync_centralized_env() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     write_project(&context, ">=3.12", &["iniconfig"])?;
 
@@ -82,9 +84,118 @@ fn sync_centralized_env() -> Result<()> {
     Ok(())
 }
 
+/// Neither a project-level opt-out nor an unrelated preview list masks the user setting.
+#[test]
+fn sync_centralized_env_user_config() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
+        .with_filtered_centralized_environment_hashes();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv]
+        centralized-project-envs = false
+        preview-features = ["json-output"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Ignoring `centralized-project-envs` in `pyproject.toml`. Use a user or system `uv.toml`, or select a `uv.toml` with `--config-file`.
+    warning: The `centralized-project-envs` setting is experimental and may change without warning. Pass `--preview-features centralized-project-envs` to disable this warning.
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment `project-cp3.12.[X]-[HASH]`
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    let target = fs_err::read_link(context.temp_dir.child(".venv").path())?;
+    assert!(target.starts_with(context.cache_bucket(CacheBucket::Environments).path()));
+    Ok(())
+}
+
+/// Honor the setting in a local `uv.toml` only when explicitly selected with `--config-file`.
+#[test]
+fn sync_centralized_env_local_config() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_filtered_centralized_environment_hashes();
+    write_project(&context, ">=3.12", &[])?;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("centralized-project-envs = true")?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Ignoring `centralized-project-envs` in `uv.toml`. Use a user or system `uv.toml`, or select a `uv.toml` with `--config-file`.
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Would create project environment at: .venv
+    Resolved 1 package in [TIME]
+    Would create lockfile at: uv.lock
+    Checked in [TIME]
+    Would make no changes
+    ");
+    uv_snapshot!(context.filters(), context.sync().args(["--config-file", "uv.toml", "--no-preview"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: The `centralized-project-envs` setting is experimental and may change without warning. Pass `--preview-features centralized-project-envs` to disable this warning.
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment `project-cp3.12.[X]-[HASH]`
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    Ok(())
+}
+
+/// The preview feature silences a warning but cannot opt in to cached environments.
+#[test]
+fn sync_centralized_env_preview_only() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    write_project(&context, ">=3.12", &[])?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--preview-features", "centralized-project-envs"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    assert_path_missing(context.cache_bucket(CacheBucket::Environments));
+    Ok(())
+}
+
+#[test]
+fn sync_centralized_env_config_opt_out() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = false");
+    write_project(&context, ">=3.12", &[])?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--preview-features", "centralized-project-envs", "--dry-run"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Would create project environment at: .venv
+    Resolved 1 package in [TIME]
+    Would create lockfile at: uv.lock
+    Checked in [TIME]
+    Would make no changes
+    ");
+    Ok(())
+}
+
 #[test]
 fn sync_centralized_env_switch_python() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.11", &[])?;
 
     context
@@ -130,7 +241,9 @@ fn sync_centralized_env_switch_python() -> Result<()> {
 #[test]
 #[cfg(feature = "test-python-managed")]
 fn sync_centralized_env_distinguishes_python_patch() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&[]).with_managed_python_dirs();
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_user_config("centralized-project-envs = true")
+        .with_managed_python_dirs();
     context
         .python_install()
         .arg("3.12.9")
@@ -170,7 +283,9 @@ fn sync_centralized_env_distinguishes_python_patch() -> Result<()> {
 #[test]
 #[cfg(feature = "test-python-managed")]
 fn sync_centralized_env_survives_python_patch_upgrade() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&[]).with_managed_python_dirs();
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_user_config("centralized-project-envs = true")
+        .with_managed_python_dirs();
     context.python_install().arg("3.12.9").assert().success();
     write_project(&context, ">=3.12", &[])?;
 
@@ -220,7 +335,8 @@ fn sync_centralized_env_survives_python_patch_upgrade() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_avoids_project_name_collisions() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     let project_a = context.temp_dir.child("project-a");
     let project_b = context.temp_dir.child("project-b");
     for project in [&project_a, &project_b] {
@@ -257,7 +373,8 @@ fn sync_centralized_env_avoids_project_name_collisions() -> Result<()> {
 #[test]
 #[cfg(unix)]
 fn sync_centralized_env_reuses_symlinked_workspace() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     let project = context.temp_dir.child("project");
     project.create_dir_all()?;
     project.child("pyproject.toml").write_str(
@@ -300,7 +417,8 @@ fn sync_centralized_env_reuses_symlinked_workspace() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_respects_explicit_environments() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &[])?;
 
     context
@@ -333,7 +451,8 @@ fn sync_centralized_env_respects_explicit_environments() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_respects_active_default_environment() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &[])?;
     let environment = context.temp_dir.child(".venv");
     context.venv().arg(environment.path()).assert().success();
@@ -355,7 +474,8 @@ fn sync_centralized_env_respects_active_default_environment() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_virtual_workspace() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     context.temp_dir.child("pyproject.toml").write_str(
         r#"
         [tool.uv.workspace]
@@ -406,7 +526,8 @@ fn sync_centralized_env_virtual_workspace() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_dry_run() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &["iniconfig"])?;
 
     // Reports the persistent centralized environment path.
@@ -432,7 +553,9 @@ fn sync_centralized_env_dry_run() -> Result<()> {
 
 #[test]
 fn cache_prune_removes_and_recreates_centralized_environment() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]).with_cache_dir("cache");
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
+        .with_cache_dir("cache");
     write_project(&context, ">=3.12", &[])?;
 
     context
@@ -450,8 +573,8 @@ fn cache_prune_removes_and_recreates_centralized_environment() -> Result<()> {
     assert!(!target.exists());
     assert_link_target(&link, &target);
 
-    // Without the preview, uv replaces the dangling cache link with a local environment.
-    context.sync().assert().success();
+    // Without centralization, uv replaces the dangling cache link with a local environment.
+    context.sync().arg("--no-config").assert().success();
     link.assert(predicate::path::is_dir());
 
     context
@@ -469,7 +592,8 @@ fn cache_prune_removes_and_recreates_centralized_environment() -> Result<()> {
 
 #[test]
 fn sync_recovers_incomplete_centralized_environment() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &[])?;
     context
         .sync()
@@ -503,6 +627,7 @@ fn sync_recovers_incomplete_centralized_environment() -> Result<()> {
 #[test]
 fn sync_centralized_env_no_cache_uses_dot_venv() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     write_project(&context, ">=3.12", &[])?;
 
@@ -556,7 +681,8 @@ fn sync_centralized_env_no_cache_uses_dot_venv() -> Result<()> {
 
 #[test]
 fn sync_centralized_env_replaces_existing_directory_link() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &[])?;
     let environment = context.temp_dir.child(".venv");
     let previous_target = context.temp_dir.child("previous-target");
@@ -583,6 +709,7 @@ fn sync_centralized_env_replaces_existing_directory_link() -> Result<()> {
 #[test]
 fn sync_centralized_env_with_existing_file() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     write_project(&context, ">=3.12", &[])?;
     let environment = context.temp_dir.child(".venv");
@@ -634,7 +761,8 @@ fn sync_recovers_from_centralized_environment_path_file() -> Result<()> {
 
 #[test]
 fn sync_replaces_cached_venv_redirect_without_removing_target() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.11", &[])?;
     let redirect = context.temp_dir.child(".venv");
 
@@ -652,7 +780,7 @@ fn sync_replaces_cached_venv_redirect_without_removing_target() -> Result<()> {
 
     // Selecting an incompatible interpreter leaves the cache entry in place and replaces only
     // uv's pointer to it with a local environment.
-    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
+    uv_snapshot!(context.filters(), context.sync().args(["--no-config", "--python", "3.11"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
@@ -784,7 +912,8 @@ fn sync_symlinked_venv_redirect_file() -> Result<()> {
 
 #[test]
 fn sync_venv_redirect_file_override() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.11", &[])?;
     context
         .venv()
@@ -857,7 +986,8 @@ fn sync_invalid_venv_redirect_file() -> Result<()> {
 #[cfg(windows)]
 #[test]
 fn sync_centralized_env_replaces_existing_empty_directory() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.12", &[])?;
     context.temp_dir.child(".venv").create_dir_all()?;
 
@@ -878,6 +1008,7 @@ fn sync_centralized_env_replaces_existing_empty_directory() -> Result<()> {
 #[test]
 fn run_and_sync_link_failure_reporting() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     write_project(&context, ">=3.12", &["iniconfig"])?;
     let environment = context.temp_dir.child(".venv");
@@ -943,6 +1074,7 @@ fn run_and_sync_link_failure_reporting() -> Result<()> {
 #[test]
 fn sync_centralized_env_local_environment_removal_failure_is_not_fatal() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     write_project(&context, ">=3.12", &[])?;
     let environment = context.temp_dir.child(".venv");
@@ -973,6 +1105,7 @@ fn sync_centralized_env_local_environment_removal_failure_is_not_fatal() -> Resu
 #[test]
 fn sync_centralized_env_link_creation_failure_preserves_cached_target() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filter((r"\.tmp[a-zA-Z0-9]+", "[TMP]"));
     write_project(&context, ">=3.12", &[])?;
     context
@@ -1004,7 +1137,8 @@ fn sync_centralized_env_link_creation_failure_preserves_cached_target() -> Resul
 
 #[test]
 fn sync_replaces_environment_links_without_removing_cached_targets() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true");
     write_project(&context, ">=3.11", &[])?;
     context
         .sync()
@@ -1018,7 +1152,7 @@ fn sync_replaces_environment_links_without_removing_cached_targets() -> Result<(
     let cache_target = fs_err::read_link(context.temp_dir.child(".venv").path())?;
 
     // A compatible cache link is reused without enabling centralized environments.
-    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.12"), @"
+    uv_snapshot!(context.filters(), context.sync().args(["--no-config", "--python", "3.12"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -1051,6 +1185,7 @@ fn sync_replaces_environment_links_without_removing_cached_targets() -> Result<(
 
     uv_snapshot!(context.filters(), context
         .sync()
+        .arg("--no-config")
         .arg("--python")
         .arg("3.11"), @r#"
     exit_code: 0 (success)
@@ -1062,7 +1197,7 @@ fn sync_replaces_environment_links_without_removing_cached_targets() -> Result<(
     Checked in [TIME]
     "#);
 
-    // Without the preview, uv replaces the indirect cache link with a local environment.
+    // Without centralization, uv replaces the indirect cache link with a local environment.
     environment.assert(predicate::path::is_dir());
 
     // uv rebuilds the linked environment without replacing the link.
@@ -1070,6 +1205,7 @@ fn sync_replaces_environment_links_without_removing_cached_targets() -> Result<(
     fs_err::rename(environment.path(), target.path())?;
     uv_fs::create_symlink(target.path(), environment.path())?;
     uv_snapshot!(context.filters(), context.sync()
+        .arg("--no-config")
         .arg("--python")
         .arg("3.12"), @r#"
     exit_code: 0 (success)

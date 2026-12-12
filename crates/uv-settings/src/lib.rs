@@ -247,6 +247,17 @@ impl FilesystemOptions {
         Ok(None)
     }
 
+    /// Ignore the project environment preference before merging with user and system options.
+    fn from_project(mut options: Options, path: &Path) -> Self {
+        if options.centralized_project_envs.take().is_some() {
+            warn_user!(
+                "Ignoring `centralized-project-envs` in `{}`. Use a user or system `uv.toml`, or select a `uv.toml` with `--config-file`.",
+                path.user_display().cyan()
+            );
+        }
+        Self(options)
+    }
+
     /// Load a [`FilesystemOptions`] from a directory, preferring a `uv.toml` file over a
     /// `pyproject.toml` file.
     fn from_directory(dir: &Path) -> Result<Option<Self>, Error> {
@@ -269,7 +280,10 @@ impl FilesystemOptions {
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
                 let options = validate_uv_toml(&path, parsed)?;
-                return Ok(Some(Self(options.with_origin(Origin::Project))));
+                return Ok(Some(Self::from_project(
+                    options.with_origin(Origin::Project),
+                    &path,
+                )));
             }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -312,7 +326,7 @@ impl FilesystemOptions {
                 let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                return Ok(Some(Self(options)));
+                return Ok(Some(Self::from_project(options, &path)));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -429,6 +443,7 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
         add: _,
         audit: _,
         pip: _,
+        centralized_project_envs: _,
         cache_keys: _,
         override_dependencies: _,
         exclude_dependencies: _,
@@ -591,6 +606,7 @@ fn warn_uv_toml_masked_fields(options: &Options) {
         add: AddOptions { add_bounds },
         audit: _,
         pip,
+        centralized_project_envs: _,
         cache_keys,
         override_dependencies,
         exclude_dependencies,
