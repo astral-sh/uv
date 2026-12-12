@@ -576,6 +576,7 @@ impl BuildContext for BuildDispatch<'_> {
             wheels = Installer::new(venv, self.preview)
                 .with_link_mode(self.link_mode)
                 .with_cache(self.cache)
+                .with_resolution(resolution)
                 .install(wheels)
                 .await
                 .map_err(BuildDispatchError::InstallBuildDependencies)?;

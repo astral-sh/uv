@@ -2263,6 +2263,7 @@
             "package-conflicts",
             "extra-build-dependencies",
             "detect-module-conflicts",
+            "install-ordered",
             "format-command",
             "native-auth",
             "s3-endpoint",

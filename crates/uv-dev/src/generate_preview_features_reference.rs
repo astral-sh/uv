@@ -275,6 +275,12 @@ mod tests {
         The `uv init` command rejects the deprecated `--project` option. To choose where to create a
         project, pass the target directory as a positional argument, such as `uv init my-project`.
 
+        ### `install-ordered` {#install-ordered}
+
+        uv installs packages after their dependencies within each batch of wheels. Independent
+        packages can still install concurrently. See
+        [installation order](../reference/package-installer.md#installation-order) for details.
+
         ### `json-output` {#json-output}
 
         Commands that support `--output-format json`, such as `uv tree`, can produce

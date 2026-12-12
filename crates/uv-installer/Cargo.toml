@@ -45,7 +45,9 @@ anyhow = { workspace = true }
 async-channel = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
+itertools = { workspace = true }
 owo-colors = { workspace = true }
+petgraph = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 same-file = { workspace = true }
