@@ -219,6 +219,17 @@ Or package sources with [Git LFS](https://git-lfs.com):
 $ uv tool install --lfs git+https://github.com/astral-sh/lfs-cowsay
 ```
 
+When developing a tool from a local checkout, use an editable install so Python source changes are
+available without reinstalling the tool:
+
+```console
+$ uv tool install --editable .
+```
+
+For a non-editable local install, use [`cache-keys`](../concepts/cache.md#dynamic-metadata) to
+include source files that affect the build, or configure
+[`reinstall-package`](../concepts/cache.md#dynamic-metadata) to force rebuilds.
+
 As with `uvx`, installations can include additional packages:
 
 ```console
