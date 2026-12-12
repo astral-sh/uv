@@ -669,6 +669,49 @@ async fn binary_payloads_stay_in_archive_without_preview_streaming() -> Result<(
     Ok(())
 }
 
+/// The archive and file digests include executable bits and must agree across decoders.
+#[cfg(feature = "test-python")]
+#[test]
+fn zip_codec_content_addressed_cache() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    let preview = uv_test::test_context!("3.12");
+    context
+        .pip_install()
+        .args(["--preview-features", "content-addressed-cache"])
+        .arg(&wheel)
+        .assert()
+        .success();
+    preview
+        .pip_install()
+        .args(["--preview-features", "content-addressed-cache,zip-codec"])
+        .arg(&wheel)
+        .assert()
+        .success();
+    for bucket in [CacheBucket::Archive, CacheBucket::Files] {
+        let expected = context.cache_files(bucket)?;
+        let actual = preview.cache_files(bucket)?;
+        assert!(!expected.is_empty());
+        assert_eq!(expected.len(), actual.len());
+        for (expected, actual) in expected.iter().zip(&actual) {
+            assert_eq!(
+                expected.strip_prefix(context.cache_dir.path())?,
+                actual.strip_prefix(preview.cache_dir.path())?
+            );
+            assert_eq!(fs_err::read(expected)?, fs_err::read(actual)?);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs_err::metadata(expected)?.permissions().mode(),
+                    fs_err::metadata(actual)?.permissions().mode()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn all_files_except_record_use_archive_file_store_local_serial() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");
