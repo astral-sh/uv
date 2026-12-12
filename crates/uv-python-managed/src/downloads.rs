@@ -51,6 +51,8 @@ use uv_python_types::{
     PythonVariant, PythonVersion,
 };
 
+use crate::compare_build_versions;
+
 #[derive(Error, DebugNoInline)]
 pub enum Error {
     #[error(transparent)]
@@ -253,6 +255,8 @@ impl ManagedPythonDownloadList {
     ) -> impl Iterator<Item = &ManagedPythonDownload> {
         self.iter_all()
             .filter(move |download| download.matches_request(request))
+            // Downloads with the same installation key are sorted by descending build version.
+            .dedup_by(|a, b| a.key == b.key)
     }
 
     /// Return the first [`ManagedPythonDownload`] matching a request, if any.
@@ -1013,7 +1017,7 @@ fn parse_json_downloads(
                 .build
                 .map(|s| Box::leak(s.into_boxed_str()) as &'static str);
 
-            Some(ManagedPythonDownload {
+            let download = ManagedPythonDownload {
                 key: PythonInstallationKey::new_from_version(
                     implementation,
                     &version,
@@ -1023,9 +1027,20 @@ fn parse_json_downloads(
                 url,
                 sha256,
                 build,
-            })
+            };
+            Some((key, download))
         })
-        .sorted_by(|a, b| Ord::cmp(&b.key, &a.key))
+        .sorted_by(|(a_id, a), (b_id, b)| {
+            b.key
+                .cmp(&a.key)
+                .then_with(|| match (b.build(), a.build()) {
+                    (Some(b), Some(a)) => compare_build_versions(b, a),
+                    (b, a) => b.cmp(&a),
+                })
+                // Equivalent build versions can refer to distinct catalog entries.
+                .then_with(|| a_id.cmp(b_id))
+        })
+        .map(|(_, download)| download)
         .collect()
 }
 

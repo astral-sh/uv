@@ -633,7 +633,7 @@ class GraalPyFinder(Finder):
         "aarch64": "aarch64",
     }
 
-    GRAALPY_VERSION_RE = re.compile(r"-(\d+\.\d+\.\d+)$", re.ASCII)
+    GRAALPY_VERSION_RE = re.compile(r"-(\d+(?:\.\d+)+)$", re.ASCII)
     CPY_VERSION_RE = re.compile(r"Python (\d+\.\d+(\.\d+)?)", re.ASCII)
     GRAALPY_ASSET_VERSION_RE = re.compile(r"graalpy(\d+\.\d+(\.\d+)?)-", re.ASCII)
     PLATFORM_RE = re.compile(r"(\w+)-(\w+)\.(?:zip|tar\.gz)$", re.ASCII)
@@ -660,6 +660,8 @@ class GraalPyFinder(Finder):
             if not m:
                 continue
             graalpy_version = m.group(1)
+            graalpy_version_parts = tuple(map(int, graalpy_version.split(".")))
+            is_lts = graalpy_version_parts[:2] == (25, 0)
             for asset in release["assets"]:
                 url = asset["browser_download_url"]
                 m = self.PLATFORM_RE.search(url)
@@ -695,12 +697,18 @@ class GraalPyFinder(Finder):
                     build=graalpy_version,
                     sha256=sha256,
                 )
-                # Only keep the latest GraalPy version of each arch/platform
-                key = (python_version, arch, platform)
-                if key not in results or graalpy_version > results[key].build:
+                # Keep the latest build of the 25.0 LTS line alongside feature releases.
+                key = (python_version, arch, platform, is_lts)
+                if key not in results or graalpy_version_parts > tuple(
+                    map(int, results[key].build.split("."))
+                ):
                     results[key] = download
 
-        return list(results.values())
+        return sorted(
+            results.values(),
+            key=lambda download: tuple(map(int, download.build.split("."))),
+            reverse=True,
+        )
 
     def _normalize_arch(self, arch: str) -> Arch:
         return Arch(self.ARCH_MAPPING.get(arch, arch), None)
@@ -776,6 +784,9 @@ def render(downloads: list[PythonDownload]) -> None:
     results = {}
     for download in downloads:
         key = download.key()
+        # GraalPy feature and LTS builds can share a Python version and platform.
+        if download.implementation == ImplementationName.GRAALPY and key in results:
+            key = f"{key}-{download.build}"
         if (download.version.major, download.version.minor) < (3, 8):
             logger.info(
                 "Skipping unsupported version %s%s",
