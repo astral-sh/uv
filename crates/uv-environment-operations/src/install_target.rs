@@ -193,9 +193,7 @@ impl<'lock> Installable<'lock> for InstallTarget<'lock> {
                 .chain(legacy_dev)
                 .any(|group| self.includes_group(Some(root.name()), group, groups))
         } else {
-            root.dependency_groups()
-                .keys()
-                .chain(root.resolved_dependency_groups().keys())
+            root.group_names()
                 .any(|group| self.includes_group(Some(root.name()), group, groups))
         };
         includes_root_group.then_some(root.name())
@@ -669,12 +667,7 @@ impl<'lock> InstallTarget<'lock> {
                     .packages()
                     .iter()
                     .filter(|package| roots.contains(package.name()))
-                    .flat_map(|package| {
-                        package
-                            .provides_extras()
-                            .iter()
-                            .chain(package.optional_dependencies().keys())
-                    })
+                    .flat_map(Package::extra_names)
                     .collect::<FxHashSet<_>>();
 
                 for extra in extras.explicit_names() {
@@ -729,12 +722,7 @@ impl<'lock> InstallTarget<'lock> {
                     .packages()
                     .iter()
                     .filter(|package| roots.contains(package.name()))
-                    .flat_map(|package| {
-                        package
-                            .dependency_groups()
-                            .keys()
-                            .chain(package.resolved_dependency_groups().keys())
-                    })
+                    .flat_map(Package::group_names)
                     .chain(lock.dependency_groups().keys())
                     .collect::<FxHashSet<_>>();
                 for group in groups.explicit_names() {
@@ -769,18 +757,13 @@ impl<'lock> InstallTarget<'lock> {
                     .flatten()
                     .map(Package::name);
                 let roots = self.roots().chain(workspace_root).collect::<FxHashSet<_>>();
+                // Reject groups added to the workspace after the lock was written.
                 let member_groups = lock
                     .packages()
                     .iter()
                     .filter(|package| roots.contains(package.name()))
-                    .flat_map(|package| {
-                        // Reject groups added to the workspace after the lock was written.
-                        package
-                            .dependency_groups()
-                            .keys()
-                            .chain(package.resolved_dependency_groups().keys())
-                            .map(Cow::Borrowed)
-                    });
+                    .flat_map(Package::group_names)
+                    .map(Cow::Borrowed);
 
                 // Groups defined directly on a non-project workspace root are not members.
                 let workspace_groups = workspace

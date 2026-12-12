@@ -390,14 +390,14 @@ pub async fn pip_sync(
         // Convert the extras and groups specifications into a concrete form.
         let extras = extras.with_defaults(DefaultExtras::default());
         let extras = extras
-            .extra_names(lock.extras.iter())
+            .extra_names(lock.extras.iter().flatten())
             .cloned()
             .collect::<Vec<_>>();
 
         let groups =
             pylock_groups.with_defaults(DefaultGroups::from_groups(lock.default_groups.clone()));
         let groups = groups
-            .group_names(lock.dependency_groups.iter())
+            .group_names(lock.dependency_groups.iter().flatten())
             // PEP 751 allows synthetic default groups that aren't publicly selectable.
             .chain(
                 lock.default_groups

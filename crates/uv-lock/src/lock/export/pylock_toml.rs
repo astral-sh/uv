@@ -56,8 +56,10 @@ fn each_element_on_its_line_array(elements: impl Iterator<Item = impl Into<Value
             value
         })
         .collect::<Array>();
-    array.set_trailing_comma(true);
-    array.set_trailing("\n");
+    if !array.is_empty() {
+        array.set_trailing_comma(true);
+        array.set_trailing("\n");
+    }
     array
 }
 
@@ -267,10 +269,12 @@ pub struct PylockToml {
     environments: Option<Vec<MarkerTree>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_python: Option<RequiresPython>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub extras: Vec<ExtraName>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub dependency_groups: Vec<GroupName>,
+    // PEP 751 uses explicit empty arrays to signal that a multi-use lock file
+    // has no extras or dependency groups to offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extras: Option<Vec<ExtraName>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency_groups: Option<Vec<GroupName>>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub default_groups: Vec<GroupName>,
     pub packages: Vec<PylockTomlPackage>,
@@ -494,15 +498,6 @@ impl<'lock> PylockToml {
         // Use the `requires-python` from the target lockfile.
         let requires_python = resolution.requires_python.clone();
 
-        // We don't support locking for multiple extras at time of writing.
-        let extras = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let dependency_groups = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let default_groups = vec![];
-
         // We don't support attestation identities at time of writing.
         let attestation_identities = vec![];
 
@@ -672,9 +667,9 @@ impl<'lock> PylockToml {
             created_by,
             environments: None,
             requires_python: Some(requires_python),
-            extras,
-            dependency_groups,
-            default_groups,
+            extras: None,
+            dependency_groups: None,
+            default_groups: vec![],
             packages,
             attestation_identities,
         })
@@ -773,15 +768,6 @@ impl<'lock> PylockToml {
 
         // The created by field is always `uv` at time of writing.
         let created_by = "uv".to_string();
-
-        // We don't support locking for multiple extras at time of writing.
-        let extras = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let dependency_groups = vec![];
-
-        // We don't support locking for multiple dependency groups at time of writing.
-        let default_groups = vec![];
 
         // We don't support attestation identities at time of writing.
         let attestation_identities = vec![];
@@ -989,9 +975,9 @@ impl<'lock> PylockToml {
                 Some(target.lock().simplified_supported_environments())
             },
             requires_python: Some(requires_python),
-            extras,
-            dependency_groups,
-            default_groups,
+            extras: None,
+            dependency_groups: None,
+            default_groups: vec![],
             packages,
             attestation_identities,
         })
@@ -1112,19 +1098,19 @@ impl<'lock> PylockToml {
         if let Some(ref requires_python) = self.requires_python {
             doc.insert("requires-python", value(requires_python.to_string()));
         }
-        if !self.extras.is_empty() {
+        if let Some(extras) = &self.extras {
             doc.insert(
                 "extras",
                 value(each_element_on_its_line_array(
-                    self.extras.iter().map(ToString::to_string),
+                    extras.iter().map(ToString::to_string),
                 )),
             );
         }
-        if !self.dependency_groups.is_empty() {
+        if let Some(dependency_groups) = &self.dependency_groups {
             doc.insert(
                 "dependency-groups",
                 value(each_element_on_its_line_array(
-                    self.dependency_groups.iter().map(ToString::to_string),
+                    dependency_groups.iter().map(ToString::to_string),
                 )),
             );
         }
@@ -2083,4 +2069,23 @@ where
         .to_timestamp(DateTime::from_parts(date, time))
         .map_err(serde::de::Error::custom)?;
     Ok(Some(timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+
+    use super::PylockToml;
+
+    #[test]
+    fn roundtrip_empty_extras_and_absent_groups() {
+        let input = indoc! {r#"
+            lock-version = "1.0"
+            created-by = "uv"
+            extras = []
+            packages = []
+        "#};
+        let lock: PylockToml = toml::from_str(input).expect("valid pylock.toml");
+        assert_eq!(lock.to_toml().expect("serialize pylock.toml"), input);
+    }
 }

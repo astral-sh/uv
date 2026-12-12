@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::mem;
+use std::{iter, mem};
 
 use either::Either;
 use petgraph::algo::kosaraju_scc;
@@ -12,7 +12,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use uv_configuration::{
     DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults, InstallOptions,
 };
-use uv_normalize::{ExtraName, PackageName};
+use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep508::{ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra};
 use uv_pypi_types::{ConflictItem, ConflictSet, Conflicts};
 
@@ -38,6 +38,37 @@ mod requirements_txt;
 enum VirtualPackages {
     Include,
     Exclude,
+}
+
+/// Look up the unpruned root packages for an export.
+///
+/// When exporting a workspace member, the workspace root may contribute only dependency groups.
+fn export_roots<'lock>(
+    target: &impl Installable<'lock>,
+    prune: &[PackageName],
+    groups: &DependencyGroupsWithDefaults,
+) -> impl Iterator<Item = Result<(&'lock Package, InstallableRootKind), LockError>> {
+    target
+        .roots()
+        .map(|root| (root, InstallableRootKind::Production))
+        .chain(
+            target
+                .group_root(groups)
+                .map(|root| (root, InstallableRootKind::DependencyGroups)),
+        )
+        .filter(|(root_name, _)| !prune.contains(root_name))
+        .map(|(root_name, root_kind)| {
+            let package = target
+                .lock()
+                .find_by_name(root_name)
+                .map_err(|_| LockErrorKind::MultipleRootPackages {
+                    name: root_name.clone(),
+                })?
+                .ok_or_else(|| LockErrorKind::MissingRootPackage {
+                    name: root_name.clone(),
+                })?;
+            Ok((package, root_kind))
+        })
 }
 
 /// A flat requirement, with its associated marker.
@@ -68,43 +99,75 @@ impl<'lock> ExportableRequirements<'lock> {
         install_options: &'lock InstallOptions,
         virtual_packages: VirtualPackages,
     ) -> Result<Self, LockError> {
+        Self::from_lock_with_selection_markers(
+            target,
+            prune,
+            extras,
+            groups,
+            annotate,
+            install_options,
+            virtual_packages,
+            |_| MarkerTree::TRUE,
+            |_, _| MarkerTree::TRUE,
+        )
+    }
+
+    /// Build the export graph with a marker for each selected root extra and dependency group.
+    ///
+    /// For selections fixed at export time, both callbacks return [`MarkerTree::TRUE`].
+    /// For a multi-use `pylock.toml`, they return conditions the installer evaluates.
+    /// The graph combines markers along each dependency path with `and`, then combines
+    /// alternative paths to the same package with `or`.
+    ///
+    /// For example, suppose the `pdf` extra requires `renderer[fonts]` and the non-default
+    /// `docs` group requires `renderer`. Either selection installs `renderer`, so its marker
+    /// is `'pdf' in extras or 'docs' in dependency_groups`. Only `pdf` requests `fonts`,
+    /// so a package needed only by `renderer[fonts]` gets the marker `'pdf' in extras`.
+    /// If the project also requires `renderer` unconditionally, `renderer` needs no marker
+    /// and the condition on its optional dependency stays the same.
+    ///
+    /// The group callback receives the owning package, or `None` for a workspace without a
+    /// root project. Production roots remain unconditional.
+    fn from_lock_with_selection_markers(
+        target: &impl Installable<'lock>,
+        prune: &[PackageName],
+        extras: &ExtrasSpecificationWithDefaults,
+        groups: &DependencyGroupsWithDefaults,
+        annotate: bool,
+        install_options: &'lock InstallOptions,
+        virtual_packages: VirtualPackages,
+        extra_selection_marker: impl Fn(&ExtraName) -> MarkerTree,
+        group_selection_marker: impl Fn(Option<&PackageName>, &GroupName) -> MarkerTree,
+    ) -> Result<Self, LockError> {
         let size_guess = target.lock().packages.len();
         let mut graph = Graph::<Node<'lock>, Edge<'lock>>::with_capacity(size_guess, size_guess);
         let mut node_by_package = vec![None; size_guess];
 
         let mut queue: VecDeque<(PackageIndex, Option<&ExtraName>)> = VecDeque::new();
         let mut seen = FxHashSet::default();
-        let mut activated_items = FxHashSet::default();
+
+        // A `ConflictItem` identifies a root package or one of its extras or dependency groups.
+        // The value is the marker under which that item is selected directly for export.
+        // Even without declared conflicts, the solver uses this key to look up the marker
+        // for a selected extra and propagate it to the extra's dependencies. The same key
+        // identifies the item's conflict variable, if any.
+        let mut root_selection_markers = FxHashMap::default();
+
+        let group_marker = |package: Option<&PackageName>, group: &GroupName| {
+            target
+                .includes_group(package, group, groups)
+                .then(|| group_selection_marker(package, group))
+        };
 
         let root = graph.add_node(Node::Root);
 
         // Add the workspace packages and any additional dependency-group roots to the queue.
-        for (root_name, root_kind) in target
-            .roots()
-            .map(|root| (root, InstallableRootKind::Production))
-            .chain(
-                target
-                    .group_root(groups)
-                    .map(|root| (root, InstallableRootKind::DependencyGroups)),
-            )
-        {
-            if prune.contains(root_name) {
-                continue;
-            }
-
-            let dist = target
-                .lock()
-                .find_by_name(root_name)
-                .map_err(|_| LockErrorKind::MultipleRootPackages {
-                    name: root_name.clone(),
-                })?
-                .ok_or_else(|| LockErrorKind::MissingRootPackage {
-                    name: root_name.clone(),
-                })?;
+        for export_root in export_roots(target, prune, groups) {
+            let (dist, root_kind) = export_root?;
 
             if root_kind == InstallableRootKind::Production && groups.prod() {
-                // Track the activated package in the list of known conflicts.
-                activated_items.insert(ConflictItem::from(dist.id.name.clone()));
+                let marker = MarkerTree::TRUE;
+                root_selection_markers.insert(ConflictItem::from(dist.id.name.clone()), marker);
 
                 let package_index = target.lock().by_id[&dist.id];
 
@@ -115,7 +178,7 @@ impl<'lock> ExportableRequirements<'lock> {
                     root,
                     index,
                     Edge::Prod {
-                        marker: MarkerTree::TRUE,
+                        marker,
                         dep_extras: Vec::new(),
                     },
                 );
@@ -124,19 +187,23 @@ impl<'lock> ExportableRequirements<'lock> {
                 queue.push_back((package_index, None));
                 for extra in extras.extra_names(dist.optional_dependencies.keys()) {
                     queue.push_back((package_index, Some(extra)));
-                    activated_items
-                        .insert(ConflictItem::from((dist.id.name.clone(), extra.clone())));
+                    root_selection_markers.insert(
+                        ConflictItem::from((dist.id.name.clone(), extra.clone())),
+                        extra_selection_marker(extra),
+                    );
                 }
             }
 
             // Add any development dependencies.
-            for (group, dependencies) in dist
-                .dependency_groups
-                .iter()
-                .filter(|(group, _)| target.includes_group(Some(&dist.id.name), group, groups))
-            {
+            for (group, dependencies) in &dist.dependency_groups {
+                let Some(marker) = group_marker(Some(&dist.id.name), group) else {
+                    continue;
+                };
                 // Empty selected groups still participate in conflicts.
-                activated_items.insert(ConflictItem::from((dist.id.name.clone(), group.clone())));
+                root_selection_markers.insert(
+                    ConflictItem::from((dist.id.name.clone(), group.clone())),
+                    marker,
+                );
 
                 for dep in dependencies {
                     if prune.contains(&dep.package_id.name) {
@@ -156,7 +223,7 @@ impl<'lock> ExportableRequirements<'lock> {
                         root,
                         dep_index,
                         Edge::Prod {
-                            marker: dep.simplified_marker.as_simplified_marker_tree(),
+                            marker: marker.and(dep.simplified_marker.as_simplified_marker_tree()),
                             dep_extras: dep.extra.iter().collect(),
                         },
                     );
@@ -176,25 +243,22 @@ impl<'lock> ExportableRequirements<'lock> {
 
         // Add requirements that are exclusive to the workspace root (e.g., dependency groups in
         // non-project workspace roots).
-        let root_requirements = target
-            .lock()
-            .requirements()
-            .iter()
-            .chain(
-                target
-                    .lock()
-                    .dependency_groups()
+        let workspace_groups =
+            target
+                .lock()
+                .dependency_groups()
+                .iter()
+                .filter_map(|(group, requirements)| {
+                    group_marker(None, group).map(|marker| (requirements, marker))
+                });
+        let root_requirements = iter::once((target.lock().requirements(), MarkerTree::TRUE))
+            .chain(workspace_groups)
+            .flat_map(|(requirements, marker)| {
+                requirements
                     .iter()
-                    .filter_map(|(group, deps)| {
-                        if target.includes_group(None, group, groups) {
-                            Some(deps)
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten(),
-            )
-            .filter(|dep| !prune.contains(&dep.name))
+                    .map(move |requirement| (requirement, marker))
+            })
+            .filter(|(requirement, _)| !prune.contains(&requirement.name))
             .collect::<Vec<_>>();
 
         // Index the lockfile by package name, to avoid making multiple passes over the lockfile.
@@ -202,7 +266,7 @@ impl<'lock> ExportableRequirements<'lock> {
             let by_name: FxHashMap<_, Vec<_>> = {
                 let names = root_requirements
                     .iter()
-                    .map(|dep| &dep.name)
+                    .map(|(requirement, _)| &requirement.name)
                     .collect::<FxHashSet<_>>();
                 target.lock().packages().iter().fold(
                     FxHashMap::with_capacity_and_hasher(size_guess, FxBuildHasher),
@@ -215,7 +279,7 @@ impl<'lock> ExportableRequirements<'lock> {
                 )
             };
 
-            for requirement in root_requirements {
+            for (requirement, root_marker) in root_requirements {
                 for dist in by_name.get(&requirement.name).into_iter().flatten() {
                     // Determine whether this entry is relevant for the requirement by
                     // intersecting and simplifying the markers.
@@ -234,7 +298,7 @@ impl<'lock> ExportableRequirements<'lock> {
                         root,
                         dep_index,
                         Edge::Prod {
-                            marker,
+                            marker: root_marker.and(marker),
                             dep_extras: requirement.extras.iter().collect(),
                         },
                     );
@@ -333,7 +397,7 @@ impl<'lock> ExportableRequirements<'lock> {
         let mut reachability = conflict_marker_reachability(
             &graph,
             root,
-            &activated_items,
+            &root_selection_markers,
             target.lock().conflicts(),
             include_package,
         )?;
@@ -423,11 +487,11 @@ impl Edge<'_> {
 fn conflict_marker_reachability<'lock>(
     graph: &Graph<Node<'lock>, Edge<'lock>>,
     root: NodeIndex,
-    known_conflicts: &FxHashSet<ConflictItem>,
+    root_selection_markers: &FxHashMap<ConflictItem, MarkerTree>,
     conflicts: &Conflicts,
     include_package: impl Fn(&Package) -> bool,
 ) -> Result<FxHashMap<NodeIndex, MarkerTree>, LockError> {
-    let variables = ConflictVariables::from_graph(graph, known_conflicts, conflicts);
+    let variables = ConflictVariables::from_graph(graph, root_selection_markers, conflicts);
 
     // Give each requested package extra its own reachability node. For `a -> foo[ssl]`, the
     // edge reaches both `foo` and `foo[ssl]`; the optional dependencies of `foo[ssl]` leave
@@ -466,15 +530,14 @@ fn conflict_marker_reachability<'lock>(
         if let Node::Package(package) = graph[package_index] {
             let item = ConflictItem::from((package.name().clone(), extra.clone()));
             solver.nodes[extra_index].extra_fact = variables.by_item.get(&item).copied();
-            if known_conflicts.contains(&item) {
-                // Selected extras belong to unique, unconditionally reached production roots.
-                solver.add_reachability(extra_index, MarkerTree::TRUE);
+            if let Some(&marker) = root_selection_markers.get(&item) {
+                solver.add_reachability(extra_index, marker);
             }
         }
     }
-    for item in known_conflicts {
+    for (item, &marker) in root_selection_markers {
         if let Some(&fact) = variables.by_item.get(item) {
-            solver.activations[fact] = MarkerTree::TRUE;
+            solver.activations[fact] = marker;
         }
     }
     solver.add_reachability(root.index(), MarkerTree::TRUE);
@@ -526,7 +589,7 @@ struct ConflictVariables {
 impl ConflictVariables {
     fn from_graph(
         graph: &Graph<Node<'_>, Edge<'_>>,
-        known_conflicts: &FxHashSet<ConflictItem>,
+        root_selection_markers: &FxHashMap<ConflictItem, MarkerTree>,
         conflicts: &Conflicts,
     ) -> Self {
         let mut referenced_names = FxHashSet::default();
@@ -561,7 +624,7 @@ impl ConflictVariables {
         for item in &conflict_items {
             add_fact((*item).clone());
         }
-        for item in known_conflicts {
+        for item in root_selection_markers.keys() {
             add_fact(item.clone());
         }
 
@@ -656,11 +719,12 @@ fn resolve_marker_bindings(
 
     let mut overrides = FxHashMap::default();
     for (fact, bindings) in aliases {
-        // Selected facts are present from the root; requested facts become present at the target.
-        let mut pending = if solver.activations[fact].is_true() {
-            vec![root]
-        } else {
+        // A root selection binds the name even when its activation is conditional.
+        // A dependency request binds the name starting at the target.
+        let mut pending = if solver.activations[fact].is_false() {
             Vec::new()
+        } else {
+            vec![root]
         };
         pending.extend(requests[fact].iter().map(|&edge| {
             graph
@@ -780,7 +844,12 @@ impl SymbolicExportReachability {
             .collect::<Vec<_>>();
 
         let mut reached = vec![false; self.nodes.len()];
-        let mut pending = self.queue.iter().copied().collect::<Vec<_>>();
+        let mut pending = self
+            .queue
+            .iter()
+            .copied()
+            .filter(|&index| self.nodes[index].marker.is_true())
+            .collect::<Vec<_>>();
         while let Some(source) = pending.pop() {
             if mem::replace(&mut reached[source], true) {
                 continue;
