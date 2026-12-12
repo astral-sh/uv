@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.14.0
+
+Unreleased.
+
+### Breaking changes
+
+- **Remove the legacy tar backend** ([#23375](https://github.com/astral-sh/uv/pull/23375))
+
+  uv now ignores `UV_LEGACY_TAR_BACKEND` and always uses `tar-codec`, the default since uv 0.13.0.
+
+  If uv rejects a source distribution that worked with `UV_LEGACY_TAR_BACKEND=1`, please [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
+
+- **Require a valid cache tag before cleaning or pruning** ([#23609](https://github.com/astral-sh/uv/pull/23609))
+
+  `uv cache clean` and `uv cache prune` now require a valid `CACHEDIR.TAG` in a nonempty cache directory. This helps prevent accidental deletion if `UV_CACHE_DIR` points to the wrong directory.
+
+  To bypass the check, confirm that the directory is your uv cache, then pass `--force`.
+
+- **Match PyPI's rules for wheel script entry points** ([#23558](https://github.com/astral-sh/uv/pull/23558))
+
+  uv and `uv_build` now reject console and GUI script names containing characters other than letters, numbers, `.`, `-`, and `_`.
+
+  Rename invalid scripts (e.g., `foo+bar` to `foo-bar`) and rebuild the wheel. If scripts are missing after installation, check that `entry_points.txt` uses LF or CRLF line endings.
+
+- **Require `--refresh` to downgrade a lockfile revision** ([#23607](https://github.com/astral-sh/uv/pull/23607))
+
+  uv can still read newer lockfile revisions, but now refuses updates that would lower the revision and risk losing fields.
+
+  Upgrade uv to keep the newer revision, or pass `--refresh` to `uv lock` to allow the downgrade.
+
+- **Limit nesting in environment markers** ([#23654](https://github.com/astral-sh/uv/pull/23654))
+
+  To prevent stack overflows, uv now rejects PEP 508 environment markers with more than 32 levels of nested parentheses.
+
+  Remove redundant parentheses from your own markers. If a marker comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
+
+- **Limit nesting in dependency group includes** ([#23679](https://github.com/astral-sh/uv/pull/23679))
+
+  uv now rejects chains of more than 32 nested `include-group` entries in `[dependency-groups]`.
+
+  Shorten the chain by including the groups you need directly.
+
 ## 0.13.14
 
 Released on 2026-12-10.
