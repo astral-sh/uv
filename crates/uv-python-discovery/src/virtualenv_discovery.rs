@@ -119,7 +119,11 @@ pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
         };
         let redirect = dot_venv.is_file();
         let root = if redirect {
-            read_venv_redirect(&dot_venv)?
+            match read_venv_redirect(&dot_venv) {
+                Ok(target) => target,
+                Err(_) if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) => dot_venv,
+                Err(err) => return Err(err.into()),
+            }
         } else if metadata.is_dir() || metadata.is_symlink() {
             dot_venv
         } else {

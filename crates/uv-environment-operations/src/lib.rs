@@ -210,10 +210,12 @@ fn existing_project_environment(
         Err(uv_python_interpreter::PythonEnvironmentError::InvalidEnvironment(inner)) => {
             match inner.kind {
                 InvalidEnvironmentKind::NotDirectory => {
-                    return Err(EnvironmentError::InvalidProjectEnvironmentDir(
-                        root.to_path_buf(),
-                        inner.kind.to_string(),
-                    ));
+                    if !matches!(policy, ProjectEnvironmentPolicy::Optional) {
+                        return Err(EnvironmentError::InvalidProjectEnvironmentDir(
+                            root.to_path_buf(),
+                            inner.kind.to_string(),
+                        ));
+                    }
                 }
                 InvalidEnvironmentKind::MissingExecutable(_) => {
                     if !matches!(policy, ProjectEnvironmentPolicy::Optional)
@@ -453,6 +455,9 @@ pub fn resolve_project_env(
             if err.kind() == io::ErrorKind::NotFound || path.is_dir() {
                 return Ok(root);
             }
+            if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
+                return Ok(root);
+            }
             return Err(err.into());
         }
     };
@@ -463,6 +468,9 @@ pub fn resolve_project_env(
                 reference: path.to_path_buf(),
                 target: None,
             });
+        }
+        if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
+            return Ok(ProjectEnvironmentRoot::from_path(path.to_path_buf(), cache));
         }
         return Err(EnvironmentError::InvalidProjectEnvironmentDir(
             target,

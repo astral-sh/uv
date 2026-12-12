@@ -915,6 +915,14 @@ fn python_find_venv_redirect_file() -> Result<()> {
     ----- stderr -----
     error: Broken virtual environment `[TEMP_DIR]/missing`: missing `pyvenv.cfg`
     ");
+
+    // An empty `.venv` file is ignored when preview is disabled.
+    redirect.write_str("")?;
+    uv_snapshot!(context.filters(), context.python_find(), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.12]
+    ");
     Ok(())
 }
 

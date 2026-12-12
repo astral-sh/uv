@@ -854,6 +854,39 @@ fn sync_invalid_venv_redirect_file() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sync_empty_or_invalid_venv_file_without_preview() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    write_project(&context, ">=3.12", &[])?;
+    let redirect = context.temp_dir.child(".venv");
+
+    // Without preview enabled, an empty `.venv` file is treated as a regular non-directory file.
+    redirect.write_str("")?;
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Project virtual environment directory `[VENV]/` cannot be used because expected directory but found a file
+    ");
+
+    // Without preview enabled, a `.venv` file pointing to a missing directory is not treated as a redirect.
+    redirect.write_str("missing\n")?;
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Project virtual environment directory `[VENV]/` cannot be used because expected directory but found a file
+    ");
+
+    // With preview enabled, the empty redirect file error is surfaced.
+    redirect.write_str("")?;
+    uv_snapshot!(context.filters(), context.sync().arg("--preview-features")
+        .arg("venv-redirect-files"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Virtual environment redirect file at `.venv` is empty
+    ");
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn sync_centralized_env_replaces_existing_empty_directory() -> Result<()> {
