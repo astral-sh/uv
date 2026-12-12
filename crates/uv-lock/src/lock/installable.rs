@@ -141,18 +141,7 @@ pub trait Installable<'lock> {
         build_options: &BuildOptions,
         install_options: &InstallOptions,
     ) -> Result<Resolution, LockError> {
-        let resolve_root = |root_name: &PackageName| {
-            self.lock()
-                .find_by_name(root_name)
-                .map_err(|_| LockErrorKind::MultipleRootPackages {
-                    name: root_name.clone(),
-                })?
-                .ok_or_else(|| {
-                    LockError::from(LockErrorKind::MissingRootPackage {
-                        name: root_name.clone(),
-                    })
-                })
-        };
+        let resolve_root = |name: &PackageName| self.lock().find_root_package(name);
         let roots = self
             .roots()
             .map(&resolve_root)
