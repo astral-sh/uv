@@ -512,8 +512,6 @@ jobs:
   check-wheels:
     name: check wheel contents
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
-    env:
-      UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -538,4 +536,4 @@ jobs:
           merge-multiple: true
 
       - name: check wheel contents
-        run: uv run scripts/check_uv_wheel_contents.py wheels/*
+        run: uv run --no-config --script scripts/check_uv_wheel_contents.py wheels/*

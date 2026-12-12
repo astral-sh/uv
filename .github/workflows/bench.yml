@@ -113,7 +113,7 @@ jobs:
         id: profiles
         # Only public main pushes produce reusable baseline profiles.
         if: ${{ github.repository == 'astral-sh/uv' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: ./target/debug/uv run --script scripts/codspeed-profiles.py start "$RUNNER_TEMP/codspeed-walltime" walltime >> "$GITHUB_OUTPUT"
+        run: ./target/debug/uv run --no-config --script scripts/codspeed-profiles.py start "$RUNNER_TEMP/codspeed-walltime" walltime >> "$GITHUB_OUTPUT"
 
       - name: "Run benchmarks"
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
@@ -124,7 +124,7 @@ jobs:
 
       - name: "Finish profile capture"
         if: ${{ always() && steps.profiles.outcome == 'success' }}
-        run: ./target/debug/uv run --script scripts/codspeed-profiles.py finish "$RUNNER_TEMP/codspeed-walltime"
+        run: ./target/debug/uv run --no-config --script scripts/codspeed-profiles.py finish "$RUNNER_TEMP/codspeed-walltime"
 
       - name: "Upload benchmark profiles"
         if: ${{ steps.profiles.outcome == 'success' }}
@@ -189,7 +189,7 @@ jobs:
         id: profiles
         # Only public main pushes produce reusable baseline profiles.
         if: ${{ github.repository == 'astral-sh/uv' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: ./target/debug/uv run --script scripts/codspeed-profiles.py start "$RUNNER_TEMP/codspeed-simulation" simulation >> "$GITHUB_OUTPUT"
+        run: ./target/debug/uv run --no-config --script scripts/codspeed-profiles.py start "$RUNNER_TEMP/codspeed-simulation" simulation >> "$GITHUB_OUTPUT"
 
       - name: "Run benchmarks"
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
@@ -200,7 +200,7 @@ jobs:
 
       - name: "Finish profile capture"
         if: ${{ always() && steps.profiles.outcome == 'success' }}
-        run: ./target/debug/uv run --script scripts/codspeed-profiles.py finish "$RUNNER_TEMP/codspeed-simulation"
+        run: ./target/debug/uv run --no-config --script scripts/codspeed-profiles.py finish "$RUNNER_TEMP/codspeed-simulation"
 
       - name: "Upload benchmark profiles"
         if: ${{ steps.profiles.outcome == 'success' }}
