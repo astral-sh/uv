@@ -15,12 +15,12 @@ use uv_auth::Service;
 use uv_cache::CacheArgs;
 use uv_configuration::RequirementsInput;
 use uv_configuration::{
-    AddBoundsKind, AnnotationStyle, AuditOutputFormat, AuthorFrom, ColorChoice,
+    AddBoundsKind, AnnotationStyle, Attestations, AuditOutputFormat, AuthorFrom, ColorChoice,
     ExcludeNewerPackageEntry, ExportFormat, ForkStrategy, IndexStrategy, KeyringProviderType,
-    ListFormat, PackageNameSpecifier, PipCompileFormat, PipInstallFormat, PrereleaseMode,
-    PrereleasePackageEntry, ProjectBuildBackend, PythonListFormat, ResolutionMode, SyncFormat,
-    TargetTriple, TreeFormat, TrustedHost, TrustedPublishing, VersionBump, VersionBumpSpec,
-    VersionControlSystem, VersionFormat,
+    ListFormat, MetadataOutputVersion, PackageNameSpecifier, PipCompileFormat, PipInstallFormat,
+    PrereleaseMode, PrereleasePackageEntry, ProjectBuildBackend, PythonListFormat, ResolutionMode,
+    SyncFormat, TargetTriple, TreeFormat, TrustedHost, TrustedPublishing, VersionBump,
+    VersionBumpSpec, VersionControlSystem, VersionFormat,
 };
 use uv_distribution_types::{
     ConfigSettingEntry, ConfigSettingPackageEntry, ExcludeNewerOverride, Index, IndexName,
@@ -3179,10 +3179,10 @@ pub struct InitArgs {
     #[arg(long, value_enum, conflicts_with = "script")]
     vcs: Option<VersionControlSystem>,
 
-    /// Initialize a build-backend of choice for the project.
+    /// Initialize a build-backend of choice for the project [env: UV_INIT_BUILD_BACKEND=]
     ///
     /// Implicitly sets `--package`.
-    #[arg(long, value_enum, conflicts_with_all=["script", "no_package"], env = EnvVars::UV_INIT_BUILD_BACKEND)]
+    #[arg(long, value_enum, conflicts_with_all=["script", "no_package"])]
     build_backend: Option<ProjectBuildBackend>,
 
     /// Invalid option name for build backend.
@@ -3964,7 +3964,7 @@ pub struct AddArgs {
     pub constraints: Vec<Maybe<RequirementsInput>>,
 
     /// Apply this marker to all added packages.
-    #[arg(long, short, value_parser = MarkerTree::from_str, value_hint = ValueHint::Other)]
+    #[arg(long, short, value_parser = MarkerTree::parse_environment, value_hint = ValueHint::Other)]
     pub marker: Option<MarkerTree>,
 
     /// Add the requirements to the development dependency group [env: UV_DEV=]
@@ -4968,9 +4968,9 @@ pub struct CheckArgs {
     /// Accepts either a version (e.g., `0.0.1`) which will be treated as an exact pin,
     /// a version specifier (e.g., `>=0.0.1`), or `latest` to use the latest available version.
     ///
-    /// By default, the exact version resolved in `uv.lock` will be used when `ty` is a project
-    /// dependency or a dependency in the project's `dev` group. Otherwise, a constrained version
-    /// range of ty will be used (e.g., `>=0.0,<0.1`).
+    /// By default, uv uses the exact version resolved in `uv.lock` when `ty` is a project
+    /// dependency or a dependency in the project's `dev` group. Otherwise, uv uses the latest
+    /// available version of ty that satisfies `>=0,<2`.
     #[arg(long, value_hint = ValueHint::Other)]
     pub ty_version: Option<String>,
 
@@ -5249,9 +5249,7 @@ pub enum ToolCommand {
     /// If a tool was installed with version constraints, they will be respected on upgrade — to
     /// upgrade a tool beyond the originally provided constraints, use `uv tool install` again.
     ///
-    /// If a tool was installed with specific settings, they will be respected on upgraded. For
-    /// example, if `--prereleases allow` was provided during installation, it will continue to be
-    /// respected in upgrades.
+    /// If you installed a tool with `--prerelease allow`, upgrades will also allow pre-releases.
     #[command(alias = "update")]
     Upgrade(ToolUpgradeArgs),
     /// List installed tools.
@@ -7078,7 +7076,7 @@ pub struct PackageBuildIsolationArgs {
     no_build_isolation_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct ReinstallArgs {
     /// Reinstall all packages, regardless of whether they're already installed. Implies
@@ -7105,7 +7103,7 @@ pub struct ReinstallArgs {
     reinstall_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
     /// Compile Python files to bytecode after installation.
@@ -7510,6 +7508,18 @@ pub struct PublishArgs {
     #[arg(long)]
     pub trusted_publishing: Option<TrustedPublishing>,
 
+    /// Control when to generate PEP 740 publish attestations.
+    ///
+    /// With the `pypi-attestations` preview feature enabled, uv signs distributions by default
+    /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
+    /// on other indexes, or `never` to upload only attestations that already exist.
+    ///
+    /// Signing sends the filename and digest to Sigstore's public instance and records the
+    /// signing identity and signature in its public transparency log.
+    // TODO: Unhide this flag when `pypi-attestations` leaves preview.
+    #[arg(long, hide = true, env = EnvVars::UV_PUBLISH_ATTESTATIONS)]
+    pub attestations: Option<Attestations>,
+
     /// Attempt to use `keyring` for authentication for remote requirements files.
     ///
     /// At present, only `--keyring-provider subprocess` is supported, which configures uv to use
@@ -7554,10 +7564,7 @@ pub struct PublishArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Do not upload attestations for the published files.
-    ///
-    /// By default, uv attempts to upload matching PEP 740 attestations with each distribution
-    /// that is published.
+    /// Do not generate or upload attestations, including existing attestation files.
     #[arg(long, env = EnvVars::UV_PUBLISH_NO_ATTESTATIONS)]
     pub no_attestations: bool,
 }
@@ -7588,6 +7595,13 @@ pub enum WorkspaceCommand {
 }
 #[derive(Args)]
 pub struct MetadataArgs {
+    /// Request a specific version of the metadata schema.
+    ///
+    /// If the version is omitted or unrecognized, uv uses the latest schema. The output's
+    /// `schema.version` field identifies the schema used. Currently, only `preview` is supported.
+    #[arg(long, value_name = "VERSION")]
+    pub output_version: Option<MetadataOutputVersion>,
+
     /// View metadata for the specified PEP 723 Python script, rather than the current workspace.
     ///
     /// If provided, uv will resolve the dependencies based on the script's inline metadata table,
@@ -7719,36 +7733,25 @@ pub enum BuildBackendCommand {
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
+    use test_case::test_case;
 
     use super::{AuthCommand, Cli, Commands};
 
-    #[test]
-    fn auth_keyring_provider_hidden_from_help() {
+    #[test_case("login")]
+    #[test_case("logout")]
+    #[test_case("token")]
+    fn auth_keyring_provider_hidden_from_help(subcommand: &str) {
         let mut command = Cli::command();
         let auth = command
             .find_subcommand_mut("auth")
             .expect("auth subcommand should exist");
 
-        let login_help = auth
-            .find_subcommand_mut("login")
-            .expect("auth login subcommand should exist")
+        let help = auth
+            .find_subcommand_mut(subcommand)
+            .expect("auth subcommand should exist")
             .render_help()
             .to_string();
-        assert!(!login_help.contains("--keyring-provider"));
-
-        let logout_help = auth
-            .find_subcommand_mut("logout")
-            .expect("auth logout subcommand should exist")
-            .render_help()
-            .to_string();
-        assert!(!logout_help.contains("--keyring-provider"));
-
-        let token_help = auth
-            .find_subcommand_mut("token")
-            .expect("auth token subcommand should exist")
-            .render_help()
-            .to_string();
-        assert!(!token_help.contains("--keyring-provider"));
+        assert!(!help.contains("--keyring-provider"));
     }
 
     #[test]

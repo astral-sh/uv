@@ -7,7 +7,8 @@ use uv_cache::{Cache, Refresh};
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, Stdout, UvError};
 use uv_configuration::{
-    ActiveEnvironment, Concurrency, DependencyGroupsWithDefaults, DryRun, Modifications,
+    ActiveEnvironment, Concurrency, DependencyGroupsWithDefaults, DryRun, MetadataOutputVersion,
+    Modifications,
 };
 use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
@@ -43,6 +44,7 @@ enum MetadataSource<'a> {
 /// Display metadata about the workspace.
 pub async fn metadata(
     project_dir: &Path,
+    output_version: MetadataOutputVersion,
     lock_check: LockCheck,
     frozen: Option<FrozenSource>,
     refresh: Refresh,
@@ -184,7 +186,7 @@ pub async fn metadata(
             .await
             {
                 Ok(lock) => lock.into_lock(),
-                Err(err @ LockError::LockMismatch(..)) => return Err(UvError::user(err).into()),
+                Err(err @ LockError::LockMismatch { .. }) => return Err(UvError::user(err).into()),
                 Err(err) => return Err(UvError::from(err).into()),
             };
             &resolved_lock
@@ -207,7 +209,7 @@ pub async fn metadata(
             lock,
         },
     };
-    let mut export = metadata_for_target(install_target);
+    let mut export = metadata_for_target(install_target, output_version);
     let environment = if sync.is_some() {
         Some(match &source {
             MetadataSource::Manifest(LockTarget::Workspace(workspace)) => {
@@ -312,13 +314,16 @@ pub async fn metadata(
         .context("Failed to inspect environment")?;
         export = export
             .with_environment(&environment, collected.packages)
-            .with_module_owners(collected.module_owners);
+            .with_modules(collected.module_owners);
     }
 
     print_metadata(&export, printer)
 }
 
-fn metadata_for_target(target: InstallTarget<'_>) -> Metadata {
+fn metadata_for_target(
+    target: InstallTarget<'_>,
+    output_version: MetadataOutputVersion,
+) -> Metadata {
     match target {
         InstallTarget::Project {
             workspace, lock, ..
@@ -330,16 +335,20 @@ fn metadata_for_target(target: InstallTarget<'_>) -> Metadata {
             workspace, lock, ..
         }
         | InstallTarget::NonProjectWorkspace { workspace, lock } => {
-            Metadata::from_lockfile(workspace.install_path(), lock)
+            Metadata::from_lockfile(workspace.install_path(), lock, output_version)
         }
-        InstallTarget::Script { script, lock } => Metadata::from_script(&script.path, lock),
-        InstallTarget::Lockfile { root, lock, .. } => Metadata::from_lockfile(root, lock),
+        InstallTarget::Script { script, lock } => {
+            Metadata::from_script(&script.path, lock, output_version)
+        }
+        InstallTarget::Lockfile { root, lock, .. } => {
+            Metadata::from_lockfile(root, lock, output_version)
+        }
     }
 }
 
 fn print_metadata(export: &Metadata, printer: Printer) -> Result<ExitStatus> {
     if printer.stdout_important() == Stdout::Enabled {
-        let mut stdout = BufWriter::new(anstream::stdout().lock());
+        let mut stdout = BufWriter::new(std::io::stdout().lock());
         export.write_json(&mut stdout)?;
         writeln!(stdout)?;
         stdout.flush()?;

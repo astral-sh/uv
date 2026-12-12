@@ -186,6 +186,8 @@ enum SourceDistFilenameErrorKind {
 mod tests {
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use uv_normalize::PackageName;
 
     use crate::{SourceDistExtension, SourceDistFilename, extension::LegacySourceDistExtension};
@@ -194,85 +196,62 @@ mod tests {
     ///
     /// <https://packaging.python.org/en/latest/specifications/source-distribution-format/#source-distribution-file-name>
     /// <https://packaging.python.org/en/latest/specifications/binary-distribution-format/#escaping-and-unicode>
-    #[test]
-    fn roundtrip() {
-        for normalized in [
-            "foo_lib-1.2.3.zip",
-            "foo_lib-1.2.3a3.zip",
-            "foo_lib-1.2.3.tar.gz",
-            "foo_lib-1.2.3.tar.bz2",
-            "foo_lib-1.2.3.tar.zst",
-            "foo_lib-1.2.3.tar.xz",
-            "foo_lib-1.2.3.tar.lz",
-            "foo_lib-1.2.3.tar.lzma",
-            "foo_lib-1.2.3.tgz",
-            "foo_lib-1.2.3.tbz",
-            "foo_lib-1.2.3.tlz",
-            "foo_lib-1.2.3.txz",
-        ] {
-            let ext = SourceDistExtension::from_path(normalized).unwrap();
-            assert_eq!(
-                SourceDistFilename::parse(
-                    normalized,
-                    ext,
-                    &PackageName::from_str("foo_lib").unwrap()
-                )
+    #[test_case("foo_lib-1.2.3.zip"; "zip")]
+    #[test_case("foo_lib-1.2.3a3.zip"; "prerelease_zip")]
+    #[test_case("foo_lib-1.2.3.tar.gz"; "tar_gz")]
+    #[test_case("foo_lib-1.2.3.tar.bz2"; "tar_bz2")]
+    #[test_case("foo_lib-1.2.3.tar.zst"; "tar_zst")]
+    #[test_case("foo_lib-1.2.3.tar.xz"; "tar_xz")]
+    #[test_case("foo_lib-1.2.3.tar.lz"; "tar_lz")]
+    #[test_case("foo_lib-1.2.3.tar.lzma"; "tar_lzma")]
+    #[test_case("foo_lib-1.2.3.tgz"; "tgz")]
+    #[test_case("foo_lib-1.2.3.tbz"; "tbz")]
+    #[test_case("foo_lib-1.2.3.tlz"; "tlz")]
+    #[test_case("foo_lib-1.2.3.txz"; "txz")]
+    fn roundtrip(normalized: &str) {
+        let ext = SourceDistExtension::from_path(normalized).unwrap();
+        assert_eq!(
+            SourceDistFilename::parse(normalized, ext, &PackageName::from_str("foo_lib").unwrap())
                 .unwrap()
                 .to_string(),
-                normalized
-            );
-        }
+            normalized
+        );
     }
 
-    #[test]
-    fn errors() {
-        for invalid in ["b-1.2.3.zip", "aX1.2.3.zip", "a-1.2.3-gamma.3.zip"] {
-            let ext = SourceDistExtension::from_path(invalid).unwrap();
-            assert!(
-                SourceDistFilename::parse(invalid, ext, &PackageName::from_str("a").unwrap())
-                    .is_err()
-            );
-        }
+    #[test_case("b-1.2.3.zip"; "wrong_name")]
+    #[test_case("aX1.2.3.zip"; "missing_separator")]
+    #[test_case("a-1.2.3-gamma.3.zip"; "invalid_version")]
+    fn errors(invalid: &str) {
+        let ext = SourceDistExtension::from_path(invalid).unwrap();
+        assert!(
+            SourceDistFilename::parse(invalid, ext, &PackageName::from_str("a").unwrap()).is_err()
+        );
     }
 
-    #[test]
-    fn malformed_non_ascii() {
+    #[test_case("é-1.2.3.zip", SourceDistExtension::Legacy(LegacySourceDistExtension::Zip); "non_ascii_name")]
+    #[test_case("aé1.2.3.zip", SourceDistExtension::Legacy(LegacySourceDistExtension::Zip); "non_ascii_separator")]
+    #[test_case("é-1.zip", SourceDistExtension::TarGz; "extension_mismatch")]
+    fn malformed_non_ascii(filename: &str, extension: SourceDistExtension) {
         let package_name = PackageName::from_str("a").unwrap();
-        for (filename, extension) in [
-            (
-                "é-1.2.3.zip",
-                SourceDistExtension::Legacy(LegacySourceDistExtension::Zip),
-            ),
-            (
-                "aé1.2.3.zip",
-                SourceDistExtension::Legacy(LegacySourceDistExtension::Zip),
-            ),
-            ("é-1.zip", SourceDistExtension::TarGz),
-        ] {
-            assert!(SourceDistFilename::parse(filename, extension, &package_name).is_err());
-        }
+        assert!(SourceDistFilename::parse(filename, extension, &package_name).is_err());
     }
 
-    #[test]
-    fn normalized_package_name() {
+    #[test_case("foo-bar-1.2.3.zip"; "dash")]
+    #[test_case("foo_bar-1.2.3.zip"; "underscore")]
+    #[test_case("foo.bar-1.2.3.zip"; "dot")]
+    #[test_case("Foo.Bar-1.2.3.zip"; "uppercase_dot")]
+    fn normalized_package_name(filename: &str) {
         let package_name = PackageName::from_str("foo-bar").unwrap();
-        for filename in [
-            "foo-bar-1.2.3.zip",
-            "foo_bar-1.2.3.zip",
-            "foo.bar-1.2.3.zip",
-            "Foo.Bar-1.2.3.zip",
-        ] {
-            assert_eq!(
-                SourceDistFilename::parse(
-                    filename,
-                    SourceDistExtension::Legacy(LegacySourceDistExtension::Zip),
-                    &package_name
-                )
-                .unwrap()
-                .name,
-                package_name
-            );
-        }
+        assert_eq!(
+            SourceDistFilename::parse(
+                filename,
+                SourceDistExtension::Legacy(LegacySourceDistExtension::Zip),
+                &package_name
+            )
+            .unwrap()
+            .name,
+            package_name
+        );
     }
 
     #[test]

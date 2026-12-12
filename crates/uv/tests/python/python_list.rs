@@ -56,6 +56,19 @@ fn python_list_default_arch() {
 }
 
 #[test]
+fn python_list_json_quiet() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.python_list()
+        .args(["--only-installed", "--managed-python", "--output-format", "json", "-q"])
+        .env(EnvVars::UV_PYTHON_INSTALL_DIR, context.temp_dir.join("managed")), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    []
+    ");
+}
+
+#[test]
 fn python_list() {
     let mut context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
         .with_filtered_python_symlinks()

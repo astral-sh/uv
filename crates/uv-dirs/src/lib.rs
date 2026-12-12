@@ -199,6 +199,8 @@ mod test {
     use assert_fs::fixture::FixtureError;
     use assert_fs::prelude::*;
     use indoc::indoc;
+    #[cfg(not(windows))]
+    use test_case::test_case;
 
     #[test]
     #[cfg(not(windows))]
@@ -243,64 +245,40 @@ mod test {
         Ok(())
     }
 
-    #[test]
     #[cfg(not(windows))]
-    fn test_locate_system_config_xdg_empty_entries() -> Result<(), FixtureError> {
+    #[test_case(":first", "first"; "leading_empty_entry")]
+    #[test_case("missing::first", "first"; "empty_entry_between_paths")]
+    #[test_case("missing:::first", "first"; "two_empty_entries_between_paths")]
+    #[test_case("first:", "first"; "trailing_empty_entry")]
+    #[test_case("missing::first::", "first"; "inner_and_trailing_empty_entries")]
+    #[test_case(":first:second", "first"; "leading_empty_entry_with_precedence")]
+    #[test_case("missing::first:second", "first"; "missing_directory_and_empty_entry_with_precedence")]
+    #[test_case("first::second", "first"; "empty_entry_between_existing_paths")]
+    #[test_case("::first:::second::", "first"; "leading_inner_and_trailing_empty_entries")]
+    #[test_case("::second::first::", "second"; "reversed_search_order")]
+    fn test_locate_system_config_xdg_empty_entries(
+        search_path: &str,
+        expected_directory: &str,
+    ) -> Result<(), FixtureError> {
         let context = assert_fs::TempDir::new()?;
-        let config = context.child("uv").child("uv.toml");
-        config.write_str("")?;
-        let missing = context.child("missing");
+        let first = context.child("first").child("uv").child("uv.toml");
+        let second = context.child("second").child("uv").child("uv.toml");
+        first.write_str("")?;
+        second.write_str("")?;
 
-        let directory = context.to_string_lossy();
-        let missing = missing.to_string_lossy();
-        for value in [
-            format!(":{directory}"),
-            format!("{missing}::{directory}"),
-            format!("{missing}:::{directory}"),
-            format!("{directory}:"),
-            format!("{missing}::{directory}::"),
-        ] {
-            assert_eq!(
-                locate_system_config_xdg(Some(&value)),
-                Some(config.path().to_path_buf()),
-                "{value}"
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn test_locate_system_config_xdg_empty_entries_precedence() -> Result<(), FixtureError> {
-        let context = assert_fs::TempDir::new()?;
-        let first = context.child("first");
-        let first_config = first.child("uv").child("uv.toml");
-        first_config.write_str("")?;
-        let second = context.child("second");
-        let second_config = second.child("uv").child("uv.toml");
-        second_config.write_str("")?;
-        let missing = context.child("missing");
-
-        let first = first.to_string_lossy();
-        let second = second.to_string_lossy();
-        let missing = missing.to_string_lossy();
-        for value in [
-            format!(":{first}:{second}"),
-            format!("{missing}::{first}:{second}"),
-            format!("{first}::{second}"),
-            format!("::{first}:::{second}::"),
-        ] {
-            assert_eq!(
-                locate_system_config_xdg(Some(&value)),
-                Some(first_config.path().to_path_buf()),
-                "{value}"
-            );
-        }
-        assert_eq!(
-            locate_system_config_xdg(Some(&format!("::{second}::{first}::"))),
-            Some(second_config.path().to_path_buf())
-        );
+        let value = search_path
+            .split(':')
+            .map(|entry| {
+                if entry.is_empty() {
+                    String::new()
+                } else {
+                    context.join(entry).to_string_lossy().into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        let expected = context.join(expected_directory).join("uv").join("uv.toml");
+        assert_eq!(locate_system_config_xdg(Some(&value)), Some(expected));
 
         Ok(())
     }

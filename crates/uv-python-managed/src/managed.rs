@@ -53,8 +53,6 @@ pub enum Error {
     PlatformError(#[from] PlatformError),
     #[error(transparent)]
     ImplementationError(#[from] ImplementationError),
-    #[error("Invalid python version: {0}")]
-    InvalidPythonVersion(String),
     #[error(transparent)]
     ExtractError(#[from] uv_extract::Error),
     #[error(transparent)]
@@ -255,23 +253,6 @@ impl ManagedPythonInstallations {
             });
 
         Ok(iter)
-    }
-
-    /// Iterate over managed Python installations that satisfy the requested version on this platform.
-    ///
-    /// ## Errors
-    ///
-    /// - The version is not a valid interpreter request
-    /// - The platform metadata cannot be read
-    /// - A directory for the installation cannot be read
-    pub fn find_version<'a>(
-        &'a self,
-        version: &'a PythonVersion,
-    ) -> Result<impl DoubleEndedIterator<Item = ManagedPythonInstallation> + 'a, Error> {
-        let request = VersionRequest::try_from(version)
-            .map_err(|_| Error::InvalidPythonVersion(version.to_string()))?;
-        Ok(Self::find_matching_current_platform()?
-            .filter(move |installation| request.matches_installation_key(installation.key())))
     }
 
     pub fn root(&self) -> &Path {
@@ -1096,7 +1077,7 @@ impl From<&ManagedPythonInstallation> for PythonDownloadRequest {
                 key.minor,
                 key.patch,
                 key.prerelease,
-                PythonVariant::Default,
+                key.variant,
             )),
             Some(installation.key_implementation()),
             Some(ArchRequest::Explicit(*key.arch())),
@@ -1109,6 +1090,8 @@ impl From<&ManagedPythonInstallation> for PythonDownloadRequest {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use std::path::PathBuf;
     use std::str::FromStr;
@@ -1266,6 +1249,20 @@ mod tests {
         // Different variants should not be upgrades
         assert!(!freethreaded.is_upgrade_of(&default));
         assert!(!default.is_upgrade_of(&freethreaded));
+    }
+
+    #[test_case(PythonVariant::Default; "default_variant")]
+    #[test_case(PythonVariant::Freethreaded; "free_threaded")]
+    #[test_case(PythonVariant::Debug; "debug")]
+    #[test_case(PythonVariant::FreethreadedDebug; "free_threaded_debug")]
+    fn test_download_request_from_installation_preserves_variant(variant: PythonVariant) {
+        let installation =
+            create_test_installation(ImplementationName::CPython, 3, 14, 7, None, variant, None);
+        let request = PythonDownloadRequest::from(&installation);
+        assert_eq!(
+            request.version(),
+            Some(&VersionRequest::MajorMinorPatch(3, 14, 7, variant))
+        );
     }
 
     #[test]
@@ -1446,35 +1443,6 @@ mod tests {
         assert!(newer_patch_older_build.is_upgrade_of(&older_patch_newer_build));
         // Older patch version should not be an upgrade even with newer build
         assert!(!older_patch_newer_build.is_upgrade_of(&newer_patch_older_build));
-    }
-
-    #[test]
-    fn test_find_version_matching() {
-        use uv_python_types::PythonVersion;
-
-        let platform = Platform::from_env().unwrap();
-        let temp_dir = tempfile::tempdir().unwrap();
-
-        // Create mock installation directories
-        fs::create_dir(temp_dir.path().join(format!("cpython-3.10.0-{platform}"))).unwrap();
-
-        temp_env::with_var(
-            uv_static::EnvVars::UV_PYTHON_INSTALL_DIR,
-            Some(temp_dir.path()),
-            || {
-                let installations = ManagedPythonInstallations::from_settings(None).unwrap();
-
-                // Version 3.1 should NOT match 3.10
-                let v3_1 = PythonVersion::from_str("3.1").unwrap();
-                let matched: Vec<_> = installations.find_version(&v3_1).unwrap().collect();
-                assert_eq!(matched.len(), 0);
-
-                // Check that 3.10 matches
-                let v3_10 = PythonVersion::from_str("3.10").unwrap();
-                let matched: Vec<_> = installations.find_version(&v3_10).unwrap().collect();
-                assert_eq!(matched.len(), 1);
-            },
-        );
     }
 
     #[test]

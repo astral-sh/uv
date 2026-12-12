@@ -22,16 +22,20 @@ use wiremock::{
 };
 
 #[cfg(feature = "test-universal")]
+use uv_cache::CacheBucket;
+#[cfg(feature = "test-universal")]
 use uv_fs::PythonExt;
 use uv_fs::{Simplified, create_symlink};
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+#[cfg(all(feature = "test-universal", feature = "test-python-patch"))]
+use uv_test::LATEST_PYTHON_3_13;
 #[cfg(feature = "test-universal")]
 use uv_test::archive::{generate_source_archive, write_tar_gz};
 #[cfg(feature = "test-universal")]
 use uv_test::package_server::PackageServer;
 #[cfg(feature = "test-universal")]
-use uv_test::packse::{PackseServer, WheelBuilder, scenario::Scenario};
+use uv_test::packse::{PackseServer, WheelBuilder};
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use uv_test::{READ_ONLY_GITHUB_TOKEN, decode_token};
 use uv_test::{diff_snapshot, uv_snapshot};
@@ -99,6 +103,7 @@ fn lock_without_package_metadata(lock: &str) -> Result<toml_edit::DocumentMut> {
     let Some(packages) = lock["package"].as_array_of_tables_mut() else {
         anyhow::bail!("lockfile did not contain a package array");
     };
+    let mut omitted_metadata = false;
     for package in packages.iter_mut() {
         let extras = package
             .get("metadata")
@@ -122,7 +127,11 @@ fn lock_without_package_metadata(lock: &str) -> Result<toml_edit::DocumentMut> {
                     .or_insert(toml_edit::value(toml_edit::Array::new()));
             }
         }
-        package.remove("metadata");
+        omitted_metadata |= package.remove("metadata").is_some();
+    }
+    if omitted_metadata {
+        lock["requires-preview-features"] =
+            toml_edit::value(toml_edit::Array::from_iter(["lock-without-metadata"]));
     }
     Ok(lock)
 }
@@ -336,6 +345,7 @@ fn lock_equivalent_requirements() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `ok>=2, <3` to `ok>=2, <2.5`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -513,6 +523,7 @@ fn lock_equivalent_manifest_inputs() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Build constraints differ; added: `a>=2, <3`; removed: `a<3`, `a>=1`, `a>=2`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -522,6 +533,7 @@ fn lock_equivalent_manifest_inputs() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Build constraints differ; added: `a>=2, <3`; removed: `a<3`, `a>=1`, `a>=2`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -4349,6 +4361,44 @@ fn lock_project_with_scoped_overrides() -> Result<()> {
     Ok(())
 }
 
+/// A scoped override can introduce a recursive extra even when the package has no self-dependency.
+/// Checking only the declared dependencies skipped expansion of `urllib3[socks]`, causing a
+/// fresh `uv lock` to panic in debug builds with `extras not flattened for urllib3`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_project_with_scoped_override_recursive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["urllib3==2.2.1"]
+
+        [tool.uv]
+        override-dependencies = [
+            { package = { name = "urllib3", version = "2.2.1" }, dependencies = ["urllib3[socks]"] },
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.tree().arg("--frozen"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    project v0.1.0
+    └── urllib3 v2.2.1
+        └── pysocks v1.7.1
+    ");
+
+    Ok(())
+}
+
 /// Reject conflicting overrides scoped to the same package version.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -4484,6 +4534,57 @@ fn lock_project_with_scoped_override_url() -> Result<()> {
     Ok(())
 }
 
+/// An unsupported scoped override in a matching manifest does not prevent checking a lockfile
+/// without regenerating its metadata.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_with_scoped_override_url() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv]
+        override-dependencies = [
+            { package = { name = "anyio" }, dependencies = ["idna==3.2"] },
+        ]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Record the same unsupported override in the project and lockfile.
+    pyproject_toml.write_str(&pyproject.replace(
+        "idna==3.2",
+        "idna @ https://example.com/idna-3.2-py3-none-any.whl",
+    ))?;
+    let lock = context.read("uv.lock");
+    let old_override = r#"{ name = "idna", specifier = "==3.2" }"#;
+    assert!(lock.contains(old_override));
+    let lock = lock.replacen(
+        old_override,
+        r#"{ name = "idna", url = "https://example.com/idna-3.2-py3-none-any.whl" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Lock a project with a pre-release pin from a scoped override.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -4521,6 +4622,45 @@ fn lock_project_with_scoped_override_prerelease() -> Result<()> {
     Resolved 7 packages in [TIME]
     ");
 
+    Ok(())
+}
+
+/// An override for Python 3.13 and later must not enable pre-releases on Python 3.12.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_scoped_variant_override_prerelease() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"parent".parse()?, &"1.0".parse()?).build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"dep".parse()?, &"2.0rc1".parse()?).build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["parent", "dep; python_version < '3.13'"]
+
+        [tool.uv]
+        environments = ["python_version >= '3.13'", "python_version < '3.13'"]
+
+        [[tool.uv.override-dependencies]]
+        package = { name = "parent" }
+        dependencies = ["dep==2.0rc1; python_version >= '3.13' or variant_label == 'gpu'"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-index", "--find-links", ".", "--prerelease", "explicit"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies for split (markers: python_full_version < '3.13')
+      cause: Because there are no versions of dep{python_full_version < '3.13'} and your project depends on dep{python_full_version < '3.13'}, we can conclude that your project's requirements are unsatisfiable.
+
+    hint: Pre-releases are available for `dep` in the requested range (e.g., 2.0rc1), but pre-releases weren't enabled (try: `--prerelease=allow`)
+    ");
     Ok(())
 }
 
@@ -4636,6 +4776,52 @@ fn lock_project_with_scoped_override_index() -> Result<()> {
     error: Scoped override for `anyio` cannot use an explicit index for `idna`; scoped overrides currently support version specifiers only
     ");
 
+    Ok(())
+}
+
+/// Report a mismatched wheel from an explicitly configured index without exposing credentials.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_mismatched_wheel_name_explicit_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<a href="/files/ok-1.0.0-py3-none-any.whl">ok-1.0.0-py3-none-any.whl</a>"#,
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+
+    let index_url = server.uri().replacen("://", "://user:password@", 1);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["validation==1.0.0"]
+
+        [tool.uv.sources]
+        validation = {{ index = "private" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{index_url}/simple"
+        explicit = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there is no version of validation==1.0.0 and your project depends on validation==1.0.0, we can conclude that your project's requirements are unsatisfiable.
+
+    hint: The index at `http://[LOCALHOST]/simple` listed a wheel for `ok` when queried for `validation`; the wheel was ignored
+    ");
     Ok(())
 }
 
@@ -4820,6 +5006,7 @@ fn lock_project_with_excludes() -> Result<()> {
     ----- stderr -----
     Resolved 8 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency exclusions changed from `werkzeug` to `jinja2`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -4869,6 +5056,82 @@ fn lock_project_with_constraints() -> Result<()> {
      + anyio==3.7.0
      + idna==3.3
      + sniffio==1.3.1
+    ");
+
+    Ok(())
+}
+
+/// With no active extra, `extra != 'unused'` applies the version constraint.
+///
+/// This is a regression test added for a bug where we weren't properly
+/// propagating extras from constraints in the resolver. Without the bug
+/// fixed, the lock file selects `ok==2.0.0` even though there is an
+/// active constraint for `ok<2`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_constraint_with_negative_extra_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+
+        [tool.uv]
+        constraint-dependencies = ["ok<2; extra != 'unused'"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--offline")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [manifest]
+        constraints = [{ name = "ok", marker = "extra != 'unused'", specifier = "<2" }]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = { registry = "[WORKSPACE]/test/links" }
+        wheels = [
+            { path = "[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl" },
+        ]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "ok" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "ok" }]
+        "#);
+    });
+
+    uv_snapshot!(context.filters(), context.tree().arg("--frozen"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    project v0.1.0
+    └── ok v1.0.0
     ");
 
     Ok(())
@@ -5698,6 +5961,66 @@ fn lock_dependency_non_existent_extra() -> Result<()> {
     Ok(())
 }
 
+/// Older lockfiles can list inferred conflicts in any order.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_inferred_conflict_order() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+
+    // Declare the conflict with `d` explicitly to put it before the inferred conflict with `c`.
+    let project = r#"
+        [project]
+        name = "example"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        a = []
+        b = []
+        c = [{ include-group = "a" }]
+        d = [{ include-group = "a" }]
+
+        [tool.uv]
+        conflicts = [
+            [{ group = "a" }, { group = "b" }],
+            [{ group = "b" }, { group = "d" }],
+        ]
+    "#;
+    pyproject.write_str(project)?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Both conflicts are now inferred. Only their order differs from the lockfile.
+    let project = project.replace(r#"[{ group = "b" }, { group = "d" }],"#, "");
+    pyproject.write_str(&project)?;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    // Including `b` instead changes which group conflicts with `d`.
+    pyproject.write_str(&project.replace(
+        r#"d = [{ include-group = "a" }]"#,
+        r#"d = [{ include-group = "b" }]"#,
+    ))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured conflicts changed
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
 /// This tests a "basic" case for specifying a group that conflicts with the
 /// project itself.
 #[cfg(feature = "test-universal")]
@@ -5906,6 +6229,7 @@ fn lock_conflicting_project_basic1() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: sortedcontainers==2.3.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -7549,10 +7873,10 @@ fn lock_check_refresh_workspace_conflicts() -> Result<()> {
 
         [package.optional-dependencies]
         non-prod = [
-            { name = "package-a", extra = ["non-prod"], marker = "(extra == 'extra-14-workspace-demo-non-prod' and extra == 'extra-14-workspace-demo-prod') or (extra == 'extra-14-workspace-demo-non-prod' and extra == 'extra-9-package-a-non-prod') or (extra == 'extra-9-package-a-non-prod' and extra == 'extra-9-package-a-prod')" },
+            { name = "package-a", extra = ["non-prod"], marker = "extra == 'extra-14-workspace-demo-non-prod' and (extra == 'extra-14-workspace-demo-prod' or extra == 'extra-9-package-a-non-prod') or extra == 'extra-9-package-a-non-prod' and extra == 'extra-9-package-a-prod'" },
         ]
         prod = [
-            { name = "package-a", extra = ["prod"], marker = "(extra == 'extra-14-workspace-demo-non-prod' and extra == 'extra-14-workspace-demo-prod') or (extra == 'extra-14-workspace-demo-prod' and extra == 'extra-9-package-a-prod') or (extra == 'extra-9-package-a-non-prod' and extra == 'extra-9-package-a-prod')" },
+            { name = "package-a", extra = ["prod"], marker = "extra == 'extra-14-workspace-demo-non-prod' and extra == 'extra-14-workspace-demo-prod' or (extra == 'extra-14-workspace-demo-prod' or extra == 'extra-9-package-a-non-prod') and extra == 'extra-9-package-a-prod'" },
         ]
 
         [package.metadata]
@@ -9170,18 +9494,61 @@ fn lock_requires_python_fork() -> Result<()> {
     Ok(())
 }
 
+/// The project depends directly on `shared` below Python 3.10.2. When `parent` triggers
+/// a fork at Python 3.11, only `parent` should depend on `shared` in the newer fork.
+///
+/// Regression test for <https://github.com/astral-sh/uv/issues/23410>.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.shared.versions."1.0"]
+        requires_python = ">=3.10"
+        sdist = false
+
+        [packages.shared.versions."2.0"]
+        requires_python = ">=3.11"
+        sdist = false
+
+        [packages.parent.versions."1.0"]
+        requires_python = ">=3.10"
+        requires = ["shared>=2; python_version >= '3.11'"]
+        sdist = false
+    "#})?;
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.10"
+        dependencies = ["shared; python_full_version < '3.10.2'", "parent"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    context.lock().assert().success();
+    let lock = context.read("uv.lock");
+
+    // Force a new resolution that starts with the forks saved in the lockfile.
+    pyproject_toml.write_str(&pyproject.replace("0.1.0", "0.2.0"))?;
+    context.lock().assert().success();
+    let updated = context.read("uv.lock");
+    assert_eq!(updated, lock.replace("0.1.0", "0.2.0"));
+    // An always-false marker here means the project still has an edge to `shared==2.0`.
+    assert!(!updated.contains("python_version < '0'"));
+
+    context.lock().arg("--upgrade").assert().success();
+    assert_eq!(context.read("uv.lock"), updated);
+    Ok(())
+}
+
 /// Wheel tags must overlap the Python fork, even when `Requires-Python` is broader.
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_requires_python_fork_wheels() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "requires-python-fork-wheels"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["cp312-cp312-any", "cp313-cp313-any"]
@@ -9195,7 +9562,6 @@ fn lock_requires_python_fork_wheels() -> Result<()> {
         sdist = false
         wheel_tags = ["cp313-cp313-any"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -9301,21 +9667,13 @@ fn lock_requires_python_fork_wheels() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_requires_python_fork_wheels_future() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "requires-python-fork-wheels-future"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["cp312-cp312-any"]
 
         [packages.b.versions."1.0.0"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -9341,14 +9699,7 @@ fn lock_requires_python_fork_wheels_future() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_requires_python_fork_wheels_compatible() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "requires-python-fork-wheels-compatible"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["cp313-cp313-any"]
 
@@ -9368,7 +9719,6 @@ fn lock_requires_python_fork_wheels_compatible() -> Result<()> {
         sdist = false
         wheel_tags = ["cp312-cp312-freebsd_13_x86_64", "cp313-cp313-freebsd_13_x86_64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -9394,19 +9744,11 @@ fn lock_requires_python_fork_wheels_compatible() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_requires_python_wheels_stable_abi() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "requires-python-wheels-stable-abi"
-
-        [root]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["cp313-abi3-any"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -10484,15 +10826,14 @@ fn lock_dev() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["iniconfig"]
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions @ https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl"]
+        [dependency-groups]
+        dev = ["typing-extensions @ https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     ");
 
@@ -10553,7 +10894,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     ");
 
@@ -10561,7 +10901,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--no-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + iniconfig==2.0.0
@@ -10571,7 +10910,6 @@ fn lock_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Installed 1 package in [TIME]
      + typing-extensions==4.12.2 (from https://files.pythonhosted.org/packages/26/9f/ad63fc0248c5379346306f8668cda6e2e2e9c95e01216d2b8ffd9ff037d0/typing_extensions-4.12.2-py3-none-any.whl)
     ");
@@ -12575,6 +12913,7 @@ fn lock_new_extras() -> Result<()> {
     ----- stderr -----
     Resolved 7 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: requests==2.31.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -12692,6 +13031,7 @@ fn lock_metadata_free_new_extra_marker() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; added: psycopg[binary]==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -12799,6 +13139,7 @@ fn lock_invalid_hash() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace member `project` is expected to be virtual
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -13147,6 +13488,7 @@ async fn lock_core_metadata_hash() -> Result<()> {
 }
 
 /// Lock with an index that advertises multiple hashes, then require SHA256 for that index.
+/// The CPython 3.12 wheel only advertises SHA512 and is excluded by `requires-python`.
 #[cfg(feature = "test-universal")]
 #[tokio::test]
 async fn lock_index_hash_algorithm() -> Result<()> {
@@ -13166,6 +13508,10 @@ async fn lock_index_hash_algorithm() -> Result<()> {
                 "sha512": "765bde25938af485e492e25ee0e8cde262462565122c1301213a69bf9ceb2008e3997b652a604092a238c4b1a6a334e697ff3cee3c22f9a617cb14f34e26ef17"
             },
             "core-metadata": true
+        }, {
+            "filename": "basic_package-0.1.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+            "url": format!("{}/files/basic_package-0.1.0-cp312-cp312-manylinux_2_17_x86_64.whl", server.uri()),
+            "hashes": { "sha512": "ab".repeat(64) }
         }, {
             "filename": "basic_package-0.1.0.tar.gz",
             "url": format!("{}/files/basic_package-0.1.0.tar.gz", server.uri()),
@@ -13652,6 +13998,7 @@ fn lock_prerelease_package_configuration() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Pre-release policy changed
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -14588,6 +14935,8 @@ fn lock_peer_member() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     Ok(())
@@ -14827,8 +15176,8 @@ fn lock_dev_transitive() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = []
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
         "#,
     )?;
 
@@ -14873,8 +15222,8 @@ fn lock_dev_transitive() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions>4"]
+        [dependency-groups]
+        dev = ["typing-extensions>4"]
         "#,
     )?;
 
@@ -14884,7 +15233,6 @@ fn lock_dev_transitive() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().current_dir(&bar), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `baz/pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 5 packages in [TIME]
     ");
@@ -14977,6 +15325,8 @@ fn lock_dev_transitive() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     Ok(())
@@ -15800,10 +16150,10 @@ async fn lock_multiple_indexes_same_realm_different_credentials_trailing_slash()
 
 /// Resolve against an index that uses relative links.
 #[cfg(feature = "test-universal")]
-#[tokio::test]
-async fn lock_relative_index() -> Result<()> {
+#[test]
+fn lock_relative_index() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let proxy = crate::pypi_proxy::start().await;
+    let server = PackseServer::new("simple/single-package.toml");
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(&format!(
@@ -15812,12 +16162,12 @@ async fn lock_relative_index() -> Result<()> {
         name = "foo"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
+        dependencies = ["a"]
 
         [tool.uv]
-        index-url = "{proxy_uri}/relative/simple"
+        index-url = "{index_url}"
         "#,
-        proxy_uri = proxy.uri()
+        index_url = server.relative_index_url()
     ))?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
@@ -15841,24 +16191,24 @@ async fn lock_relative_index() -> Result<()> {
         exclude-newer = "2024-03-25T00:00:00Z"
 
         [[package]]
+        name = "a"
+        version = "2.0.0"
+        source = { registry = "http://[LOCALHOST]/relative/simple/" }
+        sdist = { url = "http://[LOCALHOST]/relative/files/a-2.0.0.tar.gz", hash = "sha256:9610291c2bd57390019f58ca72d0dd4584bb9e7073fa347633ed8bc7267fccfe", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/relative/files/a-2.0.0-py3-none-any.whl", hash = "sha256:833374310e0a15880f3be9e6d082f527c9ac70129b2054d733da9b754315361f", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
         name = "foo"
         version = "0.1.0"
         source = { virtual = "." }
         dependencies = [
-            { name = "iniconfig" },
+            { name = "a" },
         ]
 
         [package.metadata]
-        requires-dist = [{ name = "iniconfig" }]
-
-        [[package]]
-        name = "iniconfig"
-        version = "2.0.0"
-        source = { registry = "http://[LOCALHOST]/relative/simple" }
-        sdist = { url = "http://[LOCALHOST]/files/packages/d7/4b/cbd8e699e64a6f16ca3a8220661b5f83792b3017d0f79807cb8708d33913/iniconfig-2.0.0.tar.gz", hash = "sha256:2d91e135bf72d31a410b17c16da610a82cb55f6b0477d1a902134b24a455b8b3", size = 4646, upload-time = "2023-01-07T11:08:11.254Z" }
-        wheels = [
-            { url = "http://[LOCALHOST]/files/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl", hash = "sha256:b6a85871a79d2e3b22d2d1b94ac2824226a63c6b741c88f7ae975f18b6778374", size = 5892, upload-time = "2023-01-07T11:08:09.864Z" },
-        ]
+        requires-dist = [{ name = "a" }]
         "#
         );
     });
@@ -15870,14 +16220,16 @@ async fn lock_relative_index() -> Result<()> {
     Resolved 2 packages in [TIME]
     ");
 
-    // Install from the lockfile.
-    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    // Use a fresh cache so the wheel is fetched from the URL in the lockfile.
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--no-cache").arg("--no-build"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
-     + iniconfig==2.0.0
+     + a==2.0.0
     ");
+
+    context.assert_installed("a", "2.0.0");
 
     Ok(())
 }
@@ -15897,8 +16249,8 @@ fn lock_no_sources() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["anyio"]
 
-        [tool.uv]
-        dev-dependencies = ["typing-extensions>4"]
+        [dependency-groups]
+        dev = ["typing-extensions>4"]
 
         [tool.uv.sources]
         anyio = { path = "./anyio" }
@@ -15927,7 +16279,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 4 packages in [TIME]
     ");
 
@@ -16000,7 +16351,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 4 packages in [TIME]
     ");
 
@@ -16008,7 +16358,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--no-sources"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Updated anyio v0.1.0 -> v4.3.0
     Added idna v3.6
@@ -16096,7 +16445,6 @@ fn lock_no_sources() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--no-sources").arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -17402,7 +17750,7 @@ fn lock_find_links_http_wheel() -> Result<()> {
     Resolved 2 packages in [TIME]
     ");
 
-    assert!(context.cache_dir.child("flat-index-v7").is_dir());
+    assert!(context.cache_bucket(CacheBucket::FlatIndex).is_dir());
 
     let lock = context.read("uv.lock");
 
@@ -18154,6 +18502,7 @@ fn lock_sources_url_offline_validates_transitive_source_tree() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Package `anyio` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -19680,6 +20029,7 @@ fn check_outdated_lock() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Workspace member `project` is missing from the lockfile
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -19691,8 +20041,2146 @@ fn check_outdated_lock() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Workspace member `project` is missing from the lockfile
 
     hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A workspace member with no incoming dependency edges is still subject to constraints.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_workspace_member_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1"
+        requires-python = ">=3.12"
+
+        [tool.uv]
+        no-sources = true
+        constraint-dependencies = ["project>=1"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    pyproject_toml.write_str(&pyproject.replace("project>=1", "project>=2"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint = r#"{ name = "project", specifier = ">=1" }"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(old_constraint, r#"{ name = "project", specifier = ">=2" }"#);
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `project==1` does not satisfy `>=2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    fs_err::remove_file(context.temp_dir.child("uv.lock"))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: your project requires your project
+    ");
+
+    Ok(())
+}
+
+/// Check a locked version against a `!=` specifier even when the lockfile
+/// records matching requirement metadata.
+///
+/// Regression test for <https://github.com/astral-sh/uv/issues/12276>.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_not_equal_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    // Generate a valid lock file.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // Change the requirement in both files while leaving the locked version in place.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig!=2.0.0"))?;
+    let lock = context.read("uv.lock");
+    let old_requirement = r#"{ name = "iniconfig", specifier = "==2.0.0" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(
+        old_requirement,
+        r#"{ name = "iniconfig", specifier = "!=2.0.0" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    // `uv lock --check` detects that iniconfig 2.0.0 violates the `!=2.0.0` specifier.
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `!=2.0.0`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A merge can update the exact pin in both declarations while keeping the older
+/// package and its wheel in the lockfile.
+///
+/// Regression test for <https://github.com/astral-sh/uv/issues/23073>.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_exact_pin() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "demo"
+        version = "0.0.1"
+        requires-python = ">=3.12"
+        dependencies = ["six==1.17.0"]
+
+        [tool.uv]
+        package = false
+        "#,
+    )?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2025-01-01T00:00:00Z"
+
+        [[package]]
+        name = "demo"
+        version = "0.0.1"
+        source = { virtual = "." }
+        dependencies = [{ name = "six" }]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = "==1.17.0" }]
+
+        [[package]]
+        name = "six"
+        version = "1.16.0"
+        source = { registry = "https://pypi.org/simple" }
+        wheels = [
+            { url = "https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl", hash = "sha256:8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254" },
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `six==1.16.0` does not satisfy `==1.17.0`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--locked", "--offline"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Locked `six==1.16.0` does not satisfy `==1.17.0`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// With no saved requirement metadata, the project's current pin still determines
+/// whether its locked dependency is valid.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_pin_without_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+    let name = "demo-pkg".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?).build();
+    wheels.child(&filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"2.0.0".parse()?).build();
+    wheels.child(&filename).write_binary(&wheel)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg==1.0.0"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["wheels"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    assert!(!lock.contains("[package.metadata]"));
+
+    pyproject_toml.write_str(&pyproject.replace("demo-pkg==1.0.0", "demo-pkg==2.0.0"))?;
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--check")
+        .arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: demo-pkg==1.0.0
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Regression test for <https://github.com/astral-sh/uv/issues/12276>
+///
+/// When a `uv.lock` file contains a locked version that violates a `<` upper
+/// bound specifier in `pyproject.toml`, `uv lock --check` should detect the
+/// violation.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_upper_bound_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    // Generate a valid lock file.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // Change the requirement in both files while leaving the locked version in place.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig<2"))?;
+    let lock = context.read("uv.lock");
+    let old_requirement = r#"{ name = "iniconfig", specifier = "==2.0.0" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(
+        old_requirement,
+        r#"{ name = "iniconfig", specifier = "<2" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Updated iniconfig v2.0.0 -> v1.1.1
+    ");
+
+    Ok(())
+}
+
+/// Regression test for <https://github.com/astral-sh/uv/issues/12276>
+///
+/// When a `uv.lock` file contains a locked version that violates a constraint
+/// specified in `tool.uv.constraint-dependencies`, `uv lock --check` should
+/// detect the violation.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_constraint_dependencies() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio==3.7.0"]
+
+        [tool.uv]
+        constraint-dependencies = ["idna==3.6"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    // Generate a valid lock file.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    // Change the requirement in both files while leaving the locked version in place.
+    pyproject_toml.write_str(&pyproject.replace("idna==3.6", "idna<3.4"))?;
+    let lock = context.read("uv.lock");
+    let old_requirement = r#"{ name = "idna", specifier = "==3.6" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(
+        old_requirement,
+        r#"{ name = "idna", specifier = "<3.4" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    // `uv lock --check` detects that idna 3.6 violates the `<3.4` constraint dependency.
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `idna==3.6` does not satisfy `<3.4`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Reconstructing the project's direct edges succeeds even when an edge from a registry
+/// package selects a version that violates a transitive constraint.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_transitive_constraint_without_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+    let (filename, wheel) = WheelBuilder::new(&"demo-parent".parse()?, &"1.0.0".parse()?)
+        .requires(&["demo-child>=1".parse()?])
+        .build();
+    wheels.child(&filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"demo-child".parse()?, &"1.0.0".parse()?).build();
+    wheels.child(&filename).write_binary(&wheel)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-parent==1.0.0"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+        no-index = true
+        find-links = ["wheels"]
+        constraint-dependencies = ["demo-child==1.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Keep the constraint declarations in agreement so validation reaches the locked graph.
+    pyproject_toml.write_str(&pyproject.replace("demo-child==1.0.0", "demo-child>=2"))?;
+    let lock = context.read("uv.lock");
+    assert!(!lock.contains("[package.metadata]"));
+    let old_constraint = r#"{ name = "demo-child", specifier = "==1.0.0" }"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"{ name = "demo-child", specifier = ">=2" }"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `demo-child==1.0.0` does not satisfy `>=2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A Git dependency can get its requirements from configured metadata even though its
+/// resolved package entry omits those declarations.
+#[cfg(all(feature = "test-universal", feature = "test-git"))]
+#[test]
+fn check_locked_version_violates_git_dependency_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio"]
+
+        [tool.uv.sources]
+        anyio = { git = "https://github.com/agronholm/anyio", rev = "c4844254e6db0cb804c240ba07405db73d810e0b" }
+
+        [[tool.uv.dependency-metadata]]
+        name = "anyio"
+        version = "4.6.2"
+        requires-dist = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Tighten the Git package's requirement in both manifests, keeping the locked version.
+    let old_requirement = r#"requires-dist = ["iniconfig==2.0.0"]"#;
+    let new_requirement = r#"requires-dist = ["iniconfig<2"]"#;
+    pyproject_toml.write_str(&pyproject.replace(old_requirement, new_requirement))?;
+    let lock = context.read("uv.lock");
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(old_requirement, new_requirement, 1);
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A registry package's declared requirements can come from the lock manifest's
+/// `dependency-metadata` even when the package has no metadata of its own in the lock.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_static_dependency_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio==3.7.0"]
+
+        [[tool.uv.dependency-metadata]]
+        name = "anyio"
+        version = "3.7.0"
+        requires-dist = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Change anyio's requirement in both manifests while leaving iniconfig locked at 2.0.0.
+    let old_requirement = r#"requires-dist = ["iniconfig==2.0.0"]"#;
+    let new_requirement = r#"requires-dist = ["iniconfig<2"]"#;
+    pyproject_toml.write_str(&pyproject.replace(old_requirement, new_requirement))?;
+    let lock = context.read("uv.lock");
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(old_requirement, new_requirement, 1);
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` does not spuriously flag a valid forked lockfile
+/// where the same package has different versions under different fork markers.
+///
+/// When `markupsafe<2 ; sys_platform != 'win32'` and
+/// `markupsafe==2.0.0 ; sys_platform == 'win32'` are both in `dependencies`,
+/// the lockfile legitimately contains `markupsafe 1.1.1` (non-win32 fork) and
+/// `markupsafe 2.0.0` (win32 fork). The specifier validation must not check
+/// `markupsafe 2.0.0` against the `<2` specifier since that specifier only
+/// applies to the non-win32 fork.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_forked_resolution() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["markupsafe<2 ; sys_platform != 'win32'", "markupsafe==2.0.0 ; sys_platform == 'win32'"]
+        "#,
+    )?;
+
+    // Generate a valid forked lock file.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` accepts a valid lockfile when a marker-scoped constraint
+/// is disjoint from the only transitive path to a package.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_disjoint_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio==3.7.0 ; sys_platform == 'win32'"]
+
+        [tool.uv]
+        constraint-dependencies = ["idna<3.4 ; sys_platform == 'linux'"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The override selects the project only on Windows. Its locked edge to `ok` omits
+/// that inherited marker, but the non-Windows constraint still cannot apply.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_respects_workspace_root_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let links = context.workspace_root.join("test/links");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok==2.0.0"]
+
+        [tool.uv]
+        no-sources = true
+        environments = ["sys_platform == 'win32'", "sys_platform != 'win32'"]
+        override-dependencies = ["project; sys_platform == 'win32'"]
+        constraint-dependencies = ["ok<2; sys_platform != 'win32'"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--offline", "--no-index", "--find-links"]).arg(&links), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-index", "--find-links"]).arg(&links), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Both overrides select the project, but only the Windows override requests `feature`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_respects_workspace_extra_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let links = context.workspace_root.join("test/links");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        feature = ["ok==2.0.0"]
+
+        [tool.uv]
+        no-sources = true
+        environments = ["sys_platform == 'win32'", "sys_platform != 'win32'"]
+        override-dependencies = [
+            "project[feature]; sys_platform == 'win32'",
+            "project; sys_platform != 'win32'",
+        ]
+        constraint-dependencies = ["ok<2; sys_platform != 'win32'"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--offline", "--no-index", "--find-links"]).arg(&links), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline", "--no-index", "--find-links"]).arg(&links), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The `==2.0.0` requirement in the dependency group applies only to the Windows fork.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_forked_dependency_group_resolution() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [dependency-groups]
+        dev = ["markupsafe<2 ; sys_platform != 'win32'", "markupsafe==2.0.0 ; sys_platform == 'win32'"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` accepts a valid lockfile when an override replaces a
+/// dependency specifier.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig<2"]
+
+        [tool.uv]
+        override-dependencies = ["iniconfig==2.0.0"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A version-scoped override can select `iniconfig==2.0.0` for a project that declares `iniconfig<2`.
+/// The build backend supplies the matching project version, which the lockfile omits.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_dynamic_scoped_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        dynamic = ["version"]
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig<2"]
+
+        [tool.uv]
+        override-dependencies = [
+            { package = { name = "project", version = "1.0.0" }, dependencies = ["iniconfig==2.0.0"] },
+        ]
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+        "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_editable(metadata_directory, config_settings=None):
+            dist_info = Path(metadata_directory, "project-1.0.0.dist-info")
+            dist_info.mkdir()
+            dist_info.joinpath("METADATA").write_text(
+                "Metadata-Version: 2.1\n"
+                "Name: project\n"
+                "Version: 1.0.0\n"
+                "Requires-Python: >=3.12\n"
+                "Requires-Dist: iniconfig<2\n"
+            )
+            return dist_info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    warning: Scoping `override-dependencies` to `project==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `project`.
+
+    hint: This warning will become an error in a future release.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Scoping `override-dependencies` to `project==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `project`.
+
+    hint: This warning will become an error in a future release.
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` accepts a valid script lockfile when an override replaces
+/// a manifest requirement specifier.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_script_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let script = context.temp_dir.child("script.py");
+    script.write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = [
+        #   "iniconfig<2",
+        # ]
+        #
+        # [tool.uv]
+        # override-dependencies = ["iniconfig==2.0.0"]
+        # ///
+        "#
+    })?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--script").arg("script.py"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().args(["--script", "script.py", "--check"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The script requires the editable project at `.` only on Windows, so its locked edge to
+/// `iniconfig` omits the Windows marker. Only the Windows requirement applies to that edge.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_script_conditional_editable_root() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0 ; sys_platform == 'win32'"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    context.temp_dir.child("script.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["project ; sys_platform == 'win32'"]
+        #
+        # [tool.uv.sources]
+        # project = { path = ".", editable = true }
+        #
+        # [tool.uv]
+        # constraint-dependencies = ["iniconfig<2 ; sys_platform != 'win32'"]
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--script").arg("script.py"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // The editable project is reachable only on Windows, where the script's <2 constraint is inactive.
+    uv_snapshot!(context.filters(), context.lock().args(["--script", "script.py", "--check"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // Change the Windows requirement in both places while leaving iniconfig locked at 2.0.0.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig==1.1.1"))?;
+    let lock = context.read("script.py.lock");
+    let old_requirement =
+        r#"{ name = "iniconfig", marker = "sys_platform == 'win32'", specifier = "==2.0.0" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replace(
+        old_requirement,
+        r#"{ name = "iniconfig", marker = "sys_platform == 'win32'", specifier = "==1.1.1" }"#,
+    );
+    context.temp_dir.child("script.py.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--script", "script.py", "--check"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `script.py.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `==1.1.1`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` detects when a transitive locked version violates an override.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_transitive_override_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio==3.7.0"]
+
+        [tool.uv]
+        override-dependencies = ["idna==3.3"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    // Change both the project override and the lock manifest while leaving the transitive idna
+    // package at the now-forbidden version.
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio==3.7.0"]
+
+        [tool.uv]
+        override-dependencies = ["idna==3.2"]
+        "#,
+    )?;
+    let lock = context.read("uv.lock");
+    let old_override = r#"overrides = [{ name = "idna", specifier = "==3.3" }]"#;
+    assert!(lock.contains(old_override));
+    let lock = lock.replace(
+        old_override,
+        r#"overrides = [{ name = "idna", specifier = "==3.2" }]"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `idna==3.3` does not satisfy `==3.2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A group's own dependency can be reachable on Python 3.12 even when an included group
+/// requires Python 3.13. Check that dependency's locked version on 3.12.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_dependency_group_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [dependency-groups]
+        dev = ["iniconfig==1.1.1; python_version < '3.13'", { include-group = "python" }]
+        python = []
+
+        [tool.uv.dependency-groups]
+        python = { requires-python = ">=3.13" }
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    // Generate a valid lock file.
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // Change the requirement in both files while leaving the locked version in place.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==1.1.1", "iniconfig>=2"))?;
+    let lock = context.read("uv.lock");
+    let old_requirement =
+        r#"{ name = "iniconfig", marker = "python_full_version < '3.13'", specifier = "==1.1.1" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(
+        old_requirement,
+        r#"{ name = "iniconfig", marker = "python_full_version < '3.13'", specifier = ">=2" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    // `uv lock --check` should detect that iniconfig 1.1.1 violates the `>=2`
+    // specifier from the dev dependency group.
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==1.1.1` does not satisfy `>=2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` detects when a locked version violates a dependency-group
+/// specifier on a non-project workspace root.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_non_project_dependency_group_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [dependency-groups]
+        dev = ["iniconfig==2.0.0"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+
+    // Change both the workspace requirement and the lock manifest while leaving the locked package
+    // at the now-forbidden version.
+    pyproject_toml.write_str(
+        r#"
+        [dependency-groups]
+        dev = ["iniconfig!=2.0.0"]
+        "#,
+    )?;
+    let lock = context.read("uv.lock");
+    let old_requirement = r#"{ name = "iniconfig", specifier = "==2.0.0" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replace(
+        old_requirement,
+        r#"{ name = "iniconfig", specifier = "!=2.0.0" }"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `!=2.0.0`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// The projectless workspace's root group pins iniconfig on every Python version. A
+/// constraint on 3.12 still applies when the root group includes a group requiring 3.13.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_constraint_with_inherited_group_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [dependency-groups]
+        test = ["iniconfig==2.0.0", { include-group = "python" }]
+        python = []
+
+        [tool.uv]
+        constraint-dependencies = ["iniconfig<3; python_version < '3.13'"]
+
+        [tool.uv.dependency-groups]
+        python = { requires-python = ">=3.13" }
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+
+    // Tighten the constraint on Python <3.13 while leaving iniconfig locked to 2.0.0.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig<3", "iniconfig<2"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint =
+        r#"{ name = "iniconfig", marker = "python_full_version < '3.13'", specifier = "<3" }"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replacen(
+        old_constraint,
+        r#"{ name = "iniconfig", marker = "python_full_version < '3.13'", specifier = "<2" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` accepts a valid non-project dependency-group lockfile
+/// when an inactive extra-marked requirement has a disjoint specifier.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_inactive_extra_dependency_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [dependency-groups]
+        dev = ["iniconfig<2 ; extra == 'foo'", "iniconfig==2.0.0"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Only the version referenced by the project's dependency edge must satisfy its pin.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_unused_version() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["six==1.16.0"]
+
+        [tool.uv]
+        package = false
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2025-01-01T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "six", version = "1.16.0", source = { registry = "https://pypi.org/simple" } }]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = "==1.16.0" }]
+
+        [[package]]
+        name = "six"
+        version = "1.16.0"
+        source = { registry = "https://pypi.org/simple" }
+        wheels = [
+            { url = "https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl", hash = "sha256:8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254" },
+        ]
+
+        [[package]]
+        name = "six"
+        version = "1.17.0"
+        source = { registry = "https://pypi.org/simple" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A merge can leave an orphan whose pin conflicts with the project's locked version of `six`.
+/// The pin only matters if the project can reach the orphan.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_ignores_orphan_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["six==1.16.0"]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2025-01-01T00:00:00Z"
+
+        [[package]]
+        name = "orphan"
+        version = "1.0.0"
+        source = { directory = "orphan" }
+        dependencies = [{ name = "six" }]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = "==1.17.0" }]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "six" }]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = "==1.16.0" }]
+
+        [[package]]
+        name = "six"
+        version = "1.16.0"
+        source = { registry = "https://pypi.org/simple" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Two paths can select different versions in the same environment even though both versions
+/// satisfy their respective requirements.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_rejects_overlapping_selections() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["six>=1.16.0,<2", "parent"]
+
+        [tool.uv]
+        package = false
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2025-01-01T00:00:00Z"
+
+        [[package]]
+        name = "parent"
+        version = "1.0.0"
+        source = { registry = "https://pypi.org/simple" }
+        dependencies = [
+            { name = "six", version = "1.17.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = ">=1.16.0,<2" }]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "parent" },
+            { name = "six", version = "1.16.0", source = { registry = "https://pypi.org/simple" } },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "parent" }, { name = "six", specifier = ">=1.16.0,<2" }]
+
+        [[package]]
+        name = "six"
+        version = "1.16.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [[package]]
+        name = "six"
+        version = "1.17.0"
+        source = { registry = "https://pypi.org/simple" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked packages `six==1.16.0 @ registry+https://pypi.org/simple` and `six==1.17.0 @ registry+https://pypi.org/simple` can be selected together.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// The transitive edge inherits its Windows marker from the path to its parent.
+/// The other version of `six` is selected only outside Windows.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_accepts_disjoint_selections() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "parent; sys_platform == 'win32'",
+            "six>=1.16.0,<2; sys_platform != 'win32'",
+        ]
+
+        [tool.uv]
+        package = false
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2025-01-01T00:00:00Z"
+
+        [[package]]
+        name = "parent"
+        version = "1.0.0"
+        source = { registry = "https://pypi.org/simple" }
+        dependencies = [
+            { name = "six", version = "1.17.0", source = { registry = "https://pypi.org/simple" } },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "six", specifier = ">=1.16.0,<2" }]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "parent", marker = "sys_platform == 'win32'" },
+            { name = "six", version = "1.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'win32'" },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "parent", marker = "sys_platform == 'win32'" },
+            { name = "six", marker = "sys_platform != 'win32'", specifier = ">=1.16.0,<2" },
+        ]
+
+        [[package]]
+        name = "six"
+        version = "1.16.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [[package]]
+        name = "six"
+        version = "1.17.0"
+        source = { registry = "https://pypi.org/simple" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The two versions share the same platform markers, but reaching either one selects an
+/// extra on that package that conflicts with the extra requested on the other version.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_accepts_mutually_exclusive_selections() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        first = ["example[legacy]>=1,<3"]
+        second = ["example[modern]>=1,<3"]
+
+        [tool.uv]
+        package = false
+        conflicts = [[{ package = "example", extra = "legacy" }, { package = "example", extra = "modern" }]]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        conflicts = [[{ package = "example", extra = "legacy" }, { package = "example", extra = "modern" }]]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "example"
+        version = "1.0.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [package.optional-dependencies]
+        legacy = []
+
+        [[package]]
+        name = "example"
+        version = "2.0.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [package.optional-dependencies]
+        modern = []
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+
+        [package.optional-dependencies]
+        first = [{ name = "example", version = "1.0.0", source = { registry = "https://pypi.org/simple" }, extra = ["legacy"] }]
+        second = [{ name = "example", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, extra = ["modern"] }]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "example", extras = ["legacy"], marker = "extra == 'first'", specifier = ">=1,<3" },
+            { name = "example", extras = ["modern"], marker = "extra == 'second'", specifier = ">=1,<3" },
+        ]
+        provides-extras = ["first", "second"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Selecting `modern` rules out the `legacy` path to the first version, but that version
+/// is also reachable through a path that requests neither extra.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_rejects_overlap_despite_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["example>=1,<3"]
+
+        [project.optional-dependencies]
+        first = ["example[legacy]>=1,<3"]
+        second = ["example[modern]>=1,<3"]
+
+        [tool.uv]
+        package = false
+        conflicts = [[{ package = "example", extra = "legacy" }, { package = "example", extra = "modern" }]]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        conflicts = [[{ package = "example", extra = "legacy" }, { package = "example", extra = "modern" }]]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "example"
+        version = "1.0.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [package.optional-dependencies]
+        legacy = []
+
+        [[package]]
+        name = "example"
+        version = "2.0.0"
+        source = { registry = "https://pypi.org/simple" }
+
+        [package.optional-dependencies]
+        modern = []
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "example", version = "1.0.0", source = { registry = "https://pypi.org/simple" } }]
+
+        [package.optional-dependencies]
+        first = [{ name = "example", version = "1.0.0", source = { registry = "https://pypi.org/simple" }, extra = ["legacy"] }]
+        second = [{ name = "example", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, extra = ["modern"] }]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "example", specifier = ">=1,<3" },
+            { name = "example", extras = ["legacy"], marker = "extra == 'first'", specifier = ">=1,<3" },
+            { name = "example", extras = ["modern"], marker = "extra == 'second'", specifier = ">=1,<3" },
+        ]
+        provides-extras = ["first", "second"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked packages `example==1.0.0 @ registry+https://pypi.org/simple` and `example==2.0.0 @ registry+https://pypi.org/simple` can be selected together.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` detects a marker-scoped specifier violation in a local package.
+///
+/// The local package `a` resolves to `markupsafe 2.1.5` on non-Windows and `2.0.0` on Windows.
+/// Tightening the non-Windows requirement to `<2` invalidates that fork's locked version.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_marker_scoped_local_dependency_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let package_dir = context.temp_dir.child("a");
+    package_dir.create_dir_all()?;
+    let local_pyproject_toml = package_dir.child("pyproject.toml");
+    let local_pyproject = indoc! {r#"
+        [project]
+        name = "a"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["markupsafe==2.1.5 ; sys_platform != 'win32'", "markupsafe==2.0.0 ; sys_platform == 'win32'"]
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#};
+    local_pyproject_toml.write_str(local_pyproject)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a"]
+
+        [tool.uv.sources]
+        a = { path = "./a" }
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    local_pyproject_toml
+        .write_str(&local_pyproject.replace("markupsafe==2.1.5", "markupsafe<2"))?;
+    let lock = context.read("uv.lock");
+    let old_requirement =
+        r#"{ name = "markupsafe", marker = "sys_platform != 'win32'", specifier = "==2.1.5" }"#;
+    assert!(lock.contains(old_requirement));
+    let lock = lock.replacen(
+        old_requirement,
+        r#"{ name = "markupsafe", marker = "sys_platform != 'win32'", specifier = "<2" }"#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `markupsafe==2.1.5` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// When checking the Windows pin for `legacy`, the non-Windows version's edge overlaps only
+/// where both extras are active. The lock keeps that branch to detect transitive conflicts.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_conflicting_platform_forks() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        legacy = [
+            "iniconfig==1.1.1; sys_platform == 'win32'",
+            "iniconfig==2.0.0; sys_platform != 'win32'",
+        ]
+        modern = ["iniconfig==2.0.0"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "legacy" }, { extra = "modern" }]]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` detects when a conflict-marked dependency edge points to a version
+/// that violates its `requires-dist` specifier.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_conflict_marked_dependency_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig<2"]
+
+        [dependency-groups]
+        dev = ["iniconfig==2.0.0"]
+
+        [tool.uv]
+        conflicts = [
+          [
+            { group = "dev" },
+            { package = "project" },
+          ],
+        ]
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
+    Resolved 3 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    let old_edge = r#"{ name = "iniconfig", version = "1.1.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'project-7-project'" }"#;
+    assert!(lock.contains(old_edge));
+    let lock = lock.replace(
+        old_edge,
+        r#"{ name = "iniconfig", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'project-7-project'" }"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Test that `uv lock --check` detects when a conflict-forked locked version violates a top-level
+/// constraint specifier.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_conflict_forked_constraint_specifier() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["markupsafe<2"]
+
+        [dependency-groups]
+        dev = ["markupsafe>=2"]
+
+        [tool.uv]
+        constraint-dependencies = ["markupsafe<3"]
+        conflicts = [
+          [
+            { group = "dev" },
+            { package = "project" },
+          ],
+        ]
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Narrow the constraint in both the workspace and lock manifest while leaving the conflict
+    // fork at the now-forbidden version. The dev requirement can resolve to an older 2.x release,
+    // so the updated project remains satisfiable.
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["markupsafe<2"]
+
+        [dependency-groups]
+        dev = ["markupsafe>=2"]
+
+        [tool.uv]
+        constraint-dependencies = ["markupsafe<2.1.5"]
+        conflicts = [
+          [
+            { group = "dev" },
+            { package = "project" },
+          ],
+        ]
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+        "#,
+    )?;
+    let lock = context.read("uv.lock");
+    let old_constraint = r#"constraints = [{ name = "markupsafe", specifier = "<3" }]"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"constraints = [{ name = "markupsafe", specifier = "<2.1.5" }]"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: Declaring conflicts for packages (`package = ...`) is experimental and may change without warning. Pass `--preview-features package-conflicts` to disable this warning.
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `markupsafe==2.1.5` does not satisfy `<2.1.5`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// An extra-scoped index contributes an activation condition even without declared conflicts.
+/// A conflicting locked version can violate the specifier only where that extra is active.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_respects_index_scope() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        legacy = [
+            "iniconfig==1.1.1 ; sys_platform != 'win32'",
+            "iniconfig==2.0.0 ; sys_platform == 'win32'",
+        ]
+
+        [tool.uv.sources]
+        iniconfig = { index = "pypi", extra = "legacy" }
+
+        [[tool.uv.index]]
+        name = "pypi"
+        url = "https://pypi.org/simple"
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Add a 2.0.0 edge whose marker excludes the extra that activates the index.
+    let lock = context.read("uv.lock");
+    let windows_edge = r#"{ name = "iniconfig", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },"#;
+    let unreachable_edge = r#"{ name = "iniconfig", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "extra != 'extra-7-project-legacy'" },"#;
+    assert!(lock.contains(windows_edge));
+    let lock = lock.replacen(
+        windows_edge,
+        &format!("{windows_edge}\n{unreachable_edge}"),
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Activating the same edge makes 2.0.0 reachable on non-Windows, where legacy pins 1.1.1.
+    let reachable_edge = unreachable_edge.replace("extra !=", "extra ==");
+    let lock = lock.replace(unreachable_edge, &reachable_edge);
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `==1.1.1`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// An override for a different dependency leaves the extra's constraint on iniconfig in effect.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_constraint_for_active_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["idna"]
+
+        [project.optional-dependencies]
+        feature = ["iniconfig"]
+
+        [tool.uv]
+        override-dependencies = ["idna==3.6"]
+        constraint-dependencies = ["iniconfig==2.0.0; extra == 'feature'"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Change the constraint in both manifests while leaving iniconfig locked at 2.0.0.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig<2"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint =
+        r#"{ name = "iniconfig", marker = "extra == 'feature'", specifier = "==2.0.0" }"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"{ name = "iniconfig", marker = "extra == 'feature'", specifier = "<2" }"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// A recursive extra adds iniconfig, but the project still declares idna directly.
+/// Its production constraint applies to idna even with that extra included.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_violates_direct_constraint_with_recursive_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["project[feature]", "idna"]
+
+        [project.optional-dependencies]
+        feature = ["iniconfig"]
+
+        [tool.uv]
+        constraint-dependencies = ["idna==3.6; extra != 'feature'"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    pyproject_toml.write_str(&pyproject.replace("idna==3.6", "idna<3"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint = r#"{ name = "idna", marker = "extra != 'feature'", specifier = "==3.6" }"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"{ name = "idna", marker = "extra != 'feature'", specifier = "<3" }"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Locked `idna==3.6` does not satisfy `<3`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Only Windows has a direct iniconfig dependency. Elsewhere the edge is inherited
+/// from the feature extra, so the non-Windows production constraint is inactive.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_recursive_extra_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["project[feature]", "iniconfig; sys_platform == 'win32'"]
+
+        [project.optional-dependencies]
+        feature = ["iniconfig"]
+
+        [tool.uv]
+        constraint-dependencies = ["iniconfig<2; extra != 'feature' and sys_platform != 'win32'"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The lockfile lists `b` under `a[all]` because `all` includes `a[extra-b]`.
+/// Only `extra-b` declares `b`, so its locked version of 1 satisfies the applicable override
+/// even though the override for `all` requires version 2.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_transitive_extra_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("extras/all-extras-required.toml");
+
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a[all]"]
+
+        [tool.uv]
+        override-dependencies = [
+            "b==1; extra == 'extra-b'",
+            "b==2; extra == 'all'",
+        ]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check").arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A scoped override of a recursive extra keeps the original extra's condition. Inferring
+/// requirements from a lock without metadata cannot tell which extra requests that self-dependency.
+#[cfg(feature = "test-universal")]
+#[test]
+fn check_locked_version_valid_scoped_self_override_without_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+    let name = "demo-child".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?).build();
+    wheels.child(&filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"2.0.0".parse()?).build();
+    wheels.child(&filename).write_binary(&wheel)?;
+
+    let parent = context.temp_dir.child("parent");
+    parent.create_dir_all()?;
+    parent.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "demo-parent"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        all = ["demo-parent[socks]"]
+        socks = ["demo-child"]
+        other = ["demo-child"]
+    "#})?;
+    let parent_url =
+        SafeUrl::from_file_path(parent.path()).map_err(|()| anyhow!("invalid parent path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-parent[other] @ {parent_url}"]
+
+        [tool.uv]
+        package = false
+        preview-features = ["lock-without-metadata"]
+        no-index = true
+        find-links = ["wheels"]
+        override-dependencies = [
+            {{ package = {{ name = "demo-parent", version = "1.0.0" }}, dependencies = ["demo-parent[socks]"] }},
+            "demo-child==1; extra == 'socks'",
+            "demo-child==2; extra == 'other'",
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    assert!(!context.read("uv.lock").contains("[package.metadata]"));
+
+    uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
     ");
 
     Ok(())
@@ -19792,9 +22280,10 @@ fn lock_reuses_newer_exclude_newer_timestamp() -> Result<()> {
         .arg("--check"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to change of exclude newer timestamp from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z`
+    Resolving despite existing lockfile: Exclude-newer timestamp changed from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z`
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Exclude-newer timestamp changed from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -19900,11 +22389,114 @@ fn lock_check_allows_relaxed_exclude_newer_package() -> Result<()> {
         .arg("--check"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to change of exclude newer timestamp from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z` for package `project`
+    Resolving despite existing lockfile: Exclude-newer timestamp changed from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z` for package `project`
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Exclude-newer timestamp changed from `2024-03-25T00:00:00Z` to `2024-03-24T00:00:00Z` for package `project`
 
     hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// With only the global cutoff to fall back to, removing an absolute package override should
+/// allow offline lock reuse once the global cutoff covers the override.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_remove_redundant_exclude_newer_package() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-23T00:00:00Z");
+    let server = PackseServer::new("simple/single-package.toml");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1.0.0"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--exclude-newer-package").arg("a=2024-03-25T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer override removed for package `a`
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 was published after the exclude newer time and your project depends on a==1.0.0, we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index").arg(server.index_url())
+        .env(EnvVars::UV_EXCLUDE_NEWER, "2024-03-26T00:00:00Z")
+        .arg("--check").arg("--offline").arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Removing a package override can expose an index cutoff stricter than the global cutoff.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_remove_exclude_newer_package_with_stricter_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-26T00:00:00Z");
+    let server = PackseServer::new("simple/single-package.toml");
+    let empty = PackseServer::empty();
+    let releases = format!("releases={}", empty.index_url());
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1.0.0"]
+
+        [tool.uv]
+        preview-features = ["index-exclude-newer"]
+
+        [[tool.uv.index]]
+        name = "releases"
+        url = "{index}"
+        exclude-newer = "2024-03-23T00:00:00Z"
+
+        [[tool.uv.index]]
+        url = "{index}"
+        default = true
+    "#, index = server.index_url()})?;
+
+    // The CLI shadows `releases` by name. Looking up the default index by URL still
+    // selects the cutoff from the shadowed definition.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index").arg(&releases)
+        .arg("--exclude-newer-package").arg("a=2024-03-25T00:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index").arg(&releases)
+        .arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer override removed for package `a`
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 was published after the exclude newer time and your project depends on a==1.0.0, we can conclude that your project's requirements are unsatisfiable.
     ");
 
     Ok(())
@@ -20406,6 +22998,7 @@ fn lock_remove_member() -> Result<()> {
     ----- stderr -----
     Resolved 5 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` differ; removed: leaf @ file://[TEMP_DIR]/leaf
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -20504,6 +23097,7 @@ fn lock_remove_member() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace members differ; removed: `leaf`, `project`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -20640,6 +23234,7 @@ fn lock_add_member_with_build_system() -> Result<()> {
     ----- stderr -----
     Resolved 5 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace members differ; added: `leaf`, `project`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -20833,6 +23428,7 @@ fn lock_add_member_without_build_system() -> Result<()> {
     ----- stderr -----
     Resolved 5 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace members differ; added: `leaf`, `project`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -20959,6 +23555,7 @@ fn lock_add_member_without_build_system() -> Result<()> {
     ----- stderr -----
     Resolved 5 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace member `leaf` is no longer virtual
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -21173,6 +23770,7 @@ fn lock_redundant_add_member() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` differ; added: idna
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -21362,6 +23960,7 @@ fn lock_new_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; added: anyio<4.3
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -21563,6 +24162,7 @@ fn lock_remove_member_non_project() -> Result<()> {
     warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
     Resolved in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace members differ; removed: leaf
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -21685,6 +24285,7 @@ fn lock_rename_project() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Workspace member `renamed` is missing from the lockfile
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -21773,6 +24374,7 @@ fn lock_writes_without_package_metadata() -> Result<()> {
     version = 1
     revision = 5
     requires-python = ">=3.12"
+    requires-preview-features = ["lock-without-metadata"]
 
     [options]
     exclude-newer = "2024-03-25T00:00:00Z"
@@ -21801,7 +24403,7 @@ fn lock_writes_without_package_metadata() -> Result<()> {
     ");
 
     // Re-lock without the preview feature, restoring the package metadata.
-    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    uv_snapshot!(context.filters(), context.lock().args(["--refresh", "--no-index"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -22056,6 +24658,7 @@ fn lock_without_metadata_conflicting_group_with_extra_and_different_specifiers()
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; added: `httpx==1.0.0`; changed: httpx[http2]==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22246,7 +24849,7 @@ fn lock_metadata_free_frozen_empty_extra() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.export()
-        .arg("--frozen")
+        .args(["--frozen", "--preview-features", "lock-without-metadata"])
         .arg("--package")
         .arg("provider")
         .arg("--extra")
@@ -22299,6 +24902,7 @@ fn lock_metadata_free_frozen_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Provided extras for `provider==1.0.0` differ; added: empty
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22342,6 +24946,7 @@ fn lock_metadata_free_frozen_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency group `empty` was added to `provider==1.0.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22406,6 +25011,7 @@ fn lock_removed_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Provided extras for `project==0.1.0` differ; removed: empty
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22419,6 +25025,7 @@ fn lock_removed_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Provided extras for `project==0.1.0` differ; removed: empty
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22517,6 +25124,7 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     ----- stderr -----
     Resolved 9 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: anyio==4.4.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22551,6 +25159,7 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     ----- stderr -----
     Resolved 9 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: `httpx[http2]==1.0.0`, `six==1.0.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22569,6 +25178,7 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     ----- stderr -----
     Resolved 9 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: `httpx[http2]==1.0.0`, `six==1.0.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22584,6 +25194,7 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     ----- stderr -----
     Resolved 8 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: urllib3==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22673,15 +25284,7 @@ fn lock_metadata_free_root_extra_project_conflicting_workspace_extra() -> Result
 #[test]
 fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<()> {
     let context = uv_test::test_context!("3.13");
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "nested-group-conditional-registry-constraint"
-
-        [root]
-        requires = []
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.ok.versions."1.0.0".extras]
         first = []
         second = []
@@ -22692,7 +25295,6 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
         second = []
         third = []
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     context
         .temp_dir
         .child("pyproject.toml")
@@ -22748,7 +25350,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--preview-features")
-        .arg("package-conflicts")
+        .arg("package-conflicts,lock-without-metadata")
         .arg("--frozen")
         .arg("--only-group")
         .arg("nested")
@@ -22764,7 +25366,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--preview-features")
-        .arg("package-conflicts")
+        .arg("package-conflicts,lock-without-metadata")
         .arg("--frozen")
         .arg("--only-group")
         .arg("nested")
@@ -22781,7 +25383,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--preview-features")
-        .arg("package-conflicts")
+        .arg("package-conflicts,lock-without-metadata")
         .arg("--frozen")
         .arg("--only-group")
         .arg("other")
@@ -22834,7 +25436,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--preview-features")
-        .arg("package-conflicts")
+        .arg("package-conflicts,lock-without-metadata")
         .arg("--frozen")
         .arg("--only-group")
         .arg("other")
@@ -22859,6 +25461,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==1.0.0` differ; changed: ok[second]==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -22907,6 +25510,7 @@ fn lock_metadata_free_nested_group_conditional_registry_constraint() -> Result<(
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints changed from `ok==1 ; sys_platform == 'win32'` to `ok==2 ; sys_platform == 'win32'`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -23051,6 +25655,16 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 5 packages in [TIME]
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
     ");
 
     uv_snapshot!(context.filters(), context.lock()
@@ -23063,6 +25677,16 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
     Resolved 5 packages in [TIME]
     ");
 
@@ -23077,7 +25701,18 @@ fn lock_regenerates_dynamic_version_scoped_override() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 2 packages in [TIME]
+    warning: Scoping `override-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
+    warning: Scoping `exclude-dependencies` to `provider==2.0.0.post1` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `provider` differ; removed: anyio==4.4.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -23305,6 +25940,7 @@ fn lock_regenerates_activated_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `dependency==1.0.0` differ
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -23468,9 +26104,8 @@ fn lock_metadata_free_frozen_preserves_recorded_selections() -> Result<()> {
 
     // Locks without package metadata must likewise preserve the recorded empty selections.
     pyproject_toml.write_str(original_pyproject)?;
+    let context = context.with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
     uv_snapshot!(context.filters(), context.lock()
-        .arg("--preview-features")
-        .arg("lock-without-metadata")
         .arg("--upgrade")
         .arg("--offline"), @"
     exit_code: 0 (success)
@@ -24333,6 +26968,57 @@ fn lock_metadata_free_shared_dynamic_direct_source() -> Result<()> {
     Ok(())
 }
 
+/// A scope that does not match today can match a later build without changing the lock.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_dynamic_version_scoped_override_preview() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        dynamic = ["version"]
+        requires-python = ">=3.12"
+
+        [tool.uv]
+        override-dependencies = [
+            { package = { name = "project", version = "2.0.0" }, dependencies = ["leaf==1"] },
+        ]
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+        "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        import pathlib
+
+        def prepare_metadata_for_build_editable(metadata_directory, config_settings=None):
+            dist_info = pathlib.Path(metadata_directory, "project-1.0.0.dist-info")
+            dist_info.mkdir()
+            dist_info.joinpath("METADATA").write_text(
+                "Metadata-Version: 2.1\nName: project\nVersion: 1.0.0\n"
+            )
+            return dist_info.name
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("reject-dynamic-version-exact")
+        .arg("--offline"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Scoping `override-dependencies` to `project==2.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `project`.
+    ");
+
+    Ok(())
+}
+
 /// A version-scoped exclusion must not authorize a dynamic package's direct source.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -24410,6 +27096,25 @@ fn lock_metadata_free_dynamic_version_excluded_source() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
+    warning: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
+    ");
+
+    // Enabling the restriction must also reject an otherwise reusable lock.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata,reject-dynamic-version-exact")
+        .arg("--check")
+        .arg("--offline")
+        .arg("--no-index"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
     ");
 
     uv_snapshot!(context.filters(), context.lock()
@@ -24421,6 +27126,11 @@ fn lock_metadata_free_dynamic_version_excluded_source() -> Result<()> {
         .arg("--no-index"), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Scoping `exclude-dependencies` to `provider==1.0.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `provider`.
+
+    hint: This warning will become an error in a future release.
     Resolved 3 packages in [TIME]
     ");
 
@@ -24543,6 +27253,7 @@ fn lock_metadata_free_overridden_recursive_extra_source() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; removed: six==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -25070,6 +27781,7 @@ fn lock_regenerates_marker_specific_requested_extras() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Resolved dependencies for `project==0.1.0` differ; changed: httpx[http2]==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -25232,8 +27944,8 @@ fn lock_dev_dependencies_alias() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = []
 
-        [tool.uv]
-        dev-dependencies = ["iniconfig"]
+        [dependency-groups]
+        dev = ["iniconfig"]
         "#,
     )?;
 
@@ -25275,7 +27987,6 @@ fn lock_dev_dependencies_alias() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -25288,15 +27999,14 @@ fn lock_dev_dependencies_alias() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["iniconfig"]
+        [dependency-groups]
+        dev = ["iniconfig"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     Added typing-extensions v4.10.0
     ");
@@ -25977,6 +28687,7 @@ fn lock_constrained_environment() -> Result<()> {
     ----- stderr -----
     Resolved 8 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Supported environments changed
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -26297,8 +29008,8 @@ fn lock_non_project_fork() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio < 3 ; python_version >= '3.11'",
             "anyio > 3 ; python_version < '3.11'",
         ]
@@ -26432,8 +29143,8 @@ fn lock_non_project_fork() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio < 3 ; python_version >= '3.11'",
             "anyio > 3 ; python_version < '3.11'",
             "iniconfig"
@@ -26477,8 +29188,8 @@ fn lock_non_project_conditional() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = ["anyio > 3 ; sys_platform == 'linux'"]
+        [dependency-groups]
+        dev = ["anyio > 3 ; sys_platform == 'linux'"]
         "#,
     )?;
 
@@ -26789,8 +29500,8 @@ fn lock_non_project_sources() -> Result<()> {
         [tool.uv.workspace]
         members = []
 
-        [tool.uv]
-        dev-dependencies = ["idna"]
+        [dependency-groups]
+        dev = ["idna"]
 
         [tool.uv.sources]
         idna = { url = "https://files.pythonhosted.org/packages/d7/77/ff688d1504cdc4db2a938e2b7b9adee5dd52e34efbd2431051efc9984de9/idna-3.2-py3-none-any.whl" }
@@ -27073,15 +29784,14 @@ fn lock_dropped_dev_extra() -> Result<()> {
         version = "0.1.0"
         requires-python = ">=3.12"
 
-        [tool.uv]
-        dev-dependencies = ["coverage[toml]"]
+        [dependency-groups]
+        dev = ["coverage[toml]"]
         "#,
     )?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -27139,7 +29849,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -27148,7 +29857,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 2 packages in [TIME]
     ");
 
@@ -27156,7 +29864,6 @@ fn lock_dropped_dev_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + coverage==7.4.4
@@ -27442,6 +30149,7 @@ fn lock_add_empty_dependency_group() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency group `empty` was added to `project==0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -27517,6 +30225,7 @@ fn lock_add_empty_dependency_group() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency group `empty` was removed from `project==0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -27938,9 +30647,7 @@ fn lock_explicit_default_index() -> Result<()> {
     DEBUG The project environment's Python version satisfies the request: `Python >=3.12`
     DEBUG Using request connect timeout of [TIME] and read timeout of [TIME]
     DEBUG Found static `requires-dist` for: [TEMP_DIR]/
-    DEBUG Resolving despite existing lockfile due to mismatched requirements for: `project==0.1.0`
-      Requested: {Requirement { name: PackageName("anyio"), extras: [], groups: [], marker: true, source: Registry { specifier: VersionSpecifiers([]), index: None, conflict: None }, scope: Global, origin: None }}
-      Existing: {Requirement { name: PackageName("iniconfig"), extras: [], groups: [], marker: true, source: Registry { specifier: VersionSpecifiers([VersionSpecifier { operator: Equal, version: "2" }]), index: Some(IndexMetadata { url: Url(VerbatimUrl { url: SafeUrl { scheme: "https", cannot_be_a_base: false, username: "", password: None, host: Some(Domain("test.pypi.org")), port: None, path: "/simple", query: None, fragment: None }, given: None, expanded: false, force_relative: false }), format: Simple }), conflict: None }, scope: Global, origin: None }}
+    DEBUG Resolving despite existing lockfile: Requirements for `project==0.1.0` changed from `iniconfig==2 (index: https://test.pypi.org/simple)` to `anyio`
     DEBUG Found static `pyproject.toml` for: project @ file://[TEMP_DIR]/
     DEBUG Solving with installed Python version: 3.12.[X]
     DEBUG Solving with target Python version: >=3.12
@@ -28998,7 +31705,9 @@ fn lock_explicit_virtual_project() -> Result<()> {
 
         [tool.uv]
         package = false
-        dev-dependencies = [
+
+        [dependency-groups]
+        dev = [
             "anyio"
         ]
         "#,
@@ -29007,7 +31716,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29159,7 +31867,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29168,7 +31875,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29176,7 +31882,6 @@ fn lock_explicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 9 packages in [TIME]
     Installed 9 packages in [TIME]
      + anyio==4.3.0
@@ -29208,8 +31913,8 @@ fn lock_implicit_virtual_project() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["black"]
 
-        [tool.uv]
-        dev-dependencies = [
+        [dependency-groups]
+        dev = [
             "anyio"
         ]
         "#,
@@ -29218,7 +31923,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29370,7 +32074,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29379,7 +32082,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--offline").arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 11 packages in [TIME]
     ");
 
@@ -29387,7 +32089,6 @@ fn lock_implicit_virtual_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Prepared 9 packages in [TIME]
     Installed 9 packages in [TIME]
      + anyio==4.3.0
@@ -31116,7 +33817,7 @@ fn lock_unsupported_version() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse `uv.lock`, which uses an unsupported schema version (v2, but only v1 is supported). Downgrade to a compatible uv version, or remove the `uv.lock` prior to running `uv lock` or `uv sync`.
-      cause: Dependency `iniconfig` has missing `source` field but has more than one matching package
+      cause: Dependency `iniconfig` has no matching package entry in the lockfile
     ");
 
     Ok(())
@@ -31813,6 +34514,43 @@ fn lock_multiple_sources_conflict() -> Result<()> {
     Ok(())
 }
 
+/// Ensure that non-adjacent overlapping source markers are rejected.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_multiple_sources_non_adjacent_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [tool.uv.sources]
+        iniconfig = [
+            { url = "https://files.pythonhosted.org/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl", marker = "sys_platform == 'win32' and python_version == '3.12'" },
+            { url = "https://files.pythonhosted.org/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl", marker = "sys_platform == 'linux'" },
+            { url = "https://files.pythonhosted.org/packages/d7/4b/cbd8e699e64a6f16ca3a8220661b5f83792b3017d0f79807cb8708d33913/iniconfig-2.0.0.tar.gz", marker = "sys_platform == 'win32'" },
+        ]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: Failed to parse `tool.uv.sources`
+      cause: Source markers must be disjoint, but the following markers overlap: `python_full_version == '3.12.*' and sys_platform == 'win32'` and `sys_platform == 'win32'`.
+
+    hint: replace `sys_platform == 'win32'` with `python_full_version != '3.12.*' and sys_platform == 'win32'`
+    ");
+
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_multiple_sources_no_marker() -> Result<()> {
@@ -31843,6 +34581,79 @@ fn lock_multiple_sources_no_marker() -> Result<()> {
       cause: When multiple sources are provided, each source must include a platform marker (e.g., `marker = "sys_platform == 'linux'"`)
     "#);
 
+    Ok(())
+}
+
+/// A variant predicate must not extend an explicit index pin to other platforms.
+#[cfg(feature = "test-universal")]
+#[test]
+fn inactive_variant_index_pin() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"dep".parse()?, &"1.0".parse()?).build();
+    context
+        .temp_dir
+        .child("default")
+        .child(filename)
+        .write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"dep".parse()?, &"2.0".parse()?).build();
+    context
+        .temp_dir
+        .child("linux")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["dep; sys_platform == 'win32'"]
+
+        [tool.uv]
+        environments = ["sys_platform == 'linux'", "sys_platform == 'win32'"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [[tool.uv.index]]
+        url = "default"
+        format = "flat"
+        default = true
+
+        [[tool.uv.index]]
+        name = "linux"
+        url = "linux"
+        format = "flat"
+        explicit = true
+    "#})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["dep; sys_platform == 'linux' or variant_label == 'gpu'"]
+
+        [tool.uv.sources]
+        dep = { index = "linux" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.export().args([
+        "--all-packages", "--no-header", "--no-hashes", "--no-annotate"
+    ]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    dep==1.0 ; sys_platform == 'win32'
+    dep==2.0 ; sys_platform == 'linux'
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
     Ok(())
 }
 
@@ -32930,6 +35741,58 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     error: Failed to build `project @ file://[TEMP_DIR]/`
       cause: Source entry for `jinja2` only applies to dependency group `cu118`, but `jinja2` was not found under the `dependency-groups` section for that group. When a group is present on a source (e.g., `group = "cu118"`), the relevant package must be included in the `dependency-groups` section for that extra (e.g., `dependency-groups = { "cu118" = ["jinja2"] }`).
     "#);
+
+    Ok(())
+}
+
+/// A group index that only applies outside `requires-python` must not pin the base dependency.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_group_index_outside_requires_python() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let default = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let alternate = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["six"]
+
+        [dependency-groups]
+        a = ["six"]
+
+        [tool.uv.sources]
+        six = {{ index = "alternate", group = "a", marker = "python_version < '3.13'" }}
+
+        [[tool.uv.index]]
+        name = "alternate"
+        url = "{}"
+        explicit = true
+        "#, alternate.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(default.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--group")
+        .arg("a")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + six==1.0.0
+    ");
 
     Ok(())
 }
@@ -35888,6 +38751,7 @@ fn lock_dynamic_to_static() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Package `project` is expected to have a static version
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -36013,6 +38877,7 @@ fn lock_static_to_dynamic() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Package `project` is expected to have a dynamic version
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -36109,6 +38974,7 @@ fn lock_bump_static_version() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Package `project` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -36171,14 +39037,14 @@ fn lock_derivation_chain_prod() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -36221,14 +39087,14 @@ fn lock_derivation_chain_extra() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -36273,14 +39139,14 @@ fn lock_derivation_chain_group() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -36336,14 +39202,14 @@ fn lock_derivation_chain_extended() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -38131,9 +40997,41 @@ fn lock_script() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 4 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements differ; added: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    context.temp_dir.child("script.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["iniconfig"]
+        #
+        # [tool.uv.sources]
+        # iniconfig = { index = "private" }
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--script").arg("script.py"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse entry: `iniconfig`
+      cause: Package `iniconfig` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
     ");
 
     Ok(())
@@ -38591,9 +41489,9 @@ fn lock_pytorch_cpu() -> Result<()> {
         revision = 5
         requires-python = ">=3.12.[X]"
         resolution-markers = [
-            "(python_full_version >= '3.13' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124') or (platform_machine != 'aarch64' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124') or (platform_python_implementation != 'CPython' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124') or (sys_platform != 'linux' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython' or sys_platform != 'linux') and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124'",
             "python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu124'",
-            "(python_full_version >= '3.13' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124' or sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124'",
             "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124') or (sys_platform == 'darwin' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu124')",
             "extra != 'extra-7-project-cpu' and extra != 'extra-7-project-cu124'",
         ]
@@ -38938,15 +41836,15 @@ fn lock_pytorch_cpu() -> Result<()> {
         [package.optional-dependencies]
         cpu = [
             { name = "torch", version = "2.5.1", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (sys_platform == 'darwin' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
-            { name = "torch", version = "2.5.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
+            { name = "torch", version = "2.5.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' and extra == 'extra-7-project-cpu' or sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' or extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124'" },
             { name = "torchvision", version = "0.20.1", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (sys_platform == 'darwin' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
-            { name = "torchvision", version = "0.20.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
+            { name = "torchvision", version = "0.20.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' and extra == 'extra-7-project-cpu' or sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' or extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124'" },
         ]
         cu124 = [
             { name = "torch", version = "2.5.1", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cu124') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
-            { name = "torch", version = "2.5.1+cu124", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version >= '3.13' and extra == 'extra-7-project-cu124') or (platform_machine != 'aarch64' and extra == 'extra-7-project-cu124') or (platform_python_implementation != 'CPython' and extra == 'extra-7-project-cu124') or (sys_platform != 'linux' and extra == 'extra-7-project-cu124') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
+            { name = "torch", version = "2.5.1+cu124", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython' or sys_platform != 'linux' or extra == 'extra-7-project-cpu') and extra == 'extra-7-project-cu124'" },
             { name = "torchvision", version = "0.20.1", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cu124') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
-            { name = "torchvision", version = "0.20.1+cu124", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version >= '3.13' and extra == 'extra-7-project-cu124') or (platform_machine != 'aarch64' and extra == 'extra-7-project-cu124') or (platform_python_implementation != 'CPython' and extra == 'extra-7-project-cu124') or (sys_platform != 'linux' and extra == 'extra-7-project-cu124') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu124')" },
+            { name = "torchvision", version = "0.20.1+cu124", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu124" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython' or sys_platform != 'linux' or extra == 'extra-7-project-cpu') and extra == 'extra-7-project-cu124'" },
         ]
 
         [package.metadata]
@@ -39027,16 +41925,16 @@ fn lock_pytorch_cpu() -> Result<()> {
         version = "2.5.1+cpu"
         source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }
         resolution-markers = [
-            "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'",
         ]
         dependencies = [
-            { name = "filelock", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "fsspec", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "jinja2", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "networkx", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "setuptools", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "sympy", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "typing-extensions", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
+            { name = "filelock", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "fsspec", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "jinja2", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "networkx", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "setuptools", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "sympy", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "typing-extensions", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
         ]
         wheels = [
             { url = "https://download.pytorch.org/whl/cpu/torch-2.5.1%2Bcpu-cp312-cp312-linux_x86_64.whl", hash = "sha256:4856f9d6925121d13c2df07aa7580b767f449dfe71ae5acde9c27535d5da4840", upload-time = "2025-01-29T22:50:59.085Z" },
@@ -39117,12 +42015,12 @@ fn lock_pytorch_cpu() -> Result<()> {
         version = "0.20.1+cpu"
         source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }
         resolution-markers = [
-            "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'",
         ]
         dependencies = [
-            { name = "numpy", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "pillow", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "torch", version = "2.5.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
+            { name = "numpy", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "pillow", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "torch", version = "2.5.1+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
         ]
         wheels = [
             { url = "https://download.pytorch.org/whl/cpu/torchvision-0.20.1%2Bcpu-cp312-cp312-linux_x86_64.whl", hash = "sha256:5f46c7ac7f00a065cb40bfb1e1bfc4ba16a35f5d46b3fe70cca6b3cea7f822f7", upload-time = "2025-01-29T22:51:00.689Z" },
@@ -39244,7 +42142,7 @@ fn lock_pytorch_index_preferences() -> Result<()> {
         resolution-markers = [
             "sys_platform != 'darwin' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu118'",
             "sys_platform == 'darwin' and extra != 'extra-7-project-cpu' and extra == 'extra-7-project-cu118'",
-            "(python_full_version >= '3.13' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118' or sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118'",
             "python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118'",
             "sys_platform == 'darwin' and extra == 'extra-7-project-cpu' and extra != 'extra-7-project-cu118'",
             "extra != 'extra-7-project-cpu' and extra != 'extra-7-project-cu118'",
@@ -39493,11 +42391,11 @@ fn lock_pytorch_index_preferences() -> Result<()> {
         cpu = [
             { name = "torch", version = "2.2.2", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118')" },
             { name = "torch", version = "2.2.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'darwin' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118')" },
-            { name = "torch", version = "2.2.2+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra == 'extra-7-project-cpu') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118')" },
+            { name = "torch", version = "2.2.2+cpu", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' and extra == 'extra-7-project-cpu' or sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-7-project-cpu' or extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118'" },
         ]
         cu118 = [
-            { name = "torch", version = "2.2.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'darwin' and extra == 'extra-7-project-cu118') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118')" },
-            { name = "torch", version = "2.2.2+cu118", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu118" }, marker = "(sys_platform != 'darwin' and extra == 'extra-7-project-cu118') or (extra == 'extra-7-project-cpu' and extra == 'extra-7-project-cu118')" },
+            { name = "torch", version = "2.2.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'darwin' or extra == 'extra-7-project-cpu') and extra == 'extra-7-project-cu118'" },
+            { name = "torch", version = "2.2.2+cu118", source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cu118" }, marker = "(sys_platform != 'darwin' or extra == 'extra-7-project-cpu') and extra == 'extra-7-project-cu118'" },
         ]
 
         [package.metadata]
@@ -39586,15 +42484,15 @@ fn lock_pytorch_index_preferences() -> Result<()> {
         version = "2.2.2+cpu"
         source = { registry = "https://astral-sh.github.io/pytorch-mirror/whl/cpu" }
         resolution-markers = [
-            "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')",
+            "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'",
         ]
         dependencies = [
-            { name = "filelock", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "fsspec", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "jinja2", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "networkx", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "sympy", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
-            { name = "typing-extensions", marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')" },
+            { name = "filelock", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "fsspec", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "jinja2", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "networkx", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "sympy", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
+            { name = "typing-extensions", marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'" },
         ]
         wheels = [
             { url = "https://download.pytorch.org/whl/cpu/torch-2.2.2%2Bcpu-cp310-cp310-linux_x86_64.whl", hash = "sha256:02c4fac3c964e73f5f49003e0060c697f73b67c10cc23f51c592facb29e1bd53", upload-time = "2025-01-29T22:50:59.083Z" },
@@ -39707,8 +42605,8 @@ fn lock_intel_mac() -> Result<()> {
         revision = 5
         requires-python = ">=3.11"
         resolution-markers = [
-            "(python_full_version >= '3.12' and platform_machine != 'x86_64') or (python_full_version >= '3.12' and sys_platform == 'linux') or (python_full_version >= '3.12' and sys_platform == 'win32')",
-            "(python_full_version < '3.12' and platform_machine != 'x86_64') or (python_full_version < '3.12' and sys_platform == 'linux') or (python_full_version < '3.12' and sys_platform == 'win32')",
+            "python_full_version >= '3.12' and (platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32')",
+            "python_full_version < '3.12' and (platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32')",
             "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'",
         ]
         required-markers = [
@@ -39982,8 +42880,8 @@ fn lock_intel_mac() -> Result<()> {
         version = "2.5.1"
         source = { registry = "https://pypi.org/simple" }
         resolution-markers = [
-            "(python_full_version >= '3.12' and platform_machine != 'x86_64') or (python_full_version >= '3.12' and sys_platform == 'linux') or (python_full_version >= '3.12' and sys_platform == 'win32')",
-            "(python_full_version < '3.12' and platform_machine != 'x86_64') or (python_full_version < '3.12' and sys_platform == 'linux') or (python_full_version < '3.12' and sys_platform == 'win32')",
+            "python_full_version >= '3.12' and (platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32')",
+            "python_full_version < '3.12' and (platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32')",
         ]
         dependencies = [
             { name = "filelock" },
@@ -40688,6 +43586,7 @@ fn lock_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Provided extras for `project==0.1.0` differ; added: foo
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -40720,6 +43619,7 @@ fn lock_empty_extra() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Provided extras for `project==0.1.0` differ; added: bar
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -40951,14 +43851,7 @@ fn lock_omit_wheels_exclude_newer() -> Result<()> {
 #[test]
 fn lock_omit_attached_artifacts_exclude_newer() -> Result<()> {
     // The cutoff falls between the 2024-03-25 and 2024-03-27 uploads.
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "post-cutoff-attached-artifacts"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = { upload_time = "2024-03-25T00:00:00Z" }
         wheel = { upload_time = "2024-03-27T00:00:00Z" }
@@ -40967,7 +43860,6 @@ fn lock_omit_attached_artifacts_exclude_newer() -> Result<()> {
         sdist = { upload_time = "2024-03-27T00:00:00Z" }
         wheel = { upload_time = "2024-03-25T00:00:00Z" }
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-03-26T00:00:00Z")
         .with_filters(
@@ -41109,8 +44001,9 @@ fn lock_conflict_for_disjoint_python_version() -> Result<()> {
 #[test]
 fn lock_requires_python_empty_lock_file() -> Result<()> {
     // Use two patch versions from `.python-versions` to exercise disjoint requirements.
-    let (v1, v2) = ("3.13.0", "3.13.17");
-    let context = uv_test::test_context_with_versions!(&[v1, v2]);
+    let (v1, v2) = ("3.13.0", LATEST_PYTHON_3_13);
+    let context =
+        uv_test::test_context_with_versions!(&[v1, v2]).with_filtered_latest_python_versions();
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(&format!(
@@ -41198,8 +44091,8 @@ fn lock_requires_python_empty_lock_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--upgrade-package=python"), @r"
     exit_code: 0 (success)
     ----- stderr -----
-    Using CPython 3.13.17 interpreter at: [PYTHON-3.13.17]
-    warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version == '3.13.0'` vs `python_full_version == '3.13.17'`
+    Using CPython 3.13.[LATEST] interpreter at: [PYTHON-3.13.[LATEST]]
+    warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version == '3.13.0'` vs `python_full_version == '3.13.[LATEST]'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -41211,7 +44104,7 @@ fn lock_requires_python_empty_lock_file() -> Result<()> {
             lock, @r#"
         version = 1
         revision = 5
-        requires-python = "==3.13.17"
+        requires-python = "==3.13.[LATEST]"
         resolution-markers = [
             "sys_platform == 'darwin'",
             "platform_machine == 'aarch64' and sys_platform == 'linux'",
@@ -41532,6 +44425,7 @@ async fn lock_trailing_slash_index_url_in_lockfile_not_pyproject() -> Result<()>
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio (index: http://[LOCALHOST]/simple/)` to `anyio (index: http://[LOCALHOST]/simple)`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -41625,6 +44519,7 @@ async fn lock_trailing_slash_index_url_in_pyproject_and_not_lockfile() -> Result
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio (index: http://[LOCALHOST]/simple)` to `anyio (index: http://[LOCALHOST]/simple/)`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -41810,6 +44705,7 @@ fn lock_trailing_slash_find_links() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: The index for locked package `packaging==23.2` is no longer configured: <https://pypi.org/simple/packaging>
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -42249,9 +45145,10 @@ fn lock_exclude_newer_package_absent() -> Result<()> {
         .arg("idna=2022-04-04T12:00:00Z"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to remove exclude newer exclusion (now `2022-04-04T12:00:00Z`) for package `idna`
+    Resolving despite existing lockfile: Exclude-newer re-enabled (now `2022-04-04T12:00:00Z`) for package `idna`
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Exclude-newer re-enabled (now `2022-04-04T12:00:00Z`) for package `idna`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -42263,9 +45160,10 @@ fn lock_exclude_newer_package_absent() -> Result<()> {
         .arg("--locked"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to removal of exclude newer for package `idna`
+    Resolving despite existing lockfile: Exclude-newer override removed for package `idna`
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Exclude-newer override removed for package `idna`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -42295,9 +45193,10 @@ fn lock_exclude_newer_package_absent() -> Result<()> {
         .arg("idna=2022-04-04T12:00:00Z"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to removal of global exclude newer
+    Resolving despite existing lockfile: Global exclude-newer cutoff removed
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Global exclude-newer cutoff removed
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -42707,6 +45606,146 @@ async fn lock_exclude_newer_index_value() -> Result<()> {
         url = "{proxy_uri}/no-upload-time/simple"
         explicit = true
         exclude-newer = "2025-01-01T00:00:00Z"
+        "#,
+        proxy_uri = proxy.uri()
+    ))?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// An index-local package override must disable the cutoff even without a source pin.
+///
+/// See: <https://github.com/astral-sh/uv/issues/23103>
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_exclude_newer_index_package_disable() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let proxy = crate::pypi_proxy::start().await;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&format!(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+
+        [tool.uv]
+        preview-features = ["index-exclude-newer"]
+
+        [[tool.uv.index]]
+        name = "internal"
+        url = "{proxy_uri}/no-upload-time/simple"
+        default = true
+        exclude-newer = "2022-01-01T00:00:00Z"
+        exclude-newer-package = {{ iniconfig = false }}
+        "#,
+        proxy_uri = proxy.uri()
+    ))?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Index-local package timestamps override both index and global cutoffs.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_exclude_newer_index_package_timestamp() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let proxy = crate::pypi_proxy::start().await;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&format!(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+
+        [tool.uv]
+        preview-features = ["index-exclude-newer"]
+        exclude-newer = "2000-01-01T00:00:00Z"
+
+        [tool.uv.sources]
+        iniconfig = {{ index = "internal" }}
+
+        [[tool.uv.index]]
+        name = "internal"
+        url = "{proxy_uri}/simple"
+        explicit = true
+        exclude-newer = "2022-01-01T00:00:00Z"
+        exclude-newer-package = {{ iniconfig = "2024-01-01T00:00:00Z" }}
+        "#,
+        proxy_uri = proxy.uri()
+    ))?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    // A top-level package override takes precedence over the index-local override.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--exclude-newer-package")
+        .arg("iniconfig=2022-01-01T00:00:00Z"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer cutoff set to `2022-01-01T00:00:00Z` for package `iniconfig`
+    error: No solution found when resolving dependencies
+      cause: Because iniconfig==2.0.0 was published after the exclude newer time and your project depends on iniconfig==2.0.0, we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
+/// A package override in `[tool.uv]` takes precedence over a package override on the index.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_exclude_newer_index_package_project_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let proxy = crate::pypi_proxy::start().await;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&format!(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+
+        [tool.uv]
+        preview-features = ["index-exclude-newer"]
+        exclude-newer-package = {{ iniconfig = false }}
+
+        [tool.uv.sources]
+        iniconfig = {{ index = "internal" }}
+
+        [[tool.uv.index]]
+        name = "internal"
+        url = "{proxy_uri}/simple"
+        explicit = true
+        exclude-newer-package = {{ iniconfig = "2022-01-01T00:00:00Z" }}
         "#,
         proxy_uri = proxy.uri()
     ))?;
@@ -44085,14 +47124,7 @@ fn lock_unsupported_wheel_url_required_platform() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_required_environment_python_fork() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-python-fork"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["cp312-abi3-manylinux_2_17_x86_64"]
@@ -44101,7 +47133,6 @@ fn lock_required_environment_python_fork() -> Result<()> {
         sdist = false
         wheel_tags = ["cp312-cp312-manylinux_2_17_x86_64", "cp313-cp313-win_amd64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -44195,14 +47226,7 @@ fn lock_required_environment_python_fork() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_required_environment_macos_release() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-macos-release"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["py3-none-macosx_14_0_arm64", "py3-none-macosx_26_0_arm64"]
@@ -44211,7 +47235,6 @@ fn lock_required_environment_macos_release() -> Result<()> {
         sdist = false
         wheel_tags = ["py3-none-macosx_26_0_arm64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -44334,14 +47357,7 @@ fn lock_required_environment_macos_release() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_required_environment_macos_release_python_fork() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-macos-release-python-fork"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["cp312-cp312-macosx_14_0_arm64", "cp313-cp313-macosx_14_0_arm64"]
@@ -44350,7 +47366,6 @@ fn lock_required_environment_macos_release_python_fork() -> Result<()> {
         sdist = false
         wheel_tags = ["cp312-cp312-macosx_14_0_arm64", "cp313-cp313-macosx_26_0_arm64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -44449,23 +47464,76 @@ fn lock_required_environment_macos_release_python_fork() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-universal")]
+const PLATFORM_PIN_INDEX: &str = indoc! {r#"
+    [packages.a.versions."1"]
+    [packages.a.versions."2"]
+"#};
+
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_platform_version_spelling_interval() -> Result<()> {
+    let server = PackseServer::from_inline_toml(PLATFORM_PIN_INDEX)?;
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1; platform_version == '1'", "a==2; platform_version > '2.q' and platform_version < '2.s'"]
+    "#})?;
+    context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .assert()
+        .success();
+    assert_platform_pin_forks(
+        &context.read("uv.lock"),
+        "platform_version == '1'",
+        "platform_version > '2.q' and platform_version < '2.s'",
+    )?;
+    uv_snapshot!(context.filters(), context.export().arg("--index-url").arg(server.index_url()).args(["--locked", "--no-header", "--no-hashes", "--no-annotate", "--no-emit-project"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    a==1 ; platform_version == '1'
+    a==2 ; platform_version > '2.q' and platform_version < '2.s'
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// The lock must reproduce both pins and the complement where neither pin applies.
+#[cfg(feature = "test-universal")]
+fn assert_platform_pin_forks(lock: &str, first: &str, second: &str) -> Result<()> {
+    let parsed = uv_lock::Lock::from_toml(lock)?;
+    assert_eq!(parsed.to_toml()?, lock);
+    let first_tree: uv_pep508::MarkerTree = first.parse()?;
+    let second_tree: uv_pep508::MarkerTree = second.parse()?;
+    let expected = [first_tree, second_tree, first_tree.or(second_tree).negate()];
+    let actual = parsed.fork_markers();
+    assert_eq!(actual.len(), expected.len());
+    for tree in expected {
+        assert!(
+            actual
+                .iter()
+                .any(|fork| parsed.simplify_environment(fork.pep508()) == tree)
+        );
+    }
+    Ok(())
+}
+
 /// Generic Python wheel tags cover later minor versions on required platforms.
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_required_environment_generic_python_wheel() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-generic-python-wheel"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["py310-none-any"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     let pyproject = indoc! {r#"
         [project]
@@ -44513,19 +47581,11 @@ fn lock_required_environment_generic_python_wheel() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_required_environment_wheel_url_fork() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-wheel-url-fork"
-
-        [root]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
         wheel_tags = ["py3-none-manylinux_2_17_aarch64.macosx_11_0_x86_64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -44690,6 +47750,132 @@ fn lock_supported_environment_wheel_only_package_requires_compatible_wheels() ->
 
     hint: Wheels are available for `pywin32` (v305) with the following Python ABI tags: `cp36m`, `cp37m`, `cp38`, `cp39`, `cp310`, `cp311`
     ");
+
+    Ok(())
+}
+
+/// Python reports `arm64` on Apple Silicon. Requirements that split on
+/// `platform_machine == 'aarch64'` should therefore fork only the Linux environment.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_prunes_macos_aarch64_fork() -> Result<()> {
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-manylinux_2_17_aarch64"]
+
+        [packages.a.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["py3-none-macosx_11_0_arm64", "py3-none-manylinux_2_17_x86_64"]
+    "#})?;
+    let context = uv_test::test_context!("3.12").with_filters(
+        server
+            .files()
+            .map(|(filename, hash)| (hash.to_owned(), format!("[SHA256:{filename}]"))),
+    );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = [
+                "a==1.0.0; platform_machine == 'aarch64'",
+                "a==2.0.0; platform_machine != 'aarch64'",
+            ]
+
+            [tool.uv]
+            environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'darwin'",
+            "platform_machine == 'aarch64' and sys_platform == 'linux'",
+            "platform_machine != 'aarch64' and sys_platform == 'linux'",
+        ]
+        supported-markers = [
+            "sys_platform == 'darwin'",
+            "sys_platform == 'linux'",
+        ]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "a"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "platform_machine == 'aarch64' and sys_platform == 'linux'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/a-1.0.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:[SHA256:a-1.0.0-py3-none-manylinux_2_17_aarch64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "a"
+        version = "2.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "sys_platform == 'darwin'",
+            "platform_machine != 'aarch64' and sys_platform == 'linux'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/a-2.0.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:[SHA256:a-2.0.0-py3-none-macosx_11_0_arm64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/a-2.0.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:[SHA256:a-2.0.0-py3-none-manylinux_2_17_x86_64.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "a", version = "1.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+            { name = "a", version = "2.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "platform_machine != 'aarch64' or sys_platform != 'linux'" },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "a", marker = "platform_machine != 'aarch64'", specifier = "==2.0.0" },
+            { name = "a", marker = "platform_machine == 'aarch64'", specifier = "==1.0.0" },
+        ]
+        "#);
+    });
+
+    // A targeted upgrade uses the resolution markers from the lockfile, which can include
+    // an impossible macOS fork if the lockfile was written by an older version of uv.
+    let legacy_lock = lock.replacen(
+        r#""sys_platform == 'darwin'""#,
+        r#""platform_machine == 'aarch64' and sys_platform == 'darwin'",
+    "platform_machine != 'aarch64' and sys_platform == 'darwin'""#,
+        1,
+    );
+    context.temp_dir.child("uv.lock").write_str(&legacy_lock)?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--upgrade-package")
+        .arg("a"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+    assert_eq!(context.read("uv.lock"), lock);
 
     Ok(())
 }
@@ -44941,6 +48127,7 @@ fn lock_no_locked() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Package `project` has version `0.3.0`, but the lockfile records `0.2.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -45041,6 +48228,7 @@ fn lock_check_overrides_frozen_environment() -> Result<()> {
     warning: Ignoring `UV_FROZEN` because `--check` was provided
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Package `project` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -45211,14 +48399,7 @@ fn lock_frozen_warning() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_version_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-version-constraints"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -45229,7 +48410,6 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
         [packages.b.versions."2.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -45389,7 +48569,7 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
     ");
     assert_eq!(context.read("uv.lock"), lock);
 
-    // Negated extra predicates are dropped during the resolver's package lowering.
+    // The inactive extra makes the negated marker true, so the constraint selects b 2.0.0.
     pyproject.write_str(indoc! {r#"
         [project]
         name = "project"
@@ -45408,6 +48588,7 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
+    Updated b v1.0.0 -> v2.0.0
     ");
 
     let retained_lock = context.read("uv.lock");
@@ -45424,7 +48605,10 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
     ");
     assert_eq!(context.read("uv.lock"), retained_lock);
 
-    // An inactive positive extra marker is also retained when its bound excludes the lock.
+    // Start the positive marker case from the original lock with b 1.0.0.
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    // An inactive positive extra marker is retained when its bound excludes the lock.
     pyproject.write_str(indoc! {r#"
         [project]
         name = "project"
@@ -45480,6 +48664,7 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints changed from `b>=2 ; extra == 'inactive'` to `b>=2`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -45687,14 +48872,7 @@ fn lock_resolution_inputs_individual_constraints() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_extra_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-extra-constraints"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
 
@@ -45707,7 +48885,6 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
         [packages.b.versions."2.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     let pyproject = context.temp_dir.child("pyproject.toml");
 
@@ -45764,6 +48941,7 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; added: b>=2 ; extra == 'feature'
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -45775,14 +48953,7 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-recursive-extra-constraints"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
 
@@ -45796,7 +48967,6 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         [packages.b.versions."2.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     let pyproject = context.temp_dir.child("pyproject.toml");
 
@@ -45844,6 +49014,7 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; added: b<2 ; extra == 'sub'
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -45898,6 +49069,7 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         version = 1
         revision = 5
         requires-python = ">=3.12"
+        requires-preview-features = ["lock-without-metadata"]
 
         [options]
         exclude-newer = "2024-03-25T00:00:00Z"
@@ -45969,14 +49141,7 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_constraint_markers() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-constraint-markers"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -45987,7 +49152,6 @@ fn lock_resolution_inputs_constraint_markers() -> Result<()> {
         [packages.b.versions."2.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -46026,6 +49190,7 @@ fn lock_resolution_inputs_constraint_markers() -> Result<()> {
         version = 1
         revision = 5
         requires-python = ">=3.12"
+        requires-preview-features = ["lock-without-metadata"]
         resolution-markers = [
             "sys_platform == 'linux'",
             "sys_platform != 'linux'",
@@ -46111,6 +49276,7 @@ fn lock_resolution_inputs_constraint_markers() -> Result<()> {
         version = 1
         revision = 5
         requires-python = ">=3.12"
+        requires-preview-features = ["lock-without-metadata"]
         resolution-markers = [
             "sys_platform == 'linux'",
             "sys_platform != 'linux'",
@@ -46207,6 +49373,7 @@ fn lock_resolution_inputs_constraint_markers() -> Result<()> {
     ----- stderr -----
     Resolved 4 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; added: `b<2 ; sys_platform != 'linux'`, `b>=2 ; sys_platform == 'linux'`; removed: `b<2 ; sys_platform == 'linux'`, `b>=2 ; sys_platform != 'linux'`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -46296,14 +49463,7 @@ fn lock_resolution_inputs_constraint_markers() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_source_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-source-constraints"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -46314,7 +49474,6 @@ fn lock_resolution_inputs_source_constraints() -> Result<()> {
         [packages.b.versions."2.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -46349,6 +49508,7 @@ fn lock_resolution_inputs_source_constraints() -> Result<()> {
         version = 1
         revision = 5
         requires-python = ">=3.12"
+        requires-preview-features = ["lock-without-metadata"]
 
         [options]
         exclude-newer = "2024-03-25T00:00:00Z"
@@ -46444,6 +49604,7 @@ fn lock_resolution_inputs_source_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; removed: b @ http://[LOCALHOST]/files/b-1.0.0-py3-none-any.whl
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -46510,14 +49671,7 @@ fn lock_resolution_inputs_source_constraints() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_prerelease_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-prerelease-constraints"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -46528,7 +49682,6 @@ fn lock_resolution_inputs_prerelease_constraints() -> Result<()> {
         [packages.b.versions."1.0.0a1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -46640,6 +49793,7 @@ fn lock_resolution_inputs_prerelease_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; removed: b==1a1
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -46667,6 +49821,7 @@ fn lock_resolution_inputs_prerelease_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; removed: b==1a1
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -46705,18 +49860,10 @@ fn lock_resolution_inputs_prerelease_constraints() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_local_source_constraints() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-local-prerelease"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.b.versions."1.0.0a1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     let (filename, wheel) = WheelBuilder::new(&"provider".parse()?, &"1.0.0".parse()?)
         .requires(&["b==1.0.0a1".parse()?])
@@ -46860,6 +50007,7 @@ fn lock_resolution_inputs_dynamic_constraints() -> Result<()> {
         version = 1
         revision = 5
         requires-python = ">=3.12"
+        requires-preview-features = ["lock-without-metadata"]
 
         [options]
         exclude-newer = "2024-03-25T00:00:00Z"
@@ -47072,15 +50220,10 @@ fn lock_resolution_inputs_prune_unused_inputs() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_shadowed_override() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-shadowed-override"
-        [root]
-        [expected]
-        satisfiable = true
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.child.versions."1.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
 
     let pyproject = context.temp_dir.child("pyproject.toml");
@@ -47128,6 +50271,7 @@ fn lock_resolution_inputs_shadowed_override() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency overrides changed from `child==9` to `child==8`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47216,6 +50360,7 @@ fn lock_resolution_inputs_new_exclusion() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency exclusions differ; added: child
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47226,15 +50371,10 @@ fn lock_resolution_inputs_new_exclusion() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_empty_scopes() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-empty-scopes"
-        [root]
-        [expected]
-        satisfiable = true
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.child.versions."1.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -47334,6 +50474,7 @@ fn lock_resolution_inputs_empty_scopes() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency overrides changed from `project: []` to `project: child>=1`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47628,6 +50769,7 @@ fn lock_resolution_inputs_metadata_declarations() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured dependency metadata entries changed from `anyio==3.6.0` to `anyio==3.5.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47662,6 +50804,7 @@ fn lock_resolution_inputs_metadata_declarations() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured dependency metadata entries differ; changed: anyio
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47729,6 +50872,7 @@ fn lock_resolution_inputs_candidate_policy_override() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency `numpy` is no longer excluded from `absent`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47755,6 +50899,7 @@ fn lock_resolution_inputs_candidate_policy_override() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency overrides changed from `absent: numpy==2.4rc1` to `absent: unrelated==1`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -47765,20 +50910,13 @@ fn lock_resolution_inputs_candidate_policy_override() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_refresh_new_exclusion() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-refresh-new-exclusion"
-
-        [root]
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.child.versions."1.0.0"]
         requires = ["missing"]
         sdist = false
         [packages.child.versions."2.0.0rc1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12");
     let pyproject = context.temp_dir.child("pyproject.toml");
     pyproject.write_str(indoc! {r#"
@@ -47847,14 +50985,7 @@ fn lock_resolution_inputs_refresh_new_exclusion() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_backtracking() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-backtracking"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = false
 
@@ -47868,7 +50999,6 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
         [packages.leaf.versions."1.0.0"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -48062,6 +51192,7 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency overrides changed from `discarded: leaf==1` to `discarded: leaf>=1`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48095,6 +51226,7 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Dependency `unrelated` is no longer excluded from `discarded`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48128,6 +51260,7 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured dependency metadata entries differ; changed: discarded==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48164,6 +51297,7 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured dependency metadata entries differ; added: a==1.0.0
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48195,9 +51329,10 @@ fn lock_resolution_inputs_backtracking() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolving despite existing lockfile due to change of exclude newer timestamp from `2025-01-01T00:00:00Z` to `2024-03-25T00:00:00Z` for package `discarded`
+    Resolving despite existing lockfile: Exclude-newer timestamp changed from `2025-01-01T00:00:00Z` to `2024-03-25T00:00:00Z` for package `discarded`
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Exclude-newer timestamp changed from `2025-01-01T00:00:00Z` to `2024-03-25T00:00:00Z` for package `discarded`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48357,6 +51492,7 @@ fn lock_resolution_inputs_metadata_unknown_version() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Configured dependency metadata entries changed from `child==2.0` to `child==3.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -48367,14 +51503,7 @@ fn lock_resolution_inputs_metadata_unknown_version() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_if_necessary_prerelease_constraint() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "prerelease-constraint-policy"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -48385,7 +51514,6 @@ fn lock_resolution_inputs_if_necessary_prerelease_constraint() -> Result<()> {
         [packages.b.versions."2.0.0a1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -48515,14 +51643,7 @@ fn lock_resolution_inputs_if_necessary_prerelease_constraint() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "resolution-inputs-package-prerelease"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["b"]
         sdist = false
@@ -48533,7 +51654,6 @@ fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
         [packages.b.versions."2.0.0a1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -48650,6 +51770,7 @@ fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Constraints differ; removed: b==2a1
 
     hint: To update the lockfile, run `uv lock`.
     ");

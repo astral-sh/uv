@@ -1,21 +1,22 @@
 use crate::common::finalize_tool_install;
+use crate::error::ToolError;
 use anyhow::{Context, Result};
-use itertools::Itertools;
 use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::str::FromStr;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use uv_cache::Cache;
 use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
-    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, TargetTriple,
+    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, Override, TargetTriple,
 };
 use uv_dispatch::PlatformState;
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{ExtraBuildRequires, Index, Name, Requirement, RequirementSource};
+use uv_errors::{Hinted, Hints};
 use uv_fs::{CWD, Simplified};
 use uv_installer::{InstallationStrategy, Planner, SitePackages};
 use uv_normalize::PackageName;
@@ -33,7 +34,7 @@ use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
 use crate::common::{ToolLock, remove_entrypoints, tool_environment_spec};
-use uv_command_support::{ExitStatus, Printer, conjunction};
+use uv_command_support::{ExitStatus, Printer, UvError, conjunction};
 use uv_environment_operations::{
     EnvironmentResolution, EnvironmentUpdate, resolve_environment, sync_environment,
     update_environment,
@@ -62,7 +63,6 @@ pub async fn upgrade(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     let installed_tools = InstalledTools::from_settings()?.init()?;
     let _lock = installed_tools.lock().await?;
@@ -172,24 +172,14 @@ pub async fn upgrade(
                 }
             }
             Err(err) => {
-                errors.push((name, err));
+                errors.push(
+                    UvError::from(err).context(format!("Failed to upgrade {}", name.green())),
+                );
             }
         }
     }
 
-    if !errors.is_empty() {
-        for (name, err) in errors
-            .into_iter()
-            .sorted_unstable_by(|(name_a, _), (name_b, _)| name_a.cmp(name_b))
-        {
-            trace!("Error trace: {err:?}");
-            render_error(
-                &err.context(format!("Failed to upgrade {}", name.green())),
-                printer,
-            )?;
-        }
-        return Ok(ExitStatus::Failure);
-    }
+    UvError::batch(errors)?;
 
     if did_upgrade_tool.is_empty() && did_upgrade_environment.is_empty() {
         writeln!(printer.stderr(), "Nothing to upgrade")?;
@@ -267,6 +257,34 @@ struct UpgradeReport {
     constraint: Option<UpgradeConstraint>,
 }
 
+/// An error loading an installed tool for upgrade.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolUpgradeError {
+    #[error("`{name}` is not installed", name = .0.cyan())]
+    NotInstalled(PackageName),
+    #[error("`{name}` is missing a valid receipt", name = .0.cyan())]
+    InvalidReceipt(PackageName),
+    #[error("`{name}` is missing a valid environment", name = .0.cyan())]
+    InvalidEnvironment(PackageName),
+}
+
+impl Hinted for ToolUpgradeError {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(match self {
+            Self::NotInstalled(name) => format!(
+                "To install `{}`, run `{}`.",
+                name.cyan(),
+                format!("uv tool install {name}").green()
+            ),
+            Self::InvalidReceipt(name) | Self::InvalidEnvironment(name) => format!(
+                "To reinstall `{}`, run `{}`.",
+                name.cyan(),
+                format!("uv tool install --force {name}").green()
+            ),
+        })
+    }
+}
+
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -283,48 +301,18 @@ async fn upgrade_tool(
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
-) -> Result<UpgradeReport> {
+) -> Result<UpgradeReport, ToolError> {
     let tool_locks = preview.is_enabled(PreviewFeature::ToolInstallLocks);
     // Ensure the tool is installed.
-    let existing_tool_receipt = match installed_tools.get_tool_receipt(name) {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid receipt; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let existing_tool_receipt = installed_tools
+        .get_tool_receipt(name)
+        .map_err(|_| ToolUpgradeError::InvalidReceipt(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
-    let environment = match installed_tools.get_environment(name, cache) {
-        Ok(Some(environment)) => environment,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid environment; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let environment = installed_tools
+        .get_environment(name, cache)
+        .map_err(|_| ToolUpgradeError::InvalidEnvironment(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
     // Restore credentials from user configuration when the receipt refers to the same index.
     // Receipts intentionally omit credentials, including usernames needed for keyring lookups.
@@ -347,9 +335,8 @@ async fn upgrade_tool(
         }
     }
 
-    // Resolve the appropriate settings, preferring: CLI > receipt > user.
     let options = args.clone().combine(receipt.combine(filesystem.clone()));
-    let settings = ResolverInstallerSettings::from(options.clone());
+    let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
     let manifest_constraints = existing_tool_receipt
@@ -363,7 +350,10 @@ async fn upgrade_tool(
     let lock_manifest = ToolLock::manifest(
         existing_tool_receipt.requirements(),
         &manifest_constraints,
-        &manifest_overrides,
+        manifest_overrides
+            .iter()
+            .cloned()
+            .map(Override::Requirement),
         &manifest_excludes,
         &build_constraints,
         &settings.resolver.dependency_metadata,
@@ -595,6 +585,7 @@ async fn upgrade_tool(
         (environment, outcome, None)
     };
 
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
@@ -615,7 +606,7 @@ async fn upgrade_tool(
             name,
             &entrypoints,
             installed_tools,
-            &ToolOptions::from(options),
+            &options,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -630,12 +621,8 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools.add_tool_receipt(
-            name,
-            existing_tool_receipt
-                .clone()
-                .with_options(ToolOptions::from(options)),
-        )?;
+        installed_tools
+            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
     }
 
     let constraint = match &outcome {

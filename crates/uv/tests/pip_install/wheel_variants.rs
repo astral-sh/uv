@@ -604,7 +604,7 @@ fn invalid_variant_metadata_unknown_schema() -> Result<()> {
 }
 
 #[test]
-fn variant_wheels_cannot_be_installed() -> Result<()> {
+fn variant_wheels_without_preview_or_index_metadata_are_rejected() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let links = context.temp_dir.child("links");
     links.create_dir_all()?;
@@ -654,23 +654,29 @@ fn variant_wheels_cannot_be_installed() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to read `ok @ file://[TEMP_DIR]/links/ok-1.0.0-9-py3-none-any-null.whl`
-      cause: Wheel variants are not supported yet: `ok-1.0.0-9-py3-none-any-null.whl`
+      cause: Wheel variant `ok-1.0.0-9-py3-none-any-null.whl` requires `--preview-features wheel-variants`
     ");
 
-    uv_snapshot!(
-        context.filters(),
-        context
-            .pip_install()
-            .arg("--preview-features")
-            .arg("wheel-variants")
-            .arg(wheel.path()),
-        @"
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview-features")
+        .arg("wheel-variants")
+        .arg(wheel.path()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to read `ok @ file://[TEMP_DIR]/links/ok-1.0.0-9-py3-none-any-null.whl`
-      cause: Wheel variants are not supported yet: `ok-1.0.0-9-py3-none-any-null.whl`
-    "
-    );
+      cause: Failed to read metadata: [TEMP_DIR]/links/ok-1.0.0-9-py3-none-any-null.whl
+      cause: Missing `variant.json` in the wheel's .dist-info directory
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("ok @ https://example.com/ok-1.0.0-9-py3-none-any-null.whl")
+        .arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `ok @ https://example.com/ok-1.0.0-9-py3-none-any-null.whl`
+      cause: Wheel variant `ok-1.0.0-9-py3-none-any-null.whl` requires `--preview-features wheel-variants`
+    ");
+
     Ok(())
 }
 
@@ -890,12 +896,21 @@ fn universal_lock_excludes_variant_wheels() -> Result<()> {
         "#);
     });
 
-    // A lockfile containing a variant wheel must not make it installable.
+    // A lockfile containing a variant wheel requires the preview.
     let lock = context.read("uv.lock").replace(
         "ok-1.0.0-py3-none-any.whl",
         "ok-1.0.0-9-py3-none-any-cpu.whl",
     );
     context.temp_dir.child("uv.lock").write_str(&lock)?;
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires preview features that are not enabled: `wheel-variants`
+
+    hint: Pass `--preview-features wheel-variants` to use this lockfile, or run `uv sync --refresh` to regenerate the lockfile.
+    ");
+
+    // Enabling the preview must not make the variant installable.
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
         .arg("--preview-features")

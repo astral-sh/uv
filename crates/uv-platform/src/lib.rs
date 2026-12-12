@@ -244,6 +244,8 @@ impl From<&uv_platform_tags::Platform> for Platform {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -471,31 +473,27 @@ mod tests {
         assert_eq!(platform_linux.libc.to_string(), "gnu");
     }
 
-    #[test]
-    fn test_as_cargo_dist_triple_armv7_libc_handling() {
+    // ARMv7: detected ABI passes through unchanged.
+    #[test_case("armv7", "gnueabihf", "armv7-unknown-linux-gnueabihf")]
+    #[test_case("armv7", "gnueabi", "armv7-unknown-linux-gnueabi")]
+    #[test_case("armv7", "musleabihf", "armv7-unknown-linux-musleabihf")]
+    #[test_case("armv7", "musleabi", "armv7-unknown-linux-musleabi")]
+    // ARMv7: generic libc (detection failure) is biased to hard-float.
+    #[test_case("armv7", "gnu", "armv7-unknown-linux-gnueabihf")]
+    #[test_case("armv7", "musl", "armv7-unknown-linux-musleabihf")]
+    // Non-ARMv7: libc passes through unchanged.
+    #[test_case("aarch64", "gnu", "aarch64-unknown-linux-gnu")]
+    #[test_case("x86_64", "musl", "x86_64-unknown-linux-musl")]
+    fn test_as_cargo_dist_triple_armv7_libc_handling(arch: &str, libc: &str, expected: &str) {
         // This mapping reflects our current behavior: we currently ship
         // only hard-float artifacts for ARMv7, so if we fail to detect
         // the float ABI (i.e., we get the generic `Gnu` or `Musl`),
         // we assume hard-float.
-        for (arch, libc, expected) in [
-            // ARMv7: detected ABI passes through unchanged.
-            ("armv7", "gnueabihf", "armv7-unknown-linux-gnueabihf"),
-            ("armv7", "gnueabi", "armv7-unknown-linux-gnueabi"),
-            ("armv7", "musleabihf", "armv7-unknown-linux-musleabihf"),
-            ("armv7", "musleabi", "armv7-unknown-linux-musleabi"),
-            // ARMv7: generic libc (detection failure) is biased to hard-float.
-            ("armv7", "gnu", "armv7-unknown-linux-gnueabihf"),
-            ("armv7", "musl", "armv7-unknown-linux-musleabihf"),
-            // Non-ARMv7: libc passes through unchanged.
-            ("aarch64", "gnu", "aarch64-unknown-linux-gnu"),
-            ("x86_64", "musl", "x86_64-unknown-linux-musl"),
-        ] {
-            let platform = Platform::from_parts("linux", arch, libc).unwrap();
-            assert_eq!(
-                platform.as_cargo_dist_triple(),
-                expected,
-                "linux-{arch}-{libc}"
-            );
-        }
+        let platform = Platform::from_parts("linux", arch, libc).unwrap();
+        assert_eq!(
+            platform.as_cargo_dist_triple(),
+            expected,
+            "linux-{arch}-{libc}"
+        );
     }
 }

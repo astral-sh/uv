@@ -9,9 +9,9 @@ use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
-use reqwest_middleware::{ClientWithMiddleware, Middleware};
+use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
 use reqwest_retry::Jitter;
 use reqwest_retry::policies::ExponentialBackoff;
 use thiserror::Error;
@@ -28,7 +28,7 @@ use uv_distribution_types::IndexCredentialsError;
 use uv_git::GitHttpSettings;
 use uv_pep508::MarkerEnvironment;
 use uv_platform_tags::Platform;
-use uv_preview::Preview;
+use uv_preview::{Preview, PreviewFeature};
 use uv_redacted::SafeUrl;
 use uv_redacted::SafeUrlError;
 use uv_redacted::policy::SerializationPolicy;
@@ -38,7 +38,7 @@ use uv_version::version;
 use uv_warnings::warn_user_once_with_chain;
 
 use crate::linehaul::LineHaul;
-use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware};
+use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware, StatusCodeMiddleware};
 use crate::tls::{Certificates, read_identity};
 use crate::{Connectivity, MetadataRangeRequest, RetriableError, RetryState, UvRetryMiddleware};
 
@@ -62,6 +62,14 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// reqwest does not support something like a read timeout for uploads, so we have to set a (large)
 /// timeout on the entire upload.
 pub const DEFAULT_READ_TIMEOUT_UPLOAD: Duration = Duration::from_mins(15);
+
+/// Returns the HTTP/2 keep-alive PING acknowledgement timeout for a client read timeout.
+///
+/// Scaling with the read timeout gives slow peers longer to acknowledge a PING, while the upper
+/// bound detects a dead connection promptly even with the longer timeout used for uploads.
+fn ping_ack_timeout(read_timeout: Duration) -> Duration {
+    (read_timeout / 3).clamp(Duration::from_secs(10), Duration::from_secs(20))
+}
 
 #[derive(Debug, Error)]
 pub enum ClientBuildError {
@@ -264,6 +272,11 @@ impl<'a> BaseClientBuilder<'a> {
             connect_timeout,
             ..Self::default()
         }
+    }
+
+    /// Return the preview features enabled for this client.
+    pub(crate) fn preview(&self) -> Preview {
+        self.preview
     }
 
     /// Use a custom reqwest client instead of creating a new one.
@@ -619,6 +632,14 @@ impl<'a> BaseClientBuilder<'a> {
             .connect_timeout(connect_timeout)
             .redirect(redirect_policy.reqwest_policy());
 
+        let client_builder = if self.preview.is_enabled(PreviewFeature::Http2KeepAlive) {
+            client_builder
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(ping_ack_timeout(read_timeout))
+        } else {
+            client_builder
+        };
+
         // If necessary, accept invalid certificates.
         let client_builder = match security {
             Security::Secure => client_builder,
@@ -731,7 +752,8 @@ impl<'a> BaseClientBuilder<'a> {
                     }
                 }
 
-                client.build()
+                // Check responses before the auth middleware caches credentials.
+                client.with(StatusCodeMiddleware).build()
             }
             Connectivity::Offline => reqwest_middleware::ClientBuilder::new(client)
                 .with(OfflineMiddleware)
@@ -797,6 +819,16 @@ impl BaseClient {
         self.cache_read_runtime.get()
     }
 
+    /// Adapt to libraries that share one [`ClientWithMiddleware`] across multiple hosts.
+    pub fn for_all_hosts(&self) -> ClientWithMiddleware {
+        if self.allow_insecure_host.is_empty() {
+            return self.client.raw_client().clone();
+        }
+        reqwest_middleware::ClientBuilder::new(self.raw_client.clone())
+            .with(PerHostClient(self.clone()))
+            .build()
+    }
+
     /// Selects the appropriate client based on the host's trustworthiness.
     pub fn for_host(&self, url: &SafeUrl) -> &RedirectClientWithMiddleware {
         if self.disable_ssl(url) {
@@ -855,6 +887,31 @@ impl BaseClient {
     /// a middleware-enabled client isn't possible.
     pub fn raw_client(&self) -> &Client {
         &self.raw_client
+    }
+}
+
+/// Select the TLS policy once the library has built the request and we know its destination.
+struct PerHostClient(BaseClient);
+
+#[async_trait::async_trait]
+impl Middleware for PerHostClient {
+    async fn handle(
+        &self,
+        request: Request,
+        extensions: &mut Extensions,
+        _next: Next<'_>,
+    ) -> reqwest_middleware::Result<Response> {
+        // TODO(konsti): There's still a gap here: If you use `--allow-insecure-host` with a
+        // sigstore domain, and then sigstore redirects you to another domain, we'll also not
+        // validate the cert for that domain. That does however require an unlikely event
+        // sequence, namely using `--allow-insecure-host` with a sigstore domain, sigstore doing
+        // a redirect and then only the second connection being attacked, while the first
+        // `--allow-insecure-host` was fine.
+        self.0
+            .for_host(SafeUrl::ref_cast(request.url()))
+            .raw_client()
+            .execute_with_extensions(request, extensions)
+            .await
     }
 }
 
@@ -1247,8 +1304,22 @@ mod tests {
 
     use anyhow::{Context, Result};
     use reqwest::{Client, Method};
+    use test_case::test_case;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test_case(5, 10)]
+    #[test_case(30, 10)]
+    #[test_case(45, 15)]
+    #[test_case(60, 20)]
+    #[test_case(900, 20)]
+    fn ping_ack_timeout_scales_with_read_timeout(read_timeout: u64, expected: u64) {
+        assert_eq!(
+            ping_ack_timeout(Duration::from_secs(read_timeout)),
+            Duration::from_secs(expected),
+            "read timeout of {read_timeout} seconds"
+        );
+    }
 
     #[tokio::test]
     async fn cache_read_runtime_can_be_dropped_from_an_async_context() {
@@ -1257,155 +1328,159 @@ mod tests {
         drop(runtime);
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_preserves_authorization_header_on_same_origin() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_preserves_authorization_header_on_same_origin(
+        status: u16,
+    ) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::new()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::new()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(request.headers().contains_key(AUTHORIZATION));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
-
-            assert!(request.headers().contains_key(AUTHORIZATION));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-            assert!(redirect_request.headers().contains_key(AUTHORIZATION));
-        }
+        assert!(redirect_request.headers().contains_key(AUTHORIZATION));
 
         Ok(())
     }
 
     /// A scheme change crosses an authentication realm even when the effective port is unchanged.
-    #[test]
-    fn test_redirect_removes_sensitive_headers_on_scheme_change() -> Result<()> {
-        for (source, target) in [
-            (
-                "https://example.com:8080/wheel",
-                "http://example.com:8080/wheel",
-            ),
-            (
-                "http://example.com:8080/wheel",
-                "https://example.com:8080/wheel",
-            ),
-            ("https://example.com/wheel", "http://example.com:443/wheel"),
-        ] {
-            let request = Client::new()
-                .get(source)
-                .header(AUTHORIZATION, "Bearer source-token")
-                .header(COOKIE, "session=source-session")
-                .header(PROXY_AUTHORIZATION, "Basic source-proxy")
-                .header(WWW_AUTHENTICATE, "Basic realm=source")
-                .build()?;
-            let response = Response::from(
-                http::Response::builder()
-                    .status(303)
-                    .header(LOCATION, target)
-                    .body("")?,
-            );
-            let redirected =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .context("expected a redirect request")?;
-            for header in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
-                assert!(
-                    !redirected.headers().contains_key(&header),
-                    "retained {header} on redirect from {source} to {target}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_redirect_preserves_fragment() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
-
-            let request = Client::new()
-                .get(format!("{}#fragment", server.uri()))
-                .build()
-                .unwrap();
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
+    #[test_case("https://example.com:8080/wheel", "http://example.com:8080/wheel"; "https to http")]
+    #[test_case("http://example.com:8080/wheel", "https://example.com:8080/wheel"; "http to https")]
+    #[test_case("https://example.com/wheel", "http://example.com:443/wheel"; "implicit https port")]
+    fn test_redirect_removes_sensitive_headers_on_scheme_change(
+        source: &str,
+        target: &str,
+    ) -> Result<()> {
+        let request = Client::new()
+            .get(source)
+            .header(AUTHORIZATION, "Bearer source-token")
+            .header(COOKIE, "session=source-session")
+            .header(PROXY_AUTHORIZATION, "Basic source-proxy")
+            .header(WWW_AUTHENTICATE, "Basic realm=source")
+            .build()?;
+        let response = Response::from(
+            http::Response::builder()
+                .status(303)
+                .header(LOCATION, target)
+                .body("")?,
+        );
+        let redirected =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
+                .context("expected a redirect request")?;
+        for header in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
             assert!(
-                redirect_request
-                    .url()
-                    .fragment()
-                    .is_some_and(|fragment| fragment == "fragment")
+                !redirected.headers().contains_key(&header),
+                "retained {header} on redirect from {source} to {target}"
             );
         }
+        Ok(())
+    }
+
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
+    #[tokio::test]
+    async fn test_redirect_preserves_fragment(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let request = Client::new()
+            .get(format!("{}#fragment", server.uri()))
+            .build()
+            .unwrap();
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
+                .unwrap();
+        assert!(
+            redirect_request
+                .url()
+                .fragment()
+                .is_some_and(|fragment| fragment == "fragment")
+        );
 
         Ok(())
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_removes_authorization_header_on_cross_origin() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", "https://cross-origin.com/simple"),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_removes_authorization_header_on_cross_origin(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", "https://cross-origin.com/simple"),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::new()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::new()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(request.headers().contains_key(AUTHORIZATION));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
-
-            assert!(request.headers().contains_key(AUTHORIZATION));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-            assert!(!redirect_request.headers().contains_key(AUTHORIZATION));
-        }
+        assert!(!redirect_request.headers().contains_key(AUTHORIZATION));
 
         Ok(())
     }
@@ -1445,43 +1520,46 @@ mod tests {
         Ok(())
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_no_referer_if_disabled() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_no_referer_if_disabled(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::builder()
-                .referer(false)
-                .build()
-                .unwrap()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::builder()
+            .referer(false)
+            .build()
+            .unwrap()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(!request.headers().contains_key(REFERER));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
 
-            assert!(!request.headers().contains_key(REFERER));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-
-            assert!(!redirect_request.headers().contains_key(REFERER));
-        }
+        assert!(!redirect_request.headers().contains_key(REFERER));
 
         Ok(())
     }

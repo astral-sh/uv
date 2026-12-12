@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,9 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use owo_colors::OwoColorize;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use toml::Table;
 use toml_edit::{InlineTable, Value};
 use tracing::{debug, trace, warn};
 
@@ -17,6 +21,7 @@ use uv_configuration::{
     VersionControlError, VersionControlSystem,
 };
 use uv_distribution_types::RequiresPython;
+use uv_environment_operations::resolve_project_env;
 use uv_fs::{CWD, Simplified};
 use uv_git::GIT;
 use uv_install_wheel::reserved_script_name;
@@ -42,6 +47,14 @@ use uv_warnings::warn_user_once;
 use uv_workspace::{
     DiscoveryOptions, MemberDiscovery, Workspace, WorkspaceCache, WorkspaceErrorKind,
 };
+
+use crate::ProjectError;
+
+/// Find an existing environment in the directory being initialized, including a `.venv` redirect.
+fn find_existing_environment(path: &Path, cache: &Cache) -> Option<PythonEnvironment> {
+    let root = resolve_project_env(&path.join(".venv"), cache).ok()?;
+    PythonEnvironment::from_root(root.discovery_path()?, cache).ok()
+}
 
 /// Add one or more packages to the project requirements.
 #[expect(clippy::single_match_else, clippy::fn_params_excessive_bools)]
@@ -107,14 +120,17 @@ pub async fn init(
                 Some(ref path) => std::path::absolute(path)?,
             };
 
-            // Make sure a project does not already exist in the given directory.
-            if path.join("pyproject.toml").exists() {
+            // Avoid overwriting an existing `pyproject.toml`.
+            let pyproject_path = path.join("pyproject.toml");
+            if let Ok(metadata) = fs_err::tokio::metadata(&pyproject_path).await {
+                let hint = if metadata.is_file() {
+                    existing_pyproject_hint(&pyproject_path).await
+                } else {
+                    None
+                };
                 let path =
                     std::path::absolute(&path).unwrap_or_else(|_| path.simplified().to_path_buf());
-                anyhow::bail!(
-                    "Project is already initialized in `{}` (`pyproject.toml` file exists)",
-                    path.display().cyan()
-                );
+                return Err(ProjectError::PyprojectTomlExists { path, hint }.into());
             }
 
             // Default to the directory name if a name was not provided.
@@ -283,6 +299,55 @@ async fn init_script(
     Pep723Script::create(script_path, requires_python.specifiers(), content, bare).await?;
 
     Ok(())
+}
+
+/// The parts of an existing `pyproject.toml` that determine which `uv init` hint to show.
+#[derive(Deserialize)]
+struct InitPyProjectToml {
+    project: Option<IgnoredAny>,
+    tool: Option<InitTools>,
+    #[serde(flatten)]
+    other: Table,
+}
+
+#[derive(Deserialize)]
+struct InitTools {
+    poetry: Option<Table>,
+    uv: Option<InitToolUv>,
+}
+
+#[derive(Deserialize)]
+struct InitToolUv {
+    workspace: Option<IgnoredAny>,
+    managed: Option<bool>,
+}
+
+/// Suggest how to declare project metadata in an existing manifest.
+async fn existing_pyproject_hint(path: &Path) -> Option<&'static str> {
+    let contents = fs_err::tokio::read_to_string(path).await.ok()?;
+    let pyproject: InitPyProjectToml = toml::from_str(&contents).ok()?;
+    if pyproject.project.is_some() {
+        return None;
+    }
+
+    let tool = pyproject.tool?;
+    if let Some(uv) = tool.uv
+        && (uv.workspace.is_some() || uv.managed == Some(false))
+    {
+        return None;
+    }
+
+    if tool.poetry.is_some() {
+        Some(
+            "uv reads project metadata from `[project]`. To migrate, convert the metadata in `[tool.poetry]` to that format",
+        )
+    } else if pyproject.other.is_empty() {
+        Some(
+            "To use this directory as a project, declare its name, version, and other metadata in a `[project]` table",
+        )
+    } else {
+        None
+    }
 }
 
 /// Initialize a project (and, implicitly, a workspace root) at the given path.
@@ -626,7 +691,7 @@ async fn determine_requires_python(
         debug!("Using Python version `{requires_python}` from request `{python_request}`");
 
         Ok((requires_python, python_pin))
-    } else if let Ok(virtualenv) = PythonEnvironment::from_root(path.join(".venv"), cache) {
+    } else if let Some(virtualenv) = find_existing_environment(path, cache) {
         // (2) An existing Python environment in the target directory
         let interpreter = virtualenv.into_interpreter();
 
@@ -772,21 +837,31 @@ fn init_project_kind(
             // Add a build system
             let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
             pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
+            pyproject.push_str(&pyproject_build_system(
+                &name.as_dist_info_name(),
+                build_backend,
+            ));
         }
-        InitProjectKind::ApplicationWithLibrary => {
-            // Since it'll be packaged, we can add a `[project.scripts]` entry
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_project_scripts(name, name.as_str(), "main"));
-
-            // Add a build system
+        InitProjectKind::ApplicationWithLibrary | InitProjectKind::Library => {
             let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
-            pyproject_build_backend_prerequisites(name, path, build_backend)?;
+            let module = InitModuleName::from_package(name);
+            let module_name = module.as_str();
+            let is_lib = matches!(project_kind, InitProjectKind::Library);
 
-            // Generate `src` files with app-style `main()` in `__init__.py`
-            generate_package_scripts(name, path, build_backend, false)?;
+            if !is_lib {
+                pyproject.push_str(&indoc::formatdoc! {r#"
+
+                    [project.scripts]
+                    {name} = "{module_name}:main"
+                "#});
+            }
+            if let Some(explicit) = module.explicit.as_deref() {
+                pyproject.push_str(&pyproject_module_override(explicit, build_backend));
+            }
+            pyproject.push('\n');
+            pyproject.push_str(&pyproject_build_system(module_name, build_backend));
+            pyproject_build_backend_prerequisites(&module, path, build_backend)?;
+            generate_package_scripts(name, module_name, path, build_backend, is_lib)?;
         }
         InitProjectKind::Application => {
             let main_contents = indoc::formatdoc! {r#"
@@ -805,15 +880,6 @@ fn init_project_kind(
             if !main_py.try_exists()? && !bare {
                 fs_err::write(path.join("main.py"), main_contents)?;
             }
-        }
-        InitProjectKind::Library => {
-            let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
-            pyproject_build_backend_prerequisites(name, path, build_backend)?;
-
-            // Generate `src` files
-            generate_package_scripts(name, path, build_backend, true)?;
         }
     }
     fs_err::write(path.join("pyproject.toml"), pyproject)?;
@@ -877,8 +943,7 @@ fn pyproject_project(
 
 /// Generate the `[build-system]` section of a `pyproject.toml`.
 /// Generate the `[tool.]` section of a `pyproject.toml` where applicable.
-fn pyproject_build_system(package: &PackageName, build_backend: ProjectBuildBackend) -> String {
-    let module_name = package.as_dist_info_name();
+fn pyproject_build_system(module_name: &str, build_backend: ProjectBuildBackend) -> String {
     match build_backend {
         ProjectBuildBackend::Uv => {
             // Limit to the stable version range.
@@ -961,24 +1026,70 @@ fn pyproject_build_system(package: &PackageName, build_backend: ProjectBuildBack
     }
 }
 
-/// Generate the `[project.scripts]` section of a `pyproject.toml`.
-fn pyproject_project_scripts(package: &PackageName, executable_name: &str, target: &str) -> String {
-    let module_name = package.as_dist_info_name();
-    indoc::formatdoc! {r#"
-        [project.scripts]
-        {executable_name} = "{module_name}:{target}"
-    "#}
+/// The module name inferred from a distribution and any override needed by the scaffold.
+struct InitModuleName<'a> {
+    inferred: Cow<'a, str>,
+    explicit: Option<String>,
+}
+
+impl<'a> InitModuleName<'a> {
+    fn from_package(package: &'a PackageName) -> Self {
+        let inferred = package.as_dist_info_name();
+        // Distribution names can start with a digit, but Python identifiers cannot.
+        let explicit = inferred
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then(|| format!("_{inferred}"));
+        Self { inferred, explicit }
+    }
+
+    fn as_str(&self) -> &str {
+        self.explicit.as_deref().unwrap_or(&self.inferred)
+    }
+}
+
+/// Configure build backends that discover packages by their distribution name.
+fn pyproject_module_override(module_name: &str, build_backend: ProjectBuildBackend) -> String {
+    match build_backend {
+        ProjectBuildBackend::Uv => indoc::formatdoc! {r#"
+
+            [tool.uv.build-backend]
+            module-name = "{module_name}"
+        "#},
+        ProjectBuildBackend::Hatch => indoc::formatdoc! {r#"
+
+            [tool.hatch.build.targets.wheel]
+            packages = ["src/{module_name}"]
+        "#},
+        ProjectBuildBackend::Flit => indoc::formatdoc! {r#"
+
+            [tool.flit.module]
+            name = "{module_name}"
+        "#},
+        ProjectBuildBackend::Poetry => indoc::formatdoc! {r#"
+
+            [tool.poetry]
+            packages = [{{ include = "{module_name}", from = "src" }}]
+        "#},
+        ProjectBuildBackend::Scikit => indoc::formatdoc! {r#"
+
+            [tool.scikit-build.wheel]
+            packages = ["src/{module_name}"]
+        "#},
+        ProjectBuildBackend::Maturin
+        | ProjectBuildBackend::Setuptools
+        | ProjectBuildBackend::PDM => String::new(),
+    }
 }
 
 /// Generate additional files as needed for specific build backends.
 fn pyproject_build_backend_prerequisites(
-    package: &PackageName,
+    module: &InitModuleName<'_>,
     path: &Path,
     build_backend: ProjectBuildBackend,
 ) -> Result<()> {
-    let module_name = package.as_dist_info_name();
     match build_backend {
         ProjectBuildBackend::Maturin => {
+            let module_name = module.as_str();
             // Generate Cargo.toml
             let build_file = path.join("Cargo.toml");
             if !build_file.try_exists()? {
@@ -1004,6 +1115,10 @@ fn pyproject_build_backend_prerequisites(
             }
         }
         ProjectBuildBackend::Scikit => {
+            let install_dir = module
+                .explicit
+                .as_deref()
+                .unwrap_or("${SKBUILD_PROJECT_NAME}");
             // Generate CMakeLists.txt
             let build_file = path.join("CMakeLists.txt");
             if !build_file.try_exists()? {
@@ -1016,7 +1131,7 @@ fn pyproject_build_backend_prerequisites(
                     find_package(pybind11 CONFIG REQUIRED)
 
                     pybind11_add_module(_core MODULE src/main.cpp)
-                    install(TARGETS _core DESTINATION ${{SKBUILD_PROJECT_NAME}})
+                    install(TARGETS _core DESTINATION {install_dir})
                 "},
                 )?;
             }
@@ -1029,14 +1144,13 @@ fn pyproject_build_backend_prerequisites(
 /// Generate startup scripts for a package-based application or library.
 fn generate_package_scripts(
     package: &PackageName,
+    module_name: &str,
     path: &Path,
     build_backend: ProjectBuildBackend,
     is_lib: bool,
 ) -> Result<()> {
-    let module_name = package.as_dist_info_name();
-
     let src_dir = path.join("src");
-    let pkg_dir = src_dir.join(&*module_name);
+    let pkg_dir = src_dir.join(module_name);
     fs_err::create_dir_all(&pkg_dir)?;
 
     let pure_python_script = if is_lib {

@@ -19,7 +19,7 @@ use tracing::{debug, trace, warn};
 use uv_cache::Cache;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults, ExcludeDependency};
 use uv_distribution_types::{Index, MinimumLibcVersion, Requirement, RequirementSource};
-use uv_fs::{CWD, Simplified, normalize_path};
+use uv_fs::{CWD, Simplified, normalize_path, read_venv_redirect};
 use uv_macros::DebugNoInline;
 use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, GroupName, PackageName};
 use uv_once_map::OnceMap;
@@ -88,7 +88,11 @@ impl ProjectEnvironmentSelection {
         if let Some(from_virtual_env) = from_virtual_env_variable() {
             let matches_project =
                 uv_fs::is_same_file_allow_missing(&from_virtual_env, &project_environment_path)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || read_venv_redirect(&project_environment_path).is_ok_and(|target| {
+                        uv_fs::is_same_file_allow_missing(&from_virtual_env, &target)
+                            .unwrap_or(false)
+                    });
             match active {
                 ActiveEnvironment::Prefer => {
                     if !matches_project {
@@ -302,6 +306,17 @@ impl Error for WorkspaceError {
     }
 }
 
+impl uv_errors::Hinted for WorkspaceError {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        match self.as_ref() {
+            WorkspaceErrorKind::MissingPyprojectToml => {
+                uv_errors::Hints::from("To create a project, run `uv init`.")
+            }
+            _ => uv_errors::Hints::none(),
+        }
+    }
+}
+
 #[derive(thiserror::Error, DebugNoInline)]
 pub enum WorkspaceErrorKind {
     // Workspace structure errors.
@@ -453,8 +468,8 @@ impl Workspace {
     /// [tool.uv.workspace]
     /// members = ["packages/*"]
     ///
-    /// [tool.uv]
-    /// dev-dependencies = ["ruff"]
+    /// [dependency-groups]
+    /// dev = ["ruff"]
     /// ```
     pub async fn discover(
         path: &Path,
@@ -1714,14 +1729,15 @@ impl ProjectWorkspace {
             return Ok(None);
         };
 
-        match Self::from_project(
+        // Keep uncached workspace discovery out of the cache-hit future.
+        match Box::pin(Self::from_project(
             project_root,
             &project,
             &pyproject_toml,
             options,
             cache,
             workspace_cache,
-        )
+        ))
         .await
         {
             Ok(workspace) => Ok(Some(workspace)),
@@ -2685,6 +2701,7 @@ mod tests {
                         ]
                       },
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -2787,6 +2804,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -3218,6 +3236,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -3328,6 +3347,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",
@@ -3452,6 +3472,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",
@@ -3550,6 +3571,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",

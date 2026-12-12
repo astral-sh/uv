@@ -9,6 +9,8 @@ use predicates::prelude::predicate;
 
 use uv_static::EnvVars;
 
+#[cfg(feature = "test-python-patch")]
+use uv_test::LATEST_PYTHON_3_16;
 use uv_test::{TestContext, uv_snapshot};
 
 #[test]
@@ -19,6 +21,12 @@ fn init() {
     exit_code: 0 (success)
     ----- stderr -----
     Initialized project `foo` at `[TEMP_DIR]/foo`
+    ");
+
+    uv_snapshot!(context.filters(), context.init().arg("foo"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/foo` because `pyproject.toml` already exists
     ");
 
     let pyproject = context.read("foo/pyproject.toml");
@@ -63,6 +71,76 @@ fn init() {
             python_version, @"3.12"
         );
     });
+}
+
+#[test]
+fn init_existing_pyproject_tool_only() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.ruff]\n")?;
+
+    uv_snapshot!(context.filters(), context.init(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/` because `pyproject.toml` already exists
+
+    hint: To use this directory as a project, declare its name, version, and other metadata in a `[project]` table
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn init_existing_pyproject_poetry() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {
+        r#"
+        [tool.poetry]
+        name = "example"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["poetry-core"]
+        build-backend = "poetry.core.masonry.api"
+        "#,
+    })?;
+
+    uv_snapshot!(context.filters(), context.init(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/` because `pyproject.toml` already exists
+
+    hint: uv reads project metadata from `[project]`. To migrate, convert the metadata in `[tool.poetry]` to that format
+    ");
+
+    Ok(())
+}
+
+/// A build backend can read project metadata from outside `pyproject.toml`.
+#[test]
+fn init_existing_pyproject_build_system() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {
+        r#"
+        [build-system]
+        requires = ["setuptools"]
+        build-backend = "setuptools.build_meta"
+
+        [tool.ruff]
+        "#,
+    })?;
+
+    uv_snapshot!(context.filters(), context.init(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/` because `pyproject.toml` already exists
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -276,6 +354,94 @@ fn init_application_no_package_other_python_exists() -> Result<()> {
     Ok(())
 }
 
+/// `--no-package` takes precedence over `UV_INIT_BUILD_BACKEND`, but not over `--build-backend`.
+///
+/// See: <https://github.com/astral-sh/uv/issues/17335>
+#[test]
+fn init_application_no_package_build_backend_env() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--app").arg("--no-package").arg("--build-backend").arg("setuptools"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: the argument '--no-package' cannot be used with '--build-backend <BUILD_BACKEND>'
+
+    Usage: uv init --cache-dir [CACHE_DIR] --app --no-package [PATH]
+
+    For more information, try '--help'.
+    ");
+
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--app").arg("--no-package").env(EnvVars::UV_INIT_BUILD_BACKEND, "setuptools"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `foo`
+    ");
+
+    let pyproject = context.read("foo/pyproject.toml");
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(
+            pyproject, @r#"
+        [project]
+        name = "foo"
+        version = "0.1.0"
+        description = "Add your description here"
+        readme = "README.md"
+        requires-python = ">=3.12"
+        dependencies = []
+        "#
+        );
+    });
+
+    child.child("main.py").assert(predicate::path::is_file());
+    child.child("src").assert(predicate::path::missing());
+
+    Ok(())
+}
+
+/// `--script` takes precedence over `UV_INIT_BUILD_BACKEND`.
+#[test]
+fn init_script_build_backend_env() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--script").arg("main.py").env(EnvVars::UV_INIT_BUILD_BACKEND, "setuptools"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized script at `main.py`
+    ");
+
+    child
+        .child("pyproject.toml")
+        .assert(predicate::path::missing());
+
+    Ok(())
+}
+
+/// Environment settings are validated even when the command does not use a build backend.
+#[test]
+fn init_build_backend_env_invalid() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.init().arg("--no-package").env(EnvVars::UV_INIT_BUILD_BACKEND, "unknown"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_INIT_BUILD_BACKEND` with invalid value `unknown`: invalid variant: unknown
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().env(EnvVars::UV_INIT_BUILD_BACKEND, "unknown"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_INIT_BUILD_BACKEND` with invalid value `unknown`: invalid variant: unknown
+    ");
+}
+
 /// Run `uv init --app --package` to create a packaged application project
 #[test]
 fn init_application_package() -> Result<()> {
@@ -457,6 +623,55 @@ fn init_package() -> Result<()> {
     });
 
     Ok(())
+}
+
+/// A launcher for a digit-prefixed distribution must use a valid module name in its import.
+#[test]
+fn init_package_leading_digit() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.init().arg("--package").arg("3d-print"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `3d-print` at `[TEMP_DIR]/3d-print`
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("3d-print/pyproject.toml"), @r#"
+        [project]
+        name = "3d-print"
+        version = "0.1.0"
+        description = "Add your description here"
+        readme = "README.md"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [project.scripts]
+        3d-print = "_3d_print:main"
+
+        [tool.uv.build-backend]
+        module-name = "_3d_print"
+
+        [build-system]
+        requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
+        build-backend = "uv_build"
+        "#);
+    });
+
+    let child = context.temp_dir.child("3d-print");
+    uv_snapshot!(context.filters(), context.run().current_dir(&child).env_remove(EnvVars::VIRTUAL_ENV).arg("3d-print"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from 3d-print!
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + 3d-print==0.1.0 (from file://[TEMP_DIR]/3d-print)
+    ");
 }
 
 #[test]
@@ -973,7 +1188,7 @@ fn init_script_shebang() -> Result<()> {
 #[cfg(feature = "test-python-patch")]
 #[test]
 fn init_script_picks_latest_stable_version() {
-    let managed_versions = &["3.16.0a1", "3.15", "3.14"];
+    let managed_versions = &[LATEST_PYTHON_3_16, "3.15", "3.14"];
     // If we do not mark these versions as managed, they would have `PythonSource::SearchPath(First)`, which
     // would mean that pre-releases would be preferred without opt-in (see `PythonSource::allows_prereleases`).
     let context = uv_test::test_context_with_versions!(managed_versions)
@@ -2142,6 +2357,12 @@ fn init_virtual_workspace() -> Result<()> {
         ",
     })?;
 
+    uv_snapshot!(context.filters(), context.init().current_dir(&child), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/foo` because `pyproject.toml` already exists
+    ");
+
     uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("bar"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -2216,6 +2437,49 @@ fn init_nested_virtual_workspace() -> Result<()> {
         "#
         );
     });
+
+    Ok(())
+}
+
+/// Initializing a member with literal brackets must not select a sibling that matches the glob.
+#[test]
+fn init_workspace_glob_metacharacters() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]\nmembers = []\n")?;
+    context
+        .init()
+        .args(["--bare", "--no-workspace", "--name", "decoy", "v/api"])
+        .assert()
+        .success();
+
+    context
+        .init()
+        .args(["--bare", "[v2]/api"])
+        .assert()
+        .success();
+    context.lock().assert().success();
+
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [manifest]
+    members = [
+        "api",
+    ]
+
+    [[package]]
+    name = "api"
+    version = "0.1.0"
+    source = { virtual = "[v2]/api" }
+    "#);
 
     Ok(())
 }
@@ -2579,6 +2843,61 @@ fn init_existing_environment() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn init_existing_redirect_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+    context
+        .venv()
+        .current_dir(&child)
+        .arg("external")
+        .arg("--python")
+        .arg("3.12")
+        .arg("-q")
+        .assert()
+        .success();
+    child.child(".venv").write_str("external\n")?;
+
+    // Make 3.11 the only fallback.
+    let fallback_python_path = uv_test::python_path_with_versions(&context.temp_dir, &["3.11"])?;
+    context
+        .init()
+        .arg(child.as_os_str())
+        .arg("--bare")
+        .env(EnvVars::UV_PYTHON_SEARCH_PATH, fallback_python_path)
+        .assert()
+        .success();
+
+    let pyproject: toml::Value = toml::from_str(&context.read("foo/pyproject.toml"))?;
+    // 3.12 indicates that the fallback wasn't used, and interpreter discovery worked
+    assert_eq!(
+        pyproject["project"]["requires-python"].as_str(),
+        Some(">=3.12")
+    );
+    assert_eq!(
+        fs_err::read_to_string(child.child(".venv").path())?,
+        "external\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn init_unusable_redirect_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+    child.child(".venv").write_str("missing\n")?;
+
+    uv_snapshot!(context.filters(), context.init().arg(child.as_os_str()).arg("--bare"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `foo` at `[TEMP_DIR]/foo`
+    ");
+    Ok(())
+}
+
 /// Run `uv init`, it should ignore the Python version from a parent `.venv`
 #[test]
 fn init_existing_environment_parent() {
@@ -2638,6 +2957,12 @@ fn init_unmanaged() -> Result<()> {
         managed = false
         ",
     })?;
+
+    uv_snapshot!(context.filters(), context.init(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/` because `pyproject.toml` already exists
+    ");
 
     uv_snapshot!(context.filters(), context.init().arg("foo"), @"
     exit_code: 0 (success)
@@ -3188,7 +3513,7 @@ fn init_library_flit() -> Result<()> {
 fn init_backend_implies_package() {
     let context = uv_test::test_context!("3.12");
 
-    uv_snapshot!(context.filters(), context.init().arg("project").arg("--build-backend").arg("flit"), @"
+    uv_snapshot!(context.filters(), context.init().arg("project").arg("--build-backend").arg("flit").env(EnvVars::UV_INIT_BUILD_BACKEND, "setuptools"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Initialized project `project` at `[TEMP_DIR]/project`
@@ -3217,6 +3542,13 @@ fn init_backend_implies_package() {
         "#
         );
     });
+
+    uv_snapshot!(context.filters(), context.init().arg("from-env/project").env(EnvVars::UV_INIT_BUILD_BACKEND, "flit-core"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `project` at `[TEMP_DIR]/from-env/project`
+    ");
+    assert_eq!(context.read("from-env/project/pyproject.toml"), pyproject);
 }
 
 /// Run `uv init --build-backend poetry` to create a project with poetry-core build backend
@@ -3526,6 +3858,63 @@ fn init_app_build_backend_scikit() -> Result<()> {
     // We do not test with uv run since it would otherwise require specific CXX build tooling
 
     Ok(())
+}
+
+/// Scikit must install the native extension into the package imported by the launcher.
+#[test]
+fn init_app_build_backend_scikit_leading_digit() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.init().args(["--package", "--build-backend", "scikit", "3d-print"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `3d-print` at `[TEMP_DIR]/3d-print`
+    ");
+
+    assert_snapshot!(context.read("3d-print/pyproject.toml"), @r#"
+    [project]
+    name = "3d-print"
+    version = "0.1.0"
+    description = "Add your description here"
+    readme = "README.md"
+    requires-python = ">=3.12"
+    dependencies = []
+
+    [project.scripts]
+    3d-print = "_3d_print:main"
+
+    [tool.scikit-build.wheel]
+    packages = ["src/_3d_print"]
+
+    [tool.scikit-build]
+    minimum-version = "build-system.requires"
+    build-dir = "build/{wheel_tag}"
+
+    [tool.uv]
+    cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.{h,c,hpp,cpp}" }, { file = "CMakeLists.txt" }]
+
+    [build-system]
+    requires = ["scikit-build-core>=0.12", "pybind11>=3"]
+    build-backend = "scikit_build_core.build"
+    "#);
+
+    assert_snapshot!(context.read("3d-print/src/_3d_print/__init__.py"), @"
+    from _3d_print._core import hello_from_bin
+
+
+    def main() -> None:
+        print(hello_from_bin())
+    ");
+
+    assert_snapshot!(context.read("3d-print/CMakeLists.txt"), @"
+    cmake_minimum_required(VERSION 3.15...4.0)
+    project(${SKBUILD_PROJECT_NAME} LANGUAGES CXX)
+
+    find_package(pybind11 CONFIG REQUIRED)
+
+    pybind11_add_module(_core MODULE src/main.cpp)
+    install(TARGETS _core DESTINATION _3d_print)
+    ");
 }
 
 /// Run `uv init --lib --build-backend maturin` to create a packaged application project

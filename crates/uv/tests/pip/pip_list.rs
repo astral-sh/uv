@@ -7,6 +7,8 @@ use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
 
 use uv_static::EnvVars;
+#[cfg(feature = "test-python")]
+use uv_test::packse::PackseServer;
 use uv_test::uv_snapshot;
 
 #[test]
@@ -76,6 +78,28 @@ fn list_editable_non_file_url() -> Result<()> {
     [{"name":"project","version":"1.0.0"}]
     "#);
 
+    Ok(())
+}
+
+#[test]
+#[cfg(all(unix, feature = "test-python"))]
+fn list_json_preserves_editable_path_without_color() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_filter((r"\x7f", "[DEL]"));
+    let dist_info = ChildPath::new(context.site_packages()).child("project-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: project
+        Version: 1.0.0
+    "})?;
+    dist_info
+        .child("direct_url.json")
+        .write_str(r#"{"url":"file:///src%7Fcase","dir_info":{"editable":true}}"#)?;
+    uv_snapshot!(context.filters(), context.pip_list().args(["--format=json", "--color=never"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [{"name":"project","version":"1.0.0","editable_project_location":"/src[DEL]case"}]
+    "#);
     Ok(())
 }
 
@@ -222,9 +246,11 @@ fn list_single_no_editable() -> Result<()> {
 }
 
 #[test]
-#[cfg(feature = "test-pypi")]
+#[cfg(feature = "test-python")]
 fn list_outdated_columns() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("anyio==3.0.0")?;
@@ -257,9 +283,11 @@ fn list_outdated_columns() -> Result<()> {
 }
 
 #[test]
-#[cfg(feature = "test-pypi")]
+#[cfg(feature = "test-python")]
 fn list_outdated_json() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("anyio==3.0.0")?;
@@ -395,9 +423,11 @@ fn list_outdated_git() -> Result<()> {
 }
 
 #[test]
-#[cfg(feature = "test-pypi")]
+#[cfg(feature = "test-python")]
 fn list_outdated_index() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
+    let context = uv_test::test_context!("3.12").with_env(EnvVars::UV_INDEX_URL, index.index_url());
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("anyio==3.0.0")?;
@@ -420,7 +450,7 @@ fn list_outdated_index() -> Result<()> {
     uv_snapshot!(context.pip_list()
         .arg("--outdated")
         .arg("--index-url")
-        .arg("https://test.pypi.org/simple"), @"
+        .arg(extra_index.index_url()), @"
     exit_code: 0 (success)
     ----- stdout -----
     Package Version Latest Type

@@ -2,6 +2,7 @@
 
 #[cfg(feature = "test-git")]
 mod conditional_imports {
+    pub(crate) use anyhow::anyhow;
     pub(crate) use uv_test::{READ_ONLY_GITHUB_TOKEN, decode_token};
 }
 
@@ -18,13 +19,16 @@ use serde_json::json;
 use std::path::Path;
 #[cfg(unix)]
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+use test_case::test_case;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
-#[cfg(feature = "test-git-lfs")]
-use uv_cache_key::{RepositoryUrl, cache_digest};
+#[cfg(feature = "test-git")]
+use uv_cache::CacheBucket;
+#[cfg(feature = "test-git")]
+use uv_cache_key::{GitUpstreamUrl, cache_digest};
 use uv_fs::Simplified;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
@@ -141,6 +145,84 @@ fn add_registry() -> Result<()> {
     Checked 3 packages in [TIME]
     ");
 
+    Ok(())
+}
+
+/// An interrupted initialization can leave an empty database directory inside the project's repository.
+#[test]
+#[cfg(feature = "test-git")]
+fn git_cache_recovers_empty_database_in_project_repository() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_cache_dir(".uv-cache");
+    context
+        .external_command("git")
+        .args(["init", "--template="])
+        .assert()
+        .success();
+
+    let repository = context.temp_dir.child("dependency");
+    repository.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "dependency"
+        version = "0.1.0"
+    "#})?;
+    context
+        .external_command("git")
+        .args(["init", "--template=", "dependency"])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .args(["-C", "dependency", "add", "pyproject.toml"])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .args([
+            "-C",
+            "dependency",
+            "-c",
+            "user.name=Alice",
+            "-c",
+            "user.email=alice@example.com",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "Add dependency",
+        ])
+        .assert()
+        .success();
+    let url = SafeUrl::from_directory_path(repository.path())
+        .map_err(|()| anyhow!("invalid repository path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["dependency @ git+{url}"]
+    "#})?;
+
+    let database = context
+        .cache_bucket(CacheBucket::Git)
+        .child("db")
+        .child(cache_digest(&GitUpstreamUrl::new(url)));
+    database.create_dir_all()?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    assert!(database.child(".git").is_dir());
+    context
+        .external_command("git")
+        .arg("for-each-ref")
+        .assert()
+        .success()
+        .stdout("");
     Ok(())
 }
 
@@ -661,16 +743,17 @@ fn add_git_lfs() -> Result<()> {
     "#})?;
 
     // Gather cache locations
-    let git_cache = context.cache_dir.child("git-v1");
+    let git_cache = context.cache_bucket(CacheBucket::Git);
     let git_checkouts = git_cache.child("checkouts");
     let git_db = git_cache.child("db");
-    let repo_url = RepositoryUrl::parse("https://github.com/astral-sh/test-lfs-repo")?;
+    let repo_url = GitUpstreamUrl::parse("https://github.com/astral-sh/test-lfs-repo")?;
     let lfs_db_bucket_objects = git_db
         .child(cache_digest(&repo_url))
         .child(".git")
         .child("lfs");
+    let lfs_enabled = true;
     let ok_checkout_file = git_checkouts
-        .child(cache_digest(&repo_url.with_lfs(Some(true))))
+        .child(repo_url.checkout_digest(lfs_enabled))
         .child("261c828.ok");
 
     uv_snapshot!(context.filters(), context.add()
@@ -2708,6 +2791,20 @@ fn add_path_implicit_workspace() -> Result<()> {
     Ok(())
 }
 
+/// `uv add` points users at `uv init` when there is no `pyproject.toml` in the directory tree.
+#[test]
+fn add_missing_pyproject_toml() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
+    ");
+}
+
 /// Add a path dependency with `--no-workspace`, which should not be added to the workspace.
 #[test]
 fn add_path_no_workspace() -> Result<()> {
@@ -3979,6 +4076,43 @@ fn remove_non_normalized_source() -> Result<()> {
         "#
         );
     });
+
+    Ok(())
+}
+
+#[test]
+fn remove_with_empty_inline_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio"]
+
+        [tool.uv]
+        sources = {}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.remove().arg("anyio"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert_snapshot!(context.read("pyproject.toml"), @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = []
+
+    [tool.uv]
+    sources = {}
+    "#);
 
     Ok(())
 }
@@ -6004,6 +6138,39 @@ fn add_requirements_file_with_marker_flag() -> Result<()> {
     ]
     "#
     );
+
+    Ok(())
+}
+
+/// Adding a lower bound triggers a second resolution. An upgrade should ignore preferences
+/// from the first lock but continue to respect the input constraints.
+#[test]
+fn add_upgrade_with_constraints() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str("ok==1.0.0")?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .args(["ok", "--upgrade", "-c", "constraints.txt", "--no-index", "--find-links"])
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
 
     Ok(())
 }
@@ -8537,6 +8704,7 @@ fn remove_locked_reverts_project() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` differ; removed: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -8575,6 +8743,7 @@ fn add_locked_readonly_workspace() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `member==0.1.0` differ; added: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -8632,112 +8801,105 @@ fn add_remove_frozen_unreadable_lockfile() -> Result<()> {
 }
 
 /// Restore both files when syncing fails after resolution has written a lockfile.
-#[test]
-fn remove_version_build_failure_reverts_project() -> Result<()> {
-    for args in [
-        &["remove", "iniconfig"][..],
-        &["version", "--bump", "minor"][..],
-    ] {
-        for locked in [false, true] {
-            let context = uv_test::test_context!("3.12");
+#[test_case(&["remove", "iniconfig"], false; "remove without lockfile")]
+#[test_case(&["remove", "iniconfig"], true; "remove with lockfile")]
+#[test_case(&["version", "--bump", "minor"], false; "version without lockfile")]
+#[test_case(&["version", "--bump", "minor"], true; "version with lockfile")]
+fn remove_version_build_failure_reverts_project(args: &[&str], locked: bool) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def build_editable(*args, **kwargs):
+            Path(__file__).with_name("built").touch()
+            raise RuntimeError("build failed")
+    "#})?;
+    if locked {
+        context.lock().assert().success();
+    }
+    let pyproject = context.read("pyproject.toml");
+    let lock = locked.then(|| context.read("uv.lock"));
+
+    context.command().args(args).assert().code(1);
+    assert!(context.temp_dir.join("built").exists(), "{args:?}");
+    assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
+    match lock {
+        Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
+        None => {
             context
                 .temp_dir
-                .child("pyproject.toml")
-                .write_str(indoc! {r#"
-                [project]
-                name = "project"
-                version = "0.1.0"
-                requires-python = ">=3.12"
-                dependencies = ["iniconfig"]
-
-                [build-system]
-                requires = []
-                build-backend = "backend"
-                backend-path = ["."]
-            "#})?;
-            context.temp_dir.child("backend.py").write_str(indoc! {r#"
-                from pathlib import Path
-
-                def build_editable(*args, **kwargs):
-                    Path(__file__).with_name("built").touch()
-                    raise RuntimeError("build failed")
-            "#})?;
-            if locked {
-                context.lock().assert().success();
-            }
-            let pyproject = context.read("pyproject.toml");
-            let lock = locked.then(|| context.read("uv.lock"));
-
-            context.command().args(args).assert().code(1);
-            assert!(context.temp_dir.join("built").exists(), "{args:?}");
-            assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
-            match lock {
-                Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
-                None => {
-                    context
-                        .temp_dir
-                        .child("uv.lock")
-                        .assert(predicate::path::missing());
-                }
-            }
+                .child("uv.lock")
+                .assert(predicate::path::missing());
         }
     }
     Ok(())
 }
 
 /// Interrupt during a build, after the manifest and lockfile have both been written.
-#[test]
 #[cfg(unix)]
-fn edit_interrupt_reverts_project() -> Result<()> {
-    for args in [
-        &["add", "iniconfig", "--dev"][..],
-        &["remove", "iniconfig"][..],
-        &["version", "--bump", "minor"][..],
-    ] {
-        for locked in [false, true] {
-            let context = uv_test::test_context!("3.12");
+#[test_case(&["add", "iniconfig", "--dev"], false; "add without lockfile")]
+#[test_case(&["add", "iniconfig", "--dev"], true; "add with lockfile")]
+#[test_case(&["remove", "iniconfig"], false; "remove without lockfile")]
+#[test_case(&["remove", "iniconfig"], true; "remove with lockfile")]
+#[test_case(&["version", "--bump", "minor"], false; "version without lockfile")]
+#[test_case(&["version", "--bump", "minor"], true; "version with lockfile")]
+fn edit_interrupt_reverts_project(args: &[&str], locked: bool) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        import os
+        import signal
+        import time
+
+        def build_editable(*args, **kwargs):
+            os.kill(os.getppid(), signal.SIGINT)
+            time.sleep(1)
+            raise RuntimeError("build interrupted")
+    "#})?;
+    if locked {
+        context.lock().assert().success();
+    }
+    let pyproject = context.read("pyproject.toml");
+    let lock = locked.then(|| context.read("uv.lock"));
+
+    context.command().args(args).assert().code(130);
+    assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
+    match lock {
+        Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
+        None => {
             context
                 .temp_dir
-                .child("pyproject.toml")
-                .write_str(indoc! {r#"
-                [project]
-                name = "project"
-                version = "0.1.0"
-                requires-python = ">=3.12"
-                dependencies = ["iniconfig"]
-
-                [build-system]
-                requires = []
-                build-backend = "backend"
-                backend-path = ["."]
-            "#})?;
-            context.temp_dir.child("backend.py").write_str(indoc! {r#"
-                import os
-                import signal
-                import time
-
-                def build_editable(*args, **kwargs):
-                    os.kill(os.getppid(), signal.SIGINT)
-                    time.sleep(1)
-                    raise RuntimeError("build interrupted")
-            "#})?;
-            if locked {
-                context.lock().assert().success();
-            }
-            let pyproject = context.read("pyproject.toml");
-            let lock = locked.then(|| context.read("uv.lock"));
-
-            context.command().args(args).assert().code(130);
-            assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
-            match lock {
-                Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
-                None => {
-                    context
-                        .temp_dir
-                        .child("uv.lock")
-                        .assert(predicate::path::missing());
-                }
-            }
+                .child("uv.lock")
+                .assert(predicate::path::missing());
         }
     }
     Ok(())
@@ -8791,12 +8953,12 @@ fn fail_to_add_revert_project() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
@@ -8891,12 +9053,12 @@ fn fail_to_edit_revert_project() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
@@ -9002,15 +9164,15 @@ fn fail_to_add_revert_workspace_root() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
                  return self.get_requires_for_build_wheel(config_settings)
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
@@ -9118,15 +9280,15 @@ fn fail_to_add_revert_workspace_member() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
                  return self.get_requires_for_build_wheel(config_settings)
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
@@ -11546,6 +11708,41 @@ fn add_index_with_ambiguous_relative_path() -> Result<()> {
     error: Directory not found for index: file://[TEMP_DIR]/test-index
     ");
 
+    Ok(())
+}
+
+#[test]
+fn add_dev_preserves_inline_group_comments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        dependency-groups = {
+            dev = [], # Local development
+            # Release tests run separately.
+            release = [],
+        }
+
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add().args(["--dev", "ok==1.0.0", "--frozen"]), @"exit_code: 0 (success)");
+    assert_snapshot!(context.read("pyproject.toml"), @r#"
+    dependency-groups = {
+        dev = [
+        "ok==1.0.0",
+    ], # Local development
+        # Release tests run separately.
+        release = [],
+    }
+
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    "#);
     Ok(())
 }
 

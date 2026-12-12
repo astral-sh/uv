@@ -3,7 +3,7 @@ use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_static::EnvVars;
@@ -529,6 +529,139 @@ async fn audit_best_id_selection() {
     Resolved 2 packages in [TIME]
     Found 1 known vulnerability and no adverse project statuses in 1 package
     ");
+}
+
+/// Alias records with conflicting fixes use the most recently modified advisory's fix versions.
+#[tokio::test]
+async fn audit_duplicate_vulnerability_aliases() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-01-01T00:00:00Z");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.10"
+        dependencies = ["certifi==2024.12.14"]
+    "#})?;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{"vulns": [
+                {"id": "PYSEC-2026-4320"},
+                {"id": "GHSA-6q48-6c7w-9gw2"}
+            ]}]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/vulns/PYSEC-2026-4320"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "PYSEC-2026-4320",
+            "modified": "2026-10-20T22:00:02Z",
+            "summary": "certifi bundles emSign root CAs with compromised intermediate CA keys",
+            "aliases": ["GHSA-6q48-6c7w-9gw2"],
+            "affected": [{
+                "package": {
+                    "ecosystem": "PyPI",
+                    "name": "certifi"
+                },
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [
+                        {"introduced": "2019.03.09"},
+                        {"fixed": "2026.10.19"}
+                    ]
+                }]
+            }],
+            "references": [{
+                "type": "ADVISORY",
+                "url": "https://github.com/advisories/GHSA-6q48-6c7w-9gw2"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/vulns/GHSA-6q48-6c7w-9gw2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "GHSA-6q48-6c7w-9gw2",
+            "modified": "2026-10-26T16:15:35Z",
+            "summary": "certifi bundles emSign root CAs with compromised intermediate CA keys",
+            "aliases": ["PYSEC-2026-4320"],
+            "affected": [{
+                "package": {
+                    "ecosystem": "PyPI",
+                    "name": "certifi"
+                },
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [
+                        {"introduced": "2019.03.09"},
+                        {"fixed": "2026.10.18"}
+                    ]
+                }]
+            }],
+            "references": [{
+                "type": "WEB",
+                "url": "https://github.com/certifi/python-certifi/security/advisories/GHSA-6q48-6c7w-9gw2"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // The newer GHSA record supplies the fix version, while the PYSEC ID is preferred for display.
+    uv_snapshot!(context.filters(), context
+        .audit()
+        .arg("--preview-features")
+        .arg("audit")
+        .arg("--no-build")
+        .arg("--service-url")
+        .arg(server.uri()), @"
+    exit_code: 1 (failure)
+    ----- stdout -----
+
+    Vulnerabilities:
+
+    certifi 2024.12.14 has 1 known vulnerability:
+
+    - PYSEC-2026-4320: certifi bundles emSign root CAs with compromised intermediate CA keys
+
+      Fixed in: 2026.10.18
+
+      Advisory information: https://github.com/certifi/python-certifi/security/advisories/GHSA-6q48-6c7w-9gw2
+
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Found 1 known vulnerability and no adverse project statuses in 1 package
+    ");
+
+    // Both primary IDs match the grouped finding.
+    uv_snapshot!(context.filters(), context
+        .audit()
+        .arg("--preview-features")
+        .arg("audit")
+        .arg("--no-build")
+        .arg("--service-url")
+        .arg(server.uri())
+        .arg("--ignore")
+        .arg("PYSEC-2026-4320")
+        .arg("--ignore")
+        .arg("GHSA-6q48-6c7w-9gw2"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Found no known vulnerabilities and no adverse project statuses in 1 package
+    ");
+
+    Ok(())
 }
 
 /// A vulnerability without fix versions shows "No fix versions available".
@@ -1711,6 +1844,7 @@ async fn audit_ignore_mixed_matched_unmatched() {
             "id": "PYSEC-2023-0001",
             "modified": "2026-01-01T00:00:00Z",
             "summary": "A test vulnerability in iniconfig",
+            "aliases": ["GHSA-abcd-efgh-ijkl", "CVE-2023-9999"],
             "affected": [{
                 "package": {
                     "ecosystem": "PyPI",
@@ -1728,8 +1862,7 @@ async fn audit_ignore_mixed_matched_unmatched() {
         .mount(&server)
         .await;
 
-    // Ignore one real and one non-existent vulnerability: the real one is suppressed,
-    // and the non-existent one triggers a warning.
+    // The unconditional ignore suppresses the finding. Both conditional aliases still match.
     uv_snapshot!(context.filters(), context
         .audit()
         .arg("--preview-features")
@@ -1738,6 +1871,10 @@ async fn audit_ignore_mixed_matched_unmatched() {
         .arg("PYSEC-2023-0001")
         .arg("--ignore")
         .arg("CVE-DOES-NOT-EXIST")
+        .arg("--ignore-until-fixed")
+        .arg("GHSA-abcd-efgh-ijkl")
+        .arg("--ignore-until-fixed")
+        .arg("CVE-2023-9999")
         .arg("--service-url")
         .arg(server.uri()), @"
     exit_code: 0 (success)
@@ -2327,6 +2464,115 @@ async fn audit_project_status_quarantined() {
     ");
 }
 
+/// Audit both indexes when their URLs differ only in a redacted query value.
+#[tokio::test]
+async fn audit_project_status_redacted_index_query() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let server = MockServer::start().await;
+    let first_index = format!("{}/simple?sig=one", server.uri());
+    let second_index = format!("{}/simple?sig=two", server.uri());
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "dep==1.0.0; sys_platform == 'win32'",
+            "dep==2.0.0; sys_platform != 'win32'",
+        ]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'win32'",
+            "sys_platform != 'win32'",
+        ]
+
+        [[package]]
+        name = "dep"
+        version = "1.0.0"
+        source = {{ registry = "{first_index}" }}
+        resolution-markers = ["sys_platform == 'win32'"]
+
+        [[package]]
+        name = "dep"
+        version = "2.0.0"
+        source = {{ registry = "{second_index}" }}
+        resolution-markers = ["sys_platform != 'win32'"]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [
+            {{ name = "dep", version = "1.0.0", source = {{ registry = "{first_index}" }}, marker = "sys_platform == 'win32'" }},
+            {{ name = "dep", version = "2.0.0", source = {{ registry = "{second_index}" }}, marker = "sys_platform != 'win32'" }},
+        ]
+    "#})?;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/dep/"))
+        .and(query_param("sig", "one"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            json!({ "files": [] }).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .named("index with sig=one")
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/simple/dep/"))
+        .and(query_param("sig", "two"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                json!({
+                    "files": [],
+                    "project-status": { "status": "quarantined", "reason": "suspected-malware" }
+                })
+                .to_string(),
+                "application/vnd.pypi.simple.v1+json",
+            ),
+        )
+        .named("index with sig=two")
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "vulns": [] }, { "vulns": [] }]
+        })))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .audit()
+        .arg("--frozen")
+        .arg("--preview-features")
+        .arg("audit-command")
+        .arg("--service-url")
+        .arg(server.uri()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+
+    Adverse statuses:
+
+    - dep is quarantined: suspected-malware
+
+    ----- stderr -----
+    Found no known vulnerabilities and 1 adverse project status in 2 packages
+    ");
+
+    Ok(())
+}
+
 /// An `active` status is not an adverse status and should not be reported.
 #[tokio::test]
 async fn audit_project_status_active_not_reported() {
@@ -2553,7 +2799,8 @@ async fn audit_json_vulnerability_and_project_status() {
 }
 
 /// SARIF output includes vulnerabilities and adverse project statuses in the
-/// same audit report.
+/// same audit report. The older OSV record supplies the rule ID and fingerprint,
+/// while the newer PYSEC record supplies the fix version and advisory details.
 #[tokio::test]
 async fn audit_sarif_vulnerability_and_project_status() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((uv_version::version(), "[VERSION]"));
@@ -2565,7 +2812,7 @@ async fn audit_sarif_vulnerability_and_project_status() -> Result<()> {
     Mock::given(method("POST"))
         .and(path("/v1/querybatch"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "results": [{"vulns": [{"id": "OSV-2023-0001"}]}]
+            "results": [{"vulns": [{"id": "OSV-2023-0001"}, {"id": "PYSEC-2023-0001"}]}]
         })))
         .mount(&server)
         .await;
@@ -2574,7 +2821,17 @@ async fn audit_sarif_vulnerability_and_project_status() -> Result<()> {
         .and(path("/v1/vulns/OSV-2023-0001"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "OSV-2023-0001",
-            "aliases": ["PYSEC-2023-0001"],
+            "aliases": ["CVE-2023-0001"],
+            "modified": "2025-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/vulns/PYSEC-2023-0001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "PYSEC-2023-0001",
+            "aliases": ["CVE-2023-0001"],
             "modified": "2026-01-01T00:00:00Z",
             "published": "2025-12-01T00:00:00Z",
             "summary": "A test vulnerability in iniconfig",
@@ -2651,6 +2908,7 @@ async fn audit_sarif_vulnerability_and_project_status() -> Result<()> {
               },
               "properties": {
                 "uv/aliases": [
+                  "CVE-2023-0001",
                   "PYSEC-2023-0001"
                 ],
                 "uv/displayId": "PYSEC-2023-0001",

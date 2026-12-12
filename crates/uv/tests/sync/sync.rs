@@ -12,6 +12,7 @@ use tempfile::tempdir_in;
 use wiremock::matchers::{basic_auth, body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use uv_cache::CacheBucket;
 use uv_fs::Simplified;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
@@ -47,6 +48,68 @@ fn sync() -> Result<()> {
 
     assert!(context.temp_dir.child("uv.lock").exists());
 
+    Ok(())
+}
+
+/// Regenerating an unreadable preview lock discards all package hashes and needs a full upgrade.
+#[test]
+fn lockfile_unknown_preview_with_unreadable_packages() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    let locked = indoc! {r#"
+        version = 1
+        requires-preview-features = ["future-feature"]
+        requires-python = ">=3.12"
+        [[package]]
+        name = "project"
+        source = { future-source = "." }
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--refresh"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires an unknown preview feature: `future-feature`
+
+    hint: Upgrade to a version of uv that supports the required preview features, or run `uv sync --refresh --upgrade` to regenerate the lockfile without the locked hashes.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+    context
+        .sync()
+        .args(["--refresh", "--upgrade"])
+        .assert()
+        .success();
+    Ok(())
+}
+
+#[test]
+fn lockfile_requires_disabled_preview() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.lock().assert().success();
+    let stable = context.read("uv.lock");
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        requires-preview-features = ["lock-without-metadata"]
+        {stable}"#})?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires preview features that are not enabled: `lock-without-metadata`
+
+    hint: Pass `--preview-features lock-without-metadata` to use this lockfile, or run `uv sync --refresh` to regenerate the lockfile.
+    ");
+    context.sync().arg("--refresh").assert().success();
+    assert_eq!(context.read("uv.lock"), stable);
     Ok(())
 }
 
@@ -430,6 +493,7 @@ fn sync_lockfile_workspace_members() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Checked in [TIME]
     "#);
     Ok(())
@@ -965,6 +1029,7 @@ fn sync_lock_flags_override_environment() -> Result<()> {
     warning: Ignoring `UV_FROZEN` because `--locked` was provided
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Package `project` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1036,6 +1101,7 @@ fn sync_no_lock_flags_override_environment() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `UV_LOCKED=1` was provided.
+      cause: Package `project` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1376,6 +1442,7 @@ fn locked() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio==3.7` to `iniconfig`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1385,6 +1452,7 @@ fn locked() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio==3.7` to `iniconfig`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1755,7 +1823,7 @@ fn sync_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -1772,6 +1840,7 @@ fn sync_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -1782,6 +1851,7 @@ fn sync_json() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
+        .arg("--preview-features").arg("json-output")
         .arg("--output-format").arg("json"), @r#"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1855,6 +1925,7 @@ fn sync_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     "#);
@@ -1876,8 +1947,10 @@ fn sync_json() -> Result<()> {
         .arg("--output-format").arg("json"), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `iniconfig` to `iniconfig<2`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1923,6 +1996,120 @@ fn sync_json() -> Result<()> {
     Ok(())
 }
 
+/// Planned actions describe the same replacements that a full sync performs.
+#[test]
+fn sync_json_planned_replacement() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_keys()
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let project = context.temp_dir.child("pyproject.toml");
+    let marker = context.temp_dir.child(".venv").child("marker");
+    project.write_str("[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.11'\n")?;
+    context
+        .sync()
+        .args(["--offline", "--python", "3.11"])
+        .assert()
+        .success();
+    marker.write_str("original")?;
+    let previous = context.read("uv.lock");
+    project.write_str("[project]\nname = 'demo'\nversion = '2'\nrequires-python = '>=3.12'\n")?;
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--dry-run", "--locked", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 1 (failure)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Python requirement changed from `>=3.11` to `>=3.12`
+
+    hint: To update the lockfile, run `uv lock`.
+    "#);
+    marker.assert("original");
+    assert_eq!(context.read("uv.lock"), previous);
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Removed virtual environment at: .venv
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    marker.assert(predicate::path::missing());
+    assert_ne!(context.read("uv.lock"), previous);
+    Ok(())
+}
+
 #[test]
 fn sync_json_check_outdated_environment() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1965,7 +2152,7 @@ fn sync_json_check_outdated_environment() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -1982,6 +2169,7 @@ fn sync_json_check_outdated_environment() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Would download 1 package
     Would install 1 package
@@ -1989,6 +2177,126 @@ fn sync_json_check_outdated_environment() -> Result<()> {
     error: The environment is outdated; run `uv sync` to update the environment
     "#);
 
+    Ok(())
+}
+
+/// A discarded lock still counts as an update, including when planning the write.
+#[test]
+fn sync_json_replaces_unusable_lockfile() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let lock = context.temp_dir.child("uv.lock");
+    let unusable = indoc! {r#"
+        version = 1
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { registry = "https://[invalid/simple" }
+    "#};
+    lock.write_str(unusable)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json", "--dry-run"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    "#);
+    assert_eq!(fs_err::read_to_string(&lock)?, unusable);
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    assert_ne!(fs_err::read_to_string(&lock)?, unusable);
     Ok(())
 }
 
@@ -2053,6 +2361,7 @@ fn sync_dry_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 2 packages in [TIME]
     Would download 1 package
@@ -2581,6 +2890,35 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+/// Creating an environment requires a sync even when there are no packages to install.
+#[test]
+fn check_missing_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.sync().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Would create project environment at: .venv
+    Resolved 1 package in [TIME]
+    Found up-to-date lockfile at: uv.lock
+    Checked in [TIME]
+    Would make no changes
+    error: The environment is outdated; run `uv sync` to update the environment
+    ");
+    assert!(!context.venv.exists());
+    Ok(())
+}
+
 /// Sync development dependencies in a non-project workspace root.
 #[test]
 fn sync_non_project_dev_dependencies() -> Result<()> {
@@ -2589,8 +2927,8 @@ fn sync_non_project_dev_dependencies() -> Result<()> {
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
         r#"
-        [tool.uv]
-        dev-dependencies = ["anyio>3", "requests[socks]", "typing-extensions ; sys_platform == ''"]
+        [dependency-groups]
+        dev = ["anyio>3", "requests[socks]", "typing-extensions ; sys_platform == ''"]
 
         [tool.uv.workspace]
         members = ["child"]
@@ -4912,8 +5250,8 @@ fn sync_dev() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
         "#,
     )?;
 
@@ -4922,7 +5260,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--only-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -4934,7 +5271,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--no-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Prepared 1 package in [TIME]
     Uninstalled 3 packages in [TIME]
@@ -4948,7 +5284,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -4960,7 +5295,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--no-default-groups"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Uninstalled 3 packages in [TIME]
      - anyio==4.3.0
@@ -7291,6 +7625,8 @@ fn no_install_project() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     Ok(())
@@ -7765,6 +8101,45 @@ fn no_install_package() -> Result<()> {
     Ok(())
 }
 
+/// Platform filtering can leave an excluded package without a locked distribution.
+#[test]
+fn no_install_package_without_artifact() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+    let (filename, wheel) = WheelBuilder::new(&"demo".parse()?, &"1.0".parse()?)
+        .tag("py3-none-win_amd64")
+        .requires(&["child".parse()?])
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"child".parse()?, &"1.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo; sys_platform == 'linux'"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["wheels"]
+    "#})?;
+
+    context.lock().assert().success();
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--python-platform", "linux", "--no-install-package", "demo"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + child==1.0
+    ");
+    Ok(())
+}
+
 /// Ensure that `--no-build` allows first-party projects and that `--no-install-project` still
 /// skips them.
 #[test]
@@ -8134,20 +8509,11 @@ fn sync_extra_build_dependencies_script() -> Result<()> {
         # ///
     "#})?;
 
-    let filters = context
-        .filters()
-        .into_iter()
-        .chain(vec![(
-            r"environments-v2/script-[a-z0-9]+",
-            "environments-v2/script-[HASH]",
-        )])
-        .collect::<Vec<_>>();
-
     // Running `uv sync` should fail due to missing build-dependencies
-    uv_snapshot!(filters, context.sync().arg("--script").arg("script.py"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved [N] packages in [TIME]
     error: Failed to build `child @ file://[TEMP_DIR]/child`
       cause: The build backend returned an error
@@ -8175,10 +8541,10 @@ fn sync_extra_build_dependencies_script() -> Result<()> {
 
     // Running `uv sync` should now succeed due to extra build-dependencies
     context.venv().arg("--clear").assert().success();
-    uv_snapshot!(filters, context.sync().arg("--script").arg("script.py"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Installed [N] packages in [TIME]
@@ -8241,20 +8607,11 @@ fn sync_extra_build_dependencies_script_sources() -> Result<()> {
     "#, anyio_local.portable_display()
     })?;
 
-    let filters = context
-        .filters()
-        .into_iter()
-        .chain(vec![(
-            r"environments-v2/script-[a-z0-9]+",
-            "environments-v2/script-[HASH]",
-        )])
-        .collect::<Vec<_>>();
-
     // Running `uv sync` should succeed with the sources applied
-    uv_snapshot!(filters, context.sync().arg("--script").arg("script.py"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Installed [N] packages in [TIME]
@@ -9071,8 +9428,8 @@ fn sync_active_script_environment() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").env(EnvVars::VIRTUAL_ENV, "foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-v2/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -9122,13 +9479,46 @@ fn sync_active_script_environment() -> Result<()> {
         .arg("3.12"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: foo
+    Replacing script environment at: foo
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
      + idna==3.6
      + sniffio==1.3.1
     ");
+
+    Ok(())
+}
+
+#[test]
+fn sync_active_script_environment_non_virtualenv() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("script.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        "#
+    })?;
+    let active_environment = context.temp_dir.child("active");
+    active_environment.create_dir_all()?;
+    active_environment
+        .child("important.txt")
+        .write_str("important data")?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--active")
+        .arg("--script")
+        .arg("script.py")
+        .env(EnvVars::VIRTUAL_ENV, "active"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Script environment at `[TEMP_DIR]/active` cannot be replaced because it is a non-empty directory that is not a virtual environment
+    ");
+
+    active_environment
+        .child("important.txt")
+        .assert("important data");
 
     Ok(())
 }
@@ -9169,9 +9559,9 @@ fn sync_active_script_environment_json() -> Result<()> {
       },
       "sync": {
         "environment": {
-          "path": "[CACHE_DIR]/environments-v2/script-[HASH]",
+          "path": "[CACHE_DIR]/environments-[VERSION]/script-[HASH]",
           "python": {
-            "path": "[CACHE_DIR]/environments-v2/script-[HASH]/[BIN]/python",
+            "path": "[CACHE_DIR]/environments-[VERSION]/script-[HASH]/[BIN]/python",
             "version": "3.11.[X]",
             "implementation": "cpython"
           }
@@ -9200,7 +9590,8 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-v2/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -9262,6 +9653,7 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -9310,7 +9702,7 @@ fn sync_active_script_environment_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "update",
+        "action": "replace",
         "changes": [
           {
             "name": "anyio",
@@ -9334,6 +9726,7 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -11240,11 +11633,22 @@ fn sync_invalid_environment() -> Result<()> {
     fs_err::write(context.temp_dir.join(".venv").join("file"), b"")?;
 
     // We should never delete it
+    #[cfg(unix)]
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 2 (failure)
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: Project virtual environment directory `[VENV]/` cannot be used because it is not a compatible environment but cannot be recreated because it is not a virtual environment
+    ");
+    // The Windows launcher requires pyvenv.cfg to find the base interpreter.
+    #[cfg(windows)]
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Querying Python at `[VENV]/[BIN]/[PYTHON]` failed with exit status exit status: 106
+
+    [stderr]
+    No pyvenv.cfg file
     ");
 
     // Even if there's no Python executable
@@ -12147,14 +12551,14 @@ fn sync_derivation_chain() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -12202,14 +12606,14 @@ fn sync_derivation_chain_extra() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -12259,14 +12663,14 @@ fn sync_derivation_chain_group() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -13356,6 +13760,7 @@ fn sync_build_tag() -> Result<()> {
         dependencies = ["build-tag"]
 
         [tool.uv]
+        no-index = true
         find-links = ["{}"]
         "#,
             context.temp_dir.join("links/").portable_display(),
@@ -13767,6 +14172,7 @@ fn sync_dry_run_and_locked() -> Result<()> {
     Would install 1 package
      + iniconfig==2.0.0
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio==3.7` to `iniconfig`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -13775,6 +14181,52 @@ fn sync_dry_run_and_locked() -> Result<()> {
 
     // And the lockfile should be unchanged.
     assert_eq!(existing, updated);
+
+    Ok(())
+}
+
+/// A locked dry run reports a version mismatch before planning an install.
+#[test]
+fn sync_dry_run_and_locked_version_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [tool.uv]
+        constraint-dependencies = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    context.lock().assert().success();
+
+    // Change the constraint in both manifests while leaving iniconfig locked at 2.0.0.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig<2"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint = r#"constraints = [{ name = "iniconfig", specifier = "==2.0.0" }]"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"constraints = [{ name = "iniconfig", specifier = "<2" }]"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--locked").arg("--dry-run"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Would use project environment at: .venv
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    assert_eq!(context.read("uv.lock"), lock);
 
     Ok(())
 }
@@ -13843,7 +14295,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -13872,7 +14324,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 4 packages in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -13895,7 +14347,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Uninstalled 1 package in [TIME]
      - iniconfig==2.0.0
@@ -13917,7 +14369,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 5 packages in [TIME]
     Prepared 2 packages in [TIME]
     Installed 5 packages in [TIME]
@@ -13930,16 +14382,63 @@ fn sync_script() -> Result<()> {
 
     // `--locked` and `--frozen` should fail with helpful error messages.
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     error: `uv sync --locked` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
+    ");
+
+    Ok(())
+}
+
+/// A frozen sync still lowers the script's extra build dependencies during installation.
+#[test]
+fn sync_frozen_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    let script = context.temp_dir.child("script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    context
+        .lock()
+        .arg("--script")
+        .arg("script.py")
+        .assert()
+        .success();
+
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        #
+        # [tool.uv.extra-build-dependencies]
+        # example = ["hatchling"]
+        #
+        # [tool.uv.sources]
+        # hatchling = { index = "private" }
+        # ///
+    "#})?;
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    error: Package `hatchling` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
     ");
 
     Ok(())
@@ -13959,7 +14458,7 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
     // Report the missing lockfile before checking the requested Python.
     uv_snapshot!(context.filters(), context.sync()
         .args(["--script", "script.py", "--frozen", "--python", "3.12", "--offline"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
@@ -13984,7 +14483,7 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
              missing field `requires-python`
     ");
 
-    assert!(!context.cache_dir.child("environments-v2").exists());
+    assert!(!context.cache_bucket(CacheBucket::Environments).exists());
     Ok(())
 }
 
@@ -14066,7 +14565,7 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -14093,7 +14592,7 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Checked 3 packages in [TIME]
     ");
     assert_eq!(context.read("script.py.lock"), lock);
@@ -14102,9 +14601,10 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 4 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements differ; added: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -14112,7 +14612,7 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 4 packages in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -14200,10 +14700,11 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version >= '3.11'` vs `python_full_version >= '3.8' and python_full_version < '3.11'`
     Resolved 6 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
+      cause: Locked forks do not cover the required Python versions
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -14211,7 +14712,7 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version >= '3.11'` vs `python_full_version >= '3.8' and python_full_version < '3.11'`
     Resolved 6 packages in [TIME]
     Prepared 2 packages in [TIME]
@@ -14253,7 +14754,7 @@ fn sync_script_with_compatible_build_constraints() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 6 packages in [TIME]
     Prepared 6 packages in [TIME]
     Installed 6 packages in [TIME]
@@ -14294,7 +14795,7 @@ fn sync_script_with_incompatible_build_constraints() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Creating script environment at: [CACHE_DIR]/environments-v2/script-[HASH]
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     error: Failed to download and build `requests==1.2.0`
       cause: Failed to resolve requirements from `setup.py` build
       cause: No solution found when resolving: `setuptools>=40.8.0`
@@ -14968,6 +15469,7 @@ fn sync_build_constraints() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Build constraints changed from `setuptools<78` to `setuptools<77`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -15514,7 +16016,7 @@ dependencies = [
         .arg("--upgrade"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolving despite existing lockfile due to addition of exclude newer `2022-09-04T00:00:00Z` for package `tqdm`
+    Resolving despite existing lockfile: Exclude-newer cutoff set to `2022-09-04T00:00:00Z` for package `tqdm`
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Uninstalled [N] packages in [TIME]
@@ -15592,7 +16094,7 @@ exclude-newer-package = { tqdm = "2022-09-04T00:00:00Z" }
         .arg("--upgrade"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolving despite existing lockfile due to addition of exclude newer `2022-09-04T00:00:00Z` for package `tqdm`
+    Resolving despite existing lockfile: Exclude-newer cutoff set to `2022-09-04T00:00:00Z` for package `tqdm`
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Uninstalled [N] packages in [TIME]
@@ -18951,6 +19453,7 @@ fn project_build_hashes_lock_and_sync() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Build constraints changed from `build-dependency==1.0.0 (sha256:[BUILD_HASH])` to `build-dependency==1.0.0 (sha256:0000000000000000000000000000000000000000000000000000000000000000)`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -19739,7 +20242,7 @@ fn project_build_hashes_script() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
-    Creating script environment at: fresh-cache/environments-v2/script-[HASH]
+    Creating script environment at: fresh-cache/environments-[VERSION]/script-[HASH]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
      + project==0.1.0 (from file://[TEMP_DIR]/)

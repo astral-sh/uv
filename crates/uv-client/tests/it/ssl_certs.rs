@@ -524,6 +524,30 @@ async fn test_no_custom_certs_rejects_self_signed() -> Result<()> {
     Ok(())
 }
 
+/// A client shared by a registry and a signing service must check each destination separately.
+#[tokio::test]
+async fn test_insecure_host_is_scoped_to_each_request() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let (registry_task, registry) = start_https_user_agent_server(&cert.server).await?;
+    let (signer_task, signer) = start_https_user_agent_server(&cert.server).await?;
+    let client = BaseClientBuilder::default()
+        .allow_insecure_host(vec![registry.to_string().parse()?])
+        .build()?
+        .for_all_hosts();
+
+    client
+        .get(format!("https://{registry}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    registry_task.await??;
+
+    let response = client.get(format!("https://{signer}")).send().await;
+    assert_fatal_reqwest_error(&response);
+    let _ = signer_task.await;
+    Ok(())
+}
+
 /// TLS certificate failures are fatal instead of being retried against the single-use server.
 #[tokio::test]
 async fn test_tls_certificate_errors_are_not_retried() -> Result<()> {

@@ -61,6 +61,11 @@ pub enum EnvironmentError {
     InvalidProjectEnvironmentDir(PathBuf, String),
 
     #[error(
+        "Script environment at `{0}` cannot be replaced because it is a non-empty directory that is not a virtual environment"
+    )]
+    InvalidScriptEnvironmentDir(PathBuf),
+
+    #[error(
         "Malware detected in one or more dependencies that would be installed; aborting sync. Set `UV_MALWARE_CHECK=0` to bypass this check."
     )]
     MalwareFound,
@@ -147,6 +152,9 @@ pub enum EnvironmentError {
     CacheInfo(#[from] uv_cache_info::CacheInfoError),
 
     #[error(transparent)]
+    Cache(#[from] uv_cache::Error),
+
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     #[error(transparent)]
@@ -220,6 +228,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::LockedPythonIncompatibility(..)
             | EnvironmentError::LockedPlatformIncompatibility(..)
             | EnvironmentError::InvalidProjectEnvironmentDir(..)
+            | EnvironmentError::InvalidScriptEnvironmentDir(..)
             | EnvironmentError::MalwareFound
             | EnvironmentError::Osv(..)
             | EnvironmentError::DroppedEnvironment
@@ -245,6 +254,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::ExtraBuildRequires(..)
             | EnvironmentError::Fmt(..)
             | EnvironmentError::CacheInfo(..)
+            | EnvironmentError::Cache(..)
             | EnvironmentError::Io(..)
             | EnvironmentError::RetryParsing(..)
             | EnvironmentError::Accelerator(..)
@@ -262,6 +272,8 @@ impl uv_errors::Hinted for EnvironmentError {
             Self::Resolve(error) => error.hints(),
             Self::Install(error) => error.hints(),
             Self::Client(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Conflict(..)
             | Self::MissingGroupProject(..)
             | Self::MissingGroupProjects(..)
@@ -273,6 +285,7 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::LockedPythonIncompatibility(..)
             | Self::LockedPlatformIncompatibility(..)
             | Self::InvalidProjectEnvironmentDir(..)
+            | Self::InvalidScriptEnvironmentDir(..)
             | Self::MalwareFound
             | Self::Osv(..)
             | Self::DroppedEnvironment
@@ -288,13 +301,12 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::Interpreter(..)
             | Self::Name(..)
             | Self::Requirements(..)
-            | Self::Metadata(..)
-            | Self::Lowering(..)
             | Self::Workspace(..)
             | Self::DefaultGroups(..)
             | Self::ExtraBuildRequires(..)
             | Self::Fmt(..)
             | Self::CacheInfo(..)
+            | Self::Cache(..)
             | Self::Io(..)
             | Self::RetryParsing(..)
             | Self::Accelerator(..)

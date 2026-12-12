@@ -23,6 +23,11 @@ pub struct SchemaReport {
 pub struct PackageChangesReport(Vec<PackageChangeReport>);
 
 impl PackageChangesReport {
+    /// Whether the report has no installations, uninstallations or reinstallations.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn from_changelog(changelog: &Changelog) -> Self {
         let mut changes: Vec<_> =
             changelog

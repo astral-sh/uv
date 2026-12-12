@@ -1,4 +1,3 @@
-use std::fmt;
 use std::mem::size_of;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -6,11 +5,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use rkyv::rancor::{Fallible, Source};
 use rustc_hash::FxHashMap;
-use serde::de::{
-    DeserializeSeed, Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
-};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifiers, VersionSpecifiersParseError};
 use uv_small_str::SmallString;
@@ -268,43 +266,13 @@ impl<'de> Visitor<'de> for PypiFileVisitor<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, DeserializeUntagged)]
+#[serde(expecting = "a boolean or map")]
 pub enum CoreMetadata {
+    #[untagged(bool)]
     Bool(bool),
+    #[untagged(map)]
     Hashes(Hashes),
-}
-
-struct CoreMetadataVisitor;
-
-impl<'de> Visitor<'de> for CoreMetadataVisitor {
-    type Value = CoreMetadata;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a boolean or map")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        Ok(CoreMetadata::Bool(value))
-    }
-
-    fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
-    where
-        M: MapAccess<'de>,
-    {
-        Hashes::deserialize(MapAccessDeserializer::new(map)).map(CoreMetadata::Hashes)
-    }
-}
-
-impl<'de> Deserialize<'de> for CoreMetadata {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(CoreMetadataVisitor)
-    }
 }
 
 impl Serialize for CoreMetadata {
@@ -319,44 +287,24 @@ impl Serialize for CoreMetadata {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    rkyv::Archive,
+    rkyv::Deserialize,
+    rkyv::Serialize,
+    DeserializeUntagged,
+)]
 #[rkyv(derive(Debug))]
+#[serde(expecting = "a boolean or string")]
 pub enum Yanked {
+    #[untagged(bool)]
     Bool(bool),
+    #[untagged(string)]
     Reason(SmallString),
-}
-
-struct YankedVisitor;
-
-impl Visitor<'_> for YankedVisitor {
-    type Value = Yanked;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a boolean or string")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        Ok(Yanked::Bool(value))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        Ok(Yanked::Reason(SmallString::from(value)))
-    }
-}
-
-impl<'de> Deserialize<'de> for Yanked {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(YankedVisitor)
-    }
 }
 
 impl Serialize for Yanked {
@@ -841,8 +789,20 @@ impl From<HashDigest> for Hashes {
 
 impl From<HashDigests> for Hashes {
     fn from(value: HashDigests) -> Self {
+        value.into_iter().collect()
+    }
+}
+
+impl From<&HashDigests> for Hashes {
+    fn from(value: &HashDigests) -> Self {
+        value.iter().cloned().collect()
+    }
+}
+
+impl FromIterator<HashDigest> for Hashes {
+    fn from_iter<T: IntoIterator<Item = HashDigest>>(iter: T) -> Self {
         let mut hashes = Self::default();
-        for digest in value {
+        for digest in iter {
             hashes.insert(digest);
         }
         hashes
@@ -907,6 +867,7 @@ pub enum HashError {
 #[cfg(test)]
 mod tests {
     use rkyv::rancor::Error as RkyvError;
+    use test_case::test_case;
 
     use super::{
         ArchivedHashDigest, CoreMetadata, Digest, HashAlgorithm, HashDigest, HashDigests,
@@ -955,53 +916,52 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn hash_digest_variants() -> Result<(), HashError> {
-        let variants = [
-            (HashAlgorithm::Md5, "md5", "Md5", 16),
-            (HashAlgorithm::Sha256, "sha256", "Sha256", 32),
-            (HashAlgorithm::Sha384, "sha384", "Sha384", 48),
-            (HashAlgorithm::Sha512, "sha512", "Sha512", 64),
-            (HashAlgorithm::Blake2b256, "blake2b", "Blake2b256", 32),
-        ];
+    #[test_case(HashAlgorithm::Md5, "md5", "Md5", 16; "md5")]
+    #[test_case(HashAlgorithm::Sha256, "sha256", "Sha256", 32; "sha256")]
+    #[test_case(HashAlgorithm::Sha384, "sha384", "Sha384", 48; "sha384")]
+    #[test_case(HashAlgorithm::Sha512, "sha512", "Sha512", 64; "sha512")]
+    #[test_case(HashAlgorithm::Blake2b256, "blake2b", "Blake2b256", 32; "blake2b")]
+    fn hash_digest_variants(
+        algorithm: HashAlgorithm,
+        name: &str,
+        variant: &str,
+        bytes: usize,
+    ) -> Result<(), HashError> {
+        let digest = "ab".repeat(bytes);
+        let parsed = format!("{name}:{}", "aB".repeat(bytes)).parse::<HashDigest>()?;
+        let expected = HashDigest::new(algorithm, digest.clone())?;
 
-        for (algorithm, name, variant, bytes) in variants {
-            let digest = "ab".repeat(bytes);
-            let parsed = format!("{name}:{}", "aB".repeat(bytes)).parse::<HashDigest>()?;
-            let expected = HashDigest::new(algorithm, digest.clone())?;
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.algorithm(), algorithm);
+        assert_eq!(parsed.digest(), digest);
+        assert_eq!(parsed.to_string(), format!("{name}:{digest}"));
+        let serialized = serde_json::to_string(&parsed).expect("serialize hash digest");
+        assert_eq!(serialized, format!(r#"{{"{variant}":"{digest}"}}"#));
+        assert_eq!(
+            serde_json::from_str::<HashDigest>(&serialized).expect("deserialize hash digest"),
+            parsed
+        );
 
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.algorithm(), algorithm);
-            assert_eq!(parsed.digest(), digest);
-            assert_eq!(parsed.to_string(), format!("{name}:{digest}"));
-            let serialized = serde_json::to_string(&parsed).expect("serialize hash digest");
-            assert_eq!(serialized, format!(r#"{{"{variant}":"{digest}"}}"#));
-            assert_eq!(
-                serde_json::from_str::<HashDigest>(&serialized).expect("deserialize hash digest"),
-                parsed
-            );
+        let archived = rkyv::to_bytes::<RkyvError>(&parsed).expect("archive hash digest");
+        assert_eq!(
+            rkyv::from_bytes::<HashDigest, RkyvError>(&archived)
+                .expect("deserialize archived hash digest"),
+            parsed
+        );
 
-            let archived = rkyv::to_bytes::<RkyvError>(&parsed).expect("archive hash digest");
-            assert_eq!(
-                rkyv::from_bytes::<HashDigest, RkyvError>(&archived)
-                    .expect("deserialize archived hash digest"),
-                parsed
-            );
+        let uppercase = serde_json::from_str::<HashDigest>(&format!(
+            r#"{{"{variant}":"{}"}}"#,
+            digest.to_ascii_uppercase()
+        ))
+        .expect("deserialize uppercase hash digest");
+        assert_eq!(uppercase, parsed);
 
-            let uppercase = serde_json::from_str::<HashDigest>(&format!(
-                r#"{{"{variant}":"{}"}}"#,
-                digest.to_ascii_uppercase()
-            ))
-            .expect("deserialize uppercase hash digest");
-            assert_eq!(uppercase, parsed);
-
-            let hashes = serde_json::from_str::<Hashes>(&format!(
-                r#"{{"{name}":"{}"}}"#,
-                digest.to_ascii_uppercase()
-            ))
-            .expect("deserialize uppercase hash map");
-            assert_eq!(hashes, Hashes::from(parsed));
-        }
+        let hashes = serde_json::from_str::<Hashes>(&format!(
+            r#"{{"{name}":"{}"}}"#,
+            digest.to_ascii_uppercase()
+        ))
+        .expect("deserialize uppercase hash map");
+        assert_eq!(hashes, Hashes::from(parsed));
 
         Ok(())
     }
@@ -1045,13 +1005,12 @@ mod tests {
         assert!(serde_json::from_str::<Digest<32>>(&format!(r#""{}""#, "g".repeat(64))).is_err());
     }
 
-    #[test]
-    fn hash_digest_archive_rejects_invalid_digests() {
-        for digest in ["short".to_string(), "g".repeat(64)] {
-            let hash = HashDigest::Sha256(Digest(digest.into()));
-            let archived = rkyv::to_bytes::<RkyvError>(&hash).expect("archive invalid hash digest");
-            assert!(rkyv::access::<ArchivedHashDigest, RkyvError>(&archived).is_err());
-        }
+    #[test_case("short".to_string(); "invalid_length")]
+    #[test_case("g".repeat(64); "invalid_character")]
+    fn hash_digest_archive_rejects_invalid_digests(digest: String) {
+        let hash = HashDigest::Sha256(Digest(digest.into()));
+        let archived = rkyv::to_bytes::<RkyvError>(&hash).expect("archive invalid hash digest");
+        assert!(rkyv::access::<ArchivedHashDigest, RkyvError>(&archived).is_err());
     }
 
     #[test]

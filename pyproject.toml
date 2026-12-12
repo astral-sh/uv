@@ -4,9 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "uv"
-version = "0.13.5"
+version = "0.13.15"
 description = "An extremely fast Python package and project manager, written in Rust."
-authors = [{ name = "Astral Software Inc.", email = "hey@astral.sh" }]
+authors = [
+  { name = "Astral Software Inc." },
+  { name = "OpenAI" },
+  { email = "hey@astral.sh" },
+]
 requires-python = ">=3.8"
 keywords = [
   "uv", "requirements", "packaging"
@@ -75,10 +79,10 @@ version_files = [
   "docs/getting-started/installation.md",
   "docs/guides/integration/docker.md",
   "docs/guides/integration/pre-commit.md",
-  "docs/guides/integration/github.md",
   "docs/guides/integration/gitlab.md",
   "docs/guides/integration/aws-lambda.md",
   "docs/guides/projects.md",
+  "docs/reference/troubleshooting/reproducible-examples.md",
   "docs/concepts/build-backend.md",
   "docs/concepts/projects/init.md",
   "docs/concepts/projects/workspaces.md",
@@ -116,19 +120,27 @@ docker = [
   "cargo-zigbuild>=0.23.0",
 ]
 release = [
-  "rooster==0.1.1",
+  "rooster==0.2.0",
+]
+jaq = [
+    "astral-dev-toolchain-jaq>=3.1.1",
 ]
 check = [
+    { include-group = "jaq" },
     "astral-dev-toolchain-cargo-shear>=1.13.4",
+    "astral-dev-toolchain-rumdl>=0.3.2",
     "ruff>=0.16.2",
-    "ty>=0.0.69",
-    "typos>=1.49.0",
+    "ty>=0.0.106",
     "validate-pyproject[all,store]>=0.25",
+]
+typos = [
+    "typos>=1.49.0",
 ]
 test = [
     "astral-dev-toolchain-cargo-nextest>=0.9.143",
 ]
 dev = [
+    { include-group = "check" },
     { include-group = "test" },
     "astral-dev-toolchain-cargo-bloat>=0.12.1",
     "astral-dev-toolchain-cargo-codspeed>=5.0.1",
@@ -140,7 +152,7 @@ dev = [
 [tool.uv]
 no-build = true
 require-build-hashes = true
-preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
+preview-features = ["build-dependency-hashes", "check-command", "missing-exclude-newer-package-lock"]
 build-constraint-dependencies = [
     { requirement = "maturin==1.15.0", hashes = [
         "sha256:0ebf9767892725083138e671c34482c660317a2f3d6a29fc0e0f34e9d8c99136",
@@ -179,8 +191,19 @@ astral-dev-toolchain-cargo-shear = "2026-08-27T04:00:00Z"
 astral-dev-toolchain-cargo-dist = "2026-08-28T04:00:00Z"
 astral-dev-toolchain-cargo-xwin = "2026-08-27T04:00:00Z"
 certifi = "2026-10-20T02:24:17Z"
+rooster = "2026-12-01T19:01:14Z"
+ty = "2026-11-18T12:30:00Z"
 
 [tool.uv.dependency-groups]
 docs = { requires-python = ">=3.12" }
 docker = { requires-python = ">=3.12" }
-release = { requires-python = ">=3.12" }
+release = { requires-python = ">=3.14" }
+
+[tool.ty.src]
+exclude = [
+    "./crates/uv-python-interpreter/python/",
+    "./crates/uv-virtualenv/src/activator/",
+    # Remove once ty can use a nested project's own configuration and environment.
+    "./scripts/benchmark/",
+    "./test/",
+]

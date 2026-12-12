@@ -20,8 +20,8 @@ required to build a
 
 !!! tip
 
-    While the backend supports a number of options for configuring your project structure, when build scripts or
-    a more flexible project layout are required, consider using the
+    While the backend supports a number of options for configuring your project structure, when
+    build scripts or a more flexible project layout are required, consider using the
     [hatchling](https://hatch.pypa.io/latest/config/build/#build-system) build backend instead.
 
 ## Using the uv build backend
@@ -31,7 +31,7 @@ To use uv as a build backend in an existing project, add `uv_build` to the
 
 ```toml title="pyproject.toml"
 [build-system]
-requires = ["uv_build>=0.13.5,<0.14"]
+requires = ["uv_build>=0.13.15,<0.14"]
 build-backend = "uv_build"
 ```
 

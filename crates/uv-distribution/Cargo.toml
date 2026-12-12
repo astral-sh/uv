@@ -1,6 +1,6 @@
 [package]
 name = "uv-distribution"
-version = "0.0.97"
+version = "0.0.107"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -74,6 +74,7 @@ uv-preview = { workspace = true, features = ["testing"] }
 
 indoc = { workspace = true }
 insta = { workspace = true }
+test-case = { workspace = true }
 
 [features]
 default = []

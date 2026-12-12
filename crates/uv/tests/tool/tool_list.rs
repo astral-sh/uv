@@ -187,6 +187,52 @@ async fn tool_list_outdated_respects_configured_index() -> Result<()> {
     Ok(())
 }
 
+/// If a tool was installed before its proxy was configured, `uv tool list --outdated`
+/// must use the new proxy to check for updates.
+#[tokio::test]
+async fn tool_list_outdated_uses_proxy_index_from_env() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let server = MockServer::start().await;
+    context
+        .tool_install()
+        .arg("--no-config")
+        .arg(
+            context
+                .workspace_root
+                .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+        )
+        .env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("private={}/upstream", server.uri()),
+        )
+        .assert()
+        .success();
+
+    Mock::given(method("GET"))
+        .and(path("/upstream/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mirror/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.tool_list()
+        .arg("--outdated")
+        .arg("--no-config")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/mirror", server.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", server.uri()))
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), format!("{}/packages/", server.uri())), @"
+    exit_code: 0 (success)
+    ");
+}
+
 #[test]
 fn tool_list_outdated_respects_exclude_newer() {
     let context = uv_test::test_context_with_versions!(&["3.12"])

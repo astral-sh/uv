@@ -78,12 +78,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
       - name: "Load issue context"
         id: issue-context
         uses: $/.github/actions/load-issue-context
         with:
           issue-number: ${{ inputs.issue-number }}
-          path: ${{ runner.temp }}/issue-context
+          path: ${{ runner.temp }}/fix-bug/issue-context
 
       - name: "Load reproduction Codex thread"
         id: reproduction-thread
@@ -95,32 +99,7 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/codex-home/sessions
 
-      - name: "Check uv runner support"
-        if: ${{ !((runner.os == 'Linux' && runner.arch == 'X64') || (runner.os == 'macOS' && runner.arch == 'ARM64')) }}
-        shell: bash
-        run: |
-          echo "Unsupported uv runner: $RUNNER_OS/$RUNNER_ARCH" >&2
-          exit 1
-
-      - name: "Install uv on Linux x64"
-        if: ${{ runner.os == 'Linux' && runner.arch == 'X64' }}
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          # renovate: datasource=github-release-attachments depName=astral-sh/uv
-          version: "0.13.5"
-          checksum: "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
-          enable-cache: false
-
-      - name: "Install uv on macOS ARM64"
-        if: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' }}
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          # renovate: datasource=github-release-attachments depName=astral-sh/uv
-          version: "0.13.5"
-          checksum: "743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9cd73"
-          enable-cache: false
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
 
@@ -151,7 +130,7 @@ jobs:
             > "$RUNNER_TEMP/issue-triage-event.json"
           printf '%s\n' "$REPRODUCTION_RESULT" > "$RUNNER_TEMP/bug-reproduction-result.json"
 
-          issue_number="$(jq --raw-output '.number' "$RUNNER_TEMP/issue-triage-event.json")"
+          issue_number="$(jaq --raw-output '.number' "$RUNNER_TEMP/issue-triage-event.json")"
           if ! [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]] ||
             [ "$issue_number" != "$ISSUE_NUMBER" ] ||
             [ "$PARENT_HEAD_REF" != "automations/reproduce-bug/$issue_number" ] ||
@@ -164,7 +143,7 @@ jobs:
           pull_request_number="${PARENT_PULL_REQUEST##*/}"
           gh api "repos/astral-sh/uv-dev/pulls/$pull_request_number" \
             > "$RUNNER_TEMP/bug-regression-pull-request.json"
-          if ! jq --exit-status \
+          if ! jaq --exit-status \
             --arg head_ref "$PARENT_HEAD_REF" '
               (.state == "open" or .state == "closed")
               and .base.ref == "main"
@@ -177,10 +156,10 @@ jobs:
             exit 1
           fi
           expected_parent_head_sha="$PARENT_HEAD_SHA"
-          PARENT_HEAD_SHA="$(jq --raw-output '.head.sha' \
+          PARENT_HEAD_SHA="$(jaq --raw-output '.head.sha' \
             "$RUNNER_TEMP/bug-regression-pull-request.json")"
 
-          if jq --exit-status '.state == "closed"' \
+          if jaq --exit-status '.state == "closed"' \
             "$RUNNER_TEMP/bug-regression-pull-request.json" > /dev/null; then
             gh api repos/astral-sh/uv/pulls \
               --method GET \
@@ -188,7 +167,7 @@ jobs:
               --raw-field head="astral-sh:$PARENT_HEAD_REF" \
               --raw-field base=main \
               > "$RUNNER_TEMP/promoted-regression-pull-requests.json"
-            if ! jq --exit-status \
+            if ! jaq --exit-status \
               --arg head_ref "$PARENT_HEAD_REF" \
               --arg head_sha "$PARENT_HEAD_SHA" '
                 length == 1
@@ -235,7 +214,7 @@ jobs:
             --json number \
             --limit 2 \
             > "$RUNNER_TEMP/bug-fix-pull-requests.json"
-          if [ "$(jq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" -gt 1 ]; then
+          if [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" -gt 1 ]; then
             echo "Multiple open pull requests claim the bug-fix branch." >&2
             exit 1
           fi
@@ -252,7 +231,7 @@ jobs:
 
             gh api "repos/astral-sh/uv-dev/commits/$fix_head" \
               > "$RUNNER_TEMP/bug-fix-commit.json"
-            if ! jq --exit-status --arg head_sha "$fix_head" '
+            if ! jaq --exit-status --arg head_sha "$fix_head" '
               .sha == $head_sha
               and .author.login == "astral-automations-bot[bot]"
               and .committer.login == "astral-automations-bot[bot]"
@@ -261,12 +240,12 @@ jobs:
               exit 1
             fi
 
-            if [ "$(jq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" = "1" ]; then
-              fix_pull_request_number="$(jq '.[0].number' \
+            if [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" = "1" ]; then
+              fix_pull_request_number="$(jaq '.[0].number' \
                 "$RUNNER_TEMP/bug-fix-pull-requests.json")"
               gh api "repos/astral-sh/uv-dev/pulls/$fix_pull_request_number" \
                 > "$RUNNER_TEMP/bug-fix-pull-request.json"
-              if ! jq --exit-status \
+              if ! jaq --exit-status \
                 --arg head_ref "$fix_branch" \
                 --arg head_sha "$fix_head" \
                 --arg parent_ref "$PARENT_HEAD_REF" '
@@ -295,7 +274,7 @@ jobs:
             fi
 
             existing=true
-          elif [ "$(jq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" != "0" ]; then
+          elif [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" != "0" ]; then
             echo "The bug-fix pull request exists, but its branch is missing." >&2
             exit 1
           fi
@@ -314,17 +293,19 @@ jobs:
       - name: "Fix reproduced bug"
         id: fix-bug
         if: steps.prepare.outputs.existing != 'true'
-        uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         env:
-          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          CARGO_HOME: ${{ runner.temp }}/fix-bug/cargo-home
           GH_TOKEN: ${{ github.token }}
           INSTA_UPDATE: "no"
-          TMPDIR: ${{ runner.temp }}
-          UV_CACHE_DIR: ${{ runner.temp }}/uv-fix-bug-cache
+          # The sandbox can write to TMPDIR. Runner executables live elsewhere under runner.temp.
+          TMPDIR: ${{ runner.temp }}/fix-bug
+          UV_CACHE_DIR: ${{ runner.temp }}/fix-bug/uv-cache
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.155.1"
+          codex-version: "0.169.0"
           codex-home: "${{ runner.temp }}/codex-home"
+          model: gpt-6.2-sol
           effort: high
           codex-args: >-
             ["resume", "${{ steps.reproduction-thread.outputs.session-id }}", "-"]
@@ -336,7 +317,7 @@ jobs:
 
       - name: "Upload Codex thread"
         if: always() && steps.prepare.outputs.existing != 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codex-thread-fix-reproduced-bug-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/codex-home/sessions
@@ -350,8 +331,8 @@ jobs:
           PARENT_HEAD_SHA: ${{ steps.prepare.outputs.parent-head-sha }}
         run: |
           if [ "$EXISTING_FIX" = "true" ]; then
-            FIX_RESULT="$(jq --null-input --compact-output \
-              --arg issue_title "$(jq --raw-output '.title' \
+            FIX_RESULT="$(jaq --null-input --compact-output \
+              --arg issue_title "$(jaq --raw-output '.title' \
                 "$RUNNER_TEMP/issue-triage-event.json")" '{
                 outcome: "fixed",
                 summary: "Reused the existing verified automated bug fix.",
@@ -361,7 +342,7 @@ jobs:
           fi
 
           printf '%s\n' "$FIX_RESULT" > "$RUNNER_TEMP/bug-fix-result.json"
-          fix_outcome="$(jq --raw-output '.outcome' "$RUNNER_TEMP/bug-fix-result.json")"
+          fix_outcome="$(jaq --raw-output '.outcome' "$RUNNER_TEMP/bug-fix-result.json")"
 
           if [ -z "$(git status --porcelain)" ] && [ "$EXISTING_FIX" != "true" ]; then
             if [ "$fix_outcome" != "not_fixed" ]; then
@@ -371,16 +352,16 @@ jobs:
             {
               echo "created=false"
               echo "publish=false"
-              jq --raw-output '
+              jaq --raw-output '
                 del(.pull_request_title) | "result=\(tojson)"
               ' "$RUNNER_TEMP/bug-fix-result.json"
             } >> "$GITHUB_OUTPUT"
-            jq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json" \
+            jaq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json" \
               >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          if [ "$fix_outcome" != "fixed" ] || ! jq --exit-status '
+          if [ "$fix_outcome" != "fixed" ] || ! jaq --exit-status '
             (.validation | length > 0)
             and (.pull_request_title | type == "string" and length > 0
               and (test("[\\r\\n]") | not))
@@ -440,30 +421,30 @@ jobs:
           {
             echo "created=$created"
             echo "publish=true"
-            jq --raw-output '"pull-request-title=\(.pull_request_title)"' \
+            jaq --raw-output '"pull-request-title=\(.pull_request_title)"' \
               "$RUNNER_TEMP/bug-fix-result.json"
-            jq --raw-output '
+            jaq --raw-output '
               del(.pull_request_title) | "result=\(tojson)"
             ' "$RUNNER_TEMP/bug-fix-result.json"
           } >> "$GITHUB_OUTPUT"
           {
             printf '%s\n\n' '### Reproduced bug fixed'
-            jq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json"
+            jaq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: "Upload issue context"
         id: upload-context
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: issue-fix-context-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/issue-context/README.md
+          path: ${{ steps.issue-context.outputs.path }}/README.md
           if-no-files-found: error
           retention-days: 1
 
       - name: "Upload verified bug fix"
         id: upload-fix
         if: steps.commit-fix.outputs.publish == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixed-bug-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fixed-bug.bundle
@@ -490,10 +471,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.fix.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/fixed-bug
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
 
       - name: "Verify regression and bug-fix commits"
         id: verify
@@ -510,7 +495,7 @@ jobs:
           pull_request_number="${PARENT_PULL_REQUEST##*/}"
           gh api "repos/astral-sh/uv-dev/pulls/$pull_request_number" \
             > "$RUNNER_TEMP/bug-regression-pull-request.json"
-          if ! jq --exit-status \
+          if ! jaq --exit-status \
             --arg head_ref "$PARENT_HEAD_REF" \
             --arg head_sha "$PARENT_HEAD_SHA" '
               (.state == "open" or .state == "closed")
@@ -524,7 +509,7 @@ jobs:
             exit 1
           fi
 
-          if jq --exit-status '.state == "closed"' \
+          if jaq --exit-status '.state == "closed"' \
             "$RUNNER_TEMP/bug-regression-pull-request.json" > /dev/null; then
             gh api repos/astral-sh/uv/pulls \
               --method GET \
@@ -532,7 +517,7 @@ jobs:
               --raw-field head="astral-sh:$PARENT_HEAD_REF" \
               --raw-field base=main \
               > "$RUNNER_TEMP/promoted-regression-pull-requests.json"
-            if ! jq --exit-status \
+            if ! jaq --exit-status \
               --arg head_ref "$PARENT_HEAD_REF" \
               --arg head_sha "$PARENT_HEAD_SHA" '
                 length == 1
@@ -626,7 +611,7 @@ jobs:
 
       - name: "Get uv-dev token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@eb81cf4d13127c3f9539f621c17e4c65327636c8
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -655,7 +640,7 @@ jobs:
             --json number,url,baseRefName,headRefName,headRefOid,author \
             --limit 2 \
             > "$RUNNER_TEMP/bug-fix-pull-requests.json"
-          if ! jq --exit-status \
+          if ! jaq --exit-status \
             --arg head_ref "$branch" \
             --arg head_sha "$FIXED_HEAD_SHA" \
             --arg parent_ref "$PARENT_HEAD_REF" '
@@ -675,7 +660,7 @@ jobs:
           git -c core.hooksPath=/dev/null push \
             "https://x-access-token:${GH_TOKEN}@github.com/astral-sh/uv-dev.git" \
             "$FIXED_HEAD_SHA:refs/heads/$branch"
-          pull_request="$(jq --raw-output '.[0].url // empty' \
+          pull_request="$(jaq --raw-output '.[0].url // empty' \
             "$RUNNER_TEMP/bug-fix-pull-requests.json")"
           if [ -z "$pull_request" ]; then
             printf '%s Fixes astral-sh/uv#%s\n' \
@@ -714,10 +699,14 @@ jobs:
       id-token: write # for the uv-dev issue-context credential broker
     steps:
       - name: "Download issue context"
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
           path: ${{ runner.temp }}/issue-context-update
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
 
       - name: "Prepare fix context"
         id: prepare-context
@@ -736,7 +725,7 @@ jobs:
           fi
 
           printf '%s\n' "$FIX_RESULT" > "$RUNNER_TEMP/bug-fix-result.json"
-          if ! jq --exit-status --arg pull_request "$FIX_PULL_REQUEST" '
+          if ! jaq --exit-status --arg pull_request "$FIX_PULL_REQUEST" '
             (.summary | type == "string" and length > 0)
             and (.validation | type == "array")
             and (
@@ -770,7 +759,7 @@ jobs:
             exit 0
           fi
 
-          jq --arg pull_request "$FIX_PULL_REQUEST" '
+          jaq --arg pull_request "$FIX_PULL_REQUEST" '
             . + {pull_request: (if $pull_request == "" then null else $pull_request end)}
           ' "$RUNNER_TEMP/bug-fix-result.json" > fix.json
           cp "$RUNNER_TEMP/issue-context-update/README.md" README.md
@@ -796,7 +785,7 @@ jobs:
       - name: "Get issue context token"
         if: steps.prepare-context.outputs.changed == 'true'
         id: token
-        uses: astral-sh/github-actions/simple-token-service@eb81cf4d13127c3f9539f621c17e4c65327636c8
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

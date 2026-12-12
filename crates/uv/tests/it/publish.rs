@@ -71,11 +71,24 @@ async fn mock_trusted_publishing(server: &MockServer, runs: u64) {
         .await;
 }
 
-#[test]
-fn username_password_no_longer_supported() {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_sizes()
-        .with_filtered_http_retries();
+fn username_password_error() -> ResponseTemplate {
+    ResponseTemplate::new(403).set_body_json(json!({
+        "code": "403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See https://test.pypi.org/help/#apitoken and https://test.pypi.org/help/#trusted-publishers",
+    }))
+}
+
+#[tokio::test]
+async fn username_password_no_longer_supported() {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/legacy/"))
+        .and(basic_auth("dummy", "dummy"))
+        .respond_with(username_password_error())
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let mut filters = context.filters();
     filters.push((r" See https://[^\n]*", " See [PYPI-DOCS]"));
@@ -86,24 +99,33 @@ fn username_password_no_longer_supported() {
         .arg("-p")
         .arg("dummy")
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/")
+        .arg(format!("{}/legacy/", server.uri()))
         .arg(dummy_wheel()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/
+    Publishing 1 file to http://[LOCALHOST]/legacy/
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/`
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/`
       cause: Server returned status code 403 Forbidden. Server says: 403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See [PYPI-DOCS]
     "
     );
 }
 
-#[test]
-fn invalid_token() {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_sizes()
-        .with_filtered_http_retries();
+#[tokio::test]
+async fn invalid_token() {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/legacy/"))
+        .and(basic_auth("__token__", "dummy"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "code": "403 Invalid or non-existent authentication information. See https://test.pypi.org/help/#invalid-auth for more information.",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let mut filters = context.filters();
     filters.push((r" See https://[^\n]*", " See [PYPI-DOCS]"));
@@ -114,14 +136,14 @@ fn invalid_token() {
         .arg("-p")
         .arg("dummy")
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/")
+        .arg(format!("{}/legacy/", server.uri()))
         .arg(dummy_wheel()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/
+    Publishing 1 file to http://[LOCALHOST]/legacy/
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/`
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/`
       cause: Server returned status code 403 Forbidden. Server says: 403 Invalid or non-existent authentication information. See [PYPI-DOCS]
     "
     );
@@ -429,7 +451,7 @@ async fn trusted_publishing_failure_after_successful_upload() {
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env(EnvVars::UV_CREDENTIALS_DIR, context.temp_dir.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 2 files to http://[LOCALHOST]/upload
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -529,11 +551,36 @@ async fn publish_wheels_before_sdist_in_filename_order() {
 }
 
 /// Check that we (don't) use the keyring and warn for missing keyring behaviors correctly.
-#[test]
-fn check_keyring_behaviours() {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_sizes()
-        .with_filtered_http_retries();
+#[tokio::test]
+async fn check_keyring_behaviours() {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let server = MockServer::start().await;
+    let publish_url = format!("{}/legacy/?ok", server.uri());
+    let check_url = format!("{}/simple/", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"name":"ok","files":[]}"#,
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/legacy/"))
+        .and(basic_auth("dummy", "dummy"))
+        .respond_with(username_password_error())
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/legacy/"))
+        .and(basic_auth("dummy", ""))
+        .respond_with(username_password_error())
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let mut filters = context.filters();
     filters.push((r" See https://[^\n]*", " See [PYPI-DOCS]"));
@@ -560,17 +607,17 @@ fn check_keyring_behaviours() {
         .arg("--keyring-provider")
         .arg("subprocess")
         .arg("--check-url")
-        .arg("https://test.pypi.org/simple/")
+        .arg(&check_url)
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/?ok")
+        .arg(&publish_url)
         .arg(dummy_wheel())
         .env(EnvVars::PATH, venv_bin_path(&context.venv)), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/?ok
+    Publishing 1 file to http://[LOCALHOST]/legacy/?ok
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/?ok`
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/?ok`
       cause: Server returned status code 403 Forbidden. Server says: 403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See [PYPI-DOCS]
     "
     );
@@ -584,16 +631,16 @@ fn check_keyring_behaviours() {
         .arg("--keyring-provider")
         .arg("subprocess")
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/?ok")
+        .arg(&publish_url)
         .arg(dummy_wheel())
         .env(EnvVars::PATH, venv_bin_path(&context.venv)),  @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/?ok
+    Publishing 1 file to http://[LOCALHOST]/legacy/?ok
     warning: Using `--keyring-provider` with a password or token and no check URL has no effect
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/?ok`
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/?ok`
       cause: Server returned status code 403 Forbidden. Server says: 403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See [PYPI-DOCS]
     "
     );
@@ -606,22 +653,24 @@ fn check_keyring_behaviours() {
         .arg("--keyring-provider")
         .arg("subprocess")
         .arg("--check-url")
-        .arg("https://test.pypi.org/simple/")
+        .arg(&check_url)
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/?ok")
+        .arg(&publish_url)
         .arg(dummy_wheel())
         .env(EnvVars::PATH, venv_bin_path(&context.venv)), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/?ok
-    Keyring request for dummy@https://test.pypi.org/legacy/?ok
-    Keyring request for dummy@test.pypi.org
-    warning: Keyring has no password for URL `https://test.pypi.org/legacy/?ok` and username `dummy`
+    Publishing 1 file to http://[LOCALHOST]/legacy/?ok
+    Keyring request for dummy@http://[LOCALHOST]/legacy/?ok
+    Keyring request for dummy@[LOCALHOST]
+    Keyring request for dummy@http://[LOCALHOST]
+    warning: Keyring has no password for URL `http://[LOCALHOST]/legacy/?ok` and username `dummy`
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    Keyring request for dummy@https://test.pypi.org/legacy/?ok
-    Keyring request for dummy@test.pypi.org
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/?ok`
+    Keyring request for dummy@http://[LOCALHOST]/legacy/?ok
+    Keyring request for dummy@[LOCALHOST]
+    Keyring request for dummy@http://[LOCALHOST]
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/?ok`
       cause: Server returned status code 403 Forbidden. Server says: 403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See [PYPI-DOCS]
     "
     );
@@ -634,17 +683,17 @@ fn check_keyring_behaviours() {
         .arg("--keyring-provider")
         .arg("subprocess")
         .arg("--publish-url")
-        .arg("https://test.pypi.org/legacy/?ok")
+        .arg(&publish_url)
         .arg(dummy_wheel())
-        .env(EnvVars::KEYRING_TEST_CREDENTIALS, r#"{"https://test.pypi.org/legacy/?ok": {"dummy": "dummy"}}"#)
+        .env(EnvVars::KEYRING_TEST_CREDENTIALS, json!({(publish_url): {"dummy": "dummy"}}).to_string())
         .env(EnvVars::PATH, venv_bin_path(&context.venv)), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Publishing 1 file to https://test.pypi.org/legacy/?ok
-    Keyring request for dummy@https://test.pypi.org/legacy/?ok
+    Publishing 1 file to http://[LOCALHOST]/legacy/?ok
+    Keyring request for dummy@http://[LOCALHOST]/legacy/?ok
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
     Uploading ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `https://test.pypi.org/legacy/?ok`
+    error: Failed to publish `[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl` to `http://[LOCALHOST]/legacy/?ok`
       cause: Server returned status code 403 Forbidden. Server says: 403 Username/Password authentication is no longer supported. Migrate to API Tokens or Trusted Publishers instead. See [PYPI-DOCS]
     "
     );
@@ -1237,7 +1286,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
         .arg(wheel.path())
         .env(EnvVars::GITLAB_CI, "true")
         .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 1 file to http://[LOCALHOST]/upload
     Hashing a-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -1260,7 +1309,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
         .arg(later_wheel.path())
         .env(EnvVars::GITLAB_CI, "true")
         .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 2 files to http://[LOCALHOST]/upload
     Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
@@ -1293,7 +1342,7 @@ async fn trusted_publishing_burn_after_prepare_failure() {
     );
 }
 
-/// Both successful and failed dry runs finalize the session without uploading.
+/// Both successful and failed dry runs finalize the session without uploading or signing.
 #[tokio::test]
 async fn trusted_publishing_dry_run() {
     let context = uv_test::test_context!("3.12").with_filtered_sizes();
@@ -1309,6 +1358,10 @@ async fn trusted_publishing_dry_run() {
 
     uv_snapshot!(context.filters(), context.publish()
         .arg("--dry-run")
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
         .arg("--trusted-publishing")
         .arg("always")
         .arg("--publish-url")
@@ -1580,6 +1633,45 @@ async fn dry_run_does_not_upload() {
     );
 }
 
+/// An unavailable check URL takes precedence over a later invalid distribution.
+#[tokio::test]
+async fn dry_run_mixed_failures() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let server = MockServer::start().await;
+    Mock::given(path("/simple/ok/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let invalid = context.temp_dir.child("z-1.0.0-py3-none-any.whl");
+    invalid.touch()?;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--dry-run")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg("--check-url")
+        .arg(format!("{}/simple", server.uri()))
+        .arg("--token")
+        .arg("dummy")
+        .arg(dummy_wheel())
+        .arg(invalid.path())
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Checking 2 files against http://[LOCALHOST]/upload
+    error: Failed to query check URL
+      cause: Failed to fetch: http://[LOCALHOST]/simple/ok/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/ok/)
+    Checking z-1.0.0-py3-none-any.whl ([SIZE]B)
+    error: Failed to publish: z-1.0.0-py3-none-any.whl
+      cause: Failed to read metadata
+      cause: Failed to read from zip file
+      cause: unable to locate the end of central directory record
+    Found issues with 2 files
+    ");
+    Ok(())
+}
+
 /// Test that `--dry-run` checks all files and reports all errors instead of
 /// stopping at the first failure.
 #[test]
@@ -1618,6 +1710,93 @@ fn dry_run_reports_all_errors() {
     );
 }
 
+#[test]
+fn required_attestations_with_trusted_publishing_disabled() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--trusted-publishing")
+        .arg("never")
+        .arg(dummy_wheel()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to https://upload.pypi.org/legacy/
+    error: Cannot generate PyPI Publish attestations because trusted publishing is disabled
+    ");
+}
+
+/// Requiring signing makes a failure to obtain trusted publishing credentials fatal, even when
+/// trusted publishing would normally fall back to another credential source.
+#[tokio::test]
+async fn required_attestations_report_trusted_publishing_error() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_/oidc/audience"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "audience": "pypi" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg(dummy_wheel())
+        .env(EnvVars::GITLAB_CI, "true"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to http://[LOCALHOST]/upload
+    error: Failed to obtain token for trusted publishing
+      cause: Failed to discover OIDC token
+      cause: GitLab CI detection error
+      cause: ID token variable not found: PYPI_ID_TOKEN
+    ");
+}
+
+/// A PyPI token cannot sign an attestation. If signing fails, revoke the token without uploading.
+#[tokio::test]
+async fn publish_attestations_missing_sigstore_token() {
+    let context = uv_test::test_context_with_versions!(&[]).with_filtered_sizes();
+    let server = MockServer::start().await;
+    mock_trusted_publishing(&server, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/upload"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--preview-features")
+        .arg("pypi-attestations")
+        .arg("--attestations")
+        .arg("always")
+        .arg("--publish-url")
+        .arg(format!("{}/upload", server.uri()))
+        .arg(dummy_wheel())
+        .env(EnvVars::GITLAB_CI, "true")
+        .env_remove(EnvVars::SIGSTORE_ID_TOKEN)
+        .env(EnvVars::PYPI_ID_TOKEN, "gitlab-oidc-jwt"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Publishing 1 file to http://[LOCALHOST]/upload
+    Hashing ok-1.0.0-py3-none-any.whl ([SIZE]B)
+    error: Failed to publish: [WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl
+      cause: Failed to sign the PyPI Publish attestation
+      cause: Failed to obtain an OIDC token for the `sigstore` audience
+      cause: Failed to discover OIDC token
+      cause: GitLab CI detection error
+      cause: ID token variable not found: SIGSTORE_ID_TOKEN
+    ");
+}
+
 /// Preparation validates attestations, including during dry runs, unless they are disabled.
 #[tokio::test]
 async fn publish_invalid_attestations() {
@@ -1651,7 +1830,7 @@ async fn publish_invalid_attestations() {
         .arg(format!("{}/upload", server.uri()))
         .arg(basic_app_wheel())
         .arg(app_attestation.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Publishing 1 file to http://[LOCALHOST]/upload
     Hashing basic_app-0.1.0-py3-none-any.whl ([SIZE]KiB)
@@ -1695,6 +1874,7 @@ async fn publish_invalid_attestations() {
         .await;
 
     uv_snapshot!(context.filters(), context.publish()
+        .env(EnvVars::UV_PUBLISH_ATTESTATIONS, "always")
         .arg("--no-attestations")
         .arg("--token")
         .arg("dummy")

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter};
 use std::ops::{Bound, Deref};
+use std::slice;
 use std::str::FromStr;
 
 use arcstr::ArcStr;
@@ -13,11 +14,10 @@ use version_ranges::Ranges;
 use uv_normalize::{ExtraName, GroupName};
 use uv_pep440::{Version, VersionParseError, VersionSpecifier};
 
-use super::algebra::{Edges, INTERNER, NodeId, Variable};
+use super::algebra::{Edges, INTERNER, InternerGuard, NodeId, Variable};
 use super::simplify;
 #[cfg(test)]
 use crate::Pep508ErrorSource;
-#[cfg(test)]
 use crate::cursor::Cursor;
 use crate::marker::lowering::{
     CanonicalMarkerListPair, CanonicalMarkerValueString, CanonicalMarkerValueVersion,
@@ -102,12 +102,15 @@ pub enum MarkerValueString {
     SysPlatform,
     /// Deprecated `sys.platform` from <https://peps.python.org/pep-0345/#environment-markers>
     SysPlatformDeprecated,
+    /// The label of the selected wheel.
+    VariantLabel,
 }
 
 impl Display for MarkerValueString {
     /// Normalizes deprecated names to the proper ones
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::VariantLabel => f.write_str("variant_label"),
             Self::ImplementationName => f.write_str("implementation_name"),
             Self::OsName | Self::OsNameDeprecated => f.write_str("os_name"),
             Self::PlatformMachine | Self::PlatformMachineDeprecated => {
@@ -128,13 +131,19 @@ impl Display for MarkerValueString {
 
 /// Those markers with exclusively `in` and `not in` operators.
 ///
-/// Contains PEP 751 lockfile markers.
+/// Includes PEP 751 lockfile markers and PEP 825 wheel variant markers.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub enum MarkerValueList {
     /// `extras`. This one is special because it's a list, and user-provided
     Extras,
     /// `dependency_groups`. This one is special because it's a list, and user-provided
     DependencyGroups,
+    /// `variant_namespaces`
+    VariantNamespaces,
+    /// `variant_features`
+    VariantFeatures,
+    /// `variant_properties`
+    VariantProperties,
 }
 
 impl Display for MarkerValueList {
@@ -142,6 +151,9 @@ impl Display for MarkerValueList {
         match self {
             Self::Extras => f.write_str("extras"),
             Self::DependencyGroups => f.write_str("dependency_groups"),
+            Self::VariantNamespaces => f.write_str("variant_namespaces"),
+            Self::VariantFeatures => f.write_str("variant_features"),
+            Self::VariantProperties => f.write_str("variant_properties"),
         }
     }
 }
@@ -161,6 +173,20 @@ pub(crate) enum MarkerValue {
     Extra,
     /// Not a constant, but a user given quoted string with a value inside such as '3.8' or "windows"
     QuotedString(ArcStr),
+}
+
+impl MarkerValue {
+    pub(super) fn is_variant(&self) -> bool {
+        matches!(
+            self,
+            Self::MarkerEnvString(MarkerValueString::VariantLabel)
+                | Self::MarkerEnvList(
+                    MarkerValueList::VariantNamespaces
+                        | MarkerValueList::VariantFeatures
+                        | MarkerValueList::VariantProperties
+                )
+        )
+    }
 }
 
 impl FromStr for MarkerValue {
@@ -198,6 +224,10 @@ impl FromStr for MarkerValue {
             "python_version" => Self::MarkerEnvVersion(MarkerValueVersion::PythonVersion),
             "sys_platform" => Self::MarkerEnvString(MarkerValueString::SysPlatform),
             "sys.platform" => Self::MarkerEnvString(MarkerValueString::SysPlatformDeprecated),
+            "variant_label" => Self::MarkerEnvString(MarkerValueString::VariantLabel),
+            "variant_namespaces" => Self::MarkerEnvList(MarkerValueList::VariantNamespaces),
+            "variant_features" => Self::MarkerEnvList(MarkerValueList::VariantFeatures),
+            "variant_properties" => Self::MarkerEnvList(MarkerValueList::VariantProperties),
             "extras" => Self::MarkerEnvList(MarkerValueList::Extras),
             "dependency_groups" => Self::MarkerEnvList(MarkerValueList::DependencyGroups),
             "extra" => Self::Extra,
@@ -214,7 +244,7 @@ impl Display for MarkerValue {
             Self::MarkerEnvString(marker_value_string) => marker_value_string.fmt(f),
             Self::MarkerEnvList(marker_value_contains) => marker_value_contains.fmt(f),
             Self::Extra => f.write_str("extra"),
-            Self::QuotedString(value) => write!(f, "'{value}'"),
+            Self::QuotedString(value) => quoted(value).fmt(f),
         }
     }
 }
@@ -336,11 +366,7 @@ impl FromStr for MarkerOperator {
             "in" => Self::In,
             not_space_in
                 if not_space_in
-                    // start with not
-                    .strip_prefix("not")
-                    // ends with in
-                    .and_then(|space_in| space_in.strip_suffix("in"))
-                    // and has only whitespace in between
+                    .strip_circumfix("not", "in")
                     .is_some_and(|space| !space.is_empty() && space.trim().is_empty()) =>
             {
                 Self::NotIn
@@ -503,7 +529,7 @@ pub enum MarkerExpression {
         operator: MarkerOperator,
         value: ArcStr,
     },
-    /// `'...' in <key>`, a PEP 751 expression.
+    /// Membership in a PEP 751 or PEP 825 set-valued marker, e.g., `'...' in <key>`.
     List {
         pair: CanonicalMarkerListPair,
         operator: ContainerOperator,
@@ -597,7 +623,11 @@ impl MarkerExpression {
     #[cfg(test)]
     fn parse_reporter(s: &str, reporter: &mut impl Reporter) -> Result<Option<Self>, Pep508Error> {
         let mut chars = Cursor::new(s);
-        let expression = parse::parse_marker_key_op_value(&mut chars, reporter)?;
+        let expression = parse::parse_marker_key_op_value(
+            &mut chars,
+            parse::MarkerContext::Dependency,
+            reporter,
+        )?;
         chars.eat_whitespace();
         if let Some((pos, unexpected)) = chars.next() {
             let input = chars.to_string();
@@ -635,6 +665,12 @@ impl MarkerExpression {
     }
 }
 
+/// PEP 508 string literals may contain the opposite quote character.
+fn quoted(value: &str) -> impl Display {
+    let quote = if value.contains('\'') { '"' } else { '\'' };
+    fmt::from_fn(move |f| write!(f, "{quote}{value}{quote}"))
+}
+
 impl Display for MarkerExpression {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -656,21 +692,29 @@ impl Display for MarkerExpression {
                 operator,
                 value,
             } => {
+                let value = quoted(value);
                 if matches!(
                     operator,
                     MarkerOperator::Contains | MarkerOperator::NotContains
                 ) {
-                    return write!(f, "'{value}' {} {key}", operator.invert());
+                    return write!(f, "{value} {} {key}", operator.invert());
                 }
 
-                write!(f, "{key} {operator} '{value}'")
+                write!(f, "{key} {operator} {value}")
             }
             Self::List { pair, operator } => {
-                write!(f, "'{}' {} {}", pair.value(), operator, pair.key())
+                write!(f, "{} {operator} {}", quoted(&pair.value()), pair.key())
             }
-            Self::Extra { operator, name } => {
+            Self::Extra {
+                operator,
+                name: MarkerValueExtra::Extra(name),
+            } => {
                 write!(f, "extra {operator} '{name}'")
             }
+            Self::Extra {
+                operator,
+                name: MarkerValueExtra::Arbitrary(name),
+            } => write!(f, "extra {operator} {}", quoted(name)),
         }
     }
 }
@@ -734,29 +778,6 @@ impl Default for MarkerTree {
     }
 }
 
-impl<'de> Deserialize<'de> for MarkerTree {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl de::Visitor<'_> for Visitor {
-            type Value = MarkerTree;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("a string")
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                MarkerTree::from_str(v).map_err(de::Error::custom)
-            }
-        }
-
-        deserializer.deserialize_str(Visitor)
-    }
-}
-
 impl FromStr for MarkerTree {
     type Err = Pep508Error;
 
@@ -766,6 +787,48 @@ impl FromStr for MarkerTree {
 }
 
 impl MarkerTree {
+    /// Finish a diagram operation by choosing a single representation on valid platforms.
+    fn from_operation(operation: impl FnOnce(&mut InternerGuard<'_>) -> NodeId) -> Self {
+        let mut interner = INTERNER.lock();
+        let value = operation(&mut interner);
+        Self(interner.canonicalize(value))
+    }
+
+    /// Deserialize a dependency marker, allowing wheel variant markers.
+    pub fn deserialize_dependency<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        Self::from_str(&String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+
+    /// Parse an environment selector, rejecting wheel variant markers.
+    pub fn parse_environment(input: &str) -> Result<Self, Pep508Error> {
+        let mut cursor = Cursor::new(input);
+        parse::parse_markers_cursor(&mut cursor, &mut TracingReporter)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Deserialize an environment selector, rejecting wheel variant markers.
+    pub fn deserialize_environment<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        Self::parse_environment(&String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+
+    /// Deserialize a list of environment selectors, rejecting wheel variant markers in any entry.
+    pub fn deserialize_environment_list<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Self>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct EnvironmentMarker(
+            #[serde(deserialize_with = "MarkerTree::deserialize_environment")] MarkerTree,
+        );
+
+        Vec::<EnvironmentMarker>::deserialize(deserializer)
+            .map(|markers| markers.into_iter().map(|marker| marker.0).collect())
+    }
+
     /// An empty marker that always evaluates to `true`.
     pub const TRUE: Self = Self(NodeId::TRUE);
 
@@ -810,7 +873,7 @@ impl MarkerTree {
         if let Some(node) = self.0.and_trivial(tree.0) {
             return Self(node);
         }
-        Self(INTERNER.lock().and_nontrivial(self.0, tree.0))
+        Self::from_operation(|interner| interner.and_nontrivial(self.0, tree.0))
     }
 
     /// Returns a new marker tree that combines this one with the given one via a disjunction.
@@ -819,7 +882,7 @@ impl MarkerTree {
         if let Some(node) = self.0.or_trivial(tree.0) {
             return Self(node);
         }
-        Self(INTERNER.lock().or_nontrivial(self.0, tree.0))
+        Self::from_operation(|interner| interner.or_nontrivial(self.0, tree.0))
     }
 
     /// Returns a marker equivalent to the implication of this one and the given consequent.
@@ -849,14 +912,10 @@ impl MarkerTree {
 
     /// Returns whether this marker is unsatisfiable under known environment constraints.
     ///
-    /// Unlike [`MarkerTree::is_false`], this checks combinations such as `os_name == 'posix'`
-    /// and `sys_platform == 'win32'` even when they occur in different decision branches.
-    /// Relationships not modeled by the marker algebra can still produce false negatives.
+    /// Known platform exclusions are applied when building the tree. Relationships
+    /// outside those exclusions can still produce false negatives.
     pub fn is_unreachable(self) -> bool {
-        if self.is_true() || self.is_false() {
-            return self.is_false();
-        }
-        INTERNER.lock().is_unreachable(self.0)
+        self.is_false()
     }
 
     /// Returns the contents of this marker tree, if it contains at least one expression.
@@ -1004,15 +1063,18 @@ impl MarkerTree {
     ///
     /// When an environment is not provided, all marker expressions based on
     /// the environment evaluate to `true`. That is, this provides environment
-    /// independent marker evaluation. In practice, this means only the extras
-    /// are evaluated when an environment is not provided.
+    /// independent marker evaluation. In practice, this means only extra and
+    /// wheel variant markers are evaluated when an environment is not provided.
     pub fn evaluate_optional_environment(
         self,
         env: Option<&MarkerEnvironment>,
         extras: &[ExtraName],
     ) -> bool {
         match env {
-            None => self.evaluate_extras(extras),
+            // TODO(konsti): With the wheel variants preview enabled, evaluate variant markers
+            // against the declaring wheel even when there is no target interpreter.
+            // Evaluate them as we visit each node so short-circuiting can skip whole branches.
+            None => self.resolve_variants_off().evaluate_extras(extras),
             Some(env) => self.evaluate_reporter_impl(
                 env,
                 ExtrasEnvironment::from_extras(extras),
@@ -1099,6 +1161,11 @@ impl MarkerTree {
                     CanonicalMarkerListPair::DependencyGroup(dependency_group) => {
                         extras.dependency_groups().contains(dependency_group)
                     }
+                    // TODO(konsti): Filter the declaring wheel's properties for the target,
+                    // then derive the feature and namespace sets from those properties.
+                    CanonicalMarkerListPair::VariantNamespace(_)
+                    | CanonicalMarkerListPair::VariantFeature(_)
+                    | CanonicalMarkerListPair::VariantProperty(_) => false,
                     // Invalid marker expression
                     CanonicalMarkerListPair::Arbitrary { .. } => return false,
                 };
@@ -1252,11 +1319,7 @@ impl MarkerTree {
     /// should reconstitute all relevant markers from the source data.)
     #[must_use]
     pub fn simplify_python_versions(self, lower: Bound<&Version>, upper: Bound<&Version>) -> Self {
-        Self(
-            INTERNER
-                .lock()
-                .simplify_python_versions(self.0, lower, upper),
-        )
+        Self::from_operation(|interner| interner.simplify_python_versions(self.0, lower, upper))
     }
 
     /// Complexify marker tree by requiring the given Python version range
@@ -1272,11 +1335,7 @@ impl MarkerTree {
         lower: Bound<&Version>,
         upper: Bound<&Version>,
     ) -> Self {
-        Self(
-            INTERNER
-                .lock()
-                .complexify_python_versions(self.0, lower, upper),
-        )
+        Self::from_operation(|interner| interner.complexify_python_versions(self.0, lower, upper))
     }
 
     /// Restrict this marker by assuming that `assumption` is true.
@@ -1290,7 +1349,7 @@ impl MarkerTree {
     /// `sys_platform == 'linux'` produces `python_version < '3.11'`.
     #[must_use]
     pub fn restrict(self, assumption: Self) -> Self {
-        Self(INTERNER.lock().restrict(self.0, assumption.0))
+        Self::from_operation(|interner| interner.restrict(self.0, assumption.0))
     }
 
     /// Remove the extras from a marker, returning `None` if the marker tree evaluates to `true`.
@@ -1365,13 +1424,33 @@ impl MarkerTree {
         self.simplify_not_extras_with_impl(&is_extra)
     }
 
+    /// Specialize a dependency marker for the base package or one of its extras.
+    ///
+    /// Dependencies already active for the base package are omitted from the extra.
+    ///
+    /// For `foo; sys_platform == 'win32' or extra == 'feature'`, the base package
+    /// (`extra` is `None`) gets `foo; sys_platform == 'win32'`. The `feature` extra
+    /// gets `foo; sys_platform != 'win32'` because it already gets `foo` from the
+    /// base package on Windows.
+    #[must_use]
+    pub fn for_dependency_extra(self, extra: Option<&ExtraName>) -> Self {
+        let production = self.simplify_not_extras_with(|_| true);
+        match extra {
+            None => production,
+            Some(extra) => self
+                .simplify_extras(slice::from_ref(extra))
+                .simplify_not_extras_with(|candidate| candidate != extra)
+                .and(production.negate()),
+        }
+    }
+
     /// Returns a new `MarkerTree` where all `extra` expressions are removed.
     ///
     /// If the marker only consisted of `extra` expressions, then a marker that
     /// is always true is returned.
     #[must_use]
     pub fn without_extras(self) -> Self {
-        Self(INTERNER.lock().without_extras(self.0))
+        Self::from_operation(|interner| interner.without_extras(self.0))
     }
 
     /// Replace extras with the conditions under which they are enabled.
@@ -1382,17 +1461,17 @@ impl MarkerTree {
     /// when this marker contains an `extra` expression.
     #[must_use]
     pub fn resolve_extras(self, known_extras: impl IntoIterator<Item = (ExtraName, Self)>) -> Self {
-        if self.is_true() || self.is_false() {
-            return self;
-        }
-        if !INTERNER.shared.contains_extras(self.0) {
+        if !INTERNER
+            .shared
+            .contains_variable(self.0, |variable| matches!(variable, Variable::Extra(_)))
+        {
             return self;
         }
         let known_extras: FxHashMap<_, _> = known_extras
             .into_iter()
             .map(|(name, marker)| (name, marker.0))
             .collect();
-        Self(INTERNER.lock().resolve_extras(self.0, &known_extras))
+        Self::from_operation(|interner| interner.resolve_extras(self.0, &known_extras))
     }
 
     /// Bound the result of replacing extras with their activation conditions.
@@ -1409,7 +1488,10 @@ impl MarkerTree {
         self,
         known_extras: impl IntoIterator<Item = (ExtraName, (Self, Self))>,
     ) -> (Self, Self) {
-        if self.is_true() || self.is_false() || !INTERNER.shared.contains_extras(self.0) {
+        if !INTERNER
+            .shared
+            .contains_variable(self.0, |variable| matches!(variable, Variable::Extra(_)))
+        {
             return (self, self);
         }
 
@@ -1417,10 +1499,12 @@ impl MarkerTree {
             .into_iter()
             .map(|(name, (lower, upper))| (name, (lower.0, upper.0)))
             .collect();
-        let (lower, upper) = INTERNER
-            .lock()
-            .resolve_extras_with_bounds(self.0, &known_extras);
-        (Self(lower), Self(upper))
+        let mut interner = INTERNER.lock();
+        let (lower, upper) = interner.resolve_extras_with_bounds(self.0, &known_extras);
+        (
+            Self(interner.canonicalize(lower)),
+            Self(interner.canonicalize(upper)),
+        )
     }
 
     /// Returns a new `MarkerTree` where only `extra` expressions are removed.
@@ -1429,7 +1513,7 @@ impl MarkerTree {
     /// that is always true is returned.
     #[must_use]
     pub fn only_extras(self) -> Self {
-        Self(INTERNER.lock().only_extras(self.0))
+        Self::from_operation(|interner| interner.only_extras(self.0))
     }
 
     /// Calls the provided function on every `extra` decision node in this tree.
@@ -1473,18 +1557,69 @@ impl MarkerTree {
         imp(self, &mut f, &mut None);
     }
 
+    /// Resolve wheel variant markers with an empty label and empty sets.
+    ///
+    /// TODO(konsti): Once a variant wheel is selected, resolve its dependency markers
+    /// with its label and the properties compatible with the target.
+    #[must_use]
+    pub fn resolve_variants_off(self) -> Self {
+        if !INTERNER
+            .shared
+            .contains_variable(self.0, Variable::is_variant)
+        {
+            return self;
+        }
+        Self::from_operation(|interner| {
+            interner.restrict_nodes(self.0, &|node| {
+                if !node.var.is_variant() {
+                    return None;
+                }
+                match (&node.var, &node.children) {
+                    (Variable::String(_), Edges::String { edges }) => edges
+                        .iter()
+                        .find(|(range, _)| range.contains(""))
+                        .map(|(_, child)| *child),
+                    (Variable::In { .. }, Edges::Boolean { high, .. }) => Some(*high),
+                    (Variable::Contains { value, .. }, Edges::Boolean { low, high }) => {
+                        Some(if value.is_empty() { *high } else { *low })
+                    }
+                    (Variable::List(_), Edges::Boolean { low, .. }) => Some(*low),
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    /// Return the dependency marker unless the wheel variant fallback disables it.
+    ///
+    /// Leave already-false markers to the caller. Constraints and overrides have their
+    /// own rules for declarations that were unsatisfiable before variant evaluation.
+    #[must_use]
+    pub fn resolve_dependency_variants(self) -> Option<Self> {
+        let marker = self.resolve_variants_off();
+        if marker != self && marker.is_false() {
+            None
+        } else {
+            Some(marker)
+        }
+    }
+
     fn simplify_extras_with_impl(self, is_extra: &impl Fn(&ExtraName) -> bool) -> Self {
-        Self(INTERNER.lock().restrict_by(self.0, &|var| match var {
-            Variable::Extra(name) => is_extra(name.extra()).then_some(true),
-            _ => None,
-        }))
+        Self::from_operation(|interner| {
+            interner.restrict_by(self.0, &|var| match var {
+                Variable::Extra(name) => is_extra(name.extra()).then_some(true),
+                _ => None,
+            })
+        })
     }
 
     fn simplify_not_extras_with_impl(self, is_extra: &impl Fn(&ExtraName) -> bool) -> Self {
-        Self(INTERNER.lock().restrict_by(self.0, &|var| match var {
-            Variable::Extra(name) => is_extra(name.extra()).then_some(false),
-            _ => None,
-        }))
+        Self::from_operation(|interner| {
+            interner.restrict_by(self.0, &|var| match var {
+                Variable::Extra(name) => is_extra(name.extra()).then_some(false),
+                _ => None,
+            })
+        })
     }
 }
 
@@ -1847,23 +1982,7 @@ impl Display for MarkerTreeContents {
             return write!(f, "python_version < '0'");
         }
 
-        // Write the output in DNF form.
-        let dnf = self.0.to_dnf();
-        let [conjunction] = &dnf[..] else {
-            for (index, conjunction) in dnf.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(" or ")?;
-                }
-                if conjunction.len() == 1 {
-                    write!(f, "{}", conjunction.iter().format(" and "))?;
-                } else {
-                    write!(f, "({})", conjunction.iter().format(" and "))?;
-                }
-            }
-            return Ok(());
-        };
-
-        write!(f, "{}", conjunction.iter().format(" and "))
+        super::format::write_marker(self.0, f)
     }
 }
 
@@ -1889,6 +2008,8 @@ mod test {
     use std::str::FromStr;
 
     use insta::assert_snapshot;
+    use itertools::Itertools;
+    use test_case::test_case;
 
     use uv_normalize::ExtraName;
     use uv_pep440::Version;
@@ -1902,6 +2023,44 @@ mod test {
 
     fn m(s: &str) -> MarkerTree {
         s.parse().unwrap()
+    }
+
+    #[test_case(r#"platform_version == "vendor's""#; "string_comparison")]
+    #[test_case(r#""vendor's" in platform_version"#; "string_containment")]
+    #[test_case(r#""vendor's" in dependency_groups"#; "dependency_group_containment")]
+    fn format_quoted_marker_values(literal: &str) {
+        assert_simplifies(literal, literal);
+    }
+
+    /// A product of disjunctions should write each alternative once. The
+    /// parentheses on both sides of `and` are required to recover the marker.
+    #[test]
+    fn format_shared_marker_terms() {
+        assert_simplifies(
+            "(extra == 'a' and extra == 'c') or (extra == 'b' and extra == 'c') or \
+             (extra == 'a' and extra == 'd' and extra == 'e') or (extra == 'b' and extra == 'd' and extra == 'e')",
+            "(extra == 'a' or extra == 'b') and (extra == 'c' or (extra == 'd' and extra == 'e'))",
+        );
+    }
+
+    #[test]
+    fn format_shared_condition_across_platform_keys() {
+        assert_simplifies(
+            "(python_full_version >= '3.11' and os_name == 'nt') or \
+             (python_full_version >= '3.11' and sys_platform == 'linux')",
+            "python_full_version >= '3.11' and (os_name == 'nt' or sys_platform == 'linux')",
+        );
+    }
+
+    #[test]
+    fn format_long_shared_marker_prefix() {
+        let prefix = (0..20)
+            .map(|index| format!("extra == 'e{index:02}'"))
+            .join(" and ");
+        assert_simplifies(
+            &format!("({prefix} and extra == 'x') or ({prefix} and extra == 'y')"),
+            &format!("{prefix} and (extra == 'x' or extra == 'y')"),
+        );
     }
 
     /// Every Boolean function of three extras must roundtrip to the same diagram. The cover
@@ -2016,6 +2175,25 @@ mod test {
                 assert_eq!(m(&rendered), marker, "truth table {truth_table}");
             }
         }
+    }
+
+    /// Distributing a conjunction can expose an impossible platform assignment.
+    /// Both spellings, and their complements, must still intern to the same node.
+    #[test]
+    fn regroup_platform_exclusions() {
+        let nt = m("os_name == 'nt'");
+        let linux = m("sys_platform == 'linux'");
+        let python = m("python_full_version >= '3.13'");
+        let grouped = nt.and(linux.or(python));
+        let distributed = nt.and(linux).or(nt.and(python));
+        assert_eq!(grouped, distributed);
+        assert_eq!(grouped, nt.and(python));
+        assert_eq!(
+            grouped.negate(),
+            nt.negate().or(linux.negate().and(python.negate()))
+        );
+        assert_eq!(m(&grouped.try_to_string().unwrap()), grouped);
+        assert!(grouped.and(python.negate()).is_false());
     }
 
     /// Extracting the shared version boundary aligns `<` with `<=` and `>` with `>=`.
@@ -2159,37 +2337,16 @@ mod test {
     }
 
     /// Copied from <https://github.com/pypa/packaging/blob/85ff971a250dc01db188ef9775499c15553a8c95/tests/test_markers.py#L175-L221>
-    #[test]
-    fn test_marker_equivalence() {
-        let values = [
-            (r"python_version == '2.7'", r#"python_version == "2.7""#),
-            (r#"python_version == "2.7""#, r#"python_version == "2.7""#),
-            (
-                r#"python_version == "2.7" and os_name == "posix""#,
-                r#"python_version == "2.7" and os_name == "posix""#,
-            ),
-            (
-                r#"python_version == "2.7" or os_name == "posix""#,
-                r#"python_version == "2.7" or os_name == "posix""#,
-            ),
-            (
-                r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#,
-                r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#,
-            ),
-            (r#"(python_version == "2.7")"#, r#"python_version == "2.7""#),
-            (
-                r#"(python_version == "2.7" and sys_platform == "win32")"#,
-                r#"python_version == "2.7" and sys_platform == "win32""#,
-            ),
-            (
-                r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#,
-                r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#,
-            ),
-        ];
-
-        for (a, b) in values {
-            assert_eq!(m(a), m(b), "{a} {b}");
-        }
+    #[test_case(r"python_version == '2.7'", r#"python_version == "2.7""#; "quote_style")]
+    #[test_case(r#"python_version == "2.7""#, r#"python_version == "2.7""#; "comparison")]
+    #[test_case(r#"python_version == "2.7" and os_name == "posix""#, r#"python_version == "2.7" and os_name == "posix""#; "conjunction")]
+    #[test_case(r#"python_version == "2.7" or os_name == "posix""#, r#"python_version == "2.7" or os_name == "posix""#; "disjunction")]
+    #[test_case(r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#, r#"python_version == "2.7" and os_name == "posix" or sys_platform == "win32""#; "mixed_operators")]
+    #[test_case(r#"(python_version == "2.7")"#, r#"python_version == "2.7""#; "parenthesized_comparison")]
+    #[test_case(r#"(python_version == "2.7" and sys_platform == "win32")"#, r#"python_version == "2.7" and sys_platform == "win32""#; "parenthesized_conjunction")]
+    #[test_case(r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#, r#"python_version == "2.7" and (sys_platform == "win32" or sys_platform == "linux")"#; "grouped_disjunction")]
+    fn test_marker_equivalence(a: &str, b: &str) {
+        assert_eq!(m(a), m(b), "{a} {b}");
     }
 
     #[test]
@@ -2337,32 +2494,19 @@ mod test {
 
     /// Replacing an extra can move a platform condition ahead of string, version-string,
     /// and containment decisions. Complemented decisions must retain their branch values.
-    #[test]
-    fn resolve_extras_reorders_decisions() {
+    #[test_case("implementation_name == 'cpython' and extra == 'a'", "sys_platform == 'darwin' and implementation_name == 'cpython'"; "string_comparison")]
+    #[test_case("platform_release >= '24' and extra == 'a'", "sys_platform == 'darwin' and platform_release >= '24'"; "version_string_comparison")]
+    #[test_case("'python' in implementation_name and extra == 'a'", "sys_platform == 'darwin' and 'python' in implementation_name"; "containment")]
+    fn resolve_extras_reorders_decisions(marker: &str, expected: &str) {
         let known = [(
             "a".parse().expect("valid extra name"),
             m("sys_platform == 'darwin'"),
         )];
-        for (marker, expected) in [
-            (
-                "implementation_name == 'cpython' and extra == 'a'",
-                "sys_platform == 'darwin' and implementation_name == 'cpython'",
-            ),
-            (
-                "platform_release >= '24' and extra == 'a'",
-                "sys_platform == 'darwin' and platform_release >= '24'",
-            ),
-            (
-                "'python' in implementation_name and extra == 'a'",
-                "sys_platform == 'darwin' and 'python' in implementation_name",
-            ),
-        ] {
-            assert_eq!(m(marker).resolve_extras(known.clone()), m(expected));
-            assert_eq!(
-                m(marker).negate().resolve_extras(known.clone()),
-                m(expected).negate(),
-            );
-        }
+        assert_eq!(m(marker).resolve_extras(known.clone()), m(expected));
+        assert_eq!(
+            m(marker).negate().resolve_extras(known),
+            m(expected).negate(),
+        );
     }
 
     /// This diagram has only two decisions per pair but more than 16 million DNF paths.
@@ -2450,6 +2594,17 @@ mod test {
         assert_eq!(
             m("extra != 'missing'").resolve_extras_with_bounds(known),
             (MarkerTree::TRUE, MarkerTree::TRUE)
+        );
+    }
+
+    /// A lower bound can imply its upper bound through a platform exclusion.
+    #[test]
+    fn resolve_extras_with_bounds_platform_exclusion() {
+        let bounds = (m("os_name == 'nt'"), m("sys_platform != 'linux'"));
+        assert_eq!(
+            m("extra == 'a'")
+                .resolve_extras_with_bounds([("a".parse().expect("valid extra name"), bounds)]),
+            bounds
         );
     }
 
@@ -2678,6 +2833,63 @@ mod test {
         assert!(marker2.evaluate(&env37, &[]));
         assert!(marker3.evaluate(&env27, &[]));
         assert!(!marker3.evaluate(&env37, &[]));
+    }
+
+    #[test]
+    fn variant_markers_use_empty_values() {
+        let env = env37();
+        let marker = m(
+            "variant_label != '' or variant_label == 'gpu' or 'gpu' in variant_label \
+            or 'nvidia' in variant_namespaces \
+            or 'nvidia :: sm_arch' in variant_features \
+            or 'nvidia :: sm_arch :: 89_real' in variant_properties",
+        );
+        let rendered = marker.try_to_string().expect("nonempty marker");
+        assert_eq!(m(&rendered), marker);
+        assert_eq!(
+            m("'nvidia  ::sm_arch::  89_real' in variant_properties")
+                .try_to_string()
+                .as_deref(),
+            Some("'nvidia :: sm_arch :: 89_real' in variant_properties")
+        );
+        assert!(!marker.evaluate(&env, &[]));
+        assert!(!marker.evaluate_optional_environment(None, &[]));
+        assert!(marker.resolve_variants_off().is_false());
+
+        let marker = m(
+            "variant_label == '' and variant_label in 'gpu' and '' in variant_label \
+            and 'nvidia' not in variant_namespaces",
+        );
+        assert!(marker.evaluate(&env, &[]));
+        assert!(marker.evaluate_optional_environment(None, &[]));
+        assert!(marker.resolve_variants_off().is_true());
+    }
+
+    #[test]
+    fn variant_markers_reject_incomplete_property() {
+        assert_snapshot!(parse_err("'nvidia :: sm_arch' in variant_properties"), @"
+        Expected a variant property in the form `namespace :: feature :: value`
+        'nvidia :: sm_arch' in variant_properties
+        ^^^^^^^^^^^^^^^^^^^
+        ");
+    }
+
+    #[test]
+    fn invalid_variant_marker_expressions() {
+        assert!(
+            MarkerTree::parse_environment("python_version >= '0' or variant_label == 'gpu'")
+                .is_err()
+        );
+        assert!(MarkerTree::from_str("'nvidia' == variant_namespaces").is_err());
+        assert!(MarkerTree::from_str("variant_namespaces in 'nvidia'").is_err());
+        assert_snapshot!(parse_err("variant_label < 'gpu'"), @"
+        The marker `variant_label` only supports `==`, `!=`, `in`, and `not in`
+        variant_label < 'gpu'
+        ^^^^^^^^^^^^^^^^^^^^^
+        ");
+        assert!(MarkerTree::from_str("'gpu' >= variant_label").is_err());
+        assert!(MarkerTree::from_str("variant_label ~= '12.0'").is_err());
+        assert!(MarkerTree::from_str("variant_label == sys_platform").is_err());
     }
 
     #[test]
@@ -3410,7 +3622,7 @@ mod test {
         // `extra == 'foo'` can be true even when `extra == 'bar'`' is true.
         assert_simplifies(
             r#"extra != "foo" and (extra == "bar" or extra == "baz")"#,
-            "(extra == 'bar' and extra != 'foo') or (extra == 'baz' and extra != 'foo')",
+            "(extra == 'bar' or extra == 'baz') and extra != 'foo'",
         );
         // But here, the `sys_platform != 'foo'` can be simplified out, because
         // it is strictly disjoint with
@@ -3424,7 +3636,7 @@ mod test {
         assert_simplifies(
             r#"(extra != "bar" and (extra == "foo" or extra == "baz"))
             or ((extra != "foo" and extra != "bar") and extra == "baz")"#,
-            "(extra != 'bar' and extra == 'baz') or (extra != 'bar' and extra == 'foo')",
+            "extra != 'bar' and (extra == 'baz' or extra == 'foo')",
         );
     }
 
@@ -3642,10 +3854,8 @@ mod test {
                 or (implementation_name != 'pypy' and sys_platform == 'win32')
                 or (sys_platform == 'win32' and os_name != 'nt')
                 or (sys_platform != 'win32' and os_name == 'nt')",
-            "(implementation_name == 'pypy' and os_name != 'nt') \
-                or (implementation_name != 'pypy' and os_name == 'nt') \
-                or (implementation_name == 'pypy' and sys_platform != 'win32') \
-                or (implementation_name != 'pypy' and sys_platform == 'win32')",
+            "implementation_name == 'pypy' and (os_name != 'nt' or sys_platform != 'win32') \
+                or implementation_name != 'pypy' and (os_name == 'nt' or sys_platform == 'win32')",
         );
 
         // This is a case we can simplify fully, but it's dependent on the variable order.
@@ -3695,9 +3905,8 @@ mod test {
         assert_simplifies(
             "(os_name == 'nt' and sys_platform == 'win32') \
                 or (os_name != 'nt' and platform_version == '1' and (sys_platform == 'win32' or sys_platform == 'win64'))",
-            "(os_name != 'nt' and platform_version == '1' and sys_platform == 'win64') \
-                or (os_name == 'nt' and sys_platform == 'win32') \
-                or (platform_version == '1' and sys_platform == 'win32')",
+            "os_name != 'nt' and platform_version == '1' and sys_platform == 'win64' \
+                or (os_name == 'nt' or platform_version == '1') and sys_platform == 'win32'",
         );
 
         assert_simplifies(
@@ -3937,20 +4146,26 @@ mod test {
         let serialized = serde_json::to_string(&MarkerTree::FALSE.contents())?;
         assert_snapshot!(serialized, @r#""python_version < '0'""#);
         assert_eq!(
-            serde_json::from_str::<MarkerTree>(&serialized)?,
+            MarkerTree::deserialize_dependency(&mut serde_json::Deserializer::from_str(
+                &serialized,
+            ))?,
             MarkerTree::FALSE,
         );
         Ok(())
     }
 
+    #[test_case("0"; "major")]
+    #[test_case("0.0"; "major_minor")]
+    #[test_case("0.0.0"; "major_minor_patch")]
+    fn python_version_zero_comparisons(version: &str) {
+        assert_false(&format!("python_version < '{version}'"));
+        assert_false(&format!("'{version}' > python_version"));
+        assert_true(&format!("python_version >= '{version}'"));
+        assert_true(&format!("'{version}' <= python_version"));
+    }
+
     #[test]
     fn python_version_minimum() {
-        for version in ["0", "0.0", "0.0.0"] {
-            assert_false(&format!("python_version < '{version}'"));
-            assert_false(&format!("'{version}' > python_version"));
-            assert_true(&format!("python_version >= '{version}'"));
-            assert_true(&format!("'{version}' <= python_version"));
-        }
         assert_eq!(
             m("python_version < '0' or sys_platform == 'win32'"),
             m("sys_platform == 'win32'"),

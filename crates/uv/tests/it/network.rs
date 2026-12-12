@@ -6,10 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use assert_cmd::assert::OutputAssertExt;
 use assert_fs::fixture::{ChildPath, FileWriteStr, PathChild};
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_RANGE, RANGE,
+};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -480,6 +483,30 @@ async fn direct_url_http_500() {
     ");
 }
 
+/// Check that uv reports HTTP 618 without retrying the download.
+#[tokio::test]
+async fn direct_url_http_618() {
+    let context = uv_test::test_context!("3.12");
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(618))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tqdm_url = format!("{}/tqdm-4.67.1-py3-none-any.whl", server.uri());
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("tqdm @ {tqdm_url}")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl`
+      cause: Failed to fetch: http://[LOCALHOST]/tqdm-4.67.1-py3-none-any.whl
+      cause: Invalid HTTP status code 618 from `http://[LOCALHOST]`
+    ");
+}
+
 /// Check the direct package URL error message when the server returns a retryable IO error.
 #[tokio::test]
 async fn direct_url_io_error() {
@@ -571,11 +598,12 @@ async fn python_install_http_500() {
 
     uv_snapshot!(context.filters(), context
         .python_install()
+        .arg("--quiet")
         .arg("cpython-3.10.0-darwin-aarch64-none")
         .arg("--python-downloads-json-url")
         .arg(python_downloads_json.path())
         .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.10.0-[PLATFORM]
       cause: Request failed after 3 retries in [TIME]
@@ -603,7 +631,7 @@ async fn python_install_io_error() {
         .arg("--python-downloads-json-url")
         .arg(python_downloads_json.path())
         .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.10.0-[PLATFORM]
       cause: Request failed after 3 retries in [TIME]
@@ -1159,6 +1187,163 @@ async fn retry_read_timeout_python_downloads_json() {
     ");
 }
 
+/// A timed-out response can surface as an invalid tar file during extraction.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn source_archive_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let (server, _guard) = streaming_server(time_out_response);
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {server}/source.tar.gz"))
+        .env_remove(EnvVars::UV_LEGACY_TAR_BACKEND)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.tar.gz`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.tar.gz
+      cause: Invalid tar file
+      cause: at byte 0: failed to read tar data
+      cause: failed to read tar data
+      cause: error decoding response body
+      cause: request or response body error
+      cause: operation timed out
+    ");
+}
+
+/// The server sends the full response, but the ZIP header is incomplete.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn truncated_source_zip() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK"))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("demo @ {}/source.zip", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo @ http://[LOCALHOST]/source.zip`
+      cause: Failed to extract archive: demo @ http://[LOCALHOST]/source.zip
+      cause: Invalid zip file structure
+      cause: an upstream reader returned an error: unexpected end of file
+      cause: unexpected end of file
+    ");
+}
+
+/// A failed range request after a successful `HEAD` surfaces as a ZIP read error.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_server_error() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::INTERNAL_SERVER_ERROR))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
+/// A missing wheel is a user error even when only the range request returns 404.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn wheel_metadata_range_not_found() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "1000000"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header_exists(RANGE))
+        .respond_with(ResponseTemplate::new(StatusCode::NOT_FOUND))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("{}/tqdm-0.1-py3-none-any.whl", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
+      cause: Failed to unzip wheel: tqdm-0.1-py3-none-any.whl
+      cause: an upstream reader returned an error: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: io error occurred: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+      cause: HTTP status client error (404 Not Found) for url (http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl)
+    ");
+}
+
+/// A failed metadata read must abort resolution even if uv could skip the index candidate.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn index_wheel_metadata_read_timeout() {
+    let context = uv_test::test_context!("3.12").with_fast_http_retry();
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel =
+        Bytes::from(context.read_bytes(context.workspace_root.join("test/links").join(filename)));
+    // Stall after the ZIP header, while reading the contents of the metadata entry.
+    let entry = b"build_tag-1.0.0.dist-info/METADATA";
+    let start = wheel
+        .windows(entry.len())
+        .position(|bytes| bytes == entry)
+        .expect("METADATA entry")
+        + entry.len();
+    let (server, _guard) = streaming_server(move |request| {
+        if request.uri().path() == "/build-tag/" {
+            let index = format!(r#"<a href="/{filename}">{filename}</a>"#);
+            return hyper::Response::builder()
+                .header(CONTENT_TYPE, "text/html")
+                .body(http_body_util::Full::new(Bytes::from(index)).boxed());
+        }
+        hyper::Response::builder().body(delayed_body(wheel.slice(..start), Duration::from_mins(1)))
+    });
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("build-tag==1.0.0")
+        .arg("--index-url")
+        .arg(server)
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
+    ");
+}
+
 #[tokio::test]
 async fn retry_read_timeout_stream() {
     let context = uv_test::test_context!("3.12").with_fast_http_retry();
@@ -1168,7 +1353,7 @@ async fn retry_read_timeout_stream() {
     uv_snapshot!(context.filters(), context
         .pip_install()
         .arg(format!("{server}/tqdm-0.1-py3-none-any.whl")), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to download `tqdm @ http://[LOCALHOST]/tqdm-0.1-py3-none-any.whl`
       cause: Request failed after 1 retry in [TIME]
@@ -1182,6 +1367,7 @@ async fn retry_read_timeout_stream() {
 #[derive(Clone, Copy)]
 enum RangeResponse {
     Supported,
+    WeakEtag,
     Limited { known_length: bool },
     Interrupted,
     LimitedThenInterrupted,
@@ -1190,6 +1376,7 @@ enum RangeResponse {
     InvalidContentRange,
     ShortBody,
     Unsatisfiable,
+    Forbidden,
 }
 
 #[derive(Default)]
@@ -1208,6 +1395,11 @@ fn wheel_response(
     retries: usize,
     requests: &DownloadRequests,
 ) -> Result<StreamingResponse, http::Error> {
+    let etag = if let RangeResponse::WeakEtag = range_response {
+        HeaderValue::from_static("W/\"wheel\"")
+    } else {
+        HeaderValue::from_static("\"wheel\"")
+    };
     let streaming_attempts = 1 + retries;
     let resuming = requests.full.load(Ordering::Relaxed) > streaming_attempts;
     let size = wheel.len();
@@ -1237,8 +1429,15 @@ fn wheel_response(
         let mut body_end = None;
         if resuming {
             let resumed_request = requests.resumed.fetch_add(1, Ordering::Relaxed);
+            if request.headers().get(IF_RANGE) != Some(&etag) {
+                return response
+                    .status(StatusCode::PRECONDITION_FAILED)
+                    .body(http_body_util::Empty::new().boxed());
+            }
             match range_response {
-                RangeResponse::Supported | RangeResponse::NotAdvertised => {}
+                RangeResponse::Supported
+                | RangeResponse::WeakEtag
+                | RangeResponse::NotAdvertised => {}
                 RangeResponse::Ignored => {
                     return response
                         .header(CONTENT_LENGTH, size)
@@ -1268,6 +1467,14 @@ fn wheel_response(
                 }
                 RangeResponse::InvalidContentRange => content_range_start = 0,
                 RangeResponse::ShortBody => body_end = Some(end - 1),
+                RangeResponse::Forbidden => {
+                    let problem_json = r#"{"status": 403, "title": "Forbidden", "detail": "This file is blocked by policy."}"#;
+                    return response
+                        .status(StatusCode::FORBIDDEN)
+                        .header(CONTENT_TYPE, "application/problem+json")
+                        .header(CONTENT_LENGTH, problem_json.len())
+                        .body(http_body_util::Full::new(Bytes::from(problem_json)).boxed());
+                }
                 RangeResponse::Unsatisfiable => {
                     assert_eq!(start, size);
                     return response
@@ -1300,6 +1507,7 @@ fn wheel_response(
             .header(CONTENT_LENGTH, size)
             .body(http_body_util::Full::new(wheel.clone()).boxed());
     }
+    response = response.header(ETAG, etag);
     if !matches!(range_response, RangeResponse::NotAdvertised) {
         response = response.header(ACCEPT_RANGES, "bytes");
     }
@@ -1483,6 +1691,27 @@ fn direct_url_range_resume() -> Result<()> {
     assert_wheel_download(RangeResponse::Supported, 1, 3, 1)
 }
 
+/// A weak `ETag` allows the wheel bytes to change, so retry the entire download after a timeout.
+#[test]
+fn direct_url_weak_etag_retries_in_full() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard, requests, hash) = wheel_server(&context, RangeResponse::WeakEtag, 1);
+    write_wheel_lockfile(&context, &server, 932, &hash)?;
+
+    context
+        .pip_sync()
+        .args(["--preview", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
+        .assert()
+        .success();
+    // Two streaming attempts, one timed-out download to disk, then a full retry.
+    assert_eq!(requests.full.load(Ordering::Relaxed), 4);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
 #[test]
 fn direct_url_partial_range_resume() -> Result<()> {
     assert_wheel_download(RangeResponse::Limited { known_length: true }, 1, 3, 2)
@@ -1572,6 +1801,33 @@ fn direct_url_range_size_mismatch() {
     ");
     // Two streaming attempts precede the download fallback; the range mismatch ends the attempt.
     assert_eq!(requests.full.load(Ordering::Relaxed), 3);
+}
+
+/// A failed resumed download shows the RFC 9457 Problem Details from the range response.
+#[test]
+fn direct_url_range_resume_problem_details() {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard, requests, _) = wheel_server(&context, RangeResponse::Forbidden, 1);
+
+    let wheel_url = format!("{server}/build_tag-1.0.0-1-py2.py3-none-any.whl");
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg(format!("build-tag @ {wheel_url}"))
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
+        .env(EnvVars::RUST_LOG, "warn"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
+    error: Failed to download `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`
+      cause: Failed to fetch: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Server message: Forbidden, This file is blocked by policy.
+      cause: HTTP status client error (403 Forbidden) for url (http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl)
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 3);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -73,6 +73,8 @@ pub struct ParseLibcVersionError;
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::LibcVersion;
 
     #[test]
@@ -83,11 +85,19 @@ mod tests {
         assert!(version > "2.9".parse()?);
         assert!(version < "3.0".parse()?);
 
-        for value in [
-            "", "2", "2.", ".31", "2.31.0", ">=2.31", "+2.31", "2.-1", "2.65536",
-        ] {
-            assert!(value.parse::<LibcVersion>().is_err(), "{value}");
-        }
         Ok(())
+    }
+
+    #[test_case(""; "empty")]
+    #[test_case("2"; "single_component")]
+    #[test_case("2."; "missing_minor")]
+    #[test_case(".31"; "missing_major")]
+    #[test_case("2.31.0"; "extra_component")]
+    #[test_case(">=2.31"; "comparison_operator")]
+    #[test_case("+2.31"; "positive_sign")]
+    #[test_case("2.-1"; "negative_sign")]
+    #[test_case("2.65536"; "overflow")]
+    fn invalid_version(value: &str) {
+        assert!(value.parse::<LibcVersion>().is_err(), "{value}");
     }
 }

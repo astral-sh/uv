@@ -1,6 +1,7 @@
 pub use active_environment::*;
 pub use add_bounds::*;
 pub use annotation_style::*;
+pub use attestations::*;
 pub use authentication::*;
 pub use build_options::*;
 pub use color::*;
@@ -44,6 +45,7 @@ pub use version_bump::*;
 mod active_environment;
 mod add_bounds;
 mod annotation_style;
+mod attestations;
 mod authentication;
 mod build_options;
 mod color;

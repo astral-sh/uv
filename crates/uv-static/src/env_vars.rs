@@ -41,6 +41,42 @@ impl EnvVars {
     #[attr_added_in("0.4.23")]
     pub const UV_INDEX: &'static str = "UV_INDEX";
 
+    /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
+    /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
+    /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
+
+    /// If the default index is just the URL of a configured proxy, use its upstream at the
+    /// same priority. This lets older clients keep using the proxy URL as their default index
+    /// while uv records upstream URLs in lockfiles.
+    #[attr_added_in("0.13.13")]
+    pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
+
+    /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
+    pub fn proxy_index_proxy_for(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
+    }
+
+    /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn proxy_index_artifact_base_url(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn index_artifact_base_url(name: &str) -> String {
+        format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
     /// Equivalent to the `--index-url` command-line argument. If set, uv will use this
     /// URL as the default index when searching for packages.
     /// (Deprecated: use `UV_DEFAULT_INDEX` instead.)
@@ -375,8 +411,13 @@ impl EnvVars {
     #[attr_added_in("0.4.30")]
     pub const UV_PUBLISH_CHECK_URL: &'static str = "UV_PUBLISH_CHECK_URL";
 
+    /// Equivalent to the `--attestations` command-line argument in `uv publish`.
+    /// Controls when uv generates PEP 740 publish attestations.
+    #[attr_added_in("0.13.14")]
+    pub const UV_PUBLISH_ATTESTATIONS: &'static str = "UV_PUBLISH_ATTESTATIONS";
+
     /// Equivalent to the `--no-attestations` command-line argument in `uv publish`. If set,
-    /// uv will skip uploading any collected attestations for the published distributions.
+    /// uv will skip generating and uploading attestations.
     #[attr_added_in("0.9.12")]
     pub const UV_PUBLISH_NO_ATTESTATIONS: &'static str = "UV_PUBLISH_NO_ATTESTATIONS";
 
@@ -1132,6 +1173,11 @@ impl EnvVars {
     #[attr_added_in("0.8.18")]
     pub const PYPI_ID_TOKEN: &'static str = "PYPI_ID_TOKEN";
 
+    /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
+    #[attr_hidden]
+    #[attr_added_in("0.13.14")]
+    pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
+
     /// Used for testing GitLab CI trusted publishing.
     #[attr_hidden]
     #[attr_added_in("0.8.18")]
@@ -1448,14 +1494,23 @@ impl EnvVars {
     /// Override the CUDA user-mode driver version for the NVIDIA wheel variant provider
     /// (e.g., `12.7`).
     #[attr_hidden]
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.6")]
     pub const NV_VARIANT_PROVIDER_FORCE_CUDA_DRIVER_VERSION: &'static str =
         "NV_VARIANT_PROVIDER_FORCE_CUDA_DRIVER_VERSION";
 
     /// Override the GPU compute capability for the NVIDIA wheel variant provider (e.g., `8.9`).
     #[attr_hidden]
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.6")]
     pub const NV_VARIANT_PROVIDER_FORCE_SM_ARCH: &'static str = "NV_VARIANT_PROVIDER_FORCE_SM_ARCH";
+
+    // TODO(konsti): Unhide this override once wheel variants leave preview and the upstream TPU
+    // provider settles on its final name.
+    /// Override TPU presence for the TPU wheel variant provider. The upstream provider treats
+    /// `true`, `1`, and `yes` (case-insensitive) as present and any other value as absent.
+    #[attr_hidden]
+    #[attr_added_in("0.13.8")]
+    pub const TPU_VARIANT_PROVIDER_FORCE_PRESENT: &'static str =
+        "TPU_VARIANT_PROVIDER_FORCE_PRESENT";
 
     /// The AMD GPU architecture to assume when inferring the PyTorch backend (e.g., `gfx1100`).
     #[attr_hidden]

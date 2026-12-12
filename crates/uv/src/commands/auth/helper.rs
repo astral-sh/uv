@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::io::Read;
 
 use anyhow::{Context, Result};
@@ -108,6 +107,6 @@ pub(crate) async fn helper(preview: Preview, printer: Printer) -> Result<ExitSta
             .unwrap_or_else(|| Ok(BazelCredentialResponse::default()))?,
     )
     .context("Failed to serialize response as JSON")?;
-    writeln!(printer.stdout_important(), "{response}")?;
+    printer.write_json(&response)?;
     Ok(ExitStatus::Success)
 }

@@ -100,25 +100,26 @@ impl AsRef<Path> for RevisionId {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn round_trip_current_revision() {
-        for size in [None, Some(42)] {
-            let mut original = Revision::new().with_hashes(HashDigests::from(
-                "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                    .parse::<HashDigest>()
-                    .expect("valid SHA-256 digest"),
-            ));
-            if let Some(size) = size {
-                original = original.with_size(size);
-            }
-            let bytes = rmp_serde::to_vec(&original).expect("serialize revision");
-            let parsed: Revision = rmp_serde::from_slice(&bytes).expect("deserialize revision");
-            assert_eq!(parsed.id().as_str(), original.id().as_str());
-            assert_eq!(parsed.hashes(), original.hashes());
-            assert_eq!(parsed.size(), original.size());
+    #[test_case(None; "without_size")]
+    #[test_case(Some(42); "with_size")]
+    fn round_trip_current_revision(size: Option<u64>) {
+        let mut original = Revision::new().with_hashes(HashDigests::from(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .parse::<HashDigest>()
+                .expect("valid SHA-256 digest"),
+        ));
+        if let Some(size) = size {
+            original = original.with_size(size);
         }
+        let bytes = rmp_serde::to_vec(&original).expect("serialize revision");
+        let parsed: Revision = rmp_serde::from_slice(&bytes).expect("deserialize revision");
+        assert_eq!(parsed.id().as_str(), original.id().as_str());
+        assert_eq!(parsed.hashes(), original.hashes());
+        assert_eq!(parsed.size(), original.size());
     }
 
     #[test]

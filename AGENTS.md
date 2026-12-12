@@ -23,6 +23,9 @@
 - PREFER patterns like `if let` to handle fallibility
 - PREFER exhaustive `match` expressions without wildcard (`_`) arms over `matches!`, so new enum
   variants require explicit handling
+- PREFER `uv_macros::DeserializeUntagged` for untagged enums when each variant accepts a distinct
+  Serde input shape (string, boolean, sequence, or map). Serde's `#[serde(untagged)]` buffers the
+  input to try variants in declaration order
 - ALWAYS write `SAFETY` comments following our usual style when writing `unsafe` code
 - PREFER `#[expect()]` over `[allow()]` if clippy must be disabled
 - PREFER let chains (`if let` combined with `&&`) over nested `if let` statements
@@ -41,6 +44,12 @@
 - DO NOT leak our conversation, prompt, or iteration history into code comments, pull request
   descriptions, or other maintainer-facing prose. Write for readers who have not seen our
   conversation.
-- PREFER comments that explain the current behavior and rationale. Avoid past-facing wording like
-  "preserve the existing behavior"; explain the actual backwards-compatibility constraint instead.
+- ALWAYS reread new or edited code comments in the finished file without the diff. Rewrite or
+  remove any that depend on knowing what changed. When a comment names a cause or constraint,
+  explain how the code responds. For example, "Git localizes fetch errors, so we set `LC_ALL=C`
+  to get the English diagnostics uv matches for missing refs and disallowed transports." Name the
+  specific compatibility constraint if one applies. Avoid "preserve the existing behavior".
+- Use test comments to explain what the code leaves implicit, such as why an assertion depends
+  on a particular setup or an earlier check. Omit comments that merely restate assertions or
+  speculate about mistakes in the test itself.
 - ALWAYS check if a new or modified test needs a `#[cfg(feature = "test-...")]` gate

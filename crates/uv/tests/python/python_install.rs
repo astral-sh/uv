@@ -17,9 +17,9 @@ use assert_fs::{
 use indoc::indoc;
 use predicates::prelude::predicate;
 use tracing::debug;
-#[cfg(unix)]
-use uv_test::assert_link_target;
 use uv_test::{LATEST_PYTHON_3_12, assert_path_missing, uv_snapshot};
+#[cfg(unix)]
+use uv_test::{ReadOnlyDirectoryGuard, assert_link_target};
 
 use uv_fs::Simplified;
 use uv_python_managed::platform_key_from_env;
@@ -128,6 +128,29 @@ fn python_install() {
 
     // The executable should be removed
     bin_python.assert(predicate::path::missing());
+}
+
+#[cfg(unix)]
+#[test]
+fn python_uninstall_removal_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    let installation = context
+        .temp_dir
+        .child("managed")
+        .child(format!("cpython-3.12.9-{}", platform_key_from_env()?));
+    installation.create_dir_all()?;
+    installation.child("python").touch()?;
+    let _guard = ReadOnlyDirectoryGuard::new(installation.path())?;
+
+    uv_snapshot!(context.filters(), context.python_uninstall().arg("3.12"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Searching for Python versions matching: Python 3.12
+    Failed to uninstall cpython-3.12.9-[PLATFORM]: failed to remove directory `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]`: Permission denied (os error 13)
+    ");
+    Ok(())
 }
 
 /// Regression test for a panic when `/install` in a sysconfig value is followed by a non-ASCII
@@ -633,6 +656,90 @@ fn python_install_multiple_patch() {
     //         );
     //     });
     // }
+}
+
+/// An executable conflict is a warning by default. With `--bin`, it is a
+/// user error and takes precedence over the bytecode compilation failure.
+#[cfg(unix)]
+#[test]
+fn python_install_executable_conflict_and_bytecode_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    context
+        .python_install()
+        .args(["3.12.9", "--no-bin"])
+        .assert()
+        .success();
+
+    // An installation with a non-executable interpreter fails bytecode compilation.
+    let interpreter = context
+        .temp_dir
+        .child("managed")
+        .child(format!("cpython-3.12.9-{}", platform_key_from_env()?))
+        .child("bin/python3.12");
+    fs_err::remove_file(interpreter.path())?;
+    interpreter.touch()?;
+    let bin_dir = context.temp_dir.child("conflict");
+    bin_dir.create_dir_all()?;
+    bin_dir.child("python3.12").touch()?;
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .args(["3.12.9", "--compile-bytecode"])
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    warning: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Executable already exists at `[TEMP_DIR]/conflict/python3.12` but is not managed by uv; use `--force` to replace it
+    error: Failed to bytecode-compile Python standard library for: cpython-3.12.9-[PLATFORM]
+      cause: Couldn't locate the interpreter
+      cause: Failed to query Python interpreter at `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]/bin/python3.12`
+      cause: Permission denied (os error 13)
+    ");
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .args(["3.12.9", "--bin", "--compile-bytecode", "--quiet"])
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Executable already exists at `[TEMP_DIR]/conflict/python3.12` but is not managed by uv; use `--force` to replace it
+    error: Failed to bytecode-compile Python standard library for: cpython-3.12.9-[PLATFORM]
+      cause: Couldn't locate the interpreter
+      cause: Failed to query Python interpreter at `[TEMP_DIR]/managed/cpython-3.12.9-[PLATFORM]/bin/python3.12`
+      cause: Permission denied (os error 13)
+    ");
+    Ok(())
+}
+
+/// `--bin` exits with code `2` if uv cannot create the executable directory.
+#[cfg(unix)]
+#[test]
+fn python_install_bin_directory_failure() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_managed_python_dirs();
+    context
+        .python_install()
+        .arg("3.12.9")
+        .arg("--no-bin")
+        .assert()
+        .success();
+
+    let bin_dir = context.temp_dir.child("blocked");
+    bin_dir.touch()?;
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .arg("3.12.9")
+        .arg("--bin")
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to install executable for cpython-3.12.9-[PLATFORM]
+      cause: Failed to create directory for Python executable link
+      cause: failed to create directory `[TEMP_DIR]/blocked`: File exists (os error 17)
+    ");
+    Ok(())
 }
 
 #[test]
@@ -2704,7 +2811,7 @@ fn python_install_cached() {
         .arg("3.12")
         .arg("--offline")
         .env(EnvVars::UV_PYTHON_CACHE_DIR, python_cache.as_ref()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.12.[LATEST]-[PLATFORM]
       cause: An offline Python installation was requested, but `cpython-3.12.[LATEST]-[PLATFORM]` (from `[PYTHON_DOWNLOAD_URL]`) is missing in `python-cache`
@@ -2795,7 +2902,7 @@ fn python_install_no_cache() {
         .python_install()
         .arg("3.12")
         .arg("--offline"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to install cpython-3.12.[LATEST]-[PLATFORM]
       cause: Failed to download `https://github.com/astral-sh/python-build-standalone/releases/download/[DATE]/cpython-3.12.[PATCH]-[DATE]-[PLATFORM].tar.gz`
@@ -3836,6 +3943,61 @@ fn python_install_upgrade() {
     The default Python installation is already on the latest supported patch release. Use `uv python install <request>` to install another version.
     ");
 
+    // Request a patch version with `--upgrade`
+    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11.4"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: `uv python install --upgrade` only accepts minor versions, got: 3.11.4
+    ");
+
+    // Request a version that isn't installed yet
+    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.11.[LATEST] in [TIME]
+     + cpython-3.11.[LATEST]-[PLATFORM] (python3.11)
+    ");
+
+    // Install an outdated patch from a stripped Python distribution.
+    uv_snapshot!(context.filters(), context.python_install().arg("3.9.24"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.9.24 in [TIME]
+     + cpython-3.9.24-[PLATFORM] (python3.9)
+    ");
+
+    // Repeating the request should leave the outdated 3.9 alone.
+    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Python 3.11 is already on the latest supported patch release
+    ");
+
+    // Ask for multiple already satisfied versions
+    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11").arg("3.15"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    All requested versions already on latest supported patch release
+    ");
+
+    // Upgrade 3.9 and install 3.12 while leaving 3.11 and 3.15 alone.
+    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.9").arg("3.11").arg("3.12").arg("3.15"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed 2 versions in [TIME]
+     + cpython-3.9.25-[PLATFORM] (python3.9)
+     + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
+    ");
+}
+
+#[test]
+fn python_install_upgrade_reinstall() {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_exe_suffix()
+        .with_managed_python_dirs()
+        .with_filtered_latest_python_versions();
+
     // Install an earlier patch version
     uv_snapshot!(context.filters(), context.python_install().arg("3.10.17"), @"
     exit_code: 0 (success)
@@ -3858,59 +4020,6 @@ fn python_install_upgrade() {
     ----- stderr -----
     Installed Python 3.10.[LATEST] in [TIME]
      ~ cpython-3.10.[LATEST]-[PLATFORM] (python3.10)
-    ");
-
-    // Request a patch version with `--upgrade`
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11.4"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    error: `uv python install --upgrade` only accepts minor versions, got: 3.11.4
-    ");
-
-    // Request a version that isn't installed yet
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Installed Python 3.11.[LATEST] in [TIME]
-     + cpython-3.11.[LATEST]-[PLATFORM] (python3.11)
-    ");
-
-    // Ask for it again
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Python 3.11 is already on the latest supported patch release
-    ");
-
-    // Install an outdated version
-    uv_snapshot!(context.filters(), context.python_install().arg("3.9.5"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Installed Python 3.9.5 in [TIME]
-     + cpython-3.9.5-[PLATFORM] (python3.9)
-    ");
-
-    // We shouldn't update it when not relevant
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.11"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Python 3.11 is already on the latest supported patch release
-    ");
-
-    // Ask for multiple already satisfied versions
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.10").arg("3.11"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    All requested versions already on latest supported patch release
-    ");
-
-    // Mix in an unsatisfied version and a missing one
-    uv_snapshot!(context.filters(), context.python_install().arg("--upgrade").arg("3.9").arg("3.10").arg("3.11").arg("3.12"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Installed 2 versions in [TIME]
-     + cpython-3.9.25-[PLATFORM] (python3.9)
-     + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
     ");
 }
 

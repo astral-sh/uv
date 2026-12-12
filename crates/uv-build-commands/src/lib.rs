@@ -17,7 +17,7 @@ use uv_build_backend::check_direct_build;
 use uv_build_frontend::SourceBuild;
 use uv_cache::{Cache, CacheBucket};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     BuildIsolation, BuildKind, BuildOptions, BuildOutput, Concurrency, Constraints,
     DependencyGroupsWithDefaults, DependencyMode, DependencyModifiers, HashCheckingMode,
@@ -29,8 +29,9 @@ use uv_distribution_filename::{
     DistFilename, SourceDistExtension, SourceDistFilename, WheelFilename,
 };
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
-    NameRequirementSpecification, PackageConfigSettings, Requirement, SourceDist,
+    BuildableSource, ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
+    IsBuildBackendError, NameRequirementSpecification, PackageConfigSettings, Requirement,
+    SourceDist,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{Simplified, normalize_path, relative_to};
@@ -130,6 +131,47 @@ pub enum Error {
 impl From<PythonSelectionError> for Error {
     fn from(error: PythonSelectionError) -> Self {
         Self::PythonSelection(Box::new(error))
+    }
+}
+
+impl Error {
+    fn is_user_failure(&self) -> bool {
+        match self {
+            Self::BuildDispatch(error) => error.is_user_failure(),
+            Self::BuildFrontend(error) => error.is_user_failure(),
+            Self::Operations(error) => error.is_user_failure(),
+            Self::FlatIndex(error) => error.is_user_failure(),
+            Self::ClientBuild(error) => error.is_user_failure(),
+            Self::UnsatisfiedBuildRequirement(_) | Self::HashStrategy(_) => true,
+            Self::Io(_)
+            | Self::FindOrDownloadPython(_)
+            | Self::WheelFromSdistRequiresFlag
+            | Self::SdistFromSdist
+            | Self::Extract(_)
+            | Self::Join(_)
+            | Self::BuildBackend(_)
+            | Self::RequirementsCheck(_)
+            | Self::PythonSelection(_)
+            | Self::Fmt(_)
+            | Self::ListForcePep517
+            | Self::ListNonUv { .. }
+            | Self::InvalidSourceDistExt(..)
+            | Self::InvalidBuiltSourceDistFilename(_)
+            | Self::InvalidBuiltWheelFilename(_)
+            | Self::NameMismatch(..)
+            | Self::VersionMismatch(..)
+            | Self::ClearSource { .. } => false,
+        }
+    }
+}
+
+impl From<Error> for UvError {
+    fn from(error: Error) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
+        }
     }
 }
 
@@ -245,7 +287,6 @@ pub async fn build_frontend(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     // Extract the resolver settings.
     let ResolverSettings {
@@ -494,7 +535,7 @@ pub async fn build_frontend(
     }))
     .await;
 
-    let mut success = true;
+    let mut errors = Vec::new();
     for (source, result) in results {
         match result {
             Ok(messages) => {
@@ -503,19 +544,13 @@ pub async fn build_frontend(
                 }
             }
             Err(err) => {
-                let err = anyhow::Error::from(err).context(format!("Failed to build `{source}`"));
-                render_error(&err, printer)?;
-
-                success = false;
+                errors.push(UvError::from(err).context(format!("Failed to build `{source}`")));
             }
         }
     }
 
-    if success {
-        Ok(ExitStatus::Success)
-    } else {
-        Ok(ExitStatus::Error)
-    }
+    UvError::batch(errors)?;
+    Ok(ExitStatus::Success)
 }
 
 #[expect(clippy::fn_params_excessive_bools)]
@@ -1178,7 +1213,7 @@ async fn build_sdist(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     sources,
                     BuildKind::Sdist,
                     build_output,
@@ -1291,7 +1326,7 @@ async fn build_wheel(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     &sources,
                     BuildKind::Wheel,
                     build_output,

@@ -6,7 +6,7 @@ use insta::assert_snapshot;
 
 use uv_test::archive::write_tar_gz;
 use uv_test::find_links::FindLinksServer;
-use uv_test::packse::{PackseServer, WheelBuilder, scenario::Scenario};
+use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{TestContext, uv_snapshot};
 
 fn wheel(context: &TestContext, name: &str, version: &str, tag: &str) -> Result<ChildPath> {
@@ -23,19 +23,11 @@ fn wheel(context: &TestContext, name: &str, version: &str, tag: &str) -> Result<
 /// A libc baseline preserves all wheels and hashes, including wheels for newer hosts.
 #[test]
 fn minimum_libc_retains_locked_wheels() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "minimum-libc-retains-wheels"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.demo.versions."1.0.0"]
         sdist = false
         wheel_tags = ["py3-none-manylinux_2_17_x86_64", "py3-none-manylinux_2_34_x86_64", "py3-none-musllinux_1_2_x86_64", "py3-none-macosx_11_0_arm64", "py3-none-win_amd64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_filters(
         server
             .files()
@@ -395,7 +387,7 @@ fn minimum_libc_local_version_fallback() -> Result<()> {
         exit_code: 0 (success)
         ----- stdout -----
         demo==1.0.0 ; python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'
-        demo==1.0.0+cpu ; (python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux')
+        demo==1.0.0+cpu ; (python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux'
     ");
 
     let lock = context.read("uv.lock");
@@ -442,7 +434,7 @@ fn minimum_libc_local_version_fallback() -> Result<()> {
         source = { virtual = "." }
         dependencies = [
             { name = "demo", version = "1.0.0", source = { registry = "links" }, marker = "python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'" },
-            { name = "demo", version = "1.0.0+cpu", source = { registry = "links" }, marker = "(python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux')" },
+            { name = "demo", version = "1.0.0+cpu", source = { registry = "links" }, marker = "(python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux'" },
         ]
 
         [package.metadata]
@@ -502,6 +494,7 @@ fn minimum_libc_backtracks_and_invalidates_lock() -> Result<()> {
     warning: Setting `minimum-libc-version` is experimental and may change without warning. Pass `--preview-features minimum-libc-version` to disable this warning.
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Minimum libc version changed
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -589,6 +582,7 @@ fn minimum_libc_backtracks_and_invalidates_lock() -> Result<()> {
     warning: Setting `minimum-libc-version` is experimental and may change without warning. Pass `--preview-features minimum-libc-version` to disable this warning.
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Minimum libc version changed
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -611,6 +605,7 @@ fn minimum_libc_backtracks_and_invalidates_lock() -> Result<()> {
         ----- stderr -----
         Resolved 2 packages in [TIME]
         error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+          cause: Minimum libc version changed
 
         hint: To update the lockfile, run `uv lock`.
     ");

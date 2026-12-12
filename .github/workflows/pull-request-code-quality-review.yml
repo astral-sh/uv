@@ -9,8 +9,21 @@ env:
 jobs:
   review:
     name: "code quality review"
-    if: github.event_name == 'pull_request' && github.repository == 'astral-sh/uv-dev' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: depot-ubuntu-24.04-16
+    # N.B. despite setting this, Depot jobs allow cache writes directly through the API
+    cache-mode: read
+    if: >-
+      ${{
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          github.repository == 'astral-sh/uv-dev' ||
+          (
+            github.repository == 'astral-sh/uv' &&
+            contains(fromJSON('["astral-automations-bot[bot]", "BurntSushi", "charliermarsh", "woodruffw", "zanieb", "zaniebot", "zsol"]'), github.event.pull_request.user.login)
+          )
+        )
+      }}
+    runs-on: depot-ubuntu-24.04
     environment:
       name: automations
       deployment: false
@@ -23,16 +36,12 @@ jobs:
       result: ${{ steps.review.outputs.final-message }}
     steps:
       - name: "Checkout caller repository"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+        uses: astral-sh/github-actions/pull-request-review/checkout@1a088778ee5c2ece6b042d5e9144318b9713de46 # 2026.12.04.0
 
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - uses: $/.github/actions/setup-uv-toolchain
         with:
-          # renovate: datasource=github-release-attachments depName=astral-sh/uv
-          version: "0.13.5"
-          checksum: "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
+          enable-cache: auto
+          save-cache: false
 
       - name: "Prepare review configuration"
         env:
@@ -78,13 +87,13 @@ jobs:
 
       - name: "Review pull request"
         id: review
-        uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TMPDIR: ${{ runner.temp }}/codex-code-quality-review
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.155.1"
+          codex-version: "0.169.0"
           codex-home: "${{ env.REVIEW_CONFIG }}/codex"
           model: gpt-6-astra
           effort: xhigh
@@ -107,7 +116,7 @@ jobs:
 
       - name: "Upload Codex thread"
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codex-thread-pull-request-code-quality-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.REVIEW_CONFIG }}/codex/sessions
@@ -127,15 +136,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 3c57a5dba8ad854a97e8b9fbf454286a7574e677
+          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
           sparse-checkout: pull-request-review
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - uses: $/.github/actions/setup-uv-toolchain
         with:
-          # renovate: datasource=github-release-attachments depName=astral-sh/uv
-          version: "0.13.5"
-          checksum: "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
+          enable-cache: auto
 
       - name: "Prepare review findings"
         id: comments
@@ -160,17 +167,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 3c57a5dba8ad854a97e8b9fbf454286a7574e677
+          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
           sparse-checkout: pull-request-review
           persist-credentials: false
 
       - name: "Get repository token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@eb81cf4d13127c3f9539f621c17e4c65327636c8
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
-          repository: astral-sh/uv-dev
+          repository: ${{ github.repository }}
           permissions: |
             pull_requests: write
 

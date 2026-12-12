@@ -1,6 +1,6 @@
 [package]
 name = "uv-workspace-commands"
-version = "0.0.97"
+version = "0.0.107"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -41,7 +41,6 @@ uv-settings = { workspace = true }
 uv-warnings = { workspace = true }
 uv-workspace = { workspace = true }
 
-anstream = { workspace = true }
 anyhow = { workspace = true }
 owo-colors = { workspace = true }
 tracing = { workspace = true }

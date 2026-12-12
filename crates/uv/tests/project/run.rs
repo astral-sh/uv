@@ -383,12 +383,14 @@ fn run_pep723_script() -> Result<()> {
     Checked 4 packages in [TIME]
     ");
 
-    // If the script contains a PEP 723 tag, it can omit the dependencies field.
+    // Omitting dependencies reuses the script environment and retains previously installed packages.
     let test_script = context.temp_dir.child("main.py");
     test_script.write_str(indoc! { r#"
         # /// script
         # requires-python = ">=3.11"
         # ///
+
+        import iniconfig
 
         print("Hello, world!")
        "#
@@ -403,7 +405,7 @@ fn run_pep723_script() -> Result<()> {
 
     // Running a script with `--locked` should error.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
     ");
@@ -851,6 +853,36 @@ fn run_pep723_script_index() -> Result<()> {
     Ok(())
 }
 
+/// An unlocked script can only reference indexes declared in its metadata or on the CLI.
+#[test]
+fn run_pep723_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    context.temp_dir.child("main.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["iniconfig"]
+        #
+        # [tool.uv.sources]
+        # iniconfig = { index = "private" }
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run().arg("--script").arg("main.py"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `iniconfig` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
+    ");
+
+    Ok(())
+}
+
 /// Run a PEP 723-compatible script with a relative index and pinned and unpinned dependencies.
 #[test]
 fn run_pep723_script_relative_index() -> Result<()> {
@@ -1151,11 +1183,17 @@ fn run_pep723_script_lock() -> Result<()> {
        "#
     })?;
 
-    // Without a lockfile, running with `--locked` should error.
+    // Both flags require an existing script lockfile.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
+    ");
+
+    uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("main.py"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile for Python script, but `--frozen` was provided. To create a lockfile, run `uv lock --script`.
     ");
 
     // Explicitly lock the script.
@@ -1238,7 +1276,8 @@ fn run_pep723_script_lock() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 3 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `main.py.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements changed from `iniconfig` to `anyio`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -1803,7 +1842,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--with").arg("iniconfig").arg("main").arg(context.temp_dir.child("main").as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
 
     ----- stderr -----
     Resolved 6 packages in [TIME]
@@ -1824,7 +1863,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--with").arg("iniconfig").arg("main_gui").arg(context.temp_dir.child("main_gui").as_os_str()), @r"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/pythonw
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/pythonw
 
     ----- stderr -----
     Resolved 6 packages in [TIME]
@@ -1838,7 +1877,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     }, {
             assert_snapshot!(
                 context.read("main"), @r#"
-            #![CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+            #![CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
             # -*- coding: utf-8 -*-
             import sys
             from foo import main
@@ -1868,7 +1907,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--no-project").arg("--with").arg(".").arg("main"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -1885,7 +1924,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--no-project").arg("--gui-script").arg("--with").arg(".").arg("main_gui"), @r"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/pythonw
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/pythonw
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -1908,7 +1947,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--with").arg("iniconfig").arg("main").arg(context.temp_dir.child("main").as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
 
     ----- stderr -----
     Resolved 6 packages in [TIME]
@@ -1921,7 +1960,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--with").arg("iniconfig").arg("main_gui").arg(context.temp_dir.child("main_gui").as_os_str()), @r"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/pythonw
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/pythonw
 
     ----- stderr -----
     Resolved 6 packages in [TIME]
@@ -1946,7 +1985,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     }, {
             assert_snapshot!(
                 context.read("main"), @r#"
-            #![CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+            #![CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
             # -*- coding: utf-8 -*-
             import sys
             from foo import main
@@ -1965,7 +2004,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--no-project").arg("--with").arg(".").arg("main"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/python
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/python
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -1976,7 +2015,7 @@ fn run_with_overlay_interpreter() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--no-project").arg("--gui-script").arg("--with").arg(".").arg("main_gui"), @r"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/pythonw
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/pythonw
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -2668,6 +2707,7 @@ fn run_locked() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `anyio==3.7` to `iniconfig`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -3600,7 +3640,7 @@ fn run_no_project() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--no-project").arg("--isolated").arg("python").arg("-c").arg("import sys; print(sys.executable)"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    [CACHE_DIR]/builds-v0/[TMP]/[BIN]/[PYTHON]
+    [CACHE_DIR]/builds-[VERSION]/[TMP]/[BIN]/[PYTHON]
     ");
 
     // `run --no-project` should not (but it should still run in the same environment, as it would
@@ -4701,7 +4741,8 @@ fn run_active_script_environment() -> Result<()> {
         .child("foo")
         .assert(predicate::path::missing());
 
-    // Using `--active` should create the environment
+    // Using `--active` should initialize an empty directory.
+    context.temp_dir.child("foo").create_dir_all()?;
     uv_snapshot!(context.filters(), context.run()
         .arg("--active")
         .arg("--script")
@@ -4720,7 +4761,8 @@ fn run_active_script_environment() -> Result<()> {
     context
         .temp_dir
         .child("foo")
-        .assert(predicate::path::is_dir());
+        .child("pyvenv.cfg")
+        .assert(predicate::path::is_file());
 
     // Requesting a different Python version should invalidate the environment
     uv_snapshot!(context.filters(), context.run()
@@ -4742,6 +4784,32 @@ fn run_active_script_environment() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn run_active_script_environment_without_dependencies() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("main.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # ///
+
+        import sys
+
+        print(sys.prefix)
+        "#
+    })?;
+
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--active")
+        .arg("main.py")
+        .env(EnvVars::VIRTUAL_ENV, "active"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/active
+    ");
+
+    Ok(())
+}
+
 /// Regression test for <https://github.com/astral-sh/uv/issues/21364>.
 #[test]
 fn run_active_script_environment_non_virtualenv() -> Result<()> {
@@ -4751,7 +4819,6 @@ fn run_active_script_environment_non_virtualenv() -> Result<()> {
     test_script.write_str(indoc! { r#"
         # /// script
         # requires-python = ">=3.12"
-        # dependencies = []
         # ///
 
         print("Hello, world!")
@@ -4763,20 +4830,67 @@ fn run_active_script_environment_non_virtualenv() -> Result<()> {
     active_environment
         .child("important.txt")
         .write_str("important data")?;
+    // A directory named `pyvenv.cfg` does not make this a virtual environment.
+    active_environment.child("pyvenv.cfg").create_dir_all()?;
 
-    context
-        .run()
+    uv_snapshot!(context.filters(), context.run()
         .arg("--active")
         .arg("--script")
         .arg("main.py")
-        .env(EnvVars::VIRTUAL_ENV, "foo")
-        .assert()
-        .success();
+        .env(EnvVars::VIRTUAL_ENV, "foo"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Script environment at `[TEMP_DIR]/foo` cannot be replaced because it is a non-empty directory that is not a virtual environment
+    ");
 
-    active_environment.assert(predicate::path::is_dir());
-    // Silently deleting user data outside a virtual environment is undesirable.
     active_environment
         .child("important.txt")
+        .assert("important data");
+
+    Ok(())
+}
+
+/// A damaged script environment in uv's cache can be replaced even without a virtualenv marker.
+#[test]
+fn run_script_environment_cache_repair() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("main.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+
+        import sys
+
+        print(sys.prefix)
+        "#
+    })?;
+
+    let output = uv_snapshot!(context.filters(), context.run().arg("main.py"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [CACHE_DIR]/environments-[VERSION]/main-[HASH]
+    ");
+
+    let environment = ChildPath::new(String::from_utf8(output.stdout)?.trim());
+    assert!(environment.path().starts_with(context.cache_dir.path()));
+    fs_err::remove_dir_all(&environment)?;
+    environment.create_dir_all()?;
+    environment
+        .child("stale.txt")
+        .write_str("stale cache data")?;
+
+    uv_snapshot!(context.filters(), context.run().arg("main.py"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [CACHE_DIR]/environments-[VERSION]/main-[HASH]
+    ");
+
+    environment
+        .child("pyvenv.cfg")
+        .assert(predicate::path::is_file());
+    environment
+        .child("stale.txt")
         .assert(predicate::path::missing());
 
     Ok(())
@@ -8018,7 +8132,7 @@ fn run_centralized_environment_path_file() -> Result<()> {
         .assert()
         .success();
     // Resolve a relative path file target from `.venv`'s parent.
-    environment.write_str("external")?;
+    environment.write_str("external\r\n")?;
 
     // Like a directory link, use the path file's interpreter to select the cached environment.
     uv_snapshot!(context.filters(), context.run()

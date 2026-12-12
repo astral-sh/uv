@@ -18,7 +18,6 @@ use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceEr
 
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
-use uv_command_support::UvError;
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::ScriptInterpreter;
 
@@ -153,8 +152,7 @@ pub async fn find_script(
         cache,
         printer,
     )
-    .await
-    .map_err(UvError::user)?
+    .await?
     .into_interpreter();
 
     if show_version {

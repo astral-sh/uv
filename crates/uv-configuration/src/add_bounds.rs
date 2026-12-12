@@ -173,110 +173,88 @@ impl AddBoundsKind {
 mod tests {
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use uv_pep440::Version;
 
     use super::AddBoundsKind;
 
-    #[test]
-    fn bound_kind_to_specifiers_exact() {
-        let tests = [
-            ("0", "==0"),
-            ("0.0", "==0.0"),
-            ("0.0.0", "==0.0.0"),
-            ("0.1", "==0.1"),
-            ("0.0.1", "==0.0.1"),
-            ("0.0.0.1", "==0.0.0.1"),
-            ("1.0.0", "==1.0.0"),
-            ("1.2", "==1.2"),
-            ("1.2.3", "==1.2.3"),
-            ("1.2.3.4", "==1.2.3.4"),
-            ("1.2.3.4a1.post1", "==1.2.3.4a1.post1"),
-        ];
-
-        for (version, expected) in tests {
-            let actual = AddBoundsKind::Exact
-                .specifiers(Version::from_str(version).unwrap())
-                .to_string();
-            assert_eq!(actual, expected, "{version}");
-        }
+    #[test_case("0", "==0")]
+    #[test_case("0.0", "==0.0")]
+    #[test_case("0.0.0", "==0.0.0")]
+    #[test_case("0.1", "==0.1")]
+    #[test_case("0.0.1", "==0.0.1")]
+    #[test_case("0.0.0.1", "==0.0.0.1")]
+    #[test_case("1.0.0", "==1.0.0")]
+    #[test_case("1.2", "==1.2")]
+    #[test_case("1.2.3", "==1.2.3")]
+    #[test_case("1.2.3.4", "==1.2.3.4")]
+    #[test_case("1.2.3.4a1.post1", "==1.2.3.4a1.post1")]
+    fn bound_kind_to_specifiers_exact(version: &str, expected: &str) {
+        let actual = AddBoundsKind::Exact
+            .specifiers(Version::from_str(version).unwrap())
+            .to_string();
+        assert_eq!(actual, expected, "{version}");
     }
 
-    #[test]
-    fn bound_kind_to_specifiers_lower() {
-        let tests = [
-            ("0", ">=0"),
-            ("0.0", ">=0.0"),
-            ("0.0.0", ">=0.0.0"),
-            ("0.1", ">=0.1"),
-            ("0.0.1", ">=0.0.1"),
-            ("0.0.0.1", ">=0.0.0.1"),
-            ("1", ">=1"),
-            ("1.0.0", ">=1.0.0"),
-            ("1.2", ">=1.2"),
-            ("1.2.3", ">=1.2.3"),
-            ("1.2.3.4", ">=1.2.3.4"),
-            ("1.2.3.4a1.post1", ">=1.2.3.4a1.post1"),
-        ];
-
-        for (version, expected) in tests {
-            let actual = AddBoundsKind::Lower
-                .specifiers(Version::from_str(version).unwrap())
-                .to_string();
-            assert_eq!(actual, expected, "{version}");
-        }
+    #[test_case("0", ">=0")]
+    #[test_case("0.0", ">=0.0")]
+    #[test_case("0.0.0", ">=0.0.0")]
+    #[test_case("0.1", ">=0.1")]
+    #[test_case("0.0.1", ">=0.0.1")]
+    #[test_case("0.0.0.1", ">=0.0.0.1")]
+    #[test_case("1", ">=1")]
+    #[test_case("1.0.0", ">=1.0.0")]
+    #[test_case("1.2", ">=1.2")]
+    #[test_case("1.2.3", ">=1.2.3")]
+    #[test_case("1.2.3.4", ">=1.2.3.4")]
+    #[test_case("1.2.3.4a1.post1", ">=1.2.3.4a1.post1")]
+    fn bound_kind_to_specifiers_lower(version: &str, expected: &str) {
+        let actual = AddBoundsKind::Lower
+            .specifiers(Version::from_str(version).unwrap())
+            .to_string();
+        assert_eq!(actual, expected, "{version}");
     }
 
-    #[test]
-    fn bound_kind_to_specifiers_major() {
-        let tests = [
-            ("0", ">=0, <0.1"),
-            ("0.0", ">=0.0, <0.1"),
-            ("0.0.0", ">=0.0.0, <0.1.0"),
-            ("0.0.0.0", ">=0.0.0.0, <0.1.0.0"),
-            ("0.1", ">=0.1, <0.2"),
-            ("0.0.1", ">=0.0.1, <0.0.2"),
-            ("0.0.1.1", ">=0.0.1.1, <0.0.2.0"),
-            ("0.0.0.1", ">=0.0.0.1, <0.0.0.2"),
-            ("1", ">=1, <2"),
-            ("1.0.0", ">=1.0.0, <2.0.0"),
-            ("1.2", ">=1.2, <2.0"),
-            ("1.2.3", ">=1.2.3, <2.0.0"),
-            ("1.2.3.4", ">=1.2.3.4, <2.0.0.0"),
-            ("1.2.3.4a1.post1", ">=1.2.3.4a1.post1, <2.0.0.0"),
-        ];
-
-        for (version, expected) in tests {
-            let actual = AddBoundsKind::Major
-                .specifiers(Version::from_str(version).unwrap())
-                .to_string();
-            assert_eq!(actual, expected, "{version}");
-        }
+    #[test_case("0", ">=0, <0.1")]
+    #[test_case("0.0", ">=0.0, <0.1")]
+    #[test_case("0.0.0", ">=0.0.0, <0.1.0")]
+    #[test_case("0.0.0.0", ">=0.0.0.0, <0.1.0.0")]
+    #[test_case("0.1", ">=0.1, <0.2")]
+    #[test_case("0.0.1", ">=0.0.1, <0.0.2")]
+    #[test_case("0.0.1.1", ">=0.0.1.1, <0.0.2.0")]
+    #[test_case("0.0.0.1", ">=0.0.0.1, <0.0.0.2")]
+    #[test_case("1", ">=1, <2")]
+    #[test_case("1.0.0", ">=1.0.0, <2.0.0")]
+    #[test_case("1.2", ">=1.2, <2.0")]
+    #[test_case("1.2.3", ">=1.2.3, <2.0.0")]
+    #[test_case("1.2.3.4", ">=1.2.3.4, <2.0.0.0")]
+    #[test_case("1.2.3.4a1.post1", ">=1.2.3.4a1.post1, <2.0.0.0")]
+    fn bound_kind_to_specifiers_major(version: &str, expected: &str) {
+        let actual = AddBoundsKind::Major
+            .specifiers(Version::from_str(version).unwrap())
+            .to_string();
+        assert_eq!(actual, expected, "{version}");
     }
 
-    #[test]
-    fn bound_kind_to_specifiers_minor() {
-        let tests = [
-            ("0", ">=0, <0.0.1"),
-            ("0.0", ">=0.0, <0.0.1"),
-            ("0.0.0", ">=0.0.0, <0.0.1"),
-            ("0.0.0.0", ">=0.0.0.0, <0.0.1.0"),
-            ("0.1", ">=0.1, <0.1.1"),
-            ("0.0.1", ">=0.0.1, <0.0.2"),
-            ("0.0.1.1", ">=0.0.1.1, <0.0.2.0"),
-            ("0.0.0.1", ">=0.0.0.1, <0.0.0.2"),
-            ("1", ">=1, <1.1"),
-            ("1.0.0", ">=1.0.0, <1.1.0"),
-            ("1.2", ">=1.2, <1.3"),
-            ("1.2.3", ">=1.2.3, <1.3.0"),
-            ("1.2.3.4", ">=1.2.3.4, <1.3.0.0"),
-            ("1.2.3.4a1.post1", ">=1.2.3.4a1.post1, <1.3.0.0"),
-        ];
-
-        for (version, expected) in tests {
-            let actual = AddBoundsKind::Minor
-                .specifiers(Version::from_str(version).unwrap())
-                .to_string();
-            assert_eq!(actual, expected, "{version}");
-        }
+    #[test_case("0", ">=0, <0.0.1")]
+    #[test_case("0.0", ">=0.0, <0.0.1")]
+    #[test_case("0.0.0", ">=0.0.0, <0.0.1")]
+    #[test_case("0.0.0.0", ">=0.0.0.0, <0.0.1.0")]
+    #[test_case("0.1", ">=0.1, <0.1.1")]
+    #[test_case("0.0.1", ">=0.0.1, <0.0.2")]
+    #[test_case("0.0.1.1", ">=0.0.1.1, <0.0.2.0")]
+    #[test_case("0.0.0.1", ">=0.0.0.1, <0.0.0.2")]
+    #[test_case("1", ">=1, <1.1")]
+    #[test_case("1.0.0", ">=1.0.0, <1.1.0")]
+    #[test_case("1.2", ">=1.2, <1.3")]
+    #[test_case("1.2.3", ">=1.2.3, <1.3.0")]
+    #[test_case("1.2.3.4", ">=1.2.3.4, <1.3.0.0")]
+    #[test_case("1.2.3.4a1.post1", ">=1.2.3.4a1.post1, <1.3.0.0")]
+    fn bound_kind_to_specifiers_minor(version: &str, expected: &str) {
+        let actual = AddBoundsKind::Minor
+            .specifiers(Version::from_str(version).unwrap())
+            .to_string();
+        assert_eq!(actual, expected, "{version}");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "uv-settings"
-version = "0.0.97"
+version = "0.0.107"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -44,13 +44,12 @@ clap = { workspace = true }
 fs-err = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true }
+serde_ignored = { workspace = true }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+toml_writer = { workspace = true }
 tracing = { workspace = true }
-
-[package.metadata.cargo-shear]
-ignored = ["clap"]
 
 [features]
 schemars = [

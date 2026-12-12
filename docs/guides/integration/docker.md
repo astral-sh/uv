@@ -31,13 +31,11 @@ $ docker run --rm -it ghcr.io/astral-sh/uv:debian uv --help
 The following distroless images are available:
 
 - `ghcr.io/astral-sh/uv:latest`
-- `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}`, e.g., `ghcr.io/astral-sh/uv:0.13.5`
+- `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}`, e.g., `ghcr.io/astral-sh/uv:0.13.15`
 - `ghcr.io/astral-sh/uv:{major}.{minor}`, e.g., `ghcr.io/astral-sh/uv:0.13` (the latest patch
   version)
 
 And the following derived images are available:
-
-<!-- prettier-ignore-start -->
 
 - Based on `alpine:3.23`:
     - `ghcr.io/astral-sh/uv:alpine`
@@ -57,6 +55,7 @@ And the following derived images are available:
     - `ghcr.io/astral-sh/uv:debian-dhi`
     - `ghcr.io/astral-sh/uv:trixie-dhi`
 - Based on `dhi/python:3.x`:
+    - `ghcr.io/astral-sh/uv:python3.15-dhi`
     - `ghcr.io/astral-sh/uv:python3.14-dhi`
     - `ghcr.io/astral-sh/uv:python3.13-dhi`
     - `ghcr.io/astral-sh/uv:python3.12-dhi`
@@ -86,11 +85,9 @@ And the following derived images are available:
     - `ghcr.io/astral-sh/uv:python3.12-trixie-slim`
     - `ghcr.io/astral-sh/uv:python3.11-trixie-slim`
 
-<!-- prettier-ignore-end -->
-
 As with the distroless image, each derived image is published with uv version tags as
 `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}-{base}` and
-`ghcr.io/astral-sh/uv:{major}.{minor}-{base}`, e.g., `ghcr.io/astral-sh/uv:0.13.5-alpine`.
+`ghcr.io/astral-sh/uv:{major}.{minor}-{base}`, e.g., `ghcr.io/astral-sh/uv:0.13.15-alpine`.
 
 In addition, starting with `0.8` each derived image also sets `UV_TOOL_BIN_DIR` to `/usr/local/bin`
 to allow `uv tool install` to work as expected with the default user.
@@ -131,7 +128,7 @@ Note this requires `curl` to be available.
 In either case, it is best practice to pin to a specific uv version, e.g., with:
 
 ```dockerfile
-COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /bin/
 ```
 
 !!! tip
@@ -142,14 +139,13 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /uvx /bin/
     be moved across different commit SHAs.
 
     ```Dockerfile
-    # e.g., using a hash from a previous release
-    COPY --from=ghcr.io/astral-sh/uv@sha256:2381d6aa60c326b71fd40023f921a0a3b8f91b14d5db6b90402e65a635053709 /uv /uvx /bin/
+    COPY --from=ghcr.io/astral-sh/uv@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /uvx /bin/
     ```
 
 Or, with the installer:
 
 ```dockerfile
-ADD https://astral.sh/uv/0.13.5/install.sh /uv-installer.sh
+ADD https://astral.sh/uv/0.13.15/install.sh /uv-installer.sh
 ```
 
 ### Installing a project
@@ -170,8 +166,9 @@ RUN uv sync --locked
 
 !!! important
 
-    It is best practice to add `.venv` to a [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files)
-    in your repository to prevent it from being included in image builds. The project virtual
+    It is best practice to add `.venv` to a
+    [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files) in
+    your repository to prevent it from being included in image builds. The project virtual
     environment is dependent on your local platform and should be created from scratch in the image.
 
 Then, to start your application by default:
@@ -207,9 +204,9 @@ RUN uv run some_script.py
 !!! tip
 
     Alternatively, the
-    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path) can
-    be set before syncing to install to the system Python environment and skip environment activation
-    entirely.
+    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path)
+    can be set before syncing to install to the system Python environment and skip environment
+    activation entirely.
 
 ### Using installed tools
 
@@ -612,5 +609,6 @@ Verified OK
 !!! tip
 
     These examples use `latest`, but best practice is to verify the attestation for a specific
-    version tag, e.g., `ghcr.io/astral-sh/uv:0.13.5`, or (even better) the specific image digest,
-    such as `ghcr.io/astral-sh/uv:0.5.27@sha256:5adf09a5a526f380237408032a9308000d14d5947eafa687ad6c6a2476787b4f`.
+    version tag, e.g., `ghcr.io/astral-sh/uv:0.13.15`, or (even better) the specific image digest,
+    such as
+    `ghcr.io/astral-sh/uv@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff`.

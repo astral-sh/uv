@@ -165,28 +165,26 @@ cargo fmt --all
 # Python
 uv run --only-group=check ruff format .
 
-# Markdown, YAML, and other files (requires Node.js)
-npx prettier@3.9.0 --write .
-# or in Docker
-docker run --rm -v .:/src/ -w /src/ node:alpine npx prettier@3.9.0 --write .
+# Markdown
+uv run --locked --only-group=check rumdl fmt .
 ```
 
 ## Linting
 
 Linting requires [shellcheck](https://github.com/koalaman/shellcheck) and
-[hawk](https://github.com/astral-sh/hawk/) to be installed separately. Validating `pyproject.toml`
-against the checked-in uv schema also requires [jq](https://jqlang.org/).
+[hawk](https://github.com/astral-sh/hawk/) to be installed separately. The check and dev dependency
+groups include `jaq`. Use `uv run --only-group=jaq <script>` to put it on `PATH` for a script.
 
 ```shell
 # Rust
 CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features --locked
-cargo +1.99.0 hawk check --target-dir target/hawk -D warnings
+cargo +1.100.0 hawk check -D warnings
 
 # Python
 uv run --only-group=check ruff check .
 
 # Python type checking
-uv run --only-group=check ty check python/uv
+TY_UV=scripts UV_LOCKED=1 uv run --only-group=check ty check
 
 # Python project metadata and uv schema
 ./scripts/validate-pyproject.sh
@@ -198,7 +196,7 @@ cargo dev generate-all --mode dry-run
 shellcheck <script>
 
 # Spell checking
-uv run --only-group=check typos
+uv run --only-group=typos typos
 
 # Unused Rust dependencies
 uv run --only-group=check cargo-shear
@@ -238,8 +236,10 @@ just resolving requirements. To prevent this, there's a Docker container you can
 ```console
 $ docker build -t uv-builder -f crates/uv-dev/builder.dockerfile --load .
 # Build for musl to avoid glibc errors, might not be required with your OS version
-cargo build --target x86_64-unknown-linux-musl --profile profiling
-docker run --rm -it -v $(pwd):/app uv-builder /app/target/x86_64-unknown-linux-musl/profiling/uv-dev resolve-many --cache-dir /app/cache-docker /app/scripts/popular_packages/pypi_10k_most_dependents.txt
+cargo build --bin uv --target x86_64-unknown-linux-musl --profile profiling
+docker run --rm -it -v "$(pwd):/app" uv-builder \
+    /app/target/x86_64-unknown-linux-musl/profiling/uv --config-file /app/test/uv.toml \
+    pip compile /app/test/requirements/trio.in --cache-dir /app/cache-docker
 ```
 
 We recommend using this container if you don't trust the dependency tree of the package(s) you are
@@ -300,11 +300,9 @@ To preview any changes to the documentation locally:
 
 1. Install the [Rust toolchain](https://www.rust-lang.org/tools/install).
 
-2. Install [Node](https://nodejs.org/en/download) - needed to run Prettier to format the docs
+2. Run `cargo dev generate-all` to update the generated documentation.
 
-3. Run `cargo dev generate-all`, to update any auto-generated documentation.
-
-4. Run the development server with:
+3. Start the development server.
 
    ```shell
    uv run --only-group docs mkdocs serve -f mkdocs.yml
@@ -317,7 +315,7 @@ Documentation is deployed automatically on release by publishing to the
 [Astral documentation](https://github.com/astral-sh/docs) repository, which itself deploys via
 Cloudflare Pages.
 
-After making changes to the documentation, [format the markdown files](#formatting) using Prettier.
+After editing the documentation, [format the Markdown files](#formatting) with rumdl.
 
 ## Development code signing on macOS
 

@@ -27,7 +27,7 @@ use uv_warnings::warn_user_once;
 
 use crate::record::RecordEntry;
 use crate::script::{EntryPoints, Script};
-use crate::{Error, Layout};
+use crate::{Error, FormatError, Layout};
 
 const SHELL_SHEBANG: &str = "#!/bin/sh\n";
 
@@ -214,8 +214,7 @@ pub fn reserved_script_name(name: &str) -> Option<&str> {
             .iter()
             .any(|prefix| {
                 normalized_name
-                    .strip_prefix(prefix)
-                    .and_then(|minor| minor.strip_suffix('t'))
+                    .strip_circumfix(*prefix, 't')
                     .is_some_and(|minor| minor.parse::<u8>().is_ok())
             }))
     .then_some(normalized_name)
@@ -263,7 +262,7 @@ impl<'wheel> ValidatedWheel<'wheel> {
     }
 }
 
-fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), Error> {
+fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), FormatError> {
     let Some(name) = target
         .strip_prefix(scripts)
         .ok()
@@ -278,7 +277,7 @@ fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(),
         .strip_suffix(".exe")
         .unwrap_or(&normalized_name);
     if let Some(reserved) = reserved_script_name(normalized_name) {
-        return Err(Error::ReservedScriptName {
+        return Err(FormatError::ReservedScriptName {
             reserved: reserved.to_string(),
             declared: name.to_string(),
         });
@@ -300,10 +299,7 @@ impl<'script> ValidatedScript<'script> {
             layout.scheme.scripts.join(&script.name),
             &layout.scheme.scripts,
         ) else {
-            return Err(Error::InvalidWheel(format!(
-                "Script path must resolve to a file within the scripts directory: {}",
-                script.name
-            )));
+            return Err(FormatError::InvalidScriptPath(script.name.clone()).into());
         };
 
         let name = relative_to(&path, &layout.scheme.scripts)?
@@ -321,10 +317,11 @@ impl<'script> ValidatedScript<'script> {
         // Normalize casing before checking so wheel validity is portable.
         let lowercase_name = name.to_ascii_lowercase();
         if let Some(reserved) = reserved_script_name(&lowercase_name) {
-            return Err(Error::ReservedScriptName {
+            return Err(FormatError::ReservedScriptName {
                 reserved: reserved.to_string(),
                 declared: script.name.clone(),
-            });
+            }
+            .into());
         }
 
         let path = if cfg!(windows) {
@@ -438,11 +435,7 @@ impl WheelFile {
             .and_then(|wheel_versions| wheel_versions.first());
         let wheel_version = wheel_version
             .and_then(|wheel_version| wheel_version.split_once('.'))
-            .ok_or_else(|| {
-                Error::InvalidWheel(format!(
-                    "Invalid Wheel-Version in `WHEEL` file: {wheel_version:?}"
-                ))
-            })?;
+            .ok_or_else(|| FormatError::InvalidWheelVersion(wheel_version.cloned()))?;
         // pip has some test wheels that use that ancient version,
         // and technically we only need to check that the version is not higher
         if wheel_version == ("0", "1") {
@@ -452,10 +445,9 @@ impl WheelFile {
         // Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
         // Wheel-Version: 1.0
         if wheel_version.0 != "1" {
-            return Err(Error::InvalidWheel(format!(
-                "Unsupported wheel major version (expected {}, got {})",
-                1, wheel_version.0
-            )));
+            return Err(
+                FormatError::UnsupportedWheelMajorVersion(wheel_version.0.to_owned()).into(),
+            );
         }
         if wheel_version.1 > "0" {
             warn!(
@@ -529,7 +521,7 @@ fn move_folder_recorded(
             let entry = record
                 .iter_mut()
                 .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
-                .ok_or_else(|| Error::RecordFile {
+                .ok_or_else(|| FormatError::RecordFile {
                     relative: relative_to_site_packages.to_path_buf(),
                     absolute: src.to_path_buf(),
                 })?;
@@ -555,25 +547,19 @@ fn install_script(
     let file_type = file.file_type()?;
 
     if file_type.is_dir() {
-        return Err(Error::InvalidWheel(format!(
-            "Wheel contains an invalid entry (directory) in the `scripts` directory: {}",
-            file.path().simplified_display()
-        )));
+        return Err(FormatError::ScriptDirectory(file.path()).into());
     }
 
     if file_type.is_symlink() {
         let Ok(target) = file.path().canonicalize() else {
-            return Err(Error::InvalidWheel(format!(
-                "Wheel contains an invalid entry (broken symlink) in the `scripts` directory: {}",
-                file.path().simplified_display(),
-            )));
+            return Err(FormatError::BrokenScriptSymlink(file.path()).into());
         };
         if target.is_dir() {
-            return Err(Error::InvalidWheel(format!(
-                "Wheel contains an invalid entry (directory symlink) in the `scripts` directory: {} ({})",
-                file.path().simplified_display(),
-                target.simplified_display()
-            )));
+            return Err(FormatError::ScriptDirectorySymlink {
+                path: file.path(),
+                target,
+            }
+            .into());
         }
     }
 
@@ -749,7 +735,7 @@ fn install_script(
         .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
         .ok_or_else(|| {
             // It should not be possible to error at this point, but filesystems and such.
-            Error::RecordFile {
+            FormatError::RecordFile {
                 relative: relative_to_site_packages.to_path_buf(),
                 absolute: path.clone(),
             }
@@ -883,10 +869,7 @@ pub(crate) fn install_data(
                 )?;
             }
             _ => {
-                return Err(Error::InvalidWheel(format!(
-                    "Unknown wheel data type: {}",
-                    entry.file_name().display()
-                )));
+                return Err(FormatError::UnknownWheelDataType(entry.file_name()).into());
             }
         }
     }
@@ -1054,8 +1037,12 @@ pub fn validate_and_heal_record<'a>(
     // In the record: The files we expect in the wheel.
     let dist_info_prefix = find_dist_info(wheel_dir)?;
     let dist_info_dir = format!("{dist_info_prefix}.dist-info");
-    let record_path = wheel_dir.join(&dist_info_dir).join("RECORD");
-    let mut record_file = File::open(&record_path)?;
+    let record_path = Path::new(&dist_info_dir).join("RECORD");
+    // A missing archive member is a format error. A failure to open an extracted file is I/O.
+    if !files.contains_key(record_path.as_path()) {
+        return Err(FormatError::MissingWheelRecord(dist_info_dir).into());
+    }
+    let mut record_file = File::open(wheel_dir.join(&record_path))?;
     let mut record = read_record(&mut record_file)?;
 
     // Remove matching files from both collections.
@@ -1119,13 +1106,13 @@ pub fn validate_and_heal_record<'a>(
         write_record(wheel_dir, &dist_info_prefix, record)?;
     }
 
-    Ok(healed.then(|| PathBuf::from(dist_info_dir).join("RECORD")))
+    Ok(healed.then_some(record_path))
 }
 
 /// Parse a file with email message format such as WHEEL and METADATA
 fn parse_email_message_file(
     file: impl Read,
-    debug_filename: &str,
+    filename: &'static str,
 ) -> Result<FxHashMap<String, Vec<String>>, Error> {
     let mut data: FxHashMap<String, Vec<String>> = FxHashMap::default();
 
@@ -1137,9 +1124,7 @@ fn parse_email_message_file(
         let name = header.name().to_owned();
         let mut value = header
             .decoded_value()
-            .map_err(|err| {
-                Error::InvalidWheel(format!("Failed to decode `{debug_filename}` file: {err}"))
-            })?
+            .map_err(|error| FormatError::DecodeHeader { filename, error })?
             .into_owned();
 
         // Trim the value only if needed
@@ -1177,32 +1162,14 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<String, Error> {
         .collect::<Vec<_>>();
     dist_info.sort();
 
-    let dist_info = match dist_info.as_slice() {
-        [] => {
-            return Err(Error::InvalidWheel(
-                "Missing .dist-info directory".to_string(),
-            ));
+    match dist_info.as_slice() {
+        [] => Err(FormatError::MissingDistInfo.into()),
+        [path] => {
+            let prefix = path.file_stem().ok_or(FormatError::MissingDistInfo)?;
+            Ok(prefix.to_string_lossy().into_owned())
         }
-        [dist_info] => dist_info,
-        _ => {
-            return Err(Error::InvalidWheel(format!(
-                "Multiple .dist-info directories found: {}",
-                dist_info
-                    .iter()
-                    .filter_map(|path| path.file_stem())
-                    .map(|prefix| prefix.to_string_lossy())
-                    .join(", ")
-            )));
-        }
-    };
-
-    let Some(dist_info_prefix) = dist_info.file_stem() else {
-        return Err(Error::InvalidWheel(
-            "Missing .dist-info directory".to_string(),
-        ));
-    };
-
-    Ok(dist_info_prefix.to_string_lossy().to_string())
+        _ => Err(FormatError::MultipleDistInfo(dist_info).into()),
+    }
 }
 
 /// Read the `dist-info` metadata from a directory.
@@ -1272,7 +1239,7 @@ impl RenameOrCopy {
 #[cfg(test)]
 mod test {
     use std::assert_matches;
-    use std::io::{BufReader, Cursor, ErrorKind, Seek};
+    use std::io::{self, BufReader, Cursor, ErrorKind, Seek};
     use std::path::Path;
 
     use anyhow::Result;
@@ -1377,6 +1344,12 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn record_io_error_is_unexpected() {
+        let error = csv::Error::from(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!Error::RecordCsv(error).is_user_failure());
     }
 
     #[test]

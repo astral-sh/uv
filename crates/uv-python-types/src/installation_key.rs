@@ -341,6 +341,8 @@ impl From<PythonInstallationKey> for PythonInstallationMinorVersionKey {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use uv_platform::ArchVariant;
     #[test]
@@ -419,22 +421,17 @@ mod tests {
         assert!(PythonInstallationKey::from_str("cpython").is_err());
     }
 
-    #[test]
-    fn installation_key_version() -> Result<(), PythonInstallationKeyError> {
-        for version in [
-            "0.0.0",
-            "3.12.0",
-            "3.14.0a1",
-            "3.14.0b2",
-            "3.14.0rc3",
-            "255.255.255",
-        ] {
-            let key: PythonInstallationKey =
-                format!("cpython-{version}-linux-x86_64-gnu").parse()?;
-            let actual = key.version();
-            assert_eq!(actual.to_string(), version);
-            assert_eq!(actual.python_full_version().to_string(), version);
-        }
+    #[test_case("0.0.0"; "minimum")]
+    #[test_case("3.12.0"; "release")]
+    #[test_case("3.14.0a1"; "alpha")]
+    #[test_case("3.14.0b2"; "beta")]
+    #[test_case("3.14.0rc3"; "release_candidate")]
+    #[test_case("255.255.255"; "maximum")]
+    fn installation_key_version(version: &str) -> Result<(), PythonInstallationKeyError> {
+        let key: PythonInstallationKey = format!("cpython-{version}-linux-x86_64-gnu").parse()?;
+        let actual = key.version();
+        assert_eq!(actual.to_string(), version);
+        assert_eq!(actual.python_full_version().to_string(), version);
         Ok(())
     }
 

@@ -220,20 +220,25 @@ impl<T> UrlTrie<T> {
         trie
     }
 
+    /// Return the value for the longest matching path prefix in the same realm.
     fn get(&self, url: &SafeUrl) -> Option<&T> {
         let segments = url.path_segments()?;
         let mut state = 0;
+        let mut longest_match = None;
         let realm = Realm::from(url).to_string();
         for component in [realm.as_str()]
             .into_iter()
             .chain(segments.filter(|item| !item.is_empty()))
         {
-            state = self.states[state].get(component)?;
-            if let Some(ref value) = self.states[state].value {
-                return Some(value);
+            let Some(next) = self.states[state].get(component) else {
+                break;
+            };
+            state = next;
+            if let Some(value) = &self.states[state].value {
+                longest_match = Some(value);
             }
         }
-        self.states[state].value.as_ref()
+        longest_match
     }
 
     fn insert(&mut self, url: &SafeUrl, value: T) {
@@ -350,6 +355,30 @@ mod tests {
 
         let url = SafeUrl::parse("https://example.com/foobar").unwrap();
         assert_eq!(trie.get(&url), None);
+    }
+
+    #[test]
+    fn test_trie_longest_prefix() -> Result<(), SafeUrlError> {
+        let parent = SafeUrl::parse("https://example.com/team")?;
+        let child = SafeUrl::parse("https://example.com/team/private/simple")?;
+        let parent_credentials =
+            Credentials::basic(Some("team".to_string()), Some("password1".to_string()));
+        let child_credentials =
+            Credentials::basic(Some("private".to_string()), Some("password2".to_string()));
+
+        let mut trie = UrlTrie::new();
+        trie.insert(&parent, parent_credentials.clone());
+        trie.insert(&child, child_credentials.clone());
+
+        assert_eq!(trie.get(&child), Some(&child_credentials));
+
+        let url = SafeUrl::parse("https://example.com/team/private/simple/anyio")?;
+        assert_eq!(trie.get(&url), Some(&child_credentials));
+
+        let url = SafeUrl::parse("https://example.com/team/private/files")?;
+        assert_eq!(trie.get(&url), Some(&parent_credentials));
+
+        Ok(())
     }
 
     #[test]

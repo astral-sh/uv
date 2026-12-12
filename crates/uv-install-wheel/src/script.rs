@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::io;
 use std::path::Path;
 
-use crate::Error;
+use crate::{Error, FormatError};
 
 /// A script defining the name of the runnable entrypoint and the module and function that should be
 /// run.
@@ -21,7 +21,7 @@ impl Script {
     /// <https://packaging.python.org/en/latest/specifications/entry-points/>
     ///
     /// Extras declared by an entry point are accepted but ignored.
-    pub(crate) fn from_value(script_name: &str, value: &str) -> Result<Self, Error> {
+    pub(crate) fn from_value(script_name: &str, value: &str) -> Result<Self, FormatError> {
         // "Within a value, readers must accept and ignore spaces (including multiple consecutive spaces) before or after the colon,
         //  between the object reference and the left square bracket, between the extra names and the square brackets and colons delimiting them,
         //  and after the right square bracket."
@@ -30,7 +30,7 @@ impl Script {
             r"^(?P<module>[\w\d_\-.]+)\s*:\s*(?P<function>[\w\d_\-.]+)(?:\s*\[\s*(?P<extras>(?:[^,]+,?\s*)+)\])?\s*$"
         )
             .captures(value)
-            .ok_or_else(|| Error::InvalidWheel(format!("invalid console script: '{value}'")))?;
+            .ok_or_else(|| FormatError::InvalidConsoleScript(value.to_owned()))?;
         Ok(Self {
             name: script_name.to_string(),
             module: captures.name("module").unwrap().as_str().to_string(),
@@ -60,10 +60,10 @@ impl EntryPoints {
             Err(err) => return Err(err.into()),
         };
 
-        Self::parse(&ini, python_minor)
+        Ok(Self::parse(&ini, python_minor)?)
     }
 
-    fn parse(ini: &str, python_minor: u8) -> Result<Self, Error> {
+    fn parse(ini: &str, python_minor: u8) -> Result<Self, FormatError> {
         // Per the Entry Points specification, `entry_points.txt` is a case-sensitive
         // INI file that only uses `=` as the field delimiter.
         // See: <https://packaging.python.org/en/latest/specifications/entry-points/#file-format>
@@ -71,7 +71,7 @@ impl EntryPoints {
             .case_sensitive(true)
             .delimiters(Delimiters::Equals)
             .parse(ini)
-            .map_err(|err| Error::InvalidWheel(format!("`entry_points.txt` is invalid: {err}")))?;
+            .map_err(FormatError::InvalidEntryPoints)?;
 
         let read_scripts = |section| {
             entry_points
@@ -112,31 +112,25 @@ impl EntryPoints {
 
 #[cfg(test)]
 mod test {
+    use test_case::test_case;
+
     use crate::Error;
     use crate::script::{EntryPoints, Script};
 
-    #[test]
-    fn test_valid_script_names() {
-        for case in [
-            "foomod:main",
-            "foomod:main_bar [bar,baz]",
-            "pylutron_caseta.cli:lap_pair[cli]",
-        ] {
-            assert!(Script::from_value("script", case).is_ok());
-        }
+    #[test_case("foomod:main"; "no extras")]
+    #[test_case("foomod:main_bar [bar,baz]"; "multiple extras")]
+    #[test_case("pylutron_caseta.cli:lap_pair[cli]"; "dotted module")]
+    fn test_valid_script_names(value: &str) {
+        assert!(Script::from_value("script", value).is_ok());
     }
 
-    #[test]
-    fn test_invalid_script_names() {
-        for case in [
-            "",                     // Empty
-            ":weh",                 // invalid module
-            "foomod:main_bar [bar", // extras malformed
-            "pylutron_caseta",      // missing function part
-            "weh:",                 // invalid function
-        ] {
-            assert!(Script::from_value("script", case).is_err(), "case: {case}");
-        }
+    #[test_case(""; "empty")]
+    #[test_case(":weh"; "missing module")]
+    #[test_case("foomod:main_bar [bar"; "malformed extras")]
+    #[test_case("pylutron_caseta"; "missing function part")]
+    #[test_case("weh:"; "empty function")]
+    fn test_invalid_script_names(value: &str) {
+        assert!(Script::from_value("script", value).is_err());
     }
 
     #[test]

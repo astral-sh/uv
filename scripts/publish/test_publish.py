@@ -5,19 +5,10 @@
 #     "keyring",
 #     "keyrings-alt",
 #     "packaging>=24.1,<25",
-#     "pypi-attestations>=0.0.28",
-#     "sigstore>=4.4.0",
 # ]
 # [tool.uv]
 # no-build = true
 # exclude-newer = "P7D"
-#
-# [tool.uv.exclude-newer-package]
-# # Override the seven-day cutoff to allow sigstore 4.5.1, recommended by
-# # Python's security announcement in response to the eMudhra incident.
-# # Remove this cutoff once 4.5.1 is seven days old, so later sigstore
-# # releases can be selected after the seven-day wait.
-# sigstore = "2026-10-20T15:12:51Z"
 # ///
 
 """Test `uv publish`.
@@ -92,10 +83,6 @@ from typing import IO
 import httpx
 from keyrings.alt.file import PlaintextKeyring
 from packaging.version import Version
-from pypi_attestations import Attestation, Distribution
-from sigstore import oidc
-from sigstore.models import ClientTrustConfig
-from sigstore.sign import SigningContext
 
 TEST_PYPI_PUBLISH_URL = "https://test.pypi.org/legacy/"
 TEST_PYPI_INDEX_URL = "https://test.pypi.org/simple/"
@@ -133,6 +120,7 @@ class Target:
     project_name: str
     publish_url: str
     index_url: str
+    registry: str = "TestPyPI"
     index: str | None = None
     publish_args: tuple[str, ...] = ()
     environment: tuple[tuple[str, str], ...] = ()
@@ -196,6 +184,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://gitlab.com/api/v4/projects/61853105/packages/pypi",
         "https://gitlab.com/api/v4/projects/61853105/packages/pypi/simple/",
+        registry="GitLab",
         publish_args=("--username", "astral-test-gitlab-pat"),
         secrets=(("UV_PUBLISH_PASSWORD", "UV_TEST_PUBLISH_GITLAB_PAT"),),
     ),
@@ -203,6 +192,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://codeberg.org/api/packages/astral-test-user/pypi",
         "https://codeberg.org/api/packages/astral-test-user/pypi/simple/",
+        registry="Codeberg",
         environment=(("UV_PUBLISH_USERNAME", "astral-test-user"),),
         secrets=(("UV_PUBLISH_PASSWORD", "UV_TEST_PUBLISH_CODEBERG_TOKEN"),),
         # Temporarily disabled on CI due to unreliability.
@@ -212,6 +202,7 @@ TARGETS: dict[str, Target] = {
         "astral-test-token",
         "https://python.cloudsmith.io/astral-test/astral-test-2/",
         "https://dl.cloudsmith.io/public/astral-test/astral-test-2/python/simple/",
+        registry="Cloudsmith",
         secrets=(("UV_PUBLISH_TOKEN", "UV_TEST_PUBLISH_CLOUDSMITH_TOKEN"),),
     ),
     "pypi-trusted-publishing-github": Target(
@@ -410,23 +401,34 @@ class PublishTest:
         self.session = session
         self.target = session.target
 
-    def run(self):
-        """Run the publish scenarios in dependency order."""
-        project = self._publish_fresh()
-        self._verify_same_file_reupload(project)
-        self._verify_existing_files_skipped(project)
-        self._verify_modified_files_rejected(project)
+    def run(self) -> Version | None:
+        """Return the published version even if a subsequent check fails."""
+        project = None
+        with self.session:
+            project = self._publish_fresh()
+            if self.target.attestations:
+                self._wait_for_index(project.version)
+                self._check_index_for_provenance(project)
+
+            self._verify_same_file_reupload(project)
+            self._verify_existing_files_skipped(project)
+            self._verify_modified_files_rejected(project)
+
+        return project.version if project is not None else None
 
     def _publish_fresh(self) -> BuiltProject:
-        """Publish a new project version and verify its attestations."""
+        """Publish a new project version."""
         project_name = self.target.project_name
 
         print(f"\nPublish {project_name} for {self.session.name}", file=sys.stderr)
 
         project = self._build_project(self._fresh_version())
 
+        # Only sign the fresh upload: retries in later scenarios exercise the index's handling
+        # of existing files and don't need another public transparency log entry.
+        destination = ("--publish-url", self.target.publish_url)
         if self.target.attestations:
-            self._create_attestations(project)
+            destination += ("--preview-features", "pypi-attestations")
 
         print(
             f"\n=== 1. Publishing a new version: "
@@ -434,15 +436,7 @@ class PublishTest:
             file=sys.stderr,
         )
 
-        self.session.publish(
-            project,
-            ("--publish-url", self.target.publish_url),
-        )
-
-        if self.target.attestations:
-            self._wait_for_index(project.version)
-            self._check_index_for_provenance(project)
-
+        self.session.publish(project, destination)
         return project
 
     def _verify_same_file_reupload(self, project: BuiltProject):
@@ -697,37 +691,14 @@ class PublishTest:
             )
             response.raise_for_status()
 
-        data = response.json()
-        for file_data in data["files"]:
-            if str(project.version) in file_data["filename"] and not file_data.get(
-                "provenance"
-            ):
-                raise RuntimeError(
-                    f"Missing provenance for {self.target.project_name} "
-                    f"{project.version} file {file_data['filename']}"
-                )
-
-    @staticmethod
-    def _create_attestations(project: BuiltProject):
-        """Create a Sigstore attestation for each distribution."""
-        trust = ClientTrustConfig.production()
-        identity = oidc.detect_credential()
-
-        if not identity:
-            raise RuntimeError("Failed to detect OIDC credential for signing")
-
-        identity_token = oidc.IdentityToken(identity)
-        context = SigningContext.from_trust_config(trust)
-
-        with context.signer(identity_token=identity_token) as signer:
-            for filename in project.filenames:
-                dist_path = project.root / "dist" / filename
-                distribution = Distribution.from_file(dist_path)
-                attestation = Attestation.sign(signer, distribution)
-                attestation_path = dist_path.with_suffix(
-                    dist_path.suffix + ".publish.attestation"
-                )
-                attestation_path.write_text(attestation.model_dump_json())
+        files_with_provenance = {
+            file["filename"]
+            for file in response.json()["files"]
+            if file.get("provenance")
+        }
+        missing = set(project.filenames) - files_with_provenance
+        if missing:
+            raise RuntimeError(f"Missing provenance for {', '.join(sorted(missing))}")
 
     @staticmethod
     def _fresh_version() -> Version:
@@ -744,6 +715,25 @@ def select_targets(requested: list[str]) -> list[str]:
     if requested == ["all"]:
         return list(CI_TARGETS)
     return requested
+
+
+def write_summary(published: list[tuple[Target, Version]]) -> None:
+    """Append the published releases to the GitHub Actions step summary."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary or not published:
+        return
+
+    with Path(summary).open("a", encoding="utf-8") as output:
+        print("\n## Published packages\n", file=output)
+        print("| Package | Version | Registry |", file=output)
+        print("| --- | --- | --- |", file=output)
+        for target, version in published:
+            name = target.project_name
+            registry = target.registry
+            if target.index_url == TEST_PYPI_INDEX_URL:
+                url = f"https://test.pypi.org/project/{name}/{version}/"
+                registry = f"[{registry}]({url})"
+            print(f"| `{name}` | `{version}` | {registry} |", file=output)
 
 
 def main() -> int:
@@ -767,17 +757,21 @@ def main() -> int:
         uv = REPOSITORY_ROOT.joinpath(f"target/debug/uv{executable_suffix}")
 
     targets = select_targets(args.targets)
+    published: list[tuple[Target, Version]] = []
+    exit_code = 0
 
     with TemporaryDirectory(prefix="uv-publish-keyring-") as temporary:
         for name in targets:
             session = TargetSession(name, uv, Path(temporary))
-            with session:
-                PublishTest(session).run()
-
+            version = PublishTest(session).run()
+            if version is not None:
+                published.append((session.target, version))
             if session.failed:
-                return 1
+                exit_code = 1
+                break
 
-    return 0
+    write_summary(published)
+    return exit_code
 
 
 if __name__ == "__main__":

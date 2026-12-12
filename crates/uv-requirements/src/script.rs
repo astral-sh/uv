@@ -7,6 +7,7 @@ use uv_distribution::{LoweredExtraBuildDependencies, LoweredRequirement, Lowerin
 use uv_distribution_types::{
     ExtraBuildRequirement, ExtraBuildRequires, IndexLocations, IndexUrlError,
 };
+use uv_errors::{Hinted, Hints};
 use uv_scripts::Pep723ItemRef;
 use uv_workspace::WorkspaceCache;
 use uv_workspace::pyproject::ExtraBuildDependency;
@@ -26,6 +27,15 @@ pub enum ScriptRequirementsError {
     Lowering(#[from] Box<LoweringError>),
 }
 
+impl Hinted for ScriptRequirementsError {
+    fn hints(&self) -> Hints<'_> {
+        match self {
+            Self::Lowering(error) => error.hints(),
+            Self::Io(_) | Self::IndexUrl(_) => Hints::none(),
+        }
+    }
+}
+
 impl From<LoweringError> for ScriptRequirementsError {
     fn from(error: LoweringError) -> Self {
         Self::Lowering(Box::new(error))
@@ -40,11 +50,7 @@ pub async fn script_specification(
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
     credentials_cache: &CredentialsCache,
-) -> Result<Option<RequirementsSpecification>, ScriptRequirementsError> {
-    let Some(dependencies) = script.metadata().dependencies.as_ref() else {
-        return Ok(None);
-    };
-
+) -> Result<RequirementsSpecification, ScriptRequirementsError> {
     let script_dir = script.directory()?;
     let script_indexes = script
         .indexes(sources)
@@ -55,7 +61,7 @@ pub async fn script_specification(
     let script_sources = script.sources(sources);
 
     let mut requirements = Vec::new();
-    for requirement in dependencies.iter().cloned() {
+    for requirement in script.metadata().dependencies.iter().cloned() {
         requirements.extend(
             LoweredRequirement::from_non_workspace_requirement(
                 requirement,
@@ -175,7 +181,7 @@ pub async fn script_specification(
         RequirementsSpecification::from_excludes(requirements, constraints, Vec::new(), Vec::new());
     specification.override_dependencies = overrides;
     specification.excludes = excludes;
-    Ok(Some(specification))
+    Ok(specification)
 }
 
 /// Determine the extra build requires for a script.

@@ -22,7 +22,7 @@ use uv_distribution::{
     DistributionDatabase, LoweredExtraBuildDependencies, StaticMetadataDatabase,
 };
 use uv_distribution_types::{
-    DependencyMetadata, HashCollection, IndexLocations, InstalledDist, Name,
+    DependencyMetadata, HashOutput, IndexLocations, InstalledDist, Name,
     NameRequirementSpecification, Requirement, RequiresPython, Resolution, UnresolvedRequirement,
 };
 use uv_errors::{ErrorWithHints, Hinted, Hints};
@@ -31,7 +31,7 @@ use uv_fs::replace_symlink;
 use uv_fs::{CWD, Simplified};
 use uv_git::GitResolver;
 use uv_installer::SitePackages;
-use uv_lock::{Installable, Lock, ResolverManifest};
+use uv_lock::{Installable, Lock, LockParseError, LockPreviewError, ResolverManifest};
 use uv_normalize::{DefaultExtras, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifier, VersionSpecifiers};
 use uv_preview::Preview;
@@ -318,7 +318,7 @@ impl ToolLock {
     pub(super) fn manifest(
         requirements: &[Requirement],
         constraints: &[Requirement],
-        overrides: &[Requirement],
+        overrides: impl IntoIterator<Item = Override<Requirement>>,
         excludes: &[ExcludeDependency],
         build_constraints: &[NameRequirementSpecification],
         dependency_metadata: &DependencyMetadata,
@@ -327,7 +327,7 @@ impl ToolLock {
             std::iter::empty::<PackageName>(),
             requirements.iter().cloned(),
             constraints.iter().cloned(),
-            overrides.iter().cloned().map(Override::Requirement),
+            overrides,
             excludes.iter().cloned(),
             build_constraints.iter().cloned(),
             std::iter::empty::<(GroupName, Vec<Requirement>)>(),
@@ -358,14 +358,15 @@ impl ToolLock {
     }
 
     /// Read the lock for a tool, if one has been generated.
-    pub(super) fn read(directory: &Path) -> Option<Self> {
+    pub(super) fn read(directory: &Path) -> Result<Option<Self>, LockPreviewError> {
         let path = directory.join("uv.lock");
-        match fs_err::read_to_string(&path) {
+        Ok(match fs_err::read_to_string(&path) {
             Ok(contents) => match Lock::from_toml(&contents) {
                 Ok(lock) => Some(Self {
                     root: directory.to_path_buf(),
                     lock,
                 }),
+                Err(LockParseError::Preview(err)) => return Err(err),
                 Err(err) => {
                     debug!(
                         "Ignoring invalid tool lock at `{}`: {err}",
@@ -382,7 +383,7 @@ impl ToolLock {
                 );
                 None
             }
-        }
+        })
     }
 
     /// Write or remove the lock for a tool.
@@ -406,7 +407,7 @@ impl ToolLock {
         self,
         requirements: &[Requirement],
         constraints: &[Requirement],
-        overrides: &[Requirement],
+        overrides: &[Override<Requirement>],
         excludes: &[ExcludeDependency],
         build_constraints: &Constraints,
         refresh: &Refresh,
@@ -475,7 +476,7 @@ impl ToolLock {
             .index_strategy(*index_strategy)
             .build_options(build_options.clone())
             .build();
-        let hasher = HashStrategy::collect(HashCollection::Url);
+        let hasher = HashStrategy::collect(HashOutput::Direct);
         let build_hasher = HashStrategy::from_constraints(
             build_constraints,
             Some(&interpreter.to_resolver_marker_environment()),
@@ -520,11 +521,6 @@ impl ToolLock {
 
         let requires_python =
             RequiresPython::greater_than_equal_version(&interpreter.python_minor_version());
-        let overrides = overrides
-            .iter()
-            .cloned()
-            .map(Override::Requirement)
-            .collect::<Vec<_>>();
         let Self { root, lock } = self;
         let validated = ValidatedLock::validate(
             lock,
@@ -537,7 +533,7 @@ impl ToolLock {
             &BTreeMap::new(),
             None,
             constraints,
-            &overrides,
+            overrides,
             excludes,
             build_constraints,
             &Conflicts::empty(),

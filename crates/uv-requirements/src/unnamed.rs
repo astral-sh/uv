@@ -11,8 +11,9 @@ use url::Host;
 use uv_distribution::{DistributionDatabase, Reporter};
 use uv_distribution_filename::{DistExtension, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
-    BuildableSource, DirectSourceUrl, DirectorySourceUrl, GitDirectorySourceUrl, GitPathSourceUrl,
-    Identifier, PathSourceUrl, RemoteSource, Requirement, SourceUrl,
+    ArchiveHashOptions, BuildableSource, DirectSourceUrl, DirectorySourceUrl,
+    GitDirectorySourceUrl, GitPathSourceUrl, Identifier, PathSourceUrl, RemoteSource, Requirement,
+    SourceUrl, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
@@ -298,7 +299,10 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
                 archive.metadata.name.clone()
             } else {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
-                let hashes = hasher.metadata_policy_for_url(source.url());
+                let hashes = ArchiveHashOptions {
+                    expected: hasher.expected_for_url(source.url()),
+                    output: hasher.output(),
+                };
                 let source = BuildableSource::Url(source);
                 let archive = database
                     .build_wheel_metadata(&source, hashes)
@@ -324,4 +328,19 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
             origin: requirement.origin,
         })
     }
+}
+
+/// Partition input requirements into those with known names and those needing name resolution.
+pub fn partition_requirements(
+    requirements: Vec<UnresolvedRequirementSpecification>,
+) -> (Vec<Requirement>, Vec<UnnamedRequirement<VerbatimParsedUrl>>) {
+    let mut named = Vec::new();
+    let mut unnamed = Vec::new();
+    for spec in requirements {
+        match spec.requirement {
+            UnresolvedRequirement::Named(req) => named.push(req),
+            UnresolvedRequirement::Unnamed(req) => unnamed.push(req),
+        }
+    }
+    (named, unnamed)
 }

@@ -5,6 +5,7 @@ use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
 use indoc::indoc;
 use predicates::prelude::*;
+use uv_cache::CacheBucket;
 use uv_cache_key::cache_digest;
 use uv_fs::{LockedFile, LockedFileMode};
 use uv_python_discovery::{PYTHON_VERSION_FILENAME, PYTHON_VERSIONS_FILENAME};
@@ -17,6 +18,8 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[cfg(windows)]
 use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
+#[cfg(feature = "test-python-patch")]
+use uv_test::LATEST_PYTHON_3_12;
 use uv_test::{assert_link_target, site_packages_path, uv_snapshot};
 
 #[test]
@@ -508,7 +511,7 @@ fn create_centralized_project_environment() -> Result<()> {
     let target = fs_err::read_link(context.temp_dir.child(".venv").path())?;
     assert_eq!(
         target.parent(),
-        Some(context.cache_dir.child("environments-v2").path())
+        Some(context.cache_bucket(CacheBucket::Environments).path())
     );
     assert!(target.join("pyvenv.cfg").is_file());
     assert!(external.child("marker").is_file());
@@ -537,7 +540,7 @@ fn create_centralized_project_environment() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment `project-cp3.12.[X]-[HASH]`
     error: Failed to create virtual environment
-      cause: A virtual environment already exists at: [CACHE_DIR]/environments-v2/project-cp3.12.[X]-[HASH]
+      cause: A virtual environment already exists at: [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]
 
     hint: Use the `--clear` flag or set `UV_VENV_CLEAR=1` to replace the existing virtual environment
     "#);
@@ -679,7 +682,7 @@ fn create_centralized_project_environment_link_failure() -> Result<()> {
             Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
             Creating virtual environment `project-cp3.12.[X]-[HASH]`
             warning: Failed to write the environment path: failed to rename file from [TEMP_DIR]/[TMP] to [VENV]/: Is a directory (os error 21)
-            Activate with: source [CACHE_DIR]/environments-v2/project-cp3.12.[X]-[HASH]/[BIN]/activate
+            Activate with: source [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/activate
             "#);
         },
         windows => {
@@ -689,7 +692,7 @@ fn create_centralized_project_environment_link_failure() -> Result<()> {
             Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
             Creating virtual environment `project-cp3.12.[X]-[HASH]`
             warning: Failed to create link to project environment: failed to remove directory `[VENV]/`: The directory is not empty. (os error 145)
-            Activate with: source [CACHE_DIR]/environments-v2/project-cp3.12.[X]-[HASH]/[BIN]/activate
+            Activate with: source [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/activate
             "#);
         },
     }
@@ -1525,15 +1528,16 @@ fn create_venv_unknown_python_patch() {
 #[cfg(feature = "test-python-patch")]
 #[test]
 fn create_venv_python_patch() {
-    let context = uv_test::test_context_with_versions!(&["3.12.15"]);
+    let context = uv_test::test_context_with_versions!(&[LATEST_PYTHON_3_12])
+        .with_filtered_latest_python_versions();
 
     uv_snapshot!(context.filters(), context.venv()
         .arg(context.venv.as_os_str())
         .arg("--python")
-        .arg("3.12.15"), @r"
+        .arg(LATEST_PYTHON_3_12), @r"
     exit_code: 0 (success)
     ----- stderr -----
-    Using CPython 3.12.15 interpreter at: [PYTHON-3.12.15]
+    Using CPython 3.12.[LATEST] interpreter at: [PYTHON-3.12.[LATEST]]
     Creating virtual environment at: .venv
     Activate with: source .venv/[BIN]/activate
     "
@@ -2172,6 +2176,62 @@ fn create_venv_apostrophe() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.trim(), venv_dir.to_string_lossy());
+
+    let activate_bat = fs_err::read_to_string(venv_dir.join("bin/activate.bat")).unwrap();
+    assert!(activate_bat.contains(venv_dir.to_string_lossy().as_ref()));
+    assert!(!activate_bat.contains("'\"'\"'"));
+}
+
+/// Check that the Windows activate script preserves apostrophes in the venv path.
+#[test]
+#[cfg(windows)]
+fn create_venv_apostrophe_bat() {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let venv_dir = context.temp_dir.join("Testing's");
+
+    context
+        .venv()
+        .arg(&venv_dir)
+        .arg("--python")
+        .arg("3.12")
+        .assert()
+        .success();
+
+    let activate_bat = fs_err::read_to_string(venv_dir.join("Scripts/activate.bat")).unwrap();
+    assert!(activate_bat.contains(venv_dir.to_string_lossy().as_ref()));
+    assert!(!activate_bat.contains("'\"'\"'"));
+}
+
+/// A placeholder in the venv path or prompt should survive template substitution literally.
+///
+/// This is a weird corner case to cater for, but it's easy to cater for and catering for it is
+/// easier than trying to come up with rules for what users should be able to pass here and what
+/// they should not without breaking some weird existing workflow.
+#[test]
+#[cfg(unix)]
+fn create_venv_placeholders_as_params() {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .venv()
+        .arg("{{ VIRTUAL_PROMPT }}")
+        .arg("--prompt")
+        .arg("{{ VIRTUAL_ENV_DIR }}")
+        .arg("--python")
+        .arg("3.12")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.external_command("sh")
+        .arg("-c")
+        .arg(indoc! {r#"
+            . './{{ VIRTUAL_PROMPT }}/bin/activate'
+            printf '%s\n' "$VIRTUAL_ENV" "$VIRTUAL_ENV_PROMPT"
+        "#}), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/{{ VIRTUAL_PROMPT }}
+    {{ VIRTUAL_ENV_DIR }}
+    ");
 }
 
 /// Emulate a ksh without ksh93's `${.sh.file}` parameter using a POSIX shell.

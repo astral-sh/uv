@@ -5,13 +5,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use itertools::Itertools;
 use owo_colors::OwoColorize;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::{debug, warn};
 
 use uv_cache::Cache;
-use uv_cache_key::RepositoryUrl;
+use uv_cache_key::GitUpstreamUrl;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
@@ -23,7 +22,7 @@ use uv_dispatch::{BuildDispatch, PlatformState, UniversalState};
 use uv_distribution::{DistributionDatabase, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
     Identifier, Index, IndexLocations, IndexName, IndexUrl, NameRequirementSpecification,
-    Requirement, RequirementSource, UnresolvedRequirement,
+    Requirement, RequirementSource,
 };
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
@@ -49,7 +48,10 @@ use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest};
 use uv_redacted::SafeUrl;
 use uv_redacted::policy::Raw;
-use uv_requirements::{NamedRequirementsResolver, RequirementsSource, RequirementsSpecification};
+use uv_requirements::{
+    NamedRequirementsResolver, RequirementsSource, RequirementsSpecification,
+    partition_requirements,
+};
 use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
 use uv_resolver::FlatIndex;
@@ -406,31 +408,24 @@ pub async fn add(
 
     // Resolve any unnamed requirements.
     let requirements = {
-        // Partition the requirements into named and unnamed requirements.
-        let (mut requirements, unnamed): (Vec<_>, Vec<_>) = requirements
+        let requirements: Vec<_> = requirements
             .into_iter()
-            .map(|spec| {
-                spec.requirement.augment_requirement(
+            .map(|mut spec| {
+                spec.requirement = spec.requirement.augment_requirement(
                     rev.as_deref(),
                     tag.as_deref(),
                     branch.as_deref(),
                     lfs.into(),
                     marker,
-                )
+                );
+                spec
             })
-            .partition_map(|requirement| match requirement {
-                UnresolvedRequirement::Named(requirement) => itertools::Either::Left(requirement),
-                UnresolvedRequirement::Unnamed(requirement) => {
-                    itertools::Either::Right(requirement)
-                }
-            });
+            .collect();
+        let (mut requirements, unnamed) = partition_requirements(requirements);
 
         // Resolve any unnamed requirements.
         if !unnamed.is_empty() {
-            // TODO(charlie): These are all default values. We should consider whether we want to
-            // make them optional on the downstream APIs.
             let hasher = HashStrategy::default();
-            let sources = NoSources::None;
 
             // Initialize the registry client.
             let client = RegistryClientBuilder::new(client_builder.clone(), cache.clone())
@@ -514,7 +509,7 @@ pub async fn add(
                 &settings.resolver.build_options,
                 &build_hasher,
                 settings.resolver.exclude_newer.clone(),
-                sources,
+                NoSources::None,
                 SourceTreeEditablePolicy::Project,
                 // No workspace caching since `uv add` changes the workspace definition.
                 WorkspaceCache::default(),
@@ -729,7 +724,13 @@ pub async fn add(
     // Validate any indexes that were provided on the command-line to ensure
     // they point to existing non-empty directories when using path URLs.
     let mut valid_indexes = Vec::with_capacity(indexes.len());
+    let resolved = settings.resolver.index_locations.index_declarations();
     for index in indexes {
+        // A bare default disappears from the declarations when uv substitutes its upstream.
+        // Keep the machine-local proxy out of the project.
+        if index.is_bare_default() && !resolved.contains(&index) {
+            continue;
+        }
         if let IndexUrl::Path(url) = &index.url {
             let path = url
                 .to_file_path()
@@ -752,7 +753,7 @@ pub async fn add(
             EditTarget::Script(script) => script.path.parent().expect("script path has no parent"),
             EditTarget::Project(project) => project.root(),
         };
-        let locations = IndexLocations::new(indexes, Vec::new(), false);
+        let locations = IndexLocations::new(indexes, Vec::new(), Vec::new(), false)?;
         let mut indexes = locations.defined_indexes().collect::<Vec<_>>();
         indexes.reverse();
         for index in indexes {
@@ -972,7 +973,7 @@ fn edits(
                 let credentials = uv_auth::Credentials::from_url(&git)?;
                 if let Some(credentials) = credentials {
                     debug!("Caching credentials for: {git}");
-                    store_credentials(RepositoryUrl::new(git.clone()), credentials);
+                    store_credentials(GitUpstreamUrl::new(git.clone()), credentials);
 
                     // Redact the credentials.
                     git.remove_credentials();
@@ -1147,7 +1148,7 @@ async fn lock_and_sync(
             printer,
             preview,
         )
-        .with_constraints(constraints)
+        .with_constraints(constraints.clone())
         .with_first_party_exclusions(first_party_exclusions.clone())
         .execute((&target).into()),
     )
@@ -1277,6 +1278,7 @@ async fn lock_and_sync(
                     printer,
                     preview,
                 )
+                .with_constraints(constraints)
                 .with_first_party_exclusions(first_party_exclusions)
                 .execute((&target).into()),
             )

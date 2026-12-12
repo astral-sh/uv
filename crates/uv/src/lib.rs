@@ -17,7 +17,7 @@ use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
 use owo_colors::OwoColorize;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
 #[cfg(not(feature = "self-update"))]
 use crate::install_source::InstallSource;
@@ -39,7 +39,7 @@ use uv_cli::{
     TopLevelArgs, WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
 };
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer, UvError};
+use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
 use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
@@ -59,7 +59,7 @@ use uv_threads::{RAYON_PARALLELISM, min_stack_size};
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
 
-use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath};
+use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath, diagnostics};
 
 mod commands;
 #[cfg(not(feature = "self-update"))]
@@ -794,7 +794,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.emit_build_options,
                 args.settings.emit_marker_expression,
                 args.settings.emit_index_annotation,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
@@ -883,7 +883,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.compile_bytecode,
                 args.settings.hash_checking,
                 args.build_hash_checking,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
@@ -1044,7 +1044,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.prerelease,
                 args.settings.dependency_mode,
                 args.settings.upgrade,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
@@ -1174,7 +1174,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &args.format,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "list".to_owned()]),
@@ -1237,7 +1237,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.invert,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 client_builder.subcommand(vec!["pip".to_owned(), "tree".to_owned()]),
@@ -1363,7 +1363,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
             )
             .await
         }
@@ -1430,7 +1429,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 globals.python_arch,
                 globals.python_downloads,
                 args.settings.link_mode,
-                &args.settings.index_locations,
+                &args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.dependency_metadata,
                 args.settings.keyring_provider,
@@ -1745,7 +1744,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             command: ToolCommand::List(args),
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::ToolListSettings::resolve(args, filesystem)?;
+            let args = settings::ToolListSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             // Initialize the cache.
@@ -1770,7 +1769,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         Commands::Tool(ToolNamespace {
             command: ToolCommand::Audit(args),
         }) => {
-            let args = settings::ToolAuditSettings::resolve(args, filesystem);
+            let args = settings::ToolAuditSettings::resolve(args, filesystem, &environment);
             show_settings!(args);
 
             let cache = cache.init().await?;
@@ -1821,7 +1820,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
             ))
             .await
         }
@@ -2055,7 +2053,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = PublishSettings::resolve(args, filesystem);
+            let args = PublishSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             let PublishSettings {
@@ -2065,6 +2063,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 dry_run,
                 no_attestations,
                 publish_url,
+                attestations,
                 trusted_publishing,
                 keyring_provider,
                 check_url,
@@ -2086,6 +2085,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 index_locations,
                 dry_run,
                 no_attestations,
+                attestations,
                 &cache,
                 printer,
             )
@@ -2116,6 +2116,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
                 Box::pin(commands::metadata(
                     &project_dir,
+                    args.output_version,
                     args.lock_check,
                     args.frozen,
                     args.refresh,
@@ -2411,6 +2412,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let allow_preview_downgrade = matches!(args.refresh, Refresh::All(_));
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2429,6 +2431,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.dry_run,
+                allow_preview_downgrade,
                 args.active,
                 args.all_packages,
                 args.package,
@@ -3144,29 +3147,16 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            match error {
-                UvError::User(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Failure.into()
-                }
-                UvError::Argument(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
-                UvError::Unexpected(err) => {
-                    trace!(
-                        "Error chain:\n{}",
-                        uv_errors::debug_error_chain(err.as_ref())
-                    );
-                    if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                        trace!("Error backtrace:\n{}", err.backtrace());
-                    }
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
+            diagnostics::write_command_error(
+                &error,
+                &mut Stderr::Enabled,
+                printer == Printer::Silent,
+            )
+            .expect("writing to stderr should not fail");
+            if error.has_user_error() {
+                ExitStatus::Failure.into()
+            } else {
+                ExitStatus::Error.into()
             }
         }
     }

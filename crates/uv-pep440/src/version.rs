@@ -1237,10 +1237,7 @@ impl VersionSmall {
     #[inline]
     #[expect(clippy::unused_self)]
     fn set_epoch(&mut self, value: u64) -> bool {
-        if value != 0 {
-            return false;
-        }
-        true
+        value == 0
     }
 
     #[inline]
@@ -2907,6 +2904,8 @@ pub static MIN_VERSION: LazyLock<Version> =
 mod tests {
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use crate::VersionSpecifier;
 
     use super::*;
@@ -4346,12 +4345,14 @@ mod tests {
         assert_eq!(version.only_release_at_precision(0), None);
     }
 
-    #[test]
-    fn only_release_trimmed_discards_non_release_segments() {
-        for version in ["1.2a1", "1.2.post1", "1!1.2", "1.2+local", "1.2.dev1"] {
-            let version = version.parse::<Version>().unwrap();
-            assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
-        }
+    #[test_case("1.2a1"; "prerelease")]
+    #[test_case("1.2.post1"; "post_release")]
+    #[test_case("1!1.2"; "epoch")]
+    #[test_case("1.2+local"; "local_version")]
+    #[test_case("1.2.dev1"; "development_release")]
+    fn only_release_trimmed_discards_non_release_segments(version: &str) {
+        let version = version.parse::<Version>().unwrap();
+        assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
 
         assert_eq!(
             Version::new([1, 2])

@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
 use std::{env, io};
-use uv_python_managed::downloads::ManagedPythonDownloadList;
 
 use assert_cmd::assert::{Assert, OutputAssertExt};
 use assert_fs::assert::PathAssert;
@@ -39,7 +38,6 @@ use walkdir::WalkDir;
 use uv_cache::{Cache, CacheBucket};
 use uv_fs::Simplified;
 use uv_python_discovery::PythonInstallation;
-use uv_python_managed::ManagedPythonInstallations;
 use uv_python_types::{EnvironmentPreference, PythonPreference, PythonRequest, PythonVersion};
 use uv_static::EnvVars;
 
@@ -49,12 +47,12 @@ static TEST_TIMESTAMP: &str = "2024-03-25T00:00:00Z";
 pub const DEFAULT_PYTHON_VERSION: &str = "3.12";
 
 // The expected latest patch version for each Python minor version.
-const LATEST_PYTHON_3_16: &str = "3.16.0a1";
-const LATEST_PYTHON_3_15: &str = "3.15.1";
-const LATEST_PYTHON_3_14: &str = "3.14.9";
-const LATEST_PYTHON_3_13: &str = "3.13.17";
-pub const LATEST_PYTHON_3_12: &str = "3.12.15";
-const LATEST_PYTHON_3_11: &str = "3.11.17";
+pub const LATEST_PYTHON_3_16: &str = "3.16.0a2";
+const LATEST_PYTHON_3_15: &str = "3.15.3";
+const LATEST_PYTHON_3_14: &str = "3.14.11";
+pub const LATEST_PYTHON_3_13: &str = "3.13.18";
+pub const LATEST_PYTHON_3_12: &str = "3.12.16";
+const LATEST_PYTHON_3_11: &str = "3.11.18";
 const LATEST_PYTHON_3_10: &str = "3.10.22";
 
 /// Create a new [`TestContext`] with the given Python version.
@@ -199,11 +197,15 @@ impl TestContext {
         self
     }
 
+    /// Return the directory for a cache bucket.
+    pub fn cache_bucket(&self, bucket: CacheBucket) -> ChildPath {
+        self.cache_dir.child(bucket.to_string())
+    }
+
     /// Return the sorted paths of all regular files in a cache bucket.
     pub fn cache_files(&self, bucket: CacheBucket) -> anyhow::Result<Vec<PathBuf>> {
-        let cache = Cache::from_path(self.cache_dir.path());
         let mut files = Vec::new();
-        for entry in WalkDir::new(cache.bucket(bucket)).min_depth(1) {
+        for entry in WalkDir::new(self.cache_bucket(bucket)).min_depth(1) {
             let entry = entry?;
             if entry.file_type().is_file() {
                 files.push(entry.path().to_path_buf());
@@ -244,10 +246,12 @@ impl TestContext {
         self
     }
 
-    /// Configure one HTTP retry with a one-second timeout for all commands in this context.
+    /// Configure one immediate HTTP retry with a one-second timeout per attempt.
     #[must_use]
     pub fn with_fast_http_retry(self) -> Self {
-        self.with_http_timeout("1").with_http_retries("1")
+        self.with_http_timeout("1")
+            .with_http_retries("1")
+            .with_env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true")
     }
 
     /// Omit incidental HTTP retries from a snapshot that asserts the eventual error.
@@ -1004,25 +1008,12 @@ impl TestContext {
             .expect("CARGO_MANIFEST_DIR should be doubly nested in workspace")
             .to_path_buf();
 
-        let download_list = if python_versions.is_empty() {
-            None
-        } else {
-            Some(
-                ManagedPythonDownloadList::new_only_embedded()
-                    .expect("Failed to load embedded Python downloads"),
-            )
-        };
-
         let python_versions: Vec<_> = python_versions
             .iter()
             .map(|version| PythonVersion::from_str(version).unwrap())
             .zip(
-                python_installations_for_versions(
-                    &temp_dir,
-                    python_versions,
-                    download_list.as_ref(),
-                )
-                .expect("Failed to find test Python versions"),
+                python_installations_for_versions(&temp_dir, python_versions)
+                    .expect("Failed to find test Python versions"),
             )
             .collect();
 
@@ -1193,14 +1184,27 @@ impl TestContext {
         ));
         // Filter environment cache entry hashes
         filters.push((
-            r"environments-v(\d+)[\\/]([\w.\[\]-]+)-[a-f0-9]{16}".to_string(),
-            "environments-v$1/$2-[HASH]".to_string(),
+            format!(
+                r"{}[\\/]([\w.\[\]-]+)-[a-f0-9]{{16}}",
+                CacheBucket::Environments
+            ),
+            "environments-[VERSION]/$1-[HASH]".to_string(),
         ));
         // Filter archive hashes
         filters.push((
-            r"archive-v(\d+)[\\/][A-Za-z0-9\-\_]+".to_string(),
-            "archive-v$1/[HASH]".to_string(),
+            format!(r"{}[\\/][A-Za-z0-9\-\_]+", CacheBucket::Archive),
+            "archive-[VERSION]/[HASH]".to_string(),
         ));
+
+        // Only redact current bucket versions so obsolete buckets stay visible in snapshots.
+        for bucket in CacheBucket::iter() {
+            let bucket = bucket.to_string();
+            let (name, _) = bucket.rsplit_once('-').expect("versioned cache bucket");
+            filters.push((
+                format!(r"\[CACHE_DIR\]/{bucket}[\\/]"),
+                format!("[CACHE_DIR]/{name}-[VERSION]/"),
+            ));
+        }
 
         Self {
             root: ChildPath::new(root.path()),
@@ -1624,7 +1628,6 @@ impl TestContext {
         command
             .arg("python")
             .arg("find")
-            .env(EnvVars::UV_PREVIEW, "1")
             .env(EnvVars::UV_PYTHON_INSTALL_DIR, "");
         self.add_shared_options(&mut command, false);
         command
@@ -2026,12 +2029,11 @@ impl TestContext {
 
     /// Create a new virtual environment named `.venv` in the test context.
     fn create_venv(&self) {
-        let executable = get_python(
-            self.python_version
-                .as_ref()
-                .expect("A Python version must be provided to create a test virtual environment"),
-        );
-        create_venv_from_executable(&self.venv, &self.cache_dir, &executable, &self.uv_bin);
+        let (_, executable) = self
+            .python_versions
+            .first()
+            .expect("A Python version must be provided to create a test virtual environment");
+        create_venv_from_executable(&self.venv, &self.cache_dir, executable, &self.uv_bin);
     }
 
     /// Copies the files from the ecosystem project given into this text
@@ -2231,23 +2233,6 @@ pub fn venv_bin_path(venv: impl AsRef<Path>) -> PathBuf {
     }
 }
 
-/// Get the path to the python interpreter for a specific python version.
-fn get_python(version: &PythonVersion) -> PathBuf {
-    ManagedPythonInstallations::from_settings(None)
-        .map(|installed_pythons| {
-            installed_pythons
-                .find_version(version)
-                .expect("Tests are run on a supported platform")
-                .next()
-                .as_ref()
-                .map(|python| python.executable(false))
-        })
-        // We'll search for the request Python on the PATH if not found in the python versions
-        // We hack this into a `PathBuf` to satisfy the compiler but it's just a string
-        .unwrap_or_default()
-        .unwrap_or(PathBuf::from(version.to_string()))
-}
-
 /// Create a virtual environment at the given path.
 fn create_venv_from_executable<P: AsRef<Path>>(
     path: P,
@@ -2276,13 +2261,8 @@ pub fn python_path_with_versions(
     temp_dir: &ChildPath,
     python_versions: &[&str],
 ) -> anyhow::Result<OsString> {
-    let download_list = if python_versions.is_empty() {
-        None
-    } else {
-        Some(ManagedPythonDownloadList::new_only_embedded()?)
-    };
     Ok(env::join_paths(
-        python_installations_for_versions(temp_dir, python_versions, download_list.as_ref())?
+        python_installations_for_versions(temp_dir, python_versions)?
             .into_iter()
             .map(|path| path.parent().unwrap().to_path_buf()),
     )?)
@@ -2294,24 +2274,21 @@ pub fn python_path_with_versions(
 fn python_installations_for_versions(
     temp_dir: &ChildPath,
     python_versions: &[&str],
-    download_list: Option<&ManagedPythonDownloadList>,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let cache = Cache::from_path(temp_dir.child("cache").to_path_buf())
         .init_no_wait()?
         .expect("No cache contention when setting up Python in tests");
     let _preview = uv_preview::test::with_features(&[]);
-    let Some(download_list) = download_list else {
-        return Ok(Vec::new());
-    };
-    let selected_pythons = python_versions
+    Ok(python_versions
         .iter()
         .map(|python_version| {
-            if let Ok(python) = PythonInstallation::find(
+            // Fixtures do not need warnings about outdated prereleases. Using
+            // `find_existing` saves loading the download catalog in each test process.
+            if let Ok(python) = PythonInstallation::find_existing(
                 &PythonRequest::parse(python_version),
                 EnvironmentPreference::OnlySystem,
                 PythonPreference::Managed,
                 None,
-                download_list,
                 &cache,
             ) {
                 python.into_interpreter().sys_executable().to_owned()
@@ -2319,14 +2296,7 @@ fn python_installations_for_versions(
                 panic!("Could not find Python {python_version} for test\nTry `cargo run python install` first, or refer to CONTRIBUTING.md");
             }
         })
-        .collect::<Vec<_>>();
-
-    assert!(
-        python_versions.is_empty() || !selected_pythons.is_empty(),
-        "Failed to fulfill requested test Python versions: {selected_pythons:?}"
-    );
-
-    Ok(selected_pythons)
+        .collect())
 }
 
 #[derive(Debug, Copy, Clone)]

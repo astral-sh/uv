@@ -18,7 +18,7 @@ use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 #[cfg(feature = "test-universal")]
 use uv_test::copy_dir_ignore;
-use uv_test::packse::{PackseServer, WheelBuilder, scenario::Scenario};
+use uv_test::packse::{PackseServer, WheelBuilder};
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use uv_test::{READ_ONLY_GITHUB_SSH_DEPLOY_KEY, READ_ONLY_GITHUB_TOKEN, decode_token};
 use uv_test::{TestContext, apply_filters, uv_snapshot};
@@ -577,7 +577,7 @@ fn requirements_txt_transitive_extra_activation_cycle() -> Result<()> {
     bridge-linux==1.0.0 ; sys_platform == 'linux'
     bridge-macos==1.0.0 ; sys_platform == 'darwin'
     context==1.0.0 ; python_full_version >= '3.11'
-    leaf==1.0.0 ; (python_full_version >= '3.11' and sys_platform == 'darwin') or (python_full_version >= '3.11' and sys_platform == 'linux')
+    leaf==1.0.0 ; python_full_version >= '3.11' and (sys_platform == 'darwin' or sys_platform == 'linux')
     relay==1.0.0 ; sys_platform == 'darwin' or sys_platform == 'linux'
     shared==1.0.0
     ");
@@ -3696,8 +3696,8 @@ fn devrequirements_txt_() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
 
         [build-system]
         requires = ["uv_build>=0.7,<10000"]
@@ -3730,7 +3730,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via project
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -3746,7 +3745,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via project
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -3768,7 +3766,6 @@ fn devrequirements_txt_() -> Result<()> {
         # via anyio
 
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     ");
 
@@ -5378,7 +5375,7 @@ fn requirements_txt_complex_conflict_markers() -> Result<()> {
         #   torchvision
     torchvision==0.21.0 ; (python_full_version < '3.14' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or sys_platform == 'darwin'
         # via project
-    torchvision==0.21.0+cpu ; (python_full_version >= '3.14' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')
+    torchvision==0.21.0+cpu ; (python_full_version >= '3.14' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'
         # via project
     typing-extensions==4.12.2 \
         --hash=sha256:04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d \
@@ -5823,18 +5820,10 @@ fn pep_751_supported_environments() -> Result<()> {
 fn pep_751_missing_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "pylock-missing-hashes"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
         [packages.filelock.versions."3.13.1"]
         sdist = false
     "#})?;
-    let server = PackseServer::from_scenario_without_hashes(&scenario);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(&formatdoc! {r#"
@@ -8200,6 +8189,107 @@ fn cyclonedx_export_project_extra_with_optional_flag() -> Result<()> {
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
 
+    Ok(())
+}
+
+#[test]
+fn cyclonedx_export_preserves_workspace_path_without_color() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_cyclonedx_filters()
+        .with_filter((r"\x7f", "[DEL]"));
+    let member_path = "member\u{7f}path";
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+
+        [tool.uv.workspace]
+        members = ["member\u007fpath"]
+    "#})?;
+    context
+        .temp_dir
+        .child(member_path)
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    let output = uv_snapshot!(context.filters(), context.export()
+        .args(["--format=cyclonedx1.5", "--color=never", "-o", "bom.json"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "bomFormat": "CycloneDX",
+      "specVersion": "1.5",
+      "version": 1,
+      "serialNumber": "[SERIAL_NUMBER]",
+      "metadata": {
+        "timestamp": "[TIMESTAMP]",
+        "tools": [
+          {
+            "vendor": "Astral Software Inc.",
+            "name": "uv",
+            "version": "[VERSION]"
+          }
+        ],
+        "component": {
+          "type": "library",
+          "bom-ref": "root-1@0.1.0",
+          "name": "root",
+          "version": "0.1.0",
+          "properties": [
+            {
+              "name": "uv:package:is_project_root",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "components": [
+        {
+          "type": "library",
+          "bom-ref": "member-2@0.1.0",
+          "name": "member",
+          "version": "0.1.0",
+          "properties": [
+            {
+              "name": "uv:workspace:path",
+              "value": "member[DEL]path"
+            }
+          ]
+        }
+      ],
+      "dependencies": [
+        {
+          "ref": "member-2@0.1.0"
+        },
+        {
+          "ref": "root-1@0.1.0",
+          "dependsOn": [
+            "member-2@0.1.0"
+          ]
+        }
+      ]
+    }
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
+    "#);
+    assert_eq!(
+        output.stdout,
+        fs_err::read(context.temp_dir.join("bom.json"))?
+    );
     Ok(())
 }
 
@@ -10746,8 +10836,8 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions==4.10.0"]
 
-        [tool.uv]
-        dev-dependencies = ["urllib3==2.2.1"]
+        [dependency-groups]
+        dev = ["urllib3==2.2.1"]
 
         [build-system]
         requires = ["uv_build>=0.7,<10000"]
@@ -10821,7 +10911,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
@@ -10879,7 +10968,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
@@ -10931,7 +11019,6 @@ fn cyclonedx_export_dev_dependencies() -> Result<()> {
       ]
     }
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 3 packages in [TIME]
     warning: `uv export --format=cyclonedx1.5` is experimental and may change without warning. Pass `--preview-features sbom-export` to disable this warning.
     "#);
@@ -12263,6 +12350,7 @@ fn export_batch_lock_modes() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Package `project` has version `0.2.0`, but the lockfile records `0.1.0`
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -13330,6 +13418,7 @@ fn frozen_lockfile_empty_member_group() -> Result<()> {
     fs_err::remove_file(context.temp_dir.join("dep/pyproject.toml"))?;
 
     uv_snapshot!(context.filters(), frozen_export(&context)
+        .args(["--preview-features", "lock-without-metadata"])
         .args(["--package", "member", "--only-group", "shared"]), @"exit_code: 0 (success)");
 
     Ok(())
@@ -13385,14 +13474,15 @@ fn frozen_lockfile_metadata_free_default_groups() -> Result<()> {
     fs_err::remove_file(context.temp_dir.join("pyproject.toml"))?;
     fs_err::remove_file(context.temp_dir.join("dep/pyproject.toml"))?;
 
-    uv_snapshot!(context.filters(), frozen_export(&context), @"
+    uv_snapshot!(context.filters(), frozen_export(&context)
+        .args(["--preview-features", "lock-without-metadata"]), @"
     exit_code: 0 (success)
     ----- stdout -----
     -e ./dep
     ");
 
     uv_snapshot!(context.filters(), context.tree()
-        .args(["--frozen", "--universal", "--preview-features", "frozen-lockfile"]), @"
+        .args(["--frozen", "--universal", "--preview-features", "frozen-lockfile,lock-without-metadata"]), @"
     exit_code: 0 (success)
     ----- stdout -----
     root v1.0.0
@@ -13401,7 +13491,7 @@ fn frozen_lockfile_metadata_free_default_groups() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.sync()
-        .args(["--frozen", "--offline", "--dry-run", "--no-install-workspace", "--preview-features", "frozen-lockfile"]), @"
+        .args(["--frozen", "--offline", "--dry-run", "--no-install-workspace", "--preview-features", "frozen-lockfile,lock-without-metadata"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Would use project environment at: .venv

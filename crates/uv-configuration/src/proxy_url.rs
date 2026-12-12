@@ -141,6 +141,8 @@ impl schemars::JsonSchema for ProxyUrl {
 mod tests {
     use std::assert_matches;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -231,15 +233,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_url_without_host() -> Result<(), ProxyUrlError> {
-        for input in ["socks5h:///proxy", "socks5:foo"] {
-            let url = SafeUrl::parse_relaxed(input)?;
-            assert_matches!(
-                ProxyUrl::try_from(url),
-                Err(ProxyUrlError::InvalidUrl(url::ParseError::EmptyHost))
-            );
-        }
+    #[test_case("socks5h:///proxy"; "empty_authority")]
+    #[test_case("socks5:foo"; "scheme_without_authority")]
+    fn proxy_url_without_host(input: &str) -> Result<(), ProxyUrlError> {
+        let url = SafeUrl::parse_relaxed(input)?;
+        assert_matches!(
+            ProxyUrl::try_from(url),
+            Err(ProxyUrlError::InvalidUrl(url::ParseError::EmptyHost))
+        );
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "uv-resolver"
-version = "0.0.97"
+version = "0.0.107"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -66,6 +66,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+test-case = { workspace = true }
 
 [features]
 clap = ["uv-configuration/clap"]
