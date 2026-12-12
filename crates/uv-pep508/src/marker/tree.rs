@@ -2282,6 +2282,15 @@ mod test {
         );
     }
 
+    /// Sorted, distinct extras force the final merge to walk the entire chain.
+    #[test]
+    fn parse_long_boolean_chain() {
+        let chain = (1..=4096)
+            .map(|index| format!("extra == 'e{index:04}'"))
+            .join(" or ");
+        assert_true(&format!("{chain} or extra != 'e4096'"));
+    }
+
     #[test]
     fn parse_constant_boolean_chain_trailing_error() {
         assert_snapshot!(parse_err("(extra == 'a' or extra != 'a') or (python_version < invalid)"), @"
@@ -3346,6 +3355,15 @@ mod test {
         let expected =
             MarkerTree::from_str(r#"os_name == "nt" or python_version == "3.7""#).unwrap();
         assert_eq!(simplified, expected);
+    }
+
+    /// The redundant `not in` must not narrow the exclusion from `3.21.*` to `3.21.0.*`.
+    #[test]
+    fn merge_wildcard_exclusion() {
+        assert_simplifies(
+            "python_full_version not in '3.21.0' and extra == 'dev' and python_full_version != '3.21.*'",
+            "python_full_version != '3.21.*' and extra == 'dev'",
+        );
     }
 
     /// Render a local-version exclusion combined with an upper bound.
