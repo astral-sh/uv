@@ -5,8 +5,8 @@
 This crate is an internal component of [uv](https://crates.io/crates/uv). The Rust API exposed here
 is unstable and will have frequent breaking changes.
 
-This version (0.0.106) is a component of [uv 0.13.14](https://crates.io/crates/uv/0.13.14). The
-source can be found [here](https://github.com/astral-sh/uv/blob/0.13.14/crates/uv-settings).
+This version (0.0.107) is a component of [uv 0.13.15](https://crates.io/crates/uv/0.13.15). The
+source can be found [here](https://github.com/astral-sh/uv/blob/0.13.15/crates/uv-settings).
 
 See uv's
 [crate versioning policy](https://docs.astral.sh/uv/reference/policies/versioning/#crate-versioning)
