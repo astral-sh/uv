@@ -11,17 +11,27 @@ use tracing::{debug, instrument};
 
 use uv_cache_key::cache_digest;
 use uv_git_types::{GitOid, GitUrl};
+use uv_preview::PreviewFeature;
 use uv_redacted::SafeUrl;
 
 use crate::GitHttpSettings;
 use crate::credentials::GIT_STORE;
-use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote};
+use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote, PROMISOR_REMOTE};
+
+const PARTIAL_CACHE: &str = "partial";
+
+/// Whether a checkout returned by the Git resolver is in the partial-fetch cache.
+pub fn is_partial_checkout(cache: &Path, checkout: &Path) -> bool {
+    checkout
+        .strip_prefix(cache)
+        .is_ok_and(|path| path.starts_with(PARTIAL_CACHE))
+}
 
 /// A remote Git source that can be checked out locally.
 pub(crate) struct GitSource {
     /// The Git reference from the manifest file.
     git: GitUrl,
-    /// Transport settings for fetching the repository.
+    /// Settings for fetching and checking out the repository.
     settings: GitHttpSettings,
     /// The path to the Git source database.
     cache: PathBuf,
@@ -54,10 +64,6 @@ impl GitSource {
     pub(crate) fn fetch(self) -> Result<Fetch> {
         let lfs_requested = self.git.lfs().enabled();
 
-        // The path to the repo, within the Git database.
-        let repository_digest = cache_digest(self.git.repository());
-        let db_path = self.cache.join("db").join(repository_digest);
-
         // Authenticate the URL, if necessary.
         let remote = if let Some(credentials) = GIT_STORE.get(self.git.repository()) {
             Cow::Owned(credentials.apply(self.git.url().clone()))
@@ -65,11 +71,42 @@ impl GitSource {
             Cow::Borrowed(self.git.url())
         };
 
+        // Git persists the remote URL for lazy fetches, which may run outside uv.
+        // Keep credentials and query parameters out of the repository configuration.
+        let partial = self.settings.partial_fetches
+            && !self.settings.disable_ssl
+            && uv_preview::is_enabled(PreviewFeature::GitPartialFetches)
+            && remote.without_credentials().as_str() == remote.as_str()
+            && remote.query_pairs().next().is_none();
+        let settings = self.settings.with_partial_fetches(partial);
+        let (db_path, checkouts) = if partial {
+            // Cache by exact URL and promisor name. Normalized URLs can identify different
+            // repositories, and the checkout needs a separate local `origin` for Git LFS.
+            let cache = self
+                .cache
+                .join(PARTIAL_CACHE)
+                .join(cache_digest(&(PROMISOR_REMOTE, remote.as_ref())));
+            let checkouts = if lfs_requested {
+                "checkouts-lfs"
+            } else {
+                "checkouts"
+            };
+            (cache.join("db"), cache.join(checkouts))
+        } else {
+            let repository = self.git.repository();
+            (
+                self.cache.join("db").join(cache_digest(repository)),
+                self.cache
+                    .join("checkouts")
+                    .join(repository.checkout_digest(lfs_requested)),
+            )
+        };
+
         // Fetch the commit, if we don't already have it. Wrapping this section in a closure makes
         // it easier to short-circuit this in the cases where we do have the commit.
         let (db, actual_rev, maybe_task) = || -> Result<(GitDatabase, GitOid, Option<usize>)> {
             let git_remote = GitRemote::new(remote.clone().into_owned());
-            let maybe_db = git_remote.db_at(&db_path, self.settings).ok();
+            let maybe_db = git_remote.db_at(&db_path, settings).ok();
 
             // If we have a locked revision, and we have a pre-existing database which has that
             // revision, then no update needs to happen.
@@ -102,7 +139,7 @@ impl GitSource {
                 maybe_db,
                 self.git.reference(),
                 self.git.precise(),
-                self.settings,
+                settings,
                 lfs_requested,
             )?;
 
@@ -116,11 +153,7 @@ impl GitSource {
         // path length limit on Windows.
         let short_id = db.to_short_id(actual_rev)?;
 
-        let checkout_path = self
-            .cache
-            .join("checkouts")
-            .join(git.repository().checkout_digest(lfs_requested))
-            .join(short_id.as_str());
+        let checkout_path = checkouts.join(short_id.as_str());
 
         // Check out `actual_rev` from the database to a scoped location on the
         // filesystem. This will use hard links and such to ideally make the

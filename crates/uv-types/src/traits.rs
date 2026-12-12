@@ -335,15 +335,27 @@ impl Deref for AnyErrorBuild {
 
 /// The stack of packages being built.
 #[derive(Debug, Clone, Default)]
-pub struct BuildStack(FxHashSet<DistributionId>);
+pub struct BuildStack {
+    distributions: FxHashSet<DistributionId>,
+    contains_partial_checkout: bool,
+}
 
 impl BuildStack {
     pub fn contains(&self, id: &DistributionId) -> bool {
-        self.0.contains(id)
+        self.distributions.contains(id)
     }
 
     /// Push a package onto the stack.
     pub fn insert(&mut self, id: DistributionId) -> bool {
-        self.0.insert(id)
+        self.distributions.insert(id)
+    }
+
+    /// Record that a build on the stack runs in a partial Git checkout.
+    pub fn mark_partial_checkout(&mut self) {
+        self.contains_partial_checkout = true;
+    }
+
+    pub fn contains_partial_checkout(&self) -> bool {
+        self.contains_partial_checkout
     }
 }

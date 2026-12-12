@@ -1115,6 +1115,11 @@ impl EnvVars {
     #[attr_added_in("0.6.13")]
     pub const GIT_ALLOW_PROTOCOL: &'static str = "GIT_ALLOW_PROTOCOL";
 
+    /// Prevents Git from fetching missing objects from a partial clone's remote.
+    #[attr_hidden]
+    #[attr_added_in("next release")]
+    pub const GIT_NO_LAZY_FETCH: &'static str = "GIT_NO_LAZY_FETCH";
+
     /// Sets the SSH command used when Git tries to establish a connection using SSH.
     #[attr_hidden]
     #[attr_added_in("0.7.11")]

@@ -15,7 +15,7 @@ use tracing::{debug, instrument, trace};
 
 use uv_build_backend::{Error as BuildBackendError, check_direct_build};
 use uv_build_frontend::{SourceBuild, SourceBuildContext};
-use uv_cache::Cache;
+use uv_cache::{Cache, CacheBucket};
 use uv_client::RegistryClient;
 use uv_configuration::{
     BuildKind, BuildOptions, Constraints, DependencyModifiers, HashCheckingMode, IndexStrategy,
@@ -39,7 +39,7 @@ use uv_resolver::{
     ExcludeNewer, FlatIndex, Flexibility, InMemoryIndex, Manifest, OptionsBuilder,
     PythonRequirement, Resolver, ResolverEnvironment,
 };
-use uv_static::TarBackend;
+use uv_static::{EnvVars, TarBackend};
 use uv_types::{
     AnyErrorBuild, BuildArena, BuildContext, BuildIsolation, BuildStack, EmptyInstalledPackages,
     HashStrategy, HashVerification, InFlight, ResolvedRequirements, SourceTreeEditablePolicy,
@@ -632,6 +632,20 @@ impl BuildContext for BuildDispatch<'_> {
                         .iter()
                         .map(|(key, value)| (OsString::from(key), OsString::from(value))),
                 );
+            }
+        }
+
+        if self.client.connectivity().is_offline() {
+            if buildable_source.is_some_and(BuildableSource::is_git_checkout)
+                && uv_git::is_partial_checkout(&self.cache.bucket(CacheBucket::Git), source)
+            {
+                build_stack.mark_partial_checkout();
+            }
+            // Reading history in a partial checkout can make Git contact the remote.
+            // A local build requirement inside the checkout can do the same when it
+            // builds as a directory source. Limit Git to file transport in both builds.
+            if build_stack.contains_partial_checkout() {
+                environment_variables.insert(EnvVars::GIT_ALLOW_PROTOCOL.into(), "file".into());
             }
         }
 

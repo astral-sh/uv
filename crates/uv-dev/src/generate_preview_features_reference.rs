@@ -238,6 +238,20 @@ mod tests {
         identify the endpoint; authentication uses `GOOGLE_APPLICATION_CREDENTIALS` or Application
         Default Credentials.
 
+        ### `git-partial-fetches` {#git-partial-fetches}
+
+        When the server supports filtering, uv fetches a Git dependency’s commit history first,
+        then downloads the files for the requested revision. This can save bandwidth when older
+        revisions contain large files. The extra requests can slow down small checkouts.
+
+        A build that reads a file from another revision may need to download it. With `--offline`,
+        the build can fail if the file is missing from the cache. When Git LFS is enabled, Git LFS
+        downloads its objects separately.
+
+        Partial fetches use a separate cache, so switching modes can require a fresh download.
+        uv uses full fetches if the fetch URL contains credentials or query parameters, or if
+        any insecure host is configured.
+
         ### `http2-keep-alive` {#http2-keep-alive}
 
         On HTTP/2 connections with active requests, uv sends a `PING` after 15 seconds without
