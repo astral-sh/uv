@@ -234,6 +234,9 @@ pub enum Error {
     #[cfg(windows)]
     #[error("Failed to write Windows launcher ZIP payload")]
     AsyncZip(#[from] async_zip::error::ZipError),
+    #[cfg(windows)]
+    #[error("Failed to write Windows launcher ZIP payload")]
+    ZipCodec(#[from] zip_codec::BuildError<zip_codec::EncodeError>),
     #[error("Resources over 2^32 bytes are not supported")]
     ResourceTooLarge,
     #[error("Failed to update Windows PE resources: {}", path.user_display())]
@@ -375,6 +378,7 @@ fn read_resource(handle: windows::Win32::Foundation::HMODULE, name: &str) -> Opt
 /// and cannot be created on other platforms.
 #[cfg(not(windows))]
 pub fn windows_script_launcher(
+    _python_version: (u8, u8),
     _launcher_python_script: &str,
     _is_gui: bool,
     _python_executable: impl AsRef<Path>,
@@ -390,6 +394,7 @@ pub fn windows_script_launcher(
 /// <https://github.com/pypa/pip/blob/fd0ea6bc5e8cb95e518c23d901c26ca14db17f89/src/pip/_vendor/distlib/scripts.py#L248-L262>
 #[cfg(windows)]
 pub fn windows_script_launcher(
+    python_version: (u8, u8),
     launcher_python_script: &str,
     is_gui: bool,
     python_executable: impl AsRef<Path>,
@@ -406,10 +411,28 @@ pub fn windows_script_launcher(
     // Store the launcher script without compression.
     // https://github.com/njsmith/posy/blob/04927e657ca97a5e35bb2252d168125de9a3a025/src/trampolines/mod.rs#L75-L82
     // https://github.com/pypa/distlib/blob/8ed03aab48add854f377ce392efffb79bb4d6091/PC/launcher.c#L259-L271
-    let mut archive = ZipFileWriter::new(Cursor::new(Vec::new()));
-    let entry = ZipEntryBuilder::new("__main__.py".to_string().into(), Compression::Stored);
-    block_on(archive.write_entry_whole(entry, launcher_python_script.as_bytes()))?;
-    let payload = block_on(archive.close())?.into_inner();
+    // Python's zipimport gained ZIP64 support in 3.13.
+    let payload = if python_version >= (3, 13)
+        && uv_preview::ZipBackend::current() == uv_preview::ZipBackend::ZipCodec
+    {
+        use zip_codec::{ArchiveBuilder, CompressionMethod, EntryMetadata, ZipEncoder};
+        let mut archive = ZipEncoder::new(std::io::Cursor::new(Vec::new()))
+            .with_compression(CompressionMethod::Stored)
+            .builder();
+        block_on(archive.add_file(
+            "__main__.py",
+            launcher_python_script.as_bytes(),
+            EntryMetadata::default(),
+        ))?;
+        block_on(archive.finish_into_inner())?
+            .into_inner()
+            .into_inner()
+    } else {
+        let mut archive = ZipFileWriter::new(Cursor::new(Vec::new()));
+        let entry = ZipEntryBuilder::new("__main__.py".to_string().into(), Compression::Stored);
+        block_on(archive.write_entry_whole(entry, launcher_python_script.as_bytes()))?;
+        block_on(archive.close())?.into_inner()
+    };
 
     let python = python_executable.as_ref();
     let python_path = python.simplified_display().to_string();
@@ -694,8 +717,12 @@ if __name__ == "__main__":
             get_script_launcher(&format_shebang(&python_executable_path), false);
 
         // Generate Launcher Payload
-        let console_launcher =
-            windows_script_launcher(&launcher_console_script, false, &python_executable_path)?;
+        let console_launcher = windows_script_launcher(
+            (3, 12),
+            &launcher_console_script,
+            false,
+            &python_executable_path,
+        )?;
 
         // Create Launcher
         File::create(console_bin_path.path())?.write_all(console_launcher.as_ref())?;
@@ -813,8 +840,12 @@ if __name__ == "__main__":
             get_script_launcher(&format_shebang(&pythonw_executable_path), true);
 
         // Generate Launcher Payload
-        let gui_launcher =
-            windows_script_launcher(&launcher_gui_script, true, &pythonw_executable_path)?;
+        let gui_launcher = windows_script_launcher(
+            (3, 12),
+            &launcher_gui_script,
+            true,
+            &pythonw_executable_path,
+        )?;
 
         // Create Launcher
         {

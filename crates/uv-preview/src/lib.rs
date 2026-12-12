@@ -129,7 +129,7 @@ fn get() -> Preview {
     }
 }
 
-/// The implementation used for asynchronous ZIP reads.
+/// The implementation used for asynchronous ZIP reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZipBackend {
     AsyncZip,
@@ -505,8 +505,10 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
-    /// Use `zip-codec` for ZIP extraction and zipapp detection.
+    /// Use `zip-codec` for ZIP extraction, zipapp detection, and wheel builds.
     /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
+    /// The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
+    /// and later, where `zipimport` supports ZIP64.
     ZipCodec,
 }
 
