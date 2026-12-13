@@ -375,8 +375,10 @@ impl BuildContext for BuildDispatch<'_> {
         let resolver_env = ResolverEnvironment::specific(marker_env);
         let tags = self.interpreter.tags()?;
 
+        // The resolver strips prerelease suffixes from Python version markers. Use the same
+        // environment here so we collect hashes for the requirements the resolver selects.
         let active_requirements = requirements.iter().filter(|requirement| {
-            requirement.evaluate_markers(Some(self.interpreter.markers()), &[])
+            requirement.evaluate_markers(resolver_env.marker_environment(), &[])
         });
         let previous_hasher = hash_override;
         let hasher = match previous_hasher {
