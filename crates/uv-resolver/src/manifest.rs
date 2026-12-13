@@ -148,14 +148,26 @@ impl Manifest {
         env: &'a ResolverEnvironment,
         mode: DependencyMode,
     ) -> impl Iterator<Item = Cow<'a, Requirement>> + 'a {
-        self.requirements(env, mode).chain(
-            self.modifiers
-                .scoped_overrides()
-                .map(Cow::Borrowed)
-                .filter(move |requirement| {
-                    requirement.evaluate_markers(env.marker_environment(), &[])
-                }),
-        )
+        self.candidate_selection_requirements_with_parent(env, mode)
+            .map(|(_, requirement)| requirement)
+    }
+
+    /// Keep the parent of a lookahead so that its extra markers can be scoped to that package.
+    pub(crate) fn candidate_selection_requirements_with_parent<'a>(
+        &'a self,
+        env: &'a ResolverEnvironment,
+        mode: DependencyMode,
+    ) -> impl Iterator<Item = (Option<&'a RequestedRequirements>, Cow<'a, Requirement>)> + 'a {
+        self.requirements_with_parent(env, mode)
+            .chain(self.overrides(env).map(|requirement| (None, requirement)))
+            .chain(
+                self.modifiers
+                    .scoped_overrides()
+                    .filter(move |requirement| {
+                        requirement.evaluate_markers(env.marker_environment(), &[])
+                    })
+                    .map(|requirement| (None, Cow::Borrowed(requirement))),
+            )
     }
 
     /// Like [`Self::requirements`], but without the overrides.
@@ -164,6 +176,15 @@ impl Manifest {
         env: &'a ResolverEnvironment,
         mode: DependencyMode,
     ) -> impl Iterator<Item = Cow<'a, Requirement>> + 'a {
+        self.requirements_with_parent(env, mode)
+            .map(|(_, requirement)| requirement)
+    }
+
+    fn requirements_with_parent<'a>(
+        &'a self,
+        env: &'a ResolverEnvironment,
+        mode: DependencyMode,
+    ) -> impl Iterator<Item = (Option<&'a RequestedRequirements>, Cow<'a, Requirement>)> + 'a {
         match mode {
             // Include all direct and transitive requirements, with constraints and overrides applied.
             DependencyMode::Transitive => Either::Left(
@@ -182,13 +203,15 @@ impl Manifest {
                                 requirement
                                     .evaluate_markers(env.marker_environment(), lookahead.extras())
                             })
+                            .map(move |requirement| (Some(lookahead), requirement))
                     })
                     .chain(
                         self.modifiers
                             .apply(DependencyModifierScope::Global, &self.requirements)
                             .filter(move |requirement| {
                                 requirement.evaluate_markers(env.marker_environment(), &[])
-                            }),
+                            })
+                            .map(|requirement| (None, requirement)),
                     )
                     .chain(
                         self.constraints
@@ -197,7 +220,7 @@ impl Manifest {
                             .filter(move |requirement| {
                                 requirement.evaluate_markers(env.marker_environment(), &[])
                             })
-                            .map(Cow::Borrowed),
+                            .map(|requirement| (None, Cow::Borrowed(requirement))),
                     ),
             ),
             // Include direct requirements, with constraints and overrides applied.
@@ -208,7 +231,8 @@ impl Manifest {
                     .filter(|requirement| !self.modifiers.is_excluded(&requirement.name))
                     .filter(move |requirement| {
                         requirement.evaluate_markers(env.marker_environment(), &[])
-                    }),
+                    })
+                    .map(|requirement| (None, requirement)),
             ),
         }
     }

@@ -7,7 +7,7 @@ use tracing::trace;
 
 use uv_configuration::{Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution::{DistributionDatabase, Reporter};
-use uv_distribution_types::{Dist, Identifier, Requirement, RequirementSource};
+use uv_distribution_types::{Dist, Identifier, Requirement, RequirementScope, RequirementSource};
 use uv_resolver::{InMemoryIndex, MetadataResponse, ResolverEnvironment};
 use uv_types::{BuildContext, HashStrategy, HashVerification, RequestedRequirements};
 
@@ -219,14 +219,17 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                 metadata
                     .dependency_groups
                     .into_iter()
-                    .filter_map(|(group, dependencies)| {
-                        if requirement.groups.contains(&group) {
-                            Some(dependencies)
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten(),
+                    .filter(|(group, _)| requirement.groups.contains(group))
+                    .flat_map(|(group, dependencies)| {
+                        let scope = RequirementScope::Group {
+                            package: package.clone(),
+                            group,
+                        };
+                        Box::into_iter(dependencies).map(move |dependency| Requirement {
+                            scope: scope.clone(),
+                            ..dependency
+                        })
+                    }),
             )
             .map(|dependency| {
                 if dependency.name == requirement.name {

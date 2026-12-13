@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use jiff::Timestamp;
 use pubgrub::Ranges;
+use rustc_hash::FxHashMap;
 use tracing::{instrument, trace};
 
 use uv_client::{FlatIndexEntry, OwnedArchive, SimpleDetailMetadata, VersionFiles};
@@ -28,6 +29,7 @@ use crate::prioritized_distribution::{
     SourceDistCompatibility, WheelCompatibility,
 };
 use crate::yanks::AllowedYanks;
+use crate::{ResolverEnvironment, UniversalMarker};
 
 /// A map from versions to distributions.
 #[derive(Debug)]
@@ -53,7 +55,7 @@ impl VersionMap {
         index_route: IndexRoute,
         tags: Option<Tags>,
         requires_python: RequiresPython,
-        allowed_yanks: AllowedYanks,
+        allowed_yanks: &AllowedYanks,
         hasher: HashStrategy,
         included_version_cutoff: Option<Timestamp>,
         available_version_cutoff: Option<Timestamp>,
@@ -109,7 +111,10 @@ impl VersionMap {
                 index_route,
                 proxy_mapping_error: OnceLock::new(),
                 tags,
-                allowed_yanks,
+                allowed_yanks: allowed_yanks
+                    .for_package(package_name)
+                    .map(|(version, &marker)| (version.clone(), AllowedYank::new(marker)))
+                    .collect(),
                 hasher,
                 requires_python,
                 included_version_cutoff,
@@ -145,11 +150,16 @@ impl VersionMap {
         }
     }
 
-    /// Return the [`DistFile`] for the given version, if any.
-    pub(crate) fn get(&self, version: &Version) -> Option<&PrioritizedDist> {
+    /// Return the prioritized files for a version. With no environment, include files
+    /// permitted by any fork for queries about hashes or upload times.
+    pub(crate) fn get(
+        &self,
+        version: &Version,
+        env: Option<&ResolverEnvironment>,
+    ) -> Option<&PrioritizedDist> {
         match self.inner {
             VersionMapInner::Eager(ref eager) => eager.map.get(version),
-            VersionMapInner::Lazy(ref lazy) => lazy.get(version),
+            VersionMapInner::Lazy(ref lazy) => lazy.get(version, env),
         }
     }
 
@@ -242,10 +252,7 @@ impl VersionMap {
                 VersionMapInner::Lazy(ref lazy) => {
                     either::Either::Right(lazy.map.get(version).into_iter().map(move |entry| {
                         let version_map_dist = VersionMapDistHandle {
-                            inner: VersionMapDistHandleInner::Lazy {
-                                lazy,
-                                dist: &entry.dist,
-                            },
+                            inner: VersionMapDistHandleInner::Lazy { lazy, entry },
                         };
                         (&entry.version, version_map_dist)
                     }))
@@ -267,10 +274,7 @@ impl VersionMap {
                     either::Either::Right(lazy.map.range(BoundingRange::from(range)).iter().map(
                         |entry| {
                             let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Lazy {
-                                    lazy,
-                                    dist: &entry.dist,
-                                },
+                                inner: VersionMapDistHandleInner::Lazy { lazy, entry },
                             };
                             (&entry.version, version_map_dist)
                         },
@@ -294,12 +298,7 @@ impl VersionMap {
 
     /// Return the [`Hashes`] for the given version, if any.
     pub(crate) fn hashes(&self, version: &Version) -> Option<&[HashDigest]> {
-        match self.inner {
-            VersionMapInner::Eager(ref eager) => {
-                eager.map.get(version).map(PrioritizedDist::hashes)
-            }
-            VersionMapInner::Lazy(ref lazy) => lazy.get(version).map(PrioritizedDist::hashes),
-        }
+        self.get(version, None).map(PrioritizedDist::hashes)
     }
 
     /// Returns the total number of distinct versions in this map.
@@ -352,7 +351,7 @@ enum VersionMapDistHandleInner<'a> {
     Eager(&'a PrioritizedDist),
     Lazy {
         lazy: &'a VersionMapLazy,
-        dist: &'a LazyPrioritizedDist,
+        entry: &'a VersionMapLazyEntry,
     },
 }
 
@@ -361,19 +360,24 @@ impl<'a> VersionMapDistHandle<'a> {
     fn is_included(&self) -> bool {
         match self.inner {
             VersionMapDistHandleInner::Eager(_) => true,
-            VersionMapDistHandleInner::Lazy { lazy, dist } => match (&dist.flat, &dist.simple) {
-                (Some(_), _) => true,
-                (None, Some(simple)) => lazy.any_file_materializable(simple),
-                (None, None) => false,
-            },
+            VersionMapDistHandleInner::Lazy { lazy, entry } => {
+                match (&entry.dist.flat, &entry.dist.simple) {
+                    (Some(_), _) => true,
+                    (None, Some(simple)) => lazy.any_file_materializable(simple),
+                    (None, None) => false,
+                }
+            }
         }
     }
 
     /// Returns a prioritized distribution from this handle.
-    pub(crate) fn prioritized_dist(&self) -> Option<&'a PrioritizedDist> {
+    pub(crate) fn prioritized_dist(
+        &self,
+        env: &ResolverEnvironment,
+    ) -> Option<&'a PrioritizedDist> {
         match self.inner {
             VersionMapDistHandleInner::Eager(dist) => Some(dist),
-            VersionMapDistHandleInner::Lazy { lazy, dist } => Some(lazy.get_lazy(dist)?),
+            VersionMapDistHandleInner::Lazy { lazy, entry } => lazy.get_lazy(entry, Some(env)),
         }
     }
 }
@@ -531,8 +535,8 @@ struct VersionMapLazy {
     included_version_cutoff: Option<Timestamp>,
     /// Files newer than this timestamp are considered unavailable, i.e., that they do not exist.
     available_version_cutoff: Option<Timestamp>,
-    /// Which yanked versions are allowed
-    allowed_yanks: AllowedYanks,
+    /// Cache the additional file selection only for versions with an exact pin.
+    allowed_yanks: FxHashMap<Version, AllowedYank>,
     /// The hashes of allowed distributions.
     hasher: HashStrategy,
     /// The `requires-python` constraint for the resolution.
@@ -556,6 +560,31 @@ impl RegistryFileCandidate {
     }
 }
 
+/// A pinned version can have a different best file when yanked files are allowed.
+#[derive(Debug)]
+struct AllowedYank {
+    marker: UniversalMarker,
+    dist: OnceLock<Option<PrioritizedDist>>,
+}
+
+impl AllowedYank {
+    fn new(marker: UniversalMarker) -> Self {
+        Self {
+            marker,
+            dist: OnceLock::new(),
+        }
+    }
+
+    fn applies(&self, env: &ResolverEnvironment) -> bool {
+        // Specific resolutions already filtered requirements and preferences by environment.
+        if !self.marker.has_conflict_marker() {
+            return env.included_by_marker(self.marker.pep508());
+        }
+        env.try_universal_markers()
+            .is_none_or(|marker| !marker.is_disjoint(self.marker))
+    }
+}
+
 impl VersionMapLazy {
     /// Returns the registry-provided metadata for the given version, if it exists.
     fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
@@ -572,8 +601,12 @@ impl VersionMapLazy {
     }
 
     /// Returns the distribution for the given version, if it exists.
-    fn get(&self, version: &Version) -> Option<&PrioritizedDist> {
-        self.get_lazy(&self.map.get(version)?.dist)
+    fn get(
+        &self,
+        version: &Version,
+        env: Option<&ResolverEnvironment>,
+    ) -> Option<&PrioritizedDist> {
+        self.get_lazy(self.map.get(version)?, env)
     }
 
     /// Returns an iterator over the versions with at least one file within the exclude-newer
@@ -592,7 +625,7 @@ impl VersionMapLazy {
 
     /// Returns whether at least one file keeps this version inside the candidate universe.
     ///
-    /// This mirrors the per-file cutoff handling in [`Self::get_simple`] without materializing the
+    /// This mirrors the per-file cutoff handling in [`Self::get_lazy`] without materializing the
     /// distribution, including the two cutoff modes' distinct handling of missing upload times.
     fn any_file_included(&self, simple: &SimplePrioritizedDist) -> bool {
         if self.included_version_cutoff.is_none() && self.available_version_cutoff.is_none() {
@@ -650,24 +683,23 @@ impl VersionMapLazy {
     ///
     /// When both a flat and simple distribution are present internally, they
     /// are merged automatically.
-    fn get_lazy<'p>(&'p self, lazy_dist: &'p LazyPrioritizedDist) -> Option<&'p PrioritizedDist> {
-        match (&lazy_dist.flat, &lazy_dist.simple) {
-            (Some(flat), Some(simple)) => self.get_simple(Some(flat), simple),
-            (Some(flat), None) => Some(flat),
-            (None, Some(simple)) => self.get_simple(None, simple),
-            (None, None) => None,
-        }
-    }
-
-    /// Given an optional starting point, return the final form of the
-    /// given simple distribution. If it wasn't initialized yet, then this
-    /// initializes it. If the distribution would otherwise be empty, this
-    /// returns `None`.
-    fn get_simple<'p>(
+    fn get_lazy<'p>(
         &'p self,
-        init: Option<&'p PrioritizedDist>,
-        simple: &'p SimplePrioritizedDist,
+        entry: &'p VersionMapLazyEntry,
+        env: Option<&ResolverEnvironment>,
     ) -> Option<&'p PrioritizedDist> {
+        let init = entry.dist.flat.as_ref();
+        let Some(simple) = &entry.dist.simple else {
+            return init;
+        };
+
+        // Prefetch and sibling forks share the version map. Cache file compatibility separately
+        // for the forks where the pin applies so that either can initialize the entry first.
+        let allowed = self
+            .allowed_yanks
+            .get(&entry.version)
+            .filter(|pin| env.is_none_or(|env| pin.applies(env)));
+        let cache = allowed.map_or(&simple.dist, |pin| &pin.dist);
         let get_or_init = || {
             let files = rkyv::deserialize::<VersionFiles, rkyv::rancor::Error>(
                 &self
@@ -736,7 +768,10 @@ impl VersionMapLazy {
                 };
 
                 // Prioritize amongst all available files.
-                let yanked = file.yanked.as_deref();
+                let yanked = file
+                    .yanked
+                    .as_deref()
+                    .filter(|yanked| yanked.is_yanked() && allowed.is_none());
                 let hashes = file.hashes.clone();
                 let candidate = match filename {
                     DistFilename::WheelFilename(filename) => {
@@ -815,7 +850,7 @@ impl VersionMapLazy {
                 Some(priority_dist)
             }
         };
-        simple.dist.get_or_init(get_or_init).as_ref()
+        cache.get_or_init(get_or_init).as_ref()
     }
 
     fn source_dist_compatibility(
@@ -838,17 +873,10 @@ impl VersionMapLazy {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NoBuild);
         }
 
-        // Check if yanked
         if let Some(yanked) = yanked {
-            if yanked.is_yanked()
-                && !self
-                    .allowed_yanks
-                    .contains(&filename.name, &filename.version)
-            {
-                return SourceDistCompatibility::Incompatible(IncompatibleSource::Yanked(
-                    yanked.clone(),
-                ));
-            }
+            return SourceDistCompatibility::Incompatible(IncompatibleSource::Yanked(
+                yanked.clone(),
+            ));
         }
 
         // Check if the filename is PEP 625-compliant.
@@ -889,11 +917,8 @@ impl VersionMapLazy {
             return WheelCompatibility::Incompatible(IncompatibleWheel::NoBinary);
         }
 
-        // Check if yanked
         if let Some(yanked) = yanked {
-            if yanked.is_yanked() && !self.allowed_yanks.contains(name, version) {
-                return WheelCompatibility::Incompatible(IncompatibleWheel::Yanked(yanked.clone()));
-            }
+            return WheelCompatibility::Incompatible(IncompatibleWheel::Yanked(yanked.clone()));
         }
 
         if filename.variant().is_some() && !uv_preview::is_enabled(PreviewFeature::WheelVariants) {

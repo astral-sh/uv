@@ -4707,6 +4707,95 @@ fn lock_project_with_excluded_scoped_override_prerelease() -> Result<()> {
     Ok(())
 }
 
+/// A Windows-only pin allows the yanked release on Windows while macOS still needs the
+/// latest unyanked release that satisfies its range.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_yanked_pin_across_markers() -> Result<()> {
+    let server = PackseServer::new("yanked/requires-package-yanked-and-unyanked-any.toml");
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "a>=0.1.0; sys_platform == 'darwin'",
+            "a==1.0.0; sys_platform == 'win32'",
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    warning: `a==1.0.0` is yanked
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--frozen")
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    a==0.1.0 ; sys_platform == 'darwin'
+        # via project
+    a==1.0.0 ; sys_platform == 'win32'
+        # via project
+    ");
+
+    Ok(())
+}
+
+/// Neither a conflicting extra nor a conflicting group can authorize a yanked version for
+/// the unpinned group, even when both pin the same version.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_yanked_pin_across_conflicts() -> Result<()> {
+    let server = PackseServer::new("yanked/requires-package-yanked-and-unyanked-any.toml");
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        legacy = ["a==1.0.0"]
+
+        [dependency-groups]
+        pinned = ["a==1.0.0"]
+        current = ["a>=0.1.0"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "legacy" }, { group = "pinned" }, { group = "current" }]]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    warning: `a==1.0.0` is yanked
+    ");
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--frozen")
+        .arg("--only-group")
+        .arg("current")
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    a==0.1.0
+    ");
+
+    Ok(())
+}
+
 /// Lock a project with an explicitly pinned yanked release from a scoped override.
 #[cfg(feature = "test-universal")]
 #[test]

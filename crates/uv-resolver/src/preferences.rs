@@ -183,9 +183,15 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Return the [`UniversalMarker`] associated with the entry.
-    pub(crate) fn marker(&self) -> &UniversalMarker {
-        &self.marker
+    /// Only the lockfile and sibling forks identify a preferred resolution fork. A marker in
+    /// `requirements.txt` scopes the pin but does not describe a fork for preference ordering.
+    pub(crate) fn fork_marker(&self) -> UniversalMarker {
+        match self.source {
+            PreferenceSource::RequirementsTxt | PreferenceSource::Environment => {
+                UniversalMarker::TRUE
+            }
+            PreferenceSource::Lock | PreferenceSource::Resolver => self.marker,
+        }
     }
 
     /// Return the [`IndexUrl`] associated with the entry, if any.
@@ -248,7 +254,7 @@ impl Preferences {
             // Flatten the list of markers into individual entries.
             if preference.fork_markers.is_empty() {
                 map.entry(preference.name).or_default().push(Entry {
-                    marker: UniversalMarker::TRUE,
+                    marker: UniversalMarker::from_combined(preference.marker),
                     index: preference.index,
                     pin: Pin {
                         version: preference.version,

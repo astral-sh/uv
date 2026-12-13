@@ -1119,7 +1119,7 @@ impl PubGrubReportFormatter<'_> {
         let publish_date = version_maps
             .iter()
             .filter_map(|version_map| {
-                version_map.get(&version).and_then(|prioritized| {
+                version_map.get(&version, None).and_then(|prioritized| {
                     prioritized
                         .files()
                         .filter_map(|file| file.upload_time_utc_ms)

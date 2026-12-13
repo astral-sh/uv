@@ -218,7 +218,7 @@ impl CandidateSelector {
                 // Sort the preferences by priority.
                 let highest = self.use_highest_version(package_name, env);
                 preferences.sort_by_key(|entry| {
-                    let marker = entry.marker();
+                    let marker = entry.fork_marker();
 
                     // Prefer preferences that match the current environment.
                     let matches_env = env.included_by_marker(marker.pep508());
@@ -249,6 +249,7 @@ impl CandidateSelector {
             installed_packages,
             reinstall,
             prerelease_selection,
+            env,
             tags,
         )
     }
@@ -262,6 +263,7 @@ impl CandidateSelector {
         installed_packages: &'a InstalledPackages,
         reinstall: bool,
         prerelease_selection: PrereleaseSelection,
+        env: &ResolverEnvironment,
         tags: Option<&Tags>,
     ) -> Option<Candidate<'a>> {
         for (version, source) in preferences {
@@ -333,10 +335,11 @@ impl CandidateSelector {
             }
 
             // Check for a remote distribution that matches the preferred version
-            if let Some((version_map, file)) = version_maps
-                .iter()
-                .find_map(|version_map| version_map.get(version).map(|dist| (version_map, dist)))
-            {
+            if let Some((version_map, file)) = version_maps.iter().find_map(|version_map| {
+                version_map
+                    .get(version, Some(env))
+                    .map(|dist| (version_map, dist))
+            }) {
                 // If the preferred version has a local variant, prefer that.
                 if version_map.local() {
                     for local in version_map
@@ -353,7 +356,7 @@ impl CandidateSelector {
                         if !range.contains(local) {
                             continue;
                         }
-                        if let Some(dist) = version_map.get(local) {
+                        if let Some(dist) = version_map.get(local, Some(env)) {
                             debug!("Preferring local version `{package_name}` (v{local})");
                             return Some(Candidate::new(
                                 package_name,
@@ -547,6 +550,7 @@ impl CandidateSelector {
                     range,
                     prerelease_candidates,
                     highest,
+                    env,
                 )
             } else {
                 Self::select_candidate(
@@ -572,6 +576,7 @@ impl CandidateSelector {
                     range,
                     prerelease_candidates,
                     highest,
+                    env,
                 )
             }
         } else {
@@ -583,6 +588,7 @@ impl CandidateSelector {
                         range,
                         prerelease_candidates,
                         highest,
+                        env,
                     )
                 })
             } else {
@@ -593,6 +599,7 @@ impl CandidateSelector {
                         range,
                         prerelease_candidates,
                         highest,
+                        env,
                     )
                 })
             }
@@ -630,6 +637,7 @@ impl CandidateSelector {
         range: &Range<Version>,
         prerelease_candidates: PrereleaseCandidates,
         highest: bool,
+        env: &ResolverEnvironment,
     ) -> Option<Candidate<'a>> {
         let segments = range.iter();
         let segments = if highest {
@@ -668,7 +676,7 @@ impl CandidateSelector {
                 if !cursor.contains(version) {
                     continue;
                 }
-                let Some(dist) = maybe_dist.prioritized_dist() else {
+                let Some(dist) = maybe_dist.prioritized_dist(env) else {
                     continue;
                 };
                 trace!(

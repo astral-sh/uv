@@ -265,7 +265,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                                 self.fetcher.client().index_locations().route_for(index),
                                 self.tags.clone(),
                                 self.requires_python.clone(),
-                                self.allowed_yanks.clone(),
+                                &self.allowed_yanks,
                                 self.hasher.clone(),
                                 included_version_cutoff,
                                 available_version_cutoff,
