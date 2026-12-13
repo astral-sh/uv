@@ -36,7 +36,10 @@ impl MarkerEnvironment {
             CanonicalMarkerValueVersion::ImplementationVersion => {
                 &self.implementation_version().version
             }
-            CanonicalMarkerValueVersion::PythonFullVersion => &self.python_full_version().version,
+            CanonicalMarkerValueVersion::PythonFullVersion
+            | CanonicalMarkerValueVersion::PythonFullVersionWithSuffix => {
+                &self.python_full_version().version
+            }
         }
     }
 

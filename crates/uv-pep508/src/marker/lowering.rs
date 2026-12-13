@@ -13,13 +13,18 @@ pub enum CanonicalMarkerValueVersion {
     ImplementationVersion,
     /// `python_full_version`
     PythonFullVersion,
+    /// The interpreter's full version for bounds that distinguish releases
+    /// with the same major, minor and patch numbers.
+    PythonFullVersionWithSuffix,
 }
 
 impl Display for CanonicalMarkerValueVersion {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ImplementationVersion => f.write_str("implementation_version"),
-            Self::PythonFullVersion => f.write_str("python_full_version"),
+            Self::PythonFullVersion | Self::PythonFullVersionWithSuffix => {
+                f.write_str("python_full_version")
+            }
         }
     }
 }
@@ -28,7 +33,8 @@ impl From<CanonicalMarkerValueVersion> for MarkerValueVersion {
     fn from(value: CanonicalMarkerValueVersion) -> Self {
         match value {
             CanonicalMarkerValueVersion::ImplementationVersion => Self::ImplementationVersion,
-            CanonicalMarkerValueVersion::PythonFullVersion => Self::PythonFullVersion,
+            CanonicalMarkerValueVersion::PythonFullVersion
+            | CanonicalMarkerValueVersion::PythonFullVersionWithSuffix => Self::PythonFullVersion,
         }
     }
 }

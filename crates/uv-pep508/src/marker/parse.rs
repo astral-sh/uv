@@ -203,7 +203,7 @@ pub(super) enum ParsedMarker {
 }
 
 impl ParsedMarker {
-    fn into_tree(self) -> MarkerTree {
+    pub(super) fn into_tree(self) -> MarkerTree {
         let (key, version) = match self {
             Self::Expression(expr) => return MarkerTree::expression(expr),
             Self::InvertedTildeEqual { key, version } => (key, version),
@@ -222,30 +222,28 @@ impl ParsedMarker {
             MarkerValueVersion::PythonFullVersion | MarkerValueVersion::ImplementationVersion => 2,
         };
         let prefix = Version::new(version.release().iter().take(prefix_len));
-        let lower = MarkerTree::expression(MarkerExpression::Version {
-            key,
-            specifier: VersionSpecifier::greater_than_equal_version(prefix),
-        });
-
-        // The candidate must be at least the interpreter version. With release-only
-        // bounds, a candidate like 3.12.1rc1 falls short of 3.12.1.
+        let version = version.without_local();
         let release = version.only_release();
-        let upper = if version >= release {
-            VersionSpecifier::less_than_equal_version(release)
-        } else if key == MarkerValueVersion::ImplementationVersion
-            && let [major, minor, patch] = *release.only_release_trimmed().release()
-        {
-            // The resolver retains prereleases in `implementation_version`, so
-            // `<3.12.1` would admit 3.12.1rc2. Cap the range at the preceding
-            // release instead. Trimming guarantees the patch is nonzero.
-            VersionSpecifier::less_than_equal_version(Version::new([major, minor, patch - 1]))
-        } else {
-            VersionSpecifier::less_than_version(release)
+        let upper = match key {
+            // The major.minor value cannot have a suffix.
+            MarkerValueVersion::PythonVersion if version < release => {
+                VersionSpecifier::less_than_version(release)
+            }
+            MarkerValueVersion::PythonVersion => VersionSpecifier::less_than_equal_version(release),
+            MarkerValueVersion::PythonFullVersion | MarkerValueVersion::ImplementationVersion => {
+                VersionSpecifier::less_than_equal_version(version)
+            }
         };
-        lower.and(MarkerTree::expression(MarkerExpression::Version {
-            key,
-            specifier: upper,
-        }))
+        // Implementation versions retain their suffixes, so include prereleases
+        // of the first patch in the series, e.g. 3.14.0rc1 for 3.14.1.
+        let lower = if key == MarkerValueVersion::ImplementationVersion {
+            prefix.with_dev(Some(0))
+        } else {
+            prefix
+        };
+        let bound =
+            |specifier| MarkerTree::expression(MarkerExpression::inverted_version(key, specifier));
+        bound(VersionSpecifier::greater_than_equal_version(lower)).and(bound(upper))
     }
 }
 
@@ -707,10 +705,9 @@ fn parse_inverted_version_expr(
         }
     };
 
-    Some(ParsedMarker::Expression(MarkerExpression::Version {
-        key,
-        specifier,
-    }))
+    Some(ParsedMarker::Expression(
+        MarkerExpression::inverted_version(key, specifier),
+    ))
 }
 
 /// Creates an instance of [`MarkerExpression::Extra`] with the given values, falling back to

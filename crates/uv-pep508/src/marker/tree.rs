@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use version_ranges::Ranges;
 
 use uv_normalize::{ExtraName, GroupName};
-use uv_pep440::{Version, VersionParseError, VersionSpecifier};
+use uv_pep440::{Operator, Version, VersionParseError, VersionSpecifier};
 
 use super::algebra::{Edges, INTERNER, InternerGuard, NodeId, Variable};
 use super::simplify;
@@ -502,9 +502,15 @@ impl Display for MarkerValueExtra {
 pub enum MarkerExpression {
     /// A version expression, e.g. `<version key> <version op> <quoted PEP 440 version>`.
     ///
-    /// Inverted version expressions, such as `<version> <version op> <version key>`, are also
-    /// normalized to this form.
+    /// Inverted version expressions are also normalized to this form when
+    /// flipping the operands preserves their meaning.
     Version {
+        key: MarkerValueVersion,
+        specifier: VersionSpecifier,
+    },
+    /// An ordered bound with the candidate on the left, e.g. `'3.14rc2' >= python_full_version`.
+    /// The specifier is stored in key-first order for comparison.
+    InvertedVersion {
         key: MarkerValueVersion,
         specifier: VersionSpecifier,
     },
@@ -655,10 +661,36 @@ impl MarkerExpression {
         Self::parse_reporter(s, &mut TracingReporter)
     }
 
+    /// A reversed bound can distinguish versions within a single Python release.
+    /// Keep the direction when normalizing to a release-only specifier would
+    /// lose the cutoff, including the boundary between a final and a post-release.
+    pub(super) fn inverted_version(key: MarkerValueVersion, specifier: VersionSpecifier) -> Self {
+        let has_suffix = specifier.any_prerelease() || specifier.version().is_post();
+        let keep_direction = match specifier.operator() {
+            Operator::LessThanEqual | Operator::GreaterThan => {
+                has_suffix || key == MarkerValueVersion::PythonFullVersion
+            }
+            Operator::LessThan | Operator::GreaterThanEqual => has_suffix,
+            Operator::Equal
+            | Operator::ExactEqual
+            | Operator::NotEqual
+            | Operator::TildeEqual
+            | Operator::EqualStar
+            | Operator::NotEqualStar => false,
+        };
+        if key != MarkerValueVersion::PythonVersion && keep_direction {
+            Self::InvertedVersion { key, specifier }
+        } else {
+            Self::Version { key, specifier }
+        }
+    }
+
     /// Return the kind of this marker expression.
     pub(crate) fn kind(&self) -> MarkerExpressionKind {
         match self {
-            Self::Version { key, .. } => MarkerExpressionKind::Version(*key),
+            Self::Version { key, .. } | Self::InvertedVersion { key, .. } => {
+                MarkerExpressionKind::Version(*key)
+            }
             Self::VersionIn { key, .. } => MarkerExpressionKind::VersionIn(*key),
             Self::String { key, .. } => MarkerExpressionKind::String(*key),
             Self::List { pair, .. } => MarkerExpressionKind::List(pair.key()),
@@ -676,10 +708,23 @@ fn quoted(value: &str) -> impl Display {
 impl Display for MarkerExpression {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Version { key, specifier } => {
+            Self::Version { key, specifier } | Self::InvertedVersion { key, specifier } => {
                 let (op, version) = (specifier.operator(), specifier.version());
-                if op == &uv_pep440::Operator::EqualStar || op == &uv_pep440::Operator::NotEqualStar
-                {
+                if matches!(self, Self::InvertedVersion { .. }) {
+                    match op {
+                        Operator::LessThan => return write!(f, "'{version}' > {key}"),
+                        Operator::LessThanEqual => return write!(f, "'{version}' >= {key}"),
+                        Operator::GreaterThan => return write!(f, "'{version}' < {key}"),
+                        Operator::GreaterThanEqual => return write!(f, "'{version}' <= {key}"),
+                        Operator::Equal
+                        | Operator::ExactEqual
+                        | Operator::NotEqual
+                        | Operator::TildeEqual
+                        | Operator::EqualStar
+                        | Operator::NotEqualStar => {}
+                    }
+                }
+                if op.is_star() {
                     return write!(f, "{key} {op} '{version}.*'");
                 }
                 write!(f, "{key} {op} '{version}'")
@@ -1095,8 +1140,23 @@ impl MarkerTree {
             MarkerTreeKind::True => return true,
             MarkerTreeKind::False => return false,
             MarkerTreeKind::Version(marker) => {
+                // Compare ordinary Python API markers by release. A compatible-release
+                // cutoff can additionally distinguish versions within that release.
+                let version = env.get_version(marker.key());
+                let release;
+                let version = if marker.key() == CanonicalMarkerValueVersion::PythonFullVersion
+                    && (version.any_prerelease()
+                        || version.is_post()
+                        || version.is_local()
+                        || version.epoch() != 0)
+                {
+                    release = version.only_release();
+                    &release
+                } else {
+                    version
+                };
                 for (range, tree) in marker.edges() {
-                    if range.contains(env.get_version(marker.key())) {
+                    if range.contains(version) {
                         return tree.evaluate_reporter_impl(env, extras, reporter);
                     }
                 }
@@ -3706,15 +3766,23 @@ mod test {
 
     #[test]
     fn test_inverted_tilde_equal_normalization() {
+        assert_simplifies(
+            "'3.14.0rc2' ~= python_full_version",
+            "'3.14.0rc2' ~= python_full_version",
+        );
+        assert_simplifies(
+            "'3.14.1+vendor' ~= python_full_version",
+            "'3.14.1' ~= python_full_version",
+        );
         // A single release segment is valid on the candidate side of `~=`.
         assert_eq!(m("'3' ~= python_version"), m("python_version == '3.0'"));
         assert_eq!(
             m("'3.9' ~= python_full_version"),
-            m("python_full_version == '3.9.0'")
+            m("python_full_version == '3.9.0' and '3.9' >= python_full_version")
         );
         assert_eq!(
             m("'3.12.99' ~= python_full_version"),
-            m("python_full_version >= '3.12' and python_full_version <= '3.12.99'")
+            m("python_full_version >= '3.12' and '3.12.99' >= python_full_version")
         );
         assert_eq!(
             m("'3.9' ~= python_version"),
@@ -3726,21 +3794,72 @@ mod test {
         );
         assert_eq!(
             m("'7.3.15' ~= implementation_version"),
-            m("implementation_version >= '7.3' and implementation_version <= '7.3.15'")
+            m("'7.3.dev0' <= implementation_version and implementation_version <= '7.3.15'")
         );
         assert_eq!(
             m("'2.4+vendor' ~= implementation_version"),
-            m("implementation_version == '2.4.0'")
+            m("'2.4.dev0' <= implementation_version and implementation_version <= '2.4'")
         );
         assert_eq!(
             m("'3.14.5b1' ~= implementation_version"),
-            m("implementation_version >= '3.14' and implementation_version <= '3.14.4'")
-        );
-        assert_eq!(
-            m("'3.12.1rc1' ~= python_full_version"),
-            m("python_full_version >= '3.12' and python_full_version < '3.12.1'")
+            m("'3.14.dev0' <= implementation_version and '3.14.5b1' >= implementation_version")
         );
         assert!(m("'1!3.12.99' ~= python_full_version").is_false());
+        let marker = m("'3.12.99' ~= python_full_version");
+        assert!(
+            m("python_full_version == '3.12.1'")
+                .and(marker.negate())
+                .is_false()
+        );
+        assert!(m("python_full_version >= '3.13'").and(marker).is_false());
+    }
+
+    /// The interpreter supplies the specifier, including its prerelease or post-release suffix.
+    /// The same cutoff must survive serialization of both sides of a resolver fork.
+    #[test_case("3.14.0rc1", "3.14.0rc2", true)]
+    #[test_case("3.14.0rc2", "3.14.0rc1", false)]
+    #[test_case("3.14.0rc2", "3.14.0", true)]
+    #[test_case("3.14.0", "3.14.0", true)]
+    #[test_case("3.14.0", "3.14.0rc2", false)]
+    #[test_case("3.14.0rc1", "3.14.1+vendor", true)]
+    #[test_case("3.12.1rc1", "3.12.1rc2+vendor", true)]
+    #[test_case("3.12.1rc2", "3.12.1rc1", false)]
+    #[test_case("3.12.1.post1", "3.12.1.post1", true)]
+    #[test_case("3.12.1.post2", "3.12.1.post1", false)]
+    #[test_case("3.12.1.post1", "3.12.1", false)]
+    #[test_case("3.13.9", "3.14.0rc2", false)]
+    fn inverted_tilde_equal_suffixes(
+        interpreter: &str,
+        candidate: &str,
+        expected: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let version = interpreter.parse::<Version>()?;
+        let env = env37()
+            .with_python_full_version(version.clone())
+            .with_implementation_version(version);
+        for key in ["implementation_version", "python_full_version"] {
+            let marker = m(&format!("'{candidate}' ~= {key}"));
+            assert_eq!(marker.evaluate(&env, &[]), expected, "{key}");
+            assert_eq!(marker.negate().evaluate(&env, &[]), !expected, "{key}");
+            for tree in [marker, marker.negate()] {
+                assert_eq!(tree.try_to_string().as_deref().map(m), Some(tree));
+            }
+        }
+        Ok(())
+    }
+
+    /// A release-only Python constraint and a compatible-release cutoff can
+    /// select different subsets of the same Python release.
+    #[test]
+    fn inverted_tilde_equal_with_python_release() -> Result<(), Box<dyn std::error::Error>> {
+        let env = env37().with_python_full_version("3.14.0rc2".parse::<Version>()?);
+        let release = m("python_full_version >= '3.14'");
+        assert!(release.evaluate(&env, &[]));
+        assert_eq!(m("python_full_version >= '3.14.0rc3'"), release);
+        let cutoff = m("'3.14.0rc1' ~= python_full_version");
+        assert!(!release.and(cutoff).evaluate(&env, &[]));
+        assert!(release.and(cutoff.negate()).evaluate(&env, &[]));
+        Ok(())
     }
 
     /// This tests marker implication.

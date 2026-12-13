@@ -2,8 +2,8 @@ use tracing::debug;
 
 use uv_pep508::MarkerEnvironment;
 
-/// A wrapper type around [`MarkerEnvironment`] that ensures the Python version markers are
-/// release-only, to match the resolver's semantics.
+/// A marker environment for resolution. Keep the full Python version so the
+/// marker tree can distinguish individual prereleases at a compatible-release cutoff.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ResolverMarkerEnvironment(MarkerEnvironment);
 
@@ -26,18 +26,6 @@ impl From<MarkerEnvironment> for ResolverMarkerEnvironment {
                 value.python_version()
             );
             value.with_python_version(python_version)
-        };
-
-        // Strip `python_full_version`.
-        let python_full_version = value.python_full_version().only_release();
-        let value = if python_full_version == **value.python_full_version() {
-            value
-        } else {
-            debug!(
-                "Stripping pre-release from `python_full_version`: {}",
-                value.python_full_version()
-            );
-            value.with_python_full_version(python_full_version)
         };
 
         Self(value)
