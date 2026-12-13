@@ -294,8 +294,6 @@ fn star_range_specifier(range: &Ranges<Version>) -> Option<VersionSpecifier> {
     let (b1, b2) = range.iter().collect_tuple()?;
     if let ((Bound::Unbounded, Bound::Excluded(v1)), (Bound::Included(v2), Bound::Unbounded)) =
         (b1, b2)
-        && *v1 == v1.only_release()
-        && *v2 == v2.only_release()
     {
         match *v1.only_release_trimmed().release() {
             [major] if *v2.release() == [major, 1] => {

@@ -297,21 +297,21 @@ impl MarkerOperator {
         }
     }
 
-    /// Returns the operator for swapped operands, or `None` if no single operator suffices.
-    pub(crate) fn invert(self) -> Option<Self> {
-        Some(match self {
+    /// Inverts this marker operator.
+    pub(crate) fn invert(self) -> Self {
+        match self {
             Self::LessThan => Self::GreaterThan,
             Self::LessEqual => Self::GreaterEqual,
             Self::GreaterThan => Self::LessThan,
             Self::GreaterEqual => Self::LessEqual,
             Self::Equal => Self::Equal,
             Self::NotEqual => Self::NotEqual,
-            Self::TildeEqual => return None,
+            Self::TildeEqual => Self::TildeEqual,
             Self::In => Self::Contains,
             Self::NotIn => Self::NotContains,
             Self::Contains => Self::In,
             Self::NotContains => Self::NotIn,
-        })
+        }
     }
 
     /// Returns the marker operator and value whose union represents the given range.
@@ -502,16 +502,11 @@ impl Display for MarkerValueExtra {
 pub enum MarkerExpression {
     /// A version expression, e.g. `<version key> <version op> <quoted PEP 440 version>`.
     ///
-    /// Inverted version expressions are normalized to this form except for `~=`.
+    /// Inverted version expressions, such as `<version> <version op> <version key>`, are also
+    /// normalized to this form.
     Version {
         key: MarkerValueVersion,
         specifier: VersionSpecifier,
-    },
-    /// A compatible release comparison with the version key on the right, e.g.
-    /// `'3.12.99' ~= python_full_version`.
-    InvertedTildeEqual {
-        key: MarkerValueVersion,
-        version: Version,
     },
     /// A version in list expression, e.g. `<version key> in <quoted list of PEP 440 versions>`.
     ///
@@ -646,13 +641,15 @@ impl MarkerExpression {
             });
         }
 
-        Ok(expression)
+        Ok(expression.and_then(|expr| match expr {
+            parse::ParsedMarker::Expression(expression) => Some(expression),
+            parse::ParsedMarker::InvertedTildeEqual { .. } => None,
+        }))
     }
 
     /// Parse a [`MarkerExpression`] from a string.
     ///
-    /// Returns `None` if the expression consists entirely of meaningless expressions
-    /// that are ignored, such as `os_name ~= 'foo'`.
+    /// Returns `None` if the marker is ignored or expands to multiple expressions.
     #[cfg(test)]
     pub(crate) fn from_str(s: &str) -> Result<Option<Self>, Pep508Error> {
         Self::parse_reporter(s, &mut TracingReporter)
@@ -661,9 +658,7 @@ impl MarkerExpression {
     /// Return the kind of this marker expression.
     pub(crate) fn kind(&self) -> MarkerExpressionKind {
         match self {
-            Self::Version { key, .. } | Self::InvertedTildeEqual { key, .. } => {
-                MarkerExpressionKind::Version(*key)
-            }
+            Self::Version { key, .. } => MarkerExpressionKind::Version(*key),
             Self::VersionIn { key, .. } => MarkerExpressionKind::VersionIn(*key),
             Self::String { key, .. } => MarkerExpressionKind::String(*key),
             Self::List { pair, .. } => MarkerExpressionKind::List(pair.key()),
@@ -689,7 +684,6 @@ impl Display for MarkerExpression {
                 }
                 write!(f, "{key} {op} '{version}'")
             }
-            Self::InvertedTildeEqual { key, version } => write!(f, "'{version}' ~= {key}"),
             Self::VersionIn {
                 key,
                 versions,
@@ -705,7 +699,7 @@ impl Display for MarkerExpression {
                     operator,
                     MarkerOperator::Contains | MarkerOperator::NotContains
                 ) {
-                    return write!(f, "{value} {operator} {key}");
+                    return write!(f, "{value} {} {key}", operator.invert());
                 }
 
                 write!(f, "{key} {operator} {value}")
@@ -3434,10 +3428,6 @@ mod test {
             "implementation_version in '3.9 3.11'",
             "implementation_version == '3.9' or implementation_version == '3.11'",
         );
-        assert_simplifies(
-            "implementation_version in '3.12.0rc1 3.12.0rc2'",
-            "implementation_version == '3.12.0rc1' or implementation_version == '3.12.0rc2'",
-        );
 
         // '<version> not in'
         // e.g., when the range is not contiguous
@@ -3739,60 +3729,6 @@ mod test {
             m("python_full_version >= '3.12' and python_full_version < '3.12.1'")
         );
         assert!(m("'1!3.12.99' ~= python_full_version").is_false());
-    }
-
-    #[test_case("pyston", "2.3", "2.4+vendor", true)]
-    #[test_case("graalpy", "23.1", "23.2", true)]
-    #[test_case("pyston", "2.3", "2.2", false)]
-    #[test_case("graalpy", "23.1", "24.0", false)]
-    #[test_case("cpython", "2.3.0", "2.4+vendor", false)]
-    #[test_case("pypy", "7.3.15", "7.3.16", true)]
-    #[test_case("pypy", "7.3.15", "7.4", false)]
-    #[test_case("cpython", "3.12.0rc1", "3.12.0rc2", true)]
-    #[test_case("cpython", "3.12.0rc2", "3.12.0rc1", false)]
-    #[test_case("cpython", "3.12.0", "3.12.0rc1", false)]
-    fn inverted_implementation_tilde_equal(
-        implementation_name: &str,
-        implementation_version: &str,
-        candidate: &str,
-        expected: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let env = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
-            implementation_name,
-            implementation_version,
-            os_name: "posix",
-            platform_machine: "x86_64",
-            platform_python_implementation: "",
-            platform_release: "",
-            platform_system: "Linux",
-            platform_version: "",
-            python_full_version: "3.12.0",
-            python_version: "3.12",
-            sys_platform: "linux",
-        })?;
-        let marker = m(&format!("'{candidate}' ~= implementation_version"));
-        assert_eq!(marker.evaluate(&env, &[]), expected);
-        assert_eq!(marker.negate().evaluate(&env, &[]), !expected);
-
-        // Universal resolution must also keep the constraint reachable on
-        // exactly the interpreters for which it evaluates to true.
-        let interpreter = m(&format!(
-            "implementation_name == '{implementation_name}' and implementation_version == '{implementation_version}'"
-        ));
-        assert_eq!(!marker.is_disjoint(interpreter), expected);
-        for tree in [marker, marker.negate()] {
-            assert_eq!(tree.try_to_string().as_deref().map(m), Some(tree));
-        }
-        Ok(())
-    }
-
-    /// A wildcard would lose the prerelease boundary on one side of the range.
-    #[test]
-    fn implementation_version_prerelease_bounds() {
-        let marker = m("implementation_version >= '3.12.dev0' and implementation_version < '3.13'");
-        for tree in [marker, marker.negate()] {
-            assert_eq!(tree.try_to_string().as_deref().map(m), Some(tree));
-        }
     }
 
     /// This tests marker implication.

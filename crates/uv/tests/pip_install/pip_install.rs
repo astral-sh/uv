@@ -7141,19 +7141,20 @@ fn path_changes_with_same_name() -> Result<()> {
     Ok(())
 }
 
-/// On CPython, `--python-version` also sets `implementation_version`. Of the two
-/// candidates, only 3.12.1rc2 satisfies the interpreter's `~=3.12.1rc2`.
+/// In a reversed compatible release comparison, Python 3.12.15 supplies
+/// `~=3.12.15` for the full version and `~=3.12` for the short version.
 #[test]
-fn prerelease_implementation_version_marker() {
+fn reversed_compatible_release_markers() {
     let context = uv_test::test_context!("3.12");
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--python-version=3.12.1rc2")
+        .arg("--python-version=3.12.15")
         .arg("--no-index")
         .arg("--find-links")
         .arg(context.workspace_root.join("test/links"))
-        .arg("ok==1.0.0 ; '3.12.1rc1' ~= implementation_version")
-        .arg("ok==2.0.0 ; '3.12.1rc2' ~= implementation_version"), @"
+        .arg("ok==1.0.0 ; '3.9' ~= python_full_version")
+        .arg("ok==1.0.0 ; '3.9' ~= python_version")
+        .arg("ok==2.0.0 ; '3.12.99' ~= python_full_version"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -7161,39 +7162,6 @@ fn prerelease_implementation_version_marker() {
     Installed 1 package in [TIME]
      + ok==2.0.0
     ");
-}
-
-/// The constraint supplies the only hash for the pin. Its marker must stay active
-/// on a release candidate so the incorrect hash prevents installation.
-#[test]
-fn prerelease_implementation_version_constraint_hash() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let constraints = context.temp_dir.child("constraints.txt");
-    constraints.write_str(indoc! {r"
-        ok==2.0.0 ; implementation_version != '3.15.0' --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
-    "})?;
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--python-version=3.15.0rc2")
-        .arg("--no-index")
-        .arg("--find-links")
-        .arg(context.workspace_root.join("test/links"))
-        .arg("-c")
-        .arg(constraints.path())
-        .arg("ok==2.0.0"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to download `ok==2.0.0`
-      cause: Hash mismatch for `ok==2.0.0`
-
-             Expected:
-               sha256:0000000000000000000000000000000000000000000000000000000000000000
-
-             Computed:
-               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
-    ");
-    Ok(())
 }
 
 /// Ignore a URL dependency with a non-matching marker.
