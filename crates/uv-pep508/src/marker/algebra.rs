@@ -219,7 +219,7 @@ impl InternerGuard<'_> {
             MarkerExpression::Version { key, specifier } => match key {
                 MarkerValueVersion::ImplementationVersion => (
                     Variable::Version(CanonicalMarkerValueVersion::ImplementationVersion),
-                    Edges::from_specifier(specifier),
+                    Edges::from_implementation_specifier(specifier),
                 ),
                 MarkerValueVersion::PythonFullVersion => (
                     Variable::Version(CanonicalMarkerValueVersion::PythonFullVersion),
@@ -244,18 +244,20 @@ impl InternerGuard<'_> {
 
                 // In `'3.12.99' ~= key`, the key supplies the specifier. Its value must be
                 // at most 3.12.99 and match all but its last release segment. That means
-                // matching 3 for `python_version` and 3.12 for the full versions.
+                // matching 3 for `python_version` and 3.12 for `python_full_version`.
                 let prefix_len = match key {
                     MarkerValueVersion::PythonVersion => 1,
-                    MarkerValueVersion::PythonFullVersion
-                    | MarkerValueVersion::ImplementationVersion => 2,
+                    MarkerValueVersion::PythonFullVersion => 2,
+                    MarkerValueVersion::ImplementationVersion => {
+                        return self.inverted_implementation_tilde_equal(version);
+                    }
                 };
                 let prefix = Version::new(version.release().iter().take(prefix_len));
                 let lower = self.expression(MarkerExpression::Version {
                     key,
                     specifier: VersionSpecifier::greater_than_equal_version(prefix),
                 });
-                // The marker algebra uses release-only bounds. A candidate such as
+                // Python version markers use release-only bounds. A candidate such as
                 // `3.12.1rc1` falls short of the corresponding final release.
                 let release = version.only_release();
                 let upper = self.expression(MarkerExpression::Version {
@@ -277,11 +279,14 @@ impl InternerGuard<'_> {
             } => match key {
                 MarkerValueVersion::ImplementationVersion => (
                     Variable::Version(CanonicalMarkerValueVersion::ImplementationVersion),
-                    Edges::from_versions(versions, operator),
+                    Edges::from_versions(
+                        versions.into_iter().map(Version::without_local),
+                        operator,
+                    ),
                 ),
                 MarkerValueVersion::PythonFullVersion => (
                     Variable::Version(CanonicalMarkerValueVersion::PythonFullVersion),
-                    Edges::from_versions(versions, operator),
+                    Edges::from_versions(versions.iter().map(Version::only_release), operator),
                 ),
                 // Normalize `python_version` markers to `python_full_version` nodes.
                 MarkerValueVersion::PythonVersion => {
@@ -451,6 +456,40 @@ impl InternerGuard<'_> {
         };
 
         self.create_node(var, children)
+    }
+
+    /// Lower `'version' ~= implementation_version` to bounds on the interpreter.
+    fn inverted_implementation_tilde_equal(&mut self, version: Version) -> NodeId {
+        // Start at .dev0 to include prereleases of the first version in the
+        // series. For example, 3.12.1 satisfies ~=3.12.0rc1.
+        let version = version.without_local();
+        let compatible = |prefix_len| {
+            let lower = Version::new(version.release().iter().take(prefix_len)).with_dev(Some(0));
+            let range = Ranges::from_range_bounds(lower..=version.clone());
+            Edges::Version {
+                edges: Edges::from_range(&range),
+            }
+        };
+        let key = Variable::Version(CanonicalMarkerValueVersion::ImplementationVersion);
+        let full = self.create_node(key.clone(), compatible(2));
+
+        // get_interpreter_info.py extracts two segments from the cache tags of
+        // GraalPy and Pyston, so only the major version has to match for them.
+        let short = self.create_node(key, compatible(1));
+        if full == short {
+            return full;
+        }
+        let [graalpy, pyston] =
+            [arcstr::literal!("graalpy"), arcstr::literal!("pyston")].map(|value| {
+                self.expression(MarkerExpression::String {
+                    key: MarkerValueString::ImplementationName,
+                    operator: MarkerOperator::Equal,
+                    value,
+                })
+            });
+        let two_segments = self.or(graalpy, pyston);
+        let short = self.and(two_segments, short);
+        self.or(full, short)
     }
 
     /// Returns a decision node representing the disjunction of two nodes.
@@ -1412,6 +1451,30 @@ impl EdgeBuilder {
         }
     }
 
+    /// Implementation versions retain prerelease suffixes. Compare their bounds
+    /// directly so that serializing a marker or its complement preserves the cutoff.
+    fn from_implementation_specifier(specifier: VersionSpecifier) -> Self {
+        if *specifier.version() == specifier.version().only_release() {
+            return Self::from_specifier(specifier);
+        }
+
+        let version = specifier.version().clone().without_local();
+        let range = match specifier.operator() {
+            Operator::Equal | Operator::ExactEqual => Ranges::singleton(version),
+            Operator::NotEqual => Ranges::singleton(version).complement(),
+            Operator::LessThan => Ranges::strictly_lower_than(version),
+            Operator::LessThanEqual => Ranges::lower_than(version),
+            Operator::GreaterThan => Ranges::strictly_higher_than(version),
+            Operator::GreaterThanEqual => Ranges::higher_than(version),
+            Operator::TildeEqual | Operator::EqualStar | Operator::NotEqualStar => {
+                Ranges::from(specifier)
+            }
+        };
+        Self::Version {
+            edges: Self::from_range(&range),
+        }
+    }
+
     /// Returns an [`Edges`] where values in the given range are `true`.
     ///
     /// Only for use when the `key` is a `PythonVersion`. Normalizes to `PythonFullVersion`.
@@ -1439,11 +1502,8 @@ impl EdgeBuilder {
     }
 
     /// Returns an [`Edges`] where values in the given range are `true`.
-    fn from_versions(versions: Vec<Version>, operator: ContainerOperator) -> Self {
+    fn from_versions(versions: impl Iterator<Item = Version>, operator: ContainerOperator) -> Self {
         let mut range: Ranges<Version> = versions
-            .into_iter()
-            // Containment uses release-only versions, just like comparison specifiers.
-            .map(|version| version.only_release())
             .map(|version| (Bound::Included(version.clone()), Bound::Included(version)))
             .collect();
 

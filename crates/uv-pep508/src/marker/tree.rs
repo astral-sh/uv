@@ -3434,6 +3434,10 @@ mod test {
             "implementation_version in '3.9 3.11'",
             "implementation_version == '3.9' or implementation_version == '3.11'",
         );
+        assert_simplifies(
+            "implementation_version in '3.12.0rc1 3.12.0rc2'",
+            "implementation_version == '3.12.0rc1' or implementation_version == '3.12.0rc2'",
+        );
 
         // '<version> not in'
         // e.g., when the range is not contiguous
@@ -3731,14 +3735,64 @@ mod test {
             m("python_full_version >= '3' and python_full_version < '3.13'")
         );
         assert_eq!(
-            m("'7.3.15' ~= implementation_version"),
-            m("implementation_version >= '7.3' and implementation_version <= '7.3.15'")
-        );
-        assert_eq!(
             m("'3.12.1rc1' ~= python_full_version"),
             m("python_full_version >= '3.12' and python_full_version < '3.12.1'")
         );
         assert!(m("'1!3.12.99' ~= python_full_version").is_false());
+    }
+
+    #[test_case("pyston", "2.3", "2.4+vendor", true)]
+    #[test_case("graalpy", "23.1", "23.2", true)]
+    #[test_case("pyston", "2.3", "2.2", false)]
+    #[test_case("graalpy", "23.1", "24.0", false)]
+    #[test_case("cpython", "2.3.0", "2.4+vendor", false)]
+    #[test_case("pypy", "7.3.15", "7.3.16", true)]
+    #[test_case("pypy", "7.3.15", "7.4", false)]
+    #[test_case("cpython", "3.12.0rc1", "3.12.0rc2", true)]
+    #[test_case("cpython", "3.12.0rc2", "3.12.0rc1", false)]
+    #[test_case("cpython", "3.12.0", "3.12.0rc1", false)]
+    fn inverted_implementation_tilde_equal(
+        implementation_name: &str,
+        implementation_version: &str,
+        candidate: &str,
+        expected: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let env = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+            implementation_name,
+            implementation_version,
+            os_name: "posix",
+            platform_machine: "x86_64",
+            platform_python_implementation: "",
+            platform_release: "",
+            platform_system: "Linux",
+            platform_version: "",
+            python_full_version: "3.12.0",
+            python_version: "3.12",
+            sys_platform: "linux",
+        })?;
+        let marker = m(&format!("'{candidate}' ~= implementation_version"));
+        assert_eq!(marker.evaluate(&env, &[]), expected);
+        assert_eq!(marker.negate().evaluate(&env, &[]), !expected);
+
+        // Universal resolution must also keep the constraint reachable on
+        // exactly the interpreters for which it evaluates to true.
+        let interpreter = m(&format!(
+            "implementation_name == '{implementation_name}' and implementation_version == '{implementation_version}'"
+        ));
+        assert_eq!(!marker.is_disjoint(interpreter), expected);
+        for tree in [marker, marker.negate()] {
+            assert_eq!(tree.try_to_string().as_deref().map(m), Some(tree));
+        }
+        Ok(())
+    }
+
+    /// A wildcard would lose the prerelease boundary on one side of the range.
+    #[test]
+    fn implementation_version_prerelease_bounds() {
+        let marker = m("implementation_version >= '3.12.dev0' and implementation_version < '3.13'");
+        for tree in [marker, marker.negate()] {
+            assert_eq!(tree.try_to_string().as_deref().map(m), Some(tree));
+        }
     }
 
     /// This tests marker implication.

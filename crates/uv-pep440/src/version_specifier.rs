@@ -466,7 +466,7 @@ impl VersionSpecifier {
     /// does not match `python_full_version == 3.9.0a0` and so cannot simplify to `true`. However,
     /// its negation, `python_full_version > '3.9' and python_full_version <= '3.9'`, also does not
     /// match `3.9.0a0` and simplifies to `false`, which violates the algebra decision diagrams
-    /// rely on. For this reason we ignore pre-release versions entirely when evaluating markers.
+    /// rely on. For this reason we ignore pre-release versions when evaluating Python version markers.
     ///
     /// Note that `python_version` cannot take on pre-release values as it is truncated to just the
     /// major and minor version segments. Thus using release-only specifiers is definitely necessary
@@ -573,7 +573,8 @@ impl VersionSpecifier {
 
     /// Returns the version specifiers whose union represents the given range.
     ///
-    /// This function is not applicable to ranges involving pre-release versions.
+    /// Only combine release-only bounds into wildcard specifiers. Other bounds
+    /// must retain their suffixes when serialized as marker expressions.
     pub fn from_release_only_bounds(
         bounds: (Bound<&Version>, Bound<&Version>),
     ) -> impl Iterator<Item = Self> {
@@ -582,7 +583,9 @@ impl VersionSpecifier {
                 (Some(Self::equals_version(v1.clone())), None)
             }
             // `v >= 3.7 && v < 3.8` is equivalent to `v == 3.7.*`
-            (Bound::Included(v1), Bound::Excluded(v2)) => {
+            (Bound::Included(v1), Bound::Excluded(v2))
+                if *v1 == v1.only_release() && *v2 == v2.only_release() =>
+            {
                 match *v1.only_release_trimmed().release() {
                     [major] if *v2.only_release_trimmed().release() == [major, 1] => {
                         let version = Version::new([major, 0]);
