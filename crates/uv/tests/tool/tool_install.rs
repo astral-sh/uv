@@ -5949,6 +5949,43 @@ fn tool_install_lock_repeated_requirements() {
     ");
 }
 
+/// Packse sdists use Hatchling to build. The universal lock includes the stub Hatchling
+/// wheel for Python 3.13, but the build on Python 3.12 needs the vendored backend.
+#[test]
+fn tool_install_lock_build_requirements_use_host_tags() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+        entry_points = ["demo"]
+        requires = ["hatchling; python_version == '3.13'"]
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["cp313-cp313-any"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Installed 1 executable: demo
+    ");
+
+    Ok(())
+}
+
 /// Script overrides must be checked both when creating a tool lock and when reusing it.
 #[test]
 fn tool_install_lock_dynamic_version_scope() -> Result<()> {
