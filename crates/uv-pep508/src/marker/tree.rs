@@ -619,42 +619,6 @@ impl Display for ContainerOperator {
 }
 
 impl MarkerExpression {
-    /// Parse a [`MarkerExpression`] from a string with the given reporter.
-    #[cfg(test)]
-    fn parse_reporter(s: &str, reporter: &mut impl Reporter) -> Result<Option<Self>, Pep508Error> {
-        let mut chars = Cursor::new(s);
-        let expression = parse::parse_marker_key_op_value(
-            &mut chars,
-            parse::MarkerContext::Dependency,
-            reporter,
-        )?;
-        chars.eat_whitespace();
-        if let Some((pos, unexpected)) = chars.next() {
-            let input = chars.to_string();
-            return Err(Pep508Error {
-                message: Pep508ErrorSource::String(format!(
-                    "Unexpected character '{unexpected}', expected end of input"
-                )),
-                start: pos,
-                len: input.len() - pos,
-                input,
-            });
-        }
-
-        Ok(expression.and_then(|expr| match expr {
-            parse::ParsedMarker::Expression(expression) => Some(expression),
-            parse::ParsedMarker::InvertedTildeEqual { .. } => None,
-        }))
-    }
-
-    /// Parse a [`MarkerExpression`] from a string.
-    ///
-    /// Returns `None` if the marker is ignored or expands to multiple expressions.
-    #[cfg(test)]
-    pub(crate) fn from_str(s: &str) -> Result<Option<Self>, Pep508Error> {
-        Self::parse_reporter(s, &mut TracingReporter)
-    }
-
     /// Return the kind of this marker expression.
     pub(crate) fn kind(&self) -> MarkerExpressionKind {
         match self {
@@ -789,6 +753,31 @@ impl FromStr for MarkerTree {
 }
 
 impl MarkerTree {
+    /// Parse a single comparison, returning `None` if it was ignored.
+    #[cfg(test)]
+    pub(super) fn parse_single(s: &str) -> Result<Option<Self>, Pep508Error> {
+        let mut chars = Cursor::new(s);
+        let marker = parse::parse_marker_key_op_value(
+            &mut chars,
+            parse::MarkerContext::Dependency,
+            &mut TracingReporter,
+        )?;
+        chars.eat_whitespace();
+        if let Some((pos, unexpected)) = chars.next() {
+            let input = chars.to_string();
+            return Err(Pep508Error {
+                message: Pep508ErrorSource::String(format!(
+                    "Unexpected character '{unexpected}', expected end of input"
+                )),
+                start: pos,
+                len: input.len() - pos,
+                input,
+            });
+        }
+
+        Ok(marker)
+    }
+
     /// Finish a diagram operation by choosing a single representation on valid platforms.
     fn from_operation(operation: impl FnOnce(&mut InternerGuard<'_>) -> NodeId) -> Self {
         let mut interner = INTERNER.lock();
@@ -3173,14 +3162,12 @@ mod test {
     #[test]
     fn test_marker_expression() {
         assert_eq!(
-            MarkerExpression::from_str(r#"os_name == "nt""#)
-                .unwrap()
-                .unwrap(),
-            MarkerExpression::String {
+            MarkerTree::parse_single(r#"os_name == "nt""#).expect("valid marker"),
+            Some(MarkerTree::expression(MarkerExpression::String {
                 key: MarkerValueString::OsName,
                 operator: MarkerOperator::Equal,
-                value: arcstr::literal!("nt")
-            }
+                value: arcstr::literal!("nt"),
+            }))
         );
     }
 
@@ -3200,7 +3187,7 @@ mod test {
 
     #[test]
     fn test_marker_expression_to_long() {
-        let err = MarkerExpression::from_str(r#"os_name == "nt" and python_version >= "3.8""#)
+        let err = MarkerTree::parse_single(r#"os_name == "nt" and python_version >= "3.8""#)
             .unwrap_err()
             .to_string();
         assert_snapshot!(
@@ -3215,7 +3202,7 @@ mod test {
 
     #[test]
     fn test_marker_expression_non_ascii_trailing() {
-        let err = MarkerExpression::from_str(r#"os_name == "nt" αx"#)
+        let err = MarkerTree::parse_single(r#"os_name == "nt" αx"#)
             .unwrap_err()
             .to_string();
         assert_snapshot!(

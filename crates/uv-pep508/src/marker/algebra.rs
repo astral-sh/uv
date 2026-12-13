@@ -1938,12 +1938,15 @@ mod tests {
     use uv_pep440::{Version, VersionSpecifier};
 
     use super::{INTERNER, Interner, NodeId};
-    use crate::{MarkerExpression, MarkerValueVersion};
+    use crate::{
+        ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra, MarkerValueVersion,
+    };
 
     fn expr(s: &str) -> NodeId {
-        INTERNER
-            .lock()
-            .expression(MarkerExpression::from_str(s).unwrap().unwrap())
+        MarkerTree::parse_single(s)
+            .expect("valid marker")
+            .expect("marker was ignored")
+            .0
     }
 
     #[test]
@@ -1979,16 +1982,14 @@ mod tests {
     fn conjunction_cache_is_commutative() {
         let interner = Interner::default();
         let mut guard = interner.lock();
-        let left = guard.expression(
-            MarkerExpression::from_str("python_version >= '3.10'")
-                .expect("valid marker expression")
-                .expect("valid marker expression"),
-        );
-        let right = guard.expression(
-            MarkerExpression::from_str("extra == 'test'")
-                .expect("valid marker expression")
-                .expect("valid marker expression"),
-        );
+        let left = guard.expression(MarkerExpression::Version {
+            key: MarkerValueVersion::PythonVersion,
+            specifier: VersionSpecifier::greater_than_equal_version(Version::new([3, 10])),
+        });
+        let right = guard.expression(MarkerExpression::Extra {
+            name: MarkerValueExtra::Extra("test".parse().expect("valid extra name")),
+            operator: ExtraOperator::Equal,
+        });
         let result = guard.and(left, right);
         let entries = guard.state.cache.len();
         assert_eq!(guard.and(right, left).0, result.0);
@@ -2078,18 +2079,20 @@ mod tests {
     fn python_version_marker_u64_max() {
         // The parse error is converted to a warning and the condition is ignored.
         assert_eq!(
-            MarkerExpression::from_str("python_version > '3.18446744073709551615'").unwrap(),
+            MarkerTree::parse_single("python_version > '3.18446744073709551615'")
+                .expect("valid marker"),
             None,
         );
         assert_eq!(
-            MarkerExpression::from_str("python_version <= '3.18446744073709551615'").unwrap(),
+            MarkerTree::parse_single("python_version <= '3.18446744073709551615'")
+                .expect("valid marker"),
             None,
         );
 
         // `u64::MAX - 1` accepted
         assert!(
-            MarkerExpression::from_str("python_version > '3.18446744073709551614'")
-                .unwrap()
+            MarkerTree::parse_single("python_version > '3.18446744073709551614'")
+                .expect("valid marker")
                 .is_some()
         );
     }
