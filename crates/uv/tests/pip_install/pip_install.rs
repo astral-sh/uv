@@ -7141,6 +7141,28 @@ fn path_changes_with_same_name() -> Result<()> {
     Ok(())
 }
 
+/// On CPython, `--python-version` also sets `implementation_version`. Both markers
+/// use release-only bounds, so the resolver must compare against 3.12.1.
+#[test]
+fn prerelease_implementation_version_marker() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--python-version=3.12.1rc2")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("ok==1.0.0 ; '3.12.1rc1' ~= implementation_version")
+        .arg("ok==2.0.0 ; '3.12.1' ~= implementation_version"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+}
+
 /// Ignore a URL dependency with a non-matching marker.
 #[test]
 fn editable_url_with_marker() -> Result<()> {
