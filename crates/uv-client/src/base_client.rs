@@ -10,7 +10,7 @@ use http::header::{
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
 use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
 use reqwest_retry::Jitter;
 use reqwest_retry::policies::ExponentialBackoff;
@@ -499,22 +499,14 @@ impl<'a> BaseClientBuilder<'a> {
 
         // Use the custom client if provided, otherwise create a new one
         let (raw_client, raw_dangerous_client, certificate_source) = match &self.custom_client {
-            Some(client) => (client.clone(), client.clone(), CertificateSource::Unknown),
+            Some(client) => (
+                client.clone(),
+                Some(client.clone()),
+                CertificateSource::Unknown,
+            ),
             None => {
                 self.create_secure_and_insecure_clients(self.read_timeout, self.connect_timeout)?
             }
-        };
-
-        // Wrap in any relevant middleware and handle connectivity.
-        let client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(raw_client.clone()),
-            redirect_policy: self.redirect_policy,
-            cross_origin_credentials_policy: self.cross_origin_credential_policy,
-        };
-        let dangerous_client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(raw_dangerous_client.clone()),
-            redirect_policy: self.redirect_policy,
-            cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
 
         Ok(BaseClient {
@@ -522,9 +514,11 @@ impl<'a> BaseClientBuilder<'a> {
             allow_insecure_host: self.allow_insecure_host.clone(),
             retries: self.retries,
             no_retry_delay: self.no_retry_delay,
-            client,
+            client: self.wrap_client(&raw_client),
             raw_client,
-            dangerous_client,
+            dangerous_client: raw_dangerous_client
+                .as_ref()
+                .map(|client| self.wrap_client(client)),
             raw_dangerous_client,
             read_timeout: self.read_timeout,
             connect_timeout: self.connect_timeout,
@@ -535,42 +529,52 @@ impl<'a> BaseClientBuilder<'a> {
     }
 
     /// Share the underlying client between two different middleware configurations.
-    pub(crate) fn wrap_existing(&self, existing: &BaseClient) -> BaseClient {
-        // Wrap in any relevant middleware and handle connectivity.
-        let client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(existing.raw_client.clone()),
-            redirect_policy: self.redirect_policy,
-            cross_origin_credentials_policy: self.cross_origin_credential_policy,
-        };
-        let dangerous_client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(existing.raw_dangerous_client.clone()),
-            redirect_policy: self.redirect_policy,
-            cross_origin_credentials_policy: self.cross_origin_credential_policy,
-        };
+    pub(crate) fn wrap_existing(
+        &self,
+        existing: &BaseClient,
+    ) -> Result<BaseClient, ClientBuildError> {
+        // If the wrapper adds the first TLS exception, keep using the original client
+        // (including its certificate roots) for every other host.
+        let raw_dangerous_client =
+            if existing.raw_dangerous_client.is_none() && !self.allow_insecure_host.is_empty() {
+                Some(self.create_client(
+                    &self.user_agent(),
+                    existing.read_timeout,
+                    existing.connect_timeout,
+                    Security::Insecure,
+                )?)
+            } else {
+                existing.raw_dangerous_client.clone()
+            };
 
-        BaseClient {
+        Ok(BaseClient {
             connectivity: self.connectivity,
             allow_insecure_host: self.allow_insecure_host.clone(),
             retries: self.retries,
             no_retry_delay: self.no_retry_delay,
-            client,
-            dangerous_client,
+            client: self.wrap_client(&existing.raw_client),
+            dangerous_client: raw_dangerous_client
+                .as_ref()
+                .map(|client| self.wrap_client(client)),
             raw_client: existing.raw_client.clone(),
-            raw_dangerous_client: existing.raw_dangerous_client.clone(),
+            raw_dangerous_client,
             read_timeout: existing.read_timeout,
             connect_timeout: existing.connect_timeout,
             credentials_cache: existing.credentials_cache.clone(),
             certificate_source: existing.certificate_source,
             cache_read_runtime: self.cache_read_runtime.clone(),
+        })
+    }
+
+    fn wrap_client(&self, client: &Client) -> RedirectClientWithMiddleware {
+        RedirectClientWithMiddleware {
+            client: self.apply_middleware(client.clone()),
+            redirect_policy: self.redirect_policy,
+            cross_origin_credentials_policy: self.cross_origin_credential_policy,
         }
     }
 
-    fn create_secure_and_insecure_clients(
-        &self,
-        read_timeout: Duration,
-        connect_timeout: Duration,
-    ) -> Result<(Client, Client, CertificateSource), ClientBuildError> {
-        // Create user agent.
+    fn user_agent(&self) -> String {
         let mut user_agent_string = format!("uv/{}", version());
 
         // Add linehaul metadata.
@@ -579,11 +583,16 @@ impl<'a> BaseClientBuilder<'a> {
             let _ = write!(user_agent_string, " {output}");
         }
 
-        let custom_certs = self
-            .custom_certificates
-            .as_ref()
-            .map(Certificates::to_reqwest_certs);
-        let certificate_source = if custom_certs.is_some() {
+        user_agent_string
+    }
+
+    fn create_secure_and_insecure_clients(
+        &self,
+        read_timeout: Duration,
+        connect_timeout: Duration,
+    ) -> Result<(Client, Option<Client>, CertificateSource), ClientBuildError> {
+        let user_agent_string = self.user_agent();
+        let certificate_source = if self.custom_certificates.is_some() {
             CertificateSource::Custom
         } else if self.system_certs {
             CertificateSource::System
@@ -596,22 +605,22 @@ impl<'a> BaseClientBuilder<'a> {
             &user_agent_string,
             read_timeout,
             connect_timeout,
-            custom_certs.clone(),
             Security::Secure,
-            self.redirect_policy,
         )?;
+
+        if self.allow_insecure_host.is_empty() {
+            return Ok((raw_client, None, certificate_source));
+        }
 
         // Create an insecure client that accepts invalid certificates.
         let raw_dangerous_client = self.create_client(
             &user_agent_string,
             read_timeout,
             connect_timeout,
-            custom_certs,
             Security::Insecure,
-            self.redirect_policy,
         )?;
 
-        Ok((raw_client, raw_dangerous_client, certificate_source))
+        Ok((raw_client, Some(raw_dangerous_client), certificate_source))
     }
 
     fn create_client(
@@ -619,9 +628,7 @@ impl<'a> BaseClientBuilder<'a> {
         user_agent: &str,
         read_timeout: Duration,
         connect_timeout: Duration,
-        custom_certs: Option<Vec<Certificate>>,
         security: Security,
-        redirect_policy: RedirectPolicy,
     ) -> Result<Client, ClientBuildError> {
         // Configure the builder.
         let client_builder = ClientBuilder::new()
@@ -630,7 +637,7 @@ impl<'a> BaseClientBuilder<'a> {
             .pool_max_idle_per_host(20)
             .read_timeout(read_timeout)
             .connect_timeout(connect_timeout)
-            .redirect(redirect_policy.reqwest_policy());
+            .redirect(self.redirect_policy.reqwest_policy());
 
         let client_builder = if self.preview.is_enabled(PreviewFeature::Http2KeepAlive) {
             client_builder
@@ -652,8 +659,8 @@ impl<'a> BaseClientBuilder<'a> {
         //
         // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
         // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder = if let Some(custom_certs) = custom_certs {
-            client_builder.tls_certs_only(custom_certs)
+        let client_builder = if let Some(custom_certs) = &self.custom_certificates {
+            client_builder.tls_certs_only(custom_certs.to_reqwest_certs())
         } else if self.system_certs {
             client_builder
         } else {
@@ -768,11 +775,11 @@ pub struct BaseClient {
     /// The underlying HTTP client that enforces valid certificates.
     client: RedirectClientWithMiddleware,
     /// The underlying HTTP client that accepts invalid certificates.
-    dangerous_client: RedirectClientWithMiddleware,
+    dangerous_client: Option<RedirectClientWithMiddleware>,
     /// The HTTP client without middleware.
     raw_client: Client,
     /// The HTTP client that accepts invalid certificates without middleware.
-    raw_dangerous_client: Client,
+    raw_dangerous_client: Option<Client>,
     /// The connectivity mode to use.
     connectivity: Connectivity,
     /// Configured client read timeout.
@@ -831,8 +838,10 @@ impl BaseClient {
 
     /// Selects the appropriate client based on the host's trustworthiness.
     pub fn for_host(&self, url: &SafeUrl) -> &RedirectClientWithMiddleware {
-        if self.disable_ssl(url) {
-            &self.dangerous_client
+        if let Some(client) = &self.dangerous_client
+            && self.disable_ssl(url)
+        {
+            client
         } else {
             &self.client
         }

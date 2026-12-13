@@ -548,6 +548,41 @@ async fn test_insecure_host_is_scoped_to_each_request() -> Result<()> {
     Ok(())
 }
 
+/// Adding a TLS exception for the registry must keep the original client's roots for other hosts.
+#[tokio::test]
+async fn test_wrapped_client_can_add_insecure_host() -> Result<()> {
+    let registry_cert = TestCertificate::new()?;
+    let (registry_task, registry) = start_https_user_agent_server(&registry_cert.server).await?;
+    let signer_cert = TestCertificate::new()?;
+    let (signer_task, signer) = start_https_user_agent_server(&signer_cert.server).await?;
+
+    let existing = BaseClientBuilder::default()
+        .custom_certificates(Certificates::from_file(&signer_cert.trust_path)?)
+        .build()?;
+    let builder =
+        BaseClientBuilder::default().allow_insecure_host(vec![registry.to_string().parse()?]);
+    let client = RegistryClientBuilder::new(builder, Cache::temp()?).wrap_existing(&existing)?;
+
+    let url = SafeUrl::from_str(&format!("https://{registry}"))?;
+    client
+        .uncached_client(&url)
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    registry_task.await??;
+
+    let url = SafeUrl::from_str(&format!("https://{signer}"))?;
+    client
+        .uncached_client(&url)
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    signer_task.await??;
+    Ok(())
+}
+
 /// TLS certificate failures are fatal instead of being retried against the single-use server.
 #[tokio::test]
 async fn test_tls_certificate_errors_are_not_retried() -> Result<()> {
