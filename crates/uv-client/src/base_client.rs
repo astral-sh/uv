@@ -499,13 +499,14 @@ impl<'a> BaseClientBuilder<'a> {
             );
         }
 
-        let (raw_client, raw_dangerous_client, certificate_source) = match &self.custom_client {
-            Some(client) => (
-                client.clone(),
-                InsecureClient::Ready(client.clone()),
-                CertificateSource::Unknown,
-            ),
-            None => {
+        let (raw_client, raw_dangerous_client, certificate_source) =
+            if let Some(client) = &self.custom_client {
+                (
+                    client.clone(),
+                    InsecureClient::Ready(client.clone()),
+                    CertificateSource::Unknown,
+                )
+            } else {
                 let config = self.client_config()?;
                 let raw_client = config.build(Security::Secure)?;
                 let certificate_source = config.certificate_source;
@@ -515,8 +516,7 @@ impl<'a> BaseClientBuilder<'a> {
                     InsecureClient::Ready(config.build(Security::Insecure)?)
                 };
                 (raw_client, raw_dangerous_client, certificate_source)
-            }
-        };
+            };
 
         Ok(BaseClient {
             connectivity: self.connectivity,
@@ -579,7 +579,9 @@ impl<'a> BaseClientBuilder<'a> {
         client: &InsecureClient,
     ) -> Option<RedirectClientWithMiddleware> {
         match client {
-            InsecureClient::Ready(client) => Some(self.wrap_client(client)),
+            InsecureClient::Ready(client) => {
+                (!self.allow_insecure_host.is_empty()).then(|| self.wrap_client(client))
+            }
             InsecureClient::Deferred(_) => None,
         }
     }
