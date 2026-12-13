@@ -27,7 +27,7 @@ pub(crate) struct MetadataRequests {
 
 /// A distribution request whose cache identity is derived from the requested distribution.
 pub(crate) enum MetadataRequest<'a> {
-    Dist(Dist),
+    Dist(&'a Dist),
     Resolved(ResolvedDistRef<'a>),
 }
 
@@ -41,7 +41,7 @@ impl MetadataRequest<'_> {
 
     fn into_request(self) -> Request {
         match self {
-            Self::Dist(dist) => Request::Dist(dist),
+            Self::Dist(dist) => Request::Dist(dist.clone()),
             Self::Resolved(dist) => Request::from(dist),
         }
     }
