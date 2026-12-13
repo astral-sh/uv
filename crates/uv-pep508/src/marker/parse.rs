@@ -193,7 +193,7 @@ fn parse_marker_value<T: Pep508Url>(
     }
 }
 
-/// A reversed `~=` comparison expands to two bounds when building the tree.
+/// A reversed `~=` comparison on a Python version expands to two bounds.
 pub(super) enum ParsedMarker {
     Expression(MarkerExpression),
     InvertedTildeEqual {
@@ -209,17 +209,18 @@ impl ParsedMarker {
             Self::InvertedTildeEqual { key, version } => (key, version),
         };
 
-        // Interpreter versions have no epoch, and compatible releases must share an epoch.
+        // Python versions have no epoch, and compatible releases must share an epoch.
         if version.epoch() != 0 {
             return MarkerTree::FALSE;
         }
 
-        // The interpreter supplies the specifier, so all but its last release segment
-        // must match the candidate. Assume major.minor.micro for `implementation_version`,
-        // as in packaging's rendering of sys.implementation.version.
-        let prefix_len = match key {
-            MarkerValueVersion::PythonVersion => 1,
-            MarkerValueVersion::PythonFullVersion | MarkerValueVersion::ImplementationVersion => 2,
+        // In `'3.12.99' ~= python_full_version`, the interpreter supplies the specifier.
+        // All but its last release segment must match the candidate, so the required
+        // prefix is 3.12 for `python_full_version` and 3 for `python_version`.
+        let prefix_len = if key == MarkerValueVersion::PythonVersion {
+            1
+        } else {
+            2
         };
         let prefix = Version::new(version.release().iter().take(prefix_len));
         let lower = MarkerTree::expression(MarkerExpression::Version {
@@ -667,7 +668,14 @@ fn parse_inverted_version_expr(
         }
     };
 
-    if marker_operator == MarkerOperator::TildeEqual {
+    // Only the Python version keys have fixed precision. The number of release
+    // segments in `implementation_version` depends on the interpreter.
+    if marker_operator == MarkerOperator::TildeEqual
+        && matches!(
+            key,
+            MarkerValueVersion::PythonVersion | MarkerValueVersion::PythonFullVersion
+        )
+    {
         return Some(ParsedMarker::InvertedTildeEqual { key, version });
     }
 
