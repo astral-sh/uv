@@ -214,16 +214,9 @@ impl InternerGuard<'_> {
     /// Returns a decision node for a single marker expression.
     pub(crate) fn expression(&mut self, expr: MarkerExpression) -> NodeId {
         let (var, children) = match expr {
-            MarkerExpression::InvertedVersion { key, ref specifier }
-                if key != MarkerValueVersion::PythonVersion
-                    && let Some(node) = self.version_with_suffix(key, specifier) =>
-            {
-                return node;
-            }
             // A variable representing the output of a version key. Edges correspond
             // to disjoint version ranges.
-            MarkerExpression::Version { key, specifier }
-            | MarkerExpression::InvertedVersion { key, specifier } => match key {
+            MarkerExpression::Version { key, specifier } => match key {
                 MarkerValueVersion::ImplementationVersion => (
                     Variable::Version(CanonicalMarkerValueVersion::ImplementationVersion),
                     Edges::from_specifier(specifier),
@@ -426,60 +419,6 @@ impl InternerGuard<'_> {
         };
 
         self.create_node(var, children)
-    }
-
-    /// Compare inverted bounds in version order. This makes each inequality
-    /// and its negation complementary even at a prerelease or post-release.
-    fn version_with_suffix(
-        &mut self,
-        key: MarkerValueVersion,
-        specifier: &VersionSpecifier,
-    ) -> Option<NodeId> {
-        let version = specifier.version();
-        let (range, upper) = match specifier.operator() {
-            Operator::LessThanEqual => (Ranges::lower_than(version.clone()), true),
-            Operator::LessThan => (Ranges::strictly_lower_than(version.clone()), true),
-            Operator::GreaterThan => (Ranges::strictly_higher_than(version.clone()), false),
-            Operator::GreaterThanEqual => (Ranges::higher_than(version.clone()), false),
-            Operator::Equal
-            | Operator::ExactEqual
-            | Operator::NotEqual
-            | Operator::TildeEqual
-            | Operator::EqualStar
-            | Operator::NotEqualStar => return None,
-        };
-        let edges = Edges::Version {
-            edges: Edges::from_range(&range),
-        };
-        if key == MarkerValueVersion::ImplementationVersion {
-            return Some(self.create_node(
-                Variable::Version(CanonicalMarkerValueVersion::ImplementationVersion),
-                edges,
-            ));
-        }
-
-        // Only split the boundary release. For example, <=3.14.1rc2 is
-        // unconditionally true for Python 3.14.0, so a resolver fork restricted
-        // to 3.14.0 must never need to consider the opposite branch.
-        let cutoff = self.create_node(
-            Variable::Version(CanonicalMarkerValueVersion::PythonFullVersionWithSuffix),
-            edges,
-        );
-        let release = version.only_release();
-        let before_or_after = self.expression(MarkerExpression::Version {
-            key,
-            specifier: if upper {
-                VersionSpecifier::less_than_version(release.clone())
-            } else {
-                VersionSpecifier::greater_than_version(release.clone())
-            },
-        });
-        let same = self.expression(MarkerExpression::Version {
-            key,
-            specifier: VersionSpecifier::equals_version(release),
-        });
-        let boundary = self.and(same, cutoff);
-        Some(self.or(before_or_after, boundary))
     }
 
     /// Returns a decision node representing the disjunction of two nodes.

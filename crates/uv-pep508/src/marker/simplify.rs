@@ -10,9 +10,7 @@ use uv_pep440::{Version, VersionSpecifier};
 use crate::marker::algebra::INTERNER;
 use crate::marker::algebra::isop::{Cover, Guard};
 use crate::marker::tree::{ContainerOperator, MarkerTree};
-use crate::{
-    CanonicalMarkerValueVersion, ExtraOperator, MarkerExpression, MarkerOperator, MarkerTreeKind,
-};
+use crate::{ExtraOperator, MarkerExpression, MarkerOperator, MarkerTreeKind};
 
 /// Returns a simplified DNF expression for a given marker tree.
 ///
@@ -64,35 +62,6 @@ fn collect_guard(
         MarkerTreeKind::True => collect_cover(suffix, dnf, path),
         MarkerTreeKind::Version(marker) => {
             let range = guard_range(marker.edges(), child);
-            // Equality and wildcard specifiers compare releases. Emit explicit
-            // bounds when a suffix distinguishes versions of the same release.
-            if marker.key() == CanonicalMarkerValueVersion::PythonFullVersionWithSuffix
-                || range.iter().any(|(lower, upper)| {
-                    [lower, upper].into_iter().any(|bound| match bound {
-                        Bound::Included(version) | Bound::Excluded(version) => {
-                            version.any_prerelease() || version.is_post()
-                        }
-                        Bound::Unbounded => false,
-                    })
-                })
-            {
-                for (lower, upper) in range.iter() {
-                    let current = path.len();
-                    for specifier in
-                        VersionSpecifier::from_release_only_bounds((lower, Bound::Unbounded)).chain(
-                            VersionSpecifier::from_release_only_bounds((Bound::Unbounded, upper)),
-                        )
-                    {
-                        path.push(MarkerExpression::inverted_version(
-                            marker.key().into(),
-                            specifier,
-                        ));
-                    }
-                    collect_cover(suffix, dnf, path);
-                    path.truncate(current);
-                }
-                return;
-            }
             // Detect whether the range can be simplified as an inequality.
             if let Some(excluded) = range_inequality(&range) {
                 let current = path.len();

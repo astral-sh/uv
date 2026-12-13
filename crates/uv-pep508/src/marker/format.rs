@@ -4,38 +4,12 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use rustc_hash::FxBuildHasher;
 
-use uv_pep440::Operator;
-
-use super::parse::ParsedMarker;
-use crate::{MarkerExpression, MarkerTree, MarkerValueVersion};
+use crate::{MarkerExpression, MarkerTree};
 
 /// Group clauses by their shared prefix, then combine prefixes with the same suffixes.
 /// For example, AX + AY + BX + BY becomes (A + B)(X + Y).
 pub(super) fn write_marker(marker: MarkerTree, f: &mut Formatter<'_>) -> fmt::Result {
     let clauses = marker.to_dnf();
-    // A release guard such as `python_full_version == '3.14'` includes
-    // prereleases in uv but excludes them in packaging. Prefer the original
-    // compatible-release comparison when it describes the entire marker.
-    if let Some(candidate) = clauses
-        .iter()
-        .flatten()
-        .find_map(|expression| match expression {
-            MarkerExpression::InvertedVersion {
-                key: MarkerValueVersion::PythonFullVersion,
-                specifier,
-            } if *specifier.operator() == Operator::LessThanEqual => Some(specifier.version()),
-            _ => None,
-        })
-    {
-        let compatible = ParsedMarker::InvertedTildeEqual {
-            key: MarkerValueVersion::PythonFullVersion,
-            version: candidate.clone(),
-        };
-        if compatible.into_tree() == marker {
-            return write!(f, "'{candidate}' ~= python_full_version");
-        }
-    }
-
     if clauses.len() < 2 || clauses.iter().all(|clause| clause.len() == 1) {
         return write!(f, "{}", disjunction(&clauses));
     }

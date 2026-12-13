@@ -203,7 +203,7 @@ pub(super) enum ParsedMarker {
 }
 
 impl ParsedMarker {
-    pub(super) fn into_tree(self) -> MarkerTree {
+    fn into_tree(self) -> MarkerTree {
         let (key, version) = match self {
             Self::Expression(expr) => return MarkerTree::expression(expr),
             Self::InvertedTildeEqual { key, version } => (key, version),
@@ -222,28 +222,18 @@ impl ParsedMarker {
             MarkerValueVersion::PythonFullVersion | MarkerValueVersion::ImplementationVersion => 2,
         };
         let prefix = Version::new(version.release().iter().take(prefix_len));
-        let version = version.without_local();
-        let release = version.only_release();
-        let upper = match key {
-            // The major.minor value cannot have a suffix.
-            MarkerValueVersion::PythonVersion if version < release => {
-                VersionSpecifier::less_than_version(release)
-            }
-            MarkerValueVersion::PythonVersion => VersionSpecifier::less_than_equal_version(release),
-            MarkerValueVersion::PythonFullVersion | MarkerValueVersion::ImplementationVersion => {
-                VersionSpecifier::less_than_equal_version(version)
-            }
-        };
-        // Implementation versions retain their suffixes, so include prereleases
-        // of the first patch in the series, e.g. 3.14.0rc1 for 3.14.1.
-        let lower = if key == MarkerValueVersion::ImplementationVersion {
-            prefix.with_dev(Some(0))
-        } else {
-            prefix
-        };
-        let bound =
-            |specifier| MarkerTree::expression(MarkerExpression::inverted_version(key, specifier));
-        bound(VersionSpecifier::greater_than_equal_version(lower)).and(bound(upper))
+        let lower = MarkerTree::expression(MarkerExpression::Version {
+            key,
+            specifier: VersionSpecifier::greater_than_equal_version(prefix),
+        });
+
+        // The candidate must be at least the interpreter version. Use the same
+        // release-only bounds as other version markers.
+        let upper = MarkerTree::expression(MarkerExpression::Version {
+            key,
+            specifier: VersionSpecifier::less_than_equal_version(version.only_release()),
+        });
+        lower.and(upper)
     }
 }
 
@@ -705,9 +695,10 @@ fn parse_inverted_version_expr(
         }
     };
 
-    Some(ParsedMarker::Expression(
-        MarkerExpression::inverted_version(key, specifier),
-    ))
+    Some(ParsedMarker::Expression(MarkerExpression::Version {
+        key,
+        specifier,
+    }))
 }
 
 /// Creates an instance of [`MarkerExpression::Extra`] with the given values, falling back to

@@ -28,8 +28,7 @@ pub(crate) fn requires_python(tree: MarkerTree) -> Option<RequiresPythonRange> {
                         collect_python_markers(tree, markers, range);
                     }
                 }
-                CanonicalMarkerValueVersion::ImplementationVersion
-                | CanonicalMarkerValueVersion::PythonFullVersionWithSuffix => {
+                CanonicalMarkerValueVersion::ImplementationVersion => {
                     for (_, tree) in marker.edges() {
                         collect_python_markers(tree, markers, range);
                     }

@@ -7164,19 +7164,19 @@ fn reversed_compatible_release_markers() {
     ");
 }
 
-/// On CPython, `--python-version` also sets `implementation_version`. The
-/// interpreter falls between the two candidates for `~=3.12.1rc2`.
+/// On CPython, `--python-version` also sets `implementation_version`.
+/// The candidate must match the interpreter's major and minor versions.
 #[test]
 fn reversed_compatible_release_implementation_version() {
     let context = uv_test::test_context!("3.12");
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--python-version=3.12.1rc2")
+        .arg("--python-version=3.12.15")
         .arg("--no-index")
         .arg("--find-links")
         .arg(context.workspace_root.join("test/links"))
-        .arg("ok==1.0.0 ; '3.12.1rc1' ~= implementation_version")
-        .arg("ok==2.0.0 ; '3.12.1' ~= implementation_version"), @"
+        .arg("ok==1.0.0 ; '3.13.0' ~= implementation_version")
+        .arg("ok==2.0.0 ; '3.12.99' ~= implementation_version"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -7198,39 +7198,6 @@ fn reversed_compatible_release_prerelease_constraint_hash() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--python-version=3.14.0rc1")
-        .arg("--no-index")
-        .arg("--find-links")
-        .arg(context.workspace_root.join("test/links"))
-        .arg("-c")
-        .arg(constraints_txt.path())
-        .arg("ok==2.0.0"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to download `ok==2.0.0`
-      cause: Hash mismatch for `ok==2.0.0`
-
-             Expected:
-               sha256:0000000000000000000000000000000000000000000000000000000000000000
-
-             Computed:
-               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
-    ");
-    Ok(())
-}
-
-/// On CPython, `--python-version` sets `implementation_version` to the same post-release.
-/// The inclusive bound of `~=3.12.1.post1` must keep the constraint's hash active.
-#[test]
-fn reversed_compatible_release_postrelease_constraint_hash() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let constraints_txt = context.temp_dir.child("constraints.txt");
-    constraints_txt.write_str(indoc! {r"
-        ok==2.0.0 ; '3.12.1.post1' ~= implementation_version --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
-    "})?;
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--python-version=3.12.1.post1")
         .arg("--no-index")
         .arg("--find-links")
         .arg(context.workspace_root.join("test/links"))
