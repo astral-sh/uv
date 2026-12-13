@@ -309,6 +309,8 @@ struct BinArtifact {
 pub struct ResolvedVersion {
     /// The version number.
     pub version: Version,
+    /// The platform triple used to select the artifact and locate it in the cache.
+    platform_name: String,
     /// The ordered list of download URLs to try for this version and current platform.
     artifact_urls: Vec<SafeUrl>,
     /// The archive format.
@@ -329,6 +331,7 @@ impl ResolvedVersion {
         let artifact_urls = binary.download_urls(&version, &platform_name, archive_format)?;
         Ok(Self {
             version,
+            platform_name,
             artifact_urls,
             archive_format,
         })
@@ -557,7 +560,7 @@ async fn fetch_and_find_matching_version(
         let version_info: BinVersionInfo = serde_json::from_str(line_str)?;
         check_version_match(
             binary,
-            &version_info,
+            version_info,
             constraints,
             exclude_newer,
             platform_name,
@@ -612,7 +615,7 @@ async fn fetch_and_find_matching_version(
 /// `Ok(None)` if the version doesn't match or no artifact is available for the platform.
 fn check_version_match(
     binary: Binary,
-    version_info: &BinVersionInfo,
+    version_info: BinVersionInfo,
     constraints: Option<&uv_pep440::VersionSpecifiers>,
     exclude_newer: Option<jiff::Timestamp>,
     platform_name: &str,
@@ -633,7 +636,7 @@ fn check_version_match(
 
     // Find an artifact matching the platform, trusting whichever archive format the
     // manifest reports.
-    for artifact in &version_info.artifacts {
+    for artifact in version_info.artifacts {
         if artifact.platform != platform_name {
             continue;
         }
@@ -649,7 +652,8 @@ fn check_version_match(
         };
 
         return Ok(Some(ResolvedVersion {
-            version: version_info.version.clone(),
+            version: version_info.version,
+            platform_name: artifact.platform,
             artifact_urls: binary.mirror_urls(canonical_url)?,
             archive_format,
         }));
@@ -669,15 +673,12 @@ pub async fn bin_install(
     cache: &Cache,
     reporter: &dyn Reporter,
 ) -> Result<PathBuf, Error> {
-    let platform = Platform::from_env()?;
-    let platform_name = platform.as_cargo_dist_triple();
-
     bin_install_from_urls(
         binary,
         &resolved.version,
         &resolved.artifact_urls,
         resolved.archive_format,
-        &platform_name,
+        &resolved.platform_name,
         client,
         retry_policy,
         cache,
@@ -1257,6 +1258,7 @@ mod tests {
             .expect("404 from mirror should fall back to canonical manifest");
 
         assert_eq!(resolved.version, Version::new([1, 2, 3]));
+        assert_eq!(resolved.platform_name, platform_name);
         assert_eq!(mirror_server.received_requests().await.unwrap().len(), 1);
         assert_eq!(canonical_server.received_requests().await.unwrap().len(), 1);
     }
