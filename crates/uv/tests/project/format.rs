@@ -562,6 +562,20 @@ fn format_version_option() -> Result<()> {
     warning: `uv format` is experimental and may change without warning. Pass `--preview-features format-command` to disable this warning.
     ");
 
+    // Building an HTTP client logs its timeouts, even offline. A cached pin should skip that setup.
+    uv_snapshot!(context.filters(), context.format()
+        .arg("--version").arg("0.8.2")
+        .arg("--offline")
+        .arg("--check")
+        .env(EnvVars::RUST_LOG, "uv_client::base_client=debug"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    1 file already formatted
+
+    ----- stderr -----
+    warning: `uv format` is experimental and may change without warning. Pass `--preview-features format-command` to disable this warning.
+    ");
+
     Ok(())
 }
 

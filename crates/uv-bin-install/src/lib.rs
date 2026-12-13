@@ -27,7 +27,7 @@ use uv_static::{
 };
 
 use uv_cache::{Cache, CacheBucket, CacheEntry, Error as CacheError};
-use uv_client::{BaseClient, RetriableError, fetch_with_url_fallback};
+use uv_client::{BaseClient, ClientBuildError, RetriableError, fetch_with_url_fallback};
 use uv_extract::{Error as ExtractError, stream};
 use uv_macros::DebugNoInline;
 use uv_pep440::{Version, VersionSpecifier, VersionSpecifiers};
@@ -338,6 +338,9 @@ impl ResolvedVersion {
 /// Errors that can occur during binary download and installation.
 #[derive(DebugNoInline, Error)]
 pub enum Error {
+    #[error(transparent)]
+    ClientBuild(#[from] ClientBuildError),
+
     #[error("Failed to download from: {url}")]
     Download {
         url: SafeUrl,
@@ -656,10 +659,12 @@ fn check_version_match(
 }
 
 /// Install the given binary from a [`ResolvedVersion`].
+///
+/// The client is only requested if the binary needs to be downloaded.
 pub async fn bin_install(
     binary: Binary,
     resolved: &ResolvedVersion,
-    client: &BaseClient,
+    client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
     retry_policy: &ExponentialBackoff,
     cache: &Cache,
     reporter: &dyn Reporter,
@@ -689,7 +694,7 @@ async fn bin_install_from_urls(
     download_urls: &[SafeUrl],
     format: ArchiveFormat,
     platform_name: &str,
-    client: &BaseClient,
+    get_client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
     retry_policy: &ExponentialBackoff,
     cache: &Cache,
     reporter: &dyn Reporter,
@@ -713,6 +718,7 @@ async fn bin_install_from_urls(
     let cache_dir = cache_entry.dir();
     fs_err::tokio::create_dir_all(&cache_dir).await?;
 
+    let client = get_client()?;
     let path = fetch_with_url_fallback(
         download_urls,
         *retry_policy,
@@ -721,7 +727,7 @@ async fn bin_install_from_urls(
             download_and_unpack(
                 binary,
                 version,
-                client,
+                &client,
                 cache,
                 reporter,
                 platform_name,
