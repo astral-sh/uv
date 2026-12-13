@@ -1294,12 +1294,12 @@ pub enum CacheBucket {
 impl CacheBucket {
     fn to_str(self) -> &'static str {
         match self {
-            Self::SourceDistributions => "sdists-v12",
+            Self::SourceDistributions => "sdists-v11",
             Self::FlatIndex => "flat-index-v7",
             Self::Git => "git-v2",
             Self::Interpreter => "interpreter-v6",
             Self::Simple => "simple-v28",
-            Self::Wheels => "wheels-v9",
+            Self::Wheels => "wheels-v8",
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.
             Self::Archive => "archive-v0",
