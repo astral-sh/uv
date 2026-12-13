@@ -668,7 +668,7 @@ fn check_version_match(
 pub async fn bin_install(
     binary: Binary,
     resolved: &ResolvedVersion,
-    client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
+    get_client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
     retry_policy: &ExponentialBackoff,
     cache: &Cache,
     reporter: &dyn Reporter,
@@ -679,7 +679,7 @@ pub async fn bin_install(
         &resolved.artifact_urls,
         resolved.archive_format,
         &resolved.platform_name,
-        client,
+        get_client,
         retry_policy,
         cache,
         reporter,
