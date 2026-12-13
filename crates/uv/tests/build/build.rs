@@ -2169,6 +2169,56 @@ fn build_sha() -> Result<()> {
     Ok(())
 }
 
+/// The resolver treats a Python prerelease as its final release when evaluating markers.
+/// A build requirement selected this way must still have its URL hash checked.
+#[test]
+fn build_requirement_hash_on_prerelease_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    fs_err::write(
+        context.site_packages().join("sitecustomize.py"),
+        indoc! {r#"
+            import platform
+            platform.python_version = lambda: "3.12.99rc1"
+        "#},
+    )?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let wheel_url = SafeUrl::from_file_path(&wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["ok @ {wheel_url}#sha256=0000000000000000000000000000000000000000000000000000000000000000 ; python_full_version == '3.12.99'"]
+        build-backend = "backend"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--offline")
+        .arg("--no-cache")
+        .arg("--python")
+        .arg(context.interpreter()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn build_transitive_url_build_requirement_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));
