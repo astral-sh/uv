@@ -13877,6 +13877,170 @@ fn lock_resolution_mode() -> Result<()> {
     Ok(())
 }
 
+/// A Windows-only pre-release pin in another workspace member should leave the root
+/// free to select a stable release on other platforms.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_workspace_member_prerelease_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server =
+        PackseServer::new("prereleases/prerelease-base-marker-stable-preference-plain-first.toml");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["c>=1.0.0"]
+
+        [dependency-groups]
+        native = ["c>=0.5a1 ; platform_machine == 'x86_64'"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+        "#})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["c==2.0.0a1 ; sys_platform == 'win32'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    c==1.0.0 ; sys_platform != 'win32'
+        # via project
+    c==2.0.0a1 ; sys_platform == 'win32'
+        # via project
+
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    // The architecture-specific lower bound permits the stable release, so it
+    // shouldn't split either platform into additional environments.
+    let lock = context.read("uv.lock").parse::<toml_edit::DocumentMut>()?;
+    assert_eq!(
+        lock["resolution-markers"]
+            .as_array()
+            .map(toml_edit::Array::len),
+        Some(2)
+    );
+
+    Ok(())
+}
+
+/// The requirements of `a` and `b` each admit a stable release of `c`, but
+/// together they require a pre-release. Only Windows needs both parents.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_transitive_prerelease_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1.0.0"]
+        requires = ["c<2.5"]
+
+        [packages.b.versions."1.0.0"]
+        requires = ["c>=1.5"]
+
+        [packages.c.versions."1.0.0"]
+        [packages.c.versions."2.0.0a1"]
+        [packages.c.versions."3.0.0"]
+    "#})?;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a", "b ; sys_platform == 'win32'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    a==1.0.0
+        # via project
+    b==1.0.0 ; sys_platform == 'win32'
+        # via project
+    c==1.0.0 ; sys_platform != 'win32'
+        # via a
+    c==2.0.0a1 ; sys_platform == 'win32'
+        # via
+        #   a
+        #   b
+
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Extras and dependency groups participate in locking even when omitted from the export.
+/// Their pre-release pins should only constrain the platforms where they apply.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_optional_prerelease_markers() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server =
+        PackseServer::new("prereleases/prerelease-base-marker-stable-preference-plain-first.toml");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["c>=1.0.0"]
+
+        [project.optional-dependencies]
+        windows = ["c==2.0.0a1 ; sys_platform == 'win32'"]
+
+        [dependency-groups]
+        macos = ["c==2.0.0a1 ; sys_platform == 'darwin'"]
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--no-hashes"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    c==1.0.0 ; sys_platform != 'darwin' and sys_platform != 'win32'
+        # via project
+    c==2.0.0a1 ; sys_platform == 'darwin' or sys_platform == 'win32'
+        # via project
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Accept the `explicit` pre-release mode in lockfiles, configuration, and CLI arguments.
 #[test]
 fn lock_explicit_prerelease_mode() -> Result<()> {

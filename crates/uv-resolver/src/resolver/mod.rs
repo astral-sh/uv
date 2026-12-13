@@ -14,6 +14,8 @@ use either::Either;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use papaya::{HashMap, ResizeMode};
+use petgraph::Graph;
+use petgraph::graph::NodeIndex;
 use pubgrub::{ConflictId, Id, IncompatibilityArena, Ranges, State, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc::{self, Receiver};
@@ -51,9 +53,11 @@ use crate::dependency_provider::UvDependencyProvider;
 use crate::error::{NoSolutionError, ResolveError, derivation_tree_packages};
 use crate::fork_indexes::ForkIndexes;
 use crate::fork_urls::ForkUrls;
+use crate::graph_ops::marker_reachability;
 use crate::manifest::Manifest;
 use crate::pins::FilePins;
 use crate::preferences::{PreferenceSource, Preferences};
+use crate::prerelease::{PrereleaseSelection, PrereleaseStrategy};
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
     PythonRequirementKind, RegistryVariantsJson, implied_markers,
@@ -371,16 +375,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let root = PubGrubPackage::from(PubGrubPackageInner::Root(self.project.clone()));
         let pubgrub = State::init(root.clone(), MIN_VERSION.clone());
         let prefetcher = BatchPrefetcher::new(self.capabilities.clone(), requests.clone());
-        let mut state = ForkState::new(
+        let mut initial = ForkState::new(
             pubgrub,
             self.env.clone(),
             self.python_requirement.clone(),
             prefetcher,
         );
         // Pending forks keep solver checkpoints; the active branch exclusively owns the arena.
-        let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
+        let mut incompatibility_arena = initial.pubgrub.take_incompatibility_arena();
         let mut preferences = self.preferences.clone();
-        let mut forked_states = self.env.initial_forked_states(state)?;
+        let mut forked_states = self.env.initial_forked_states(initial.clone())?;
 
         // Apply the same Python-bound scheduling used for dependency-created forks. Since states
         // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
@@ -395,7 +399,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
             }
         }
-        let mut forked_states: Vec<_> = forked_states
+        let mut forked_states: VecDeque<_> = forked_states
             .into_iter()
             .map(|state| PendingFork {
                 state: Rc::new(state),
@@ -411,7 +415,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
-        'FORK: while let Some(fork) = forked_states.pop() {
+        'FORK: while let Some(fork) = forked_states.pop_back() {
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -492,8 +496,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 start.elapsed().as_secs_f32()
                             );
 
-                            let (resolution, mut arena) = state.into_resolution();
-                            if let Some(next) = forked_states.last() {
+                            let (outcome, mut arena) =
+                                state.into_resolution(self.selector.prerelease_strategy());
+                            let resolution = match outcome {
+                                ForkOutcome::Resolved(resolution) => resolution,
+                                ForkOutcome::Split(environments) => {
+                                    // The conditional requirement already constrains the base
+                                    // package. Retry from the root after pending descendants so
+                                    // rewinding the arena doesn't invalidate their checkpoints.
+                                    for env in environments {
+                                        forked_states.push_front(PendingFork {
+                                            state: Rc::new(initial.clone().with_env(env)),
+                                            action: ForkAction::Initial,
+                                        });
+                                    }
+                                    incompatibility_arena = arena;
+                                    continue 'FORK;
+                                }
+                            };
+                            if let Some(next) = forked_states.back() {
                                 arena.rewind_to(&next.state.pubgrub);
                             } else {
                                 // Release the final arena before merging the completed graph.
@@ -2936,6 +2957,13 @@ enum ForkAction {
     Version(VersionFork),
 }
 
+/// A completed solution can expose a conditional pre-release constraint that
+/// requires resolving two narrower environments independently.
+enum ForkOutcome<'index> {
+    Resolved(Resolution<'index>),
+    Split([ResolverEnvironment; 2]),
+}
+
 /// State that is used during unit propagation in the resolver, one instance per fork.
 #[derive(Clone)]
 pub(crate) struct ForkState<'index> {
@@ -3417,10 +3445,77 @@ impl<'index> ForkState<'index> {
         (url, index)
     }
 
+    /// Check whether a selected pre-release is only needed in part of this fork.
+    /// A marker can occur on any ancestor of the requirement, so use the paths
+    /// through the selected graph to find where each constraint actually applies.
+    fn prerelease_split(
+        &self,
+        edges: &[ResolutionDependencyEdge],
+        prereleases: BTreeMap<&PackageName, Vec<(usize, &Range<Version>)>>,
+    ) -> Option<(ResolverEnvironment, ResolverEnvironment)> {
+        let fork = self.env.fork_markers()?;
+        if !prereleases
+            .values()
+            .any(|requirements| requirements.len() > 1)
+        {
+            return None;
+        }
+
+        // Reserve node zero for the root.
+        let node = |id: Option<ResolutionNodeId>| NodeIndex::new(id.map_or(0, |id| id.0 + 1));
+        let graph = Graph::<(), MarkerTree>::from_edges(
+            edges
+                .iter()
+                .map(|edge| (node(edge.from), node(Some(edge.to)), edge.marker)),
+        );
+        let reachable = marker_reachability(&graph, &[]);
+        let supported = fork.and(self.python_requirement.to_marker_tree());
+
+        for (name, requirements) in prereleases {
+            let Some(versions) = self.known_versions.0.get(name) else {
+                continue;
+            };
+            let requirements: Vec<_> = requirements
+                .into_iter()
+                .filter_map(|(index, range)| {
+                    let edge = &edges[index];
+                    let marker = reachable.get(&node(edge.from))?.and(edge.marker);
+                    Some((marker, range))
+                })
+                .collect();
+            let needed = requirements
+                .iter()
+                .fold(MarkerTree::FALSE, |acc, (marker, _)| acc.or(*marker));
+
+            // A stable version is ruled out wherever any active range excludes it.
+            // A pre-release is forced only where all known stable versions are ruled out.
+            let mut forced = needed;
+            for version in versions.iter().filter(|version| !version.any_prerelease()) {
+                let mut excluded = MarkerTree::FALSE;
+                for (marker, range) in &requirements {
+                    if !range.contains(version) {
+                        excluded = excluded.or(*marker);
+                    }
+                }
+                forced = forced.and(excluded);
+                if forced.is_false() {
+                    break;
+                }
+            }
+            if supported.is_disjoint(forced) || supported.is_disjoint(needed.and(forced.negate())) {
+                continue;
+            }
+            debug!("Splitting resolution on {name} to prefer stable versions outside {forced:?}");
+            return fork_by_marker(&self.env, forced);
+        }
+        None
+    }
+
     fn into_resolution(
         mut self,
+        strategy: &PrereleaseStrategy,
     ) -> (
-        Resolution<'index>,
+        ForkOutcome<'index>,
         IncompatibilityArena<UvDependencyProvider>,
     ) {
         let solution: FxHashMap<_, _> = self.pubgrub.partial_solution.extract_solution().collect();
@@ -3473,6 +3568,7 @@ impl<'index> ForkState<'index> {
             .filter_map(|package| self.pubgrub.dependencies(*package).size_hint().1)
             .sum();
         let mut edges: Vec<ResolutionDependencyEdge> = Vec::with_capacity(edge_count);
+        let mut prereleases = BTreeMap::new();
         for (package, self_version) in &solution {
             let (self_name, self_kind) = match &*self.pubgrub.package_store[*package] {
                 PubGrubPackageInner::Package { name, kind, .. } => (Some(name), kind),
@@ -3546,6 +3642,15 @@ impl<'index> ForkState<'index> {
                     | PubGrubPackageInner::System(_) => continue,
                 };
                 let (url, index) = self.source(name, dependency_version);
+                if dependency_version.any_prerelease()
+                    && url.is_none()
+                    && strategy.selection(name, &self.env) == PrereleaseSelection::PreferStable
+                {
+                    prereleases
+                        .entry(name)
+                        .or_insert_with(Vec::new)
+                        .push((edges.len(), dependency_range));
+                }
                 edges.push(ResolutionDependencyEdge {
                     from,
                     to: node_indices[&(name, &kind, url, index, dependency_version)],
@@ -3565,17 +3670,21 @@ impl<'index> ForkState<'index> {
             }
         }
 
+        let split = self.prerelease_split(&edges, prereleases);
+
         // The owned result contains no solver IDs or borrowed incompatibility records.
         let arena = self.pubgrub.take_incompatibility_arena();
-        (
-            Resolution {
+        let outcome = if let Some((with, without)) = split {
+            ForkOutcome::Split([with, without])
+        } else {
+            ForkOutcome::Resolved(Resolution {
                 nodes,
                 edges,
                 pins: self.pins,
                 env: self.env,
-            },
-            arena,
-        )
+            })
+        };
+        (outcome, arena)
     }
 }
 
