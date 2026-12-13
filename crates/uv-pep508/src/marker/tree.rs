@@ -3725,6 +3725,18 @@ mod test {
             m("python_full_version >= '3' and python_full_version < '3.13'")
         );
         assert_eq!(
+            m("'7.3.15' ~= implementation_version"),
+            m("implementation_version >= '7.3' and implementation_version <= '7.3.15'")
+        );
+        assert_eq!(
+            m("'2.4+vendor' ~= implementation_version"),
+            m("implementation_version == '2.4.0'")
+        );
+        assert_eq!(
+            m("'3.14.5b1' ~= implementation_version"),
+            m("implementation_version >= '3.14' and implementation_version <= '3.14.4'")
+        );
+        assert_eq!(
             m("'3.12.1rc1' ~= python_full_version"),
             m("python_full_version >= '3.12' and python_full_version < '3.12.1'")
         );

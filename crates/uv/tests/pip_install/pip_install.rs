@@ -7164,6 +7164,28 @@ fn reversed_compatible_release_markers() {
     ");
 }
 
+/// On CPython, `--python-version` also sets `implementation_version`. The
+/// interpreter falls between the two candidates for `~=3.12.1rc2`.
+#[test]
+fn reversed_compatible_release_implementation_version() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--python-version=3.12.1rc2")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("ok==1.0.0 ; '3.12.1rc1' ~= implementation_version")
+        .arg("ok==2.0.0 ; '3.12.1' ~= implementation_version"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+}
+
 /// Ignore a URL dependency with a non-matching marker.
 #[test]
 fn editable_url_with_marker() -> Result<()> {
