@@ -716,7 +716,6 @@ enum InsecureClient {
     Ready(Client),
 }
 
-#[derive(Debug)]
 struct ClientConfig {
     user_agent: String,
     read_timeout: Duration,
@@ -727,6 +726,13 @@ struct ClientConfig {
     custom_certs: Option<Vec<Certificate>>,
     identity: Option<Identity>,
     proxies: Vec<Proxy>,
+}
+
+impl Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Omit the transport settings because `reqwest::Proxy` prints credentials in proxy URLs.
+        f.debug_struct("ClientConfig").finish_non_exhaustive()
+    }
 }
 
 impl ClientConfig {

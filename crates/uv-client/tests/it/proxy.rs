@@ -43,6 +43,19 @@ async fn http_proxy() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn client_debug_omits_proxy_credentials() -> Result<()> {
+    let proxy = "http://proxy-user:proxy-password@proxy.example.com".parse()?;
+    let client = BaseClientBuilder::default()
+        .http_proxy(Some(proxy))
+        .build()?;
+
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("proxy-user"));
+    assert!(!debug.contains("proxy-password"));
+    Ok(())
+}
+
 /// A registry adding the first TLS exception must still use the original proxy and redirect policy.
 #[tokio::test]
 async fn wrapped_client_uses_original_proxy_and_redirect_policy() -> Result<()> {
