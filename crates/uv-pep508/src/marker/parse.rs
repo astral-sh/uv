@@ -345,19 +345,18 @@ pub(crate) fn parse_marker_key_op_value<T: Pep508Url>(
                 }
                 // '...' == <env key>
                 MarkerValue::MarkerEnvString(key) => {
-                    if operator == MarkerOperator::TildeEqual {
+                    let Some(operator) = operator.invert() else {
                         reporter.report(
                             MarkerWarningKind::LexicographicComparison,
                             "Can't compare strings with `~=`, will be ignored".to_string(),
                         );
 
                         return Ok(None);
-                    }
+                    };
 
                     Some(MarkerExpression::String {
                         key,
-                        // Invert the operator to normalize the expression order.
-                        operator: operator.invert(),
+                        operator,
                         value: l_string,
                     })
                 }
@@ -596,7 +595,7 @@ fn parse_version_expr(
     Some(MarkerExpression::Version { key, specifier })
 }
 
-/// Creates an instance of [`MarkerExpression::Version`] from an inverted expression.
+/// Parses a version comparison with the version key on the right.
 ///
 /// Reports a warning on failure, and returns `None`.
 fn parse_inverted_version_expr(
@@ -605,10 +604,7 @@ fn parse_inverted_version_expr(
     key: MarkerValueVersion,
     reporter: &mut impl Reporter,
 ) -> Option<MarkerExpression> {
-    // Invert the operator to normalize the expression order.
-    let marker_operator = marker_operator.invert();
-
-    // Not star allowed here, `'3.*' == python_version` is not a valid PEP 440 comparison.
+    // The left operand is a version, so it cannot contain a wildcard.
     let version = match value.parse::<Version>() {
         Ok(version) => version,
         Err(err) => {
@@ -622,6 +618,10 @@ fn parse_inverted_version_expr(
 
             return None;
         }
+    };
+
+    let Some(marker_operator) = marker_operator.invert() else {
+        return Some(MarkerExpression::InvertedTildeEqual { key, version });
     };
 
     let Some(operator) = marker_operator.to_pep440_operator() else {

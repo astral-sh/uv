@@ -297,21 +297,21 @@ impl MarkerOperator {
         }
     }
 
-    /// Inverts this marker operator.
-    pub(crate) fn invert(self) -> Self {
-        match self {
+    /// Returns the operator for swapped operands, or `None` if no single operator suffices.
+    pub(crate) fn invert(self) -> Option<Self> {
+        Some(match self {
             Self::LessThan => Self::GreaterThan,
             Self::LessEqual => Self::GreaterEqual,
             Self::GreaterThan => Self::LessThan,
             Self::GreaterEqual => Self::LessEqual,
             Self::Equal => Self::Equal,
             Self::NotEqual => Self::NotEqual,
-            Self::TildeEqual => Self::TildeEqual,
+            Self::TildeEqual => return None,
             Self::In => Self::Contains,
             Self::NotIn => Self::NotContains,
             Self::Contains => Self::In,
             Self::NotContains => Self::NotIn,
-        }
+        })
     }
 
     /// Returns the marker operator and value whose union represents the given range.
@@ -502,11 +502,16 @@ impl Display for MarkerValueExtra {
 pub enum MarkerExpression {
     /// A version expression, e.g. `<version key> <version op> <quoted PEP 440 version>`.
     ///
-    /// Inverted version expressions, such as `<version> <version op> <version key>`, are also
-    /// normalized to this form.
+    /// Inverted version expressions are normalized to this form except for `~=`.
     Version {
         key: MarkerValueVersion,
         specifier: VersionSpecifier,
+    },
+    /// A compatible release comparison with the version key on the right, e.g.
+    /// `'3.12.99' ~= python_full_version`.
+    InvertedTildeEqual {
+        key: MarkerValueVersion,
+        version: Version,
     },
     /// A version in list expression, e.g. `<version key> in <quoted list of PEP 440 versions>`.
     ///
@@ -656,7 +661,9 @@ impl MarkerExpression {
     /// Return the kind of this marker expression.
     pub(crate) fn kind(&self) -> MarkerExpressionKind {
         match self {
-            Self::Version { key, .. } => MarkerExpressionKind::Version(*key),
+            Self::Version { key, .. } | Self::InvertedTildeEqual { key, .. } => {
+                MarkerExpressionKind::Version(*key)
+            }
             Self::VersionIn { key, .. } => MarkerExpressionKind::VersionIn(*key),
             Self::String { key, .. } => MarkerExpressionKind::String(*key),
             Self::List { pair, .. } => MarkerExpressionKind::List(pair.key()),
@@ -682,6 +689,7 @@ impl Display for MarkerExpression {
                 }
                 write!(f, "{key} {op} '{version}'")
             }
+            Self::InvertedTildeEqual { key, version } => write!(f, "'{version}' ~= {key}"),
             Self::VersionIn {
                 key,
                 versions,
@@ -697,7 +705,7 @@ impl Display for MarkerExpression {
                     operator,
                     MarkerOperator::Contains | MarkerOperator::NotContains
                 ) {
-                    return write!(f, "{value} {} {key}", operator.invert());
+                    return write!(f, "{value} {operator} {key}");
                 }
 
                 write!(f, "{key} {operator} {value}")
@@ -3702,6 +3710,37 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_inverted_tilde_equal_normalization() {
+        // A single release segment is valid on the candidate side of `~=`.
+        assert_eq!(m("'3' ~= python_version"), m("python_version == '3.0'"));
+        assert_eq!(
+            m("'3.9' ~= python_full_version"),
+            m("python_full_version == '3.9.0'")
+        );
+        assert_eq!(
+            m("'3.12.99' ~= python_full_version"),
+            m("python_full_version >= '3.12' and python_full_version <= '3.12.99'")
+        );
+        assert_eq!(
+            m("'3.9' ~= python_version"),
+            m("python_full_version >= '3' and python_full_version < '3.10'")
+        );
+        assert_eq!(
+            m("'3.12.99' ~= python_version"),
+            m("python_full_version >= '3' and python_full_version < '3.13'")
+        );
+        assert_eq!(
+            m("'7.3.15' ~= implementation_version"),
+            m("implementation_version >= '7.3' and implementation_version <= '7.3.15'")
+        );
+        assert_eq!(
+            m("'3.12.1rc1' ~= python_full_version"),
+            m("python_full_version >= '3.12' and python_full_version < '3.12.1'")
+        );
+        assert!(m("'1!3.12.99' ~= python_full_version").is_false());
+    }
+
     /// This tests marker implication.
     ///
     /// Specifically, these test cases come from a [bug] where `foo` and `bar`
@@ -3785,7 +3824,7 @@ mod test {
         );
         assert_eq!(
             m("'3.6' ~= python_version").negate(),
-            m("python_version < '3.6' or python_version != '3.*'")
+            m("python_version > '3.6' or python_version != '3.*'")
         );
         assert_eq!(
             m("python_version ~= '3.6.2'").negate(),

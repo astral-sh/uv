@@ -236,6 +236,38 @@ impl InternerGuard<'_> {
                     }
                 }
             },
+            MarkerExpression::InvertedTildeEqual { key, version } => {
+                // Compatible releases must have the same epoch. Interpreter versions have none.
+                if version.epoch() != 0 {
+                    return NodeId::FALSE;
+                }
+
+                // In `'3.12.99' ~= key`, the key supplies the specifier. Its value must be
+                // at most 3.12.99 and match all but its last release segment. That means
+                // matching 3 for `python_version` and 3.12 for the full versions.
+                let prefix_len = match key {
+                    MarkerValueVersion::PythonVersion => 1,
+                    MarkerValueVersion::PythonFullVersion
+                    | MarkerValueVersion::ImplementationVersion => 2,
+                };
+                let prefix = Version::new(version.release().iter().take(prefix_len));
+                let lower = self.expression(MarkerExpression::Version {
+                    key,
+                    specifier: VersionSpecifier::greater_than_equal_version(prefix),
+                });
+                // The marker algebra uses release-only bounds. A candidate such as
+                // `3.12.1rc1` falls short of the corresponding final release.
+                let release = version.only_release();
+                let upper = self.expression(MarkerExpression::Version {
+                    key,
+                    specifier: if version < release {
+                        VersionSpecifier::less_than_version(release)
+                    } else {
+                        VersionSpecifier::less_than_equal_version(release)
+                    },
+                });
+                return self.and(lower, upper);
+            }
             // A variable representing the output of a version key. Edges correspond
             // to disjoint version ranges.
             MarkerExpression::VersionIn {
