@@ -154,6 +154,17 @@ impl<'a> CompatibleDist<'a> {
         }
     }
 
+    /// Return the [`Yanked`] status of the selected distribution, if any.
+    fn yanked(&self) -> Option<&'a Yanked> {
+        match self {
+            Self::InstalledDist(_) => None,
+            Self::SourceDist { sdist, .. } | Self::IncompatibleWheel { sdist, .. } => {
+                sdist.file.yanked.as_deref()
+            }
+            Self::CompatibleWheel { wheel, .. } => wheel.file.yanked.as_deref(),
+        }
+    }
+
     // For installable distributions, return the prioritized distribution it was derived from.
     pub(crate) fn prioritized(&self) -> Option<&'a PrioritizedDist> {
         match self {
@@ -637,6 +648,21 @@ impl PrioritizedDist {
             }
             _ => None,
         }
+    }
+
+    /// Return a yanked incompatibility if the selected distribution is marked as yanked.
+    pub(crate) fn incompatible_yank(&self) -> Option<IncompatibleDist> {
+        let dist = self.get()?;
+        let yanked = dist.yanked().filter(|yanked| yanked.is_yanked())?;
+        Some(match dist {
+            CompatibleDist::CompatibleWheel { .. } => {
+                IncompatibleDist::Wheel(IncompatibleWheel::Yanked(yanked.clone()))
+            }
+            CompatibleDist::SourceDist { .. } | CompatibleDist::IncompatibleWheel { .. } => {
+                IncompatibleDist::Source(IncompatibleSource::Yanked(yanked.clone()))
+            }
+            CompatibleDist::InstalledDist(_) => return None,
+        })
     }
 
     /// Return the incompatibility for the best source distribution, if any.
