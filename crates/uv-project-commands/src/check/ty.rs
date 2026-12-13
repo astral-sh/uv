@@ -136,7 +136,7 @@ pub(super) async fn run(
         let ty_path = bin_install(
             Binary::Ty,
             &resolved,
-            || Ok(ty_client),
+            || Ok(&ty_client),
             &retry_policy,
             cache,
             &reporter,

@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
@@ -10,7 +11,6 @@ use uv_bin_install::{BinVersion, Binary, ResolvedVersion, bin_install, find_matc
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, child::run_to_completion};
-use uv_pep440::VersionSpecifiers;
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
@@ -97,6 +97,17 @@ pub async fn format(
         // Binary downloads retry stream errors themselves, so disable middleware retries.
         let client_builder = client_builder.retries(0);
 
+        // A cached pin needs no client. Otherwise, share one between the manifest and the download.
+        let client_cache = OnceLock::new();
+        let get_client = || {
+            if let Some(client) = client_cache.get() {
+                return Ok(client);
+            }
+
+            let client = client_builder.build()?;
+            Ok(client_cache.get_or_init(|| client))
+        };
+
         let reporter = BinaryDownloadReporter::single(printer);
         let bin_version = version
             .as_deref()
@@ -104,25 +115,19 @@ pub async fn format(
             .transpose()?
             .unwrap_or(BinVersion::Default);
 
-        // Pinned versions skip the manifest. Otherwise, reuse its client for the download.
-        let mut manifest_client = None;
-        let mut find_version = async |constraints: Option<&VersionSpecifiers>| {
-            let client = manifest_client.insert(client_builder.build()?);
-            find_matching_version(
-                Binary::Ruff,
-                constraints,
-                exclude_newer,
-                client,
-                &retry_policy,
-            )
-            .await
-        };
-
         let resolved = match bin_version {
             BinVersion::Default => {
                 // Find the best version matching the default constraints
                 let constraints = Binary::Ruff.default_constraints();
-                let resolved = find_version(Some(&constraints)).await.with_context(|| {
+                let resolved = find_matching_version(
+                    Binary::Ruff,
+                    Some(&constraints),
+                    exclude_newer,
+                    get_client()?,
+                    &retry_policy,
+                )
+                .await
+                .with_context(|| {
                     format!(
                         "Failed to find ruff version matching default constraints: {constraints}"
                     )
@@ -142,17 +147,29 @@ pub async fn format(
             }
             BinVersion::Latest => {
                 // Fetch the latest version from the manifest
-                let resolved = find_version(None)
-                    .await
-                    .with_context(|| "Failed to find latest ruff version")?;
+                let resolved = find_matching_version(
+                    Binary::Ruff,
+                    None,
+                    exclude_newer,
+                    get_client()?,
+                    &retry_policy,
+                )
+                .await
+                .with_context(|| "Failed to find latest ruff version")?;
                 debug!("Resolved `ruff@latest` to `ruff=={}`", resolved.version);
                 resolved
             }
             BinVersion::Constraint(constraints) => {
                 // Find the best version matching the constraints
-                let resolved = find_version(Some(&constraints)).await.with_context(|| {
-                    format!("Failed to find ruff version matching: {constraints}")
-                })?;
+                let resolved = find_matching_version(
+                    Binary::Ruff,
+                    Some(&constraints),
+                    exclude_newer,
+                    get_client()?,
+                    &retry_policy,
+                )
+                .await
+                .with_context(|| format!("Failed to find ruff version matching: {constraints}"))?;
                 debug!(
                     "Resolved `ruff@{constraints}` to `ruff=={}`",
                     resolved.version
@@ -168,10 +185,7 @@ pub async fn format(
         bin_install(
             Binary::Ruff,
             &resolved,
-            || match manifest_client {
-                Some(client) => Ok(client),
-                None => client_builder.build(),
-            },
+            get_client,
             &retry_policy,
             &cache,
             &reporter,

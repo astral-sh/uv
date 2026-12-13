@@ -665,10 +665,10 @@ fn check_version_match(
 /// Install the given binary from a [`ResolvedVersion`].
 ///
 /// The client is only requested if the binary needs to be downloaded.
-pub async fn bin_install(
+pub async fn bin_install<'a>(
     binary: Binary,
     resolved: &ResolvedVersion,
-    get_client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
+    get_client: impl FnOnce() -> Result<&'a BaseClient, ClientBuildError>,
     retry_policy: &ExponentialBackoff,
     cache: &Cache,
     reporter: &dyn Reporter,
@@ -689,13 +689,13 @@ pub async fn bin_install(
 }
 
 /// Install a binary from an ordered list of URLs, trying each in sequence.
-async fn bin_install_from_urls(
+async fn bin_install_from_urls<'a>(
     binary: Binary,
     version: &Version,
     download_urls: &[SafeUrl],
     format: ArchiveFormat,
     platform_name: &str,
-    get_client: impl FnOnce() -> Result<BaseClient, ClientBuildError>,
+    get_client: impl FnOnce() -> Result<&'a BaseClient, ClientBuildError>,
     retry_policy: &ExponentialBackoff,
     cache: &Cache,
     reporter: &dyn Reporter,
@@ -728,7 +728,7 @@ async fn bin_install_from_urls(
             download_and_unpack(
                 binary,
                 version,
-                &client,
+                client,
                 cache,
                 reporter,
                 platform_name,
