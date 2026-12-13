@@ -4,7 +4,8 @@ use anyhow::Result;
 use wiremock::matchers::{any, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use uv_client::BaseClientBuilder;
+use uv_cache::Cache;
+use uv_client::{BaseClientBuilder, RedirectPolicy, RegistryClientBuilder};
 use uv_configuration::ProxyUrl;
 use uv_redacted::SafeUrl;
 
@@ -39,6 +40,37 @@ async fn http_proxy() -> Result<()> {
     let received_requests = proxy_server.received_requests().await.unwrap();
     assert_eq!(received_requests.len(), 1);
 
+    Ok(())
+}
+
+/// A registry adding the first TLS exception must still use the original proxy and redirect policy.
+#[tokio::test]
+async fn wrapped_client_uses_original_proxy_and_redirect_policy() -> Result<()> {
+    let target = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/redirect"))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+
+    let existing = BaseClientBuilder::default()
+        .http_proxy(Some(proxy.uri().parse()?))
+        .redirect(RedirectPolicy::NoRedirect)
+        .build()?;
+    let builder = BaseClientBuilder::default()
+        .allow_insecure_host(vec![target.address().to_string().parse()?]);
+    let client = RegistryClientBuilder::new(builder, Cache::temp()?).wrap_existing(&existing)?;
+
+    let url = SafeUrl::parse_relaxed(&target.uri())?;
+    // The registry handles redirects itself. Check that reqwest leaves the redirect to it.
+    let response = client
+        .uncached_client(&url)
+        .raw_client()
+        .get(target.uri())
+        .send()
+        .await?;
+    assert_eq!(response.status(), 302);
     Ok(())
 }
 

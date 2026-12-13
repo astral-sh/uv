@@ -10,7 +10,9 @@ use http::header::{
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use reqwest::{Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
+use reqwest::{
+    Certificate, Client, ClientBuilder, Identity, NoProxy, Proxy, Request, Response, multipart,
+};
 use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
 use reqwest_retry::Jitter;
 use reqwest_retry::policies::ExponentialBackoff;
@@ -497,15 +499,22 @@ impl<'a> BaseClientBuilder<'a> {
             );
         }
 
-        // Use the custom client if provided, otherwise create a new one
         let (raw_client, raw_dangerous_client, certificate_source) = match &self.custom_client {
             Some(client) => (
                 client.clone(),
-                Some(client.clone()),
+                InsecureClient::Ready(client.clone()),
                 CertificateSource::Unknown,
             ),
             None => {
-                self.create_secure_and_insecure_clients(self.read_timeout, self.connect_timeout)?
+                let config = self.client_config()?;
+                let raw_client = config.build(Security::Secure)?;
+                let certificate_source = config.certificate_source;
+                let raw_dangerous_client = if self.allow_insecure_host.is_empty() {
+                    InsecureClient::Deferred(Arc::new(config))
+                } else {
+                    InsecureClient::Ready(config.build(Security::Insecure)?)
+                };
+                (raw_client, raw_dangerous_client, certificate_source)
             }
         };
 
@@ -516,9 +525,7 @@ impl<'a> BaseClientBuilder<'a> {
             no_retry_delay: self.no_retry_delay,
             client: self.wrap_client(&raw_client),
             raw_client,
-            dangerous_client: raw_dangerous_client
-                .as_ref()
-                .map(|client| self.wrap_client(client)),
+            dangerous_client: self.wrap_insecure_client(&raw_dangerous_client),
             raw_dangerous_client,
             read_timeout: self.read_timeout,
             connect_timeout: self.connect_timeout,
@@ -533,19 +540,14 @@ impl<'a> BaseClientBuilder<'a> {
         &self,
         existing: &BaseClient,
     ) -> Result<BaseClient, ClientBuildError> {
-        // If the wrapper adds the first TLS exception, keep using the original client
-        // (including its certificate roots) for every other host.
-        let raw_dangerous_client =
-            if existing.raw_dangerous_client.is_none() && !self.allow_insecure_host.is_empty() {
-                Some(self.create_client(
-                    &self.user_agent(),
-                    existing.read_timeout,
-                    existing.connect_timeout,
-                    Security::Insecure,
-                )?)
-            } else {
-                existing.raw_dangerous_client.clone()
-            };
+        // The wrapper can add the first TLS exception. Use the original proxy and
+        // redirect settings for the new client, just as for the verified one.
+        let raw_dangerous_client = match &existing.raw_dangerous_client {
+            InsecureClient::Deferred(config) if !self.allow_insecure_host.is_empty() => {
+                InsecureClient::Ready(config.build(Security::Insecure)?)
+            }
+            client => client.clone(),
+        };
 
         Ok(BaseClient {
             connectivity: self.connectivity,
@@ -553,9 +555,7 @@ impl<'a> BaseClientBuilder<'a> {
             retries: self.retries,
             no_retry_delay: self.no_retry_delay,
             client: self.wrap_client(&existing.raw_client),
-            dangerous_client: raw_dangerous_client
-                .as_ref()
-                .map(|client| self.wrap_client(client)),
+            dangerous_client: self.wrap_insecure_client(&raw_dangerous_client),
             raw_client: existing.raw_client.clone(),
             raw_dangerous_client,
             read_timeout: existing.read_timeout,
@@ -574,7 +574,17 @@ impl<'a> BaseClientBuilder<'a> {
         }
     }
 
-    fn user_agent(&self) -> String {
+    fn wrap_insecure_client(
+        &self,
+        client: &InsecureClient,
+    ) -> Option<RedirectClientWithMiddleware> {
+        match client {
+            InsecureClient::Ready(client) => Some(self.wrap_client(client)),
+            InsecureClient::Deferred(_) => None,
+        }
+    }
+
+    fn client_config(&self) -> Result<ClientConfig, ClientBuildError> {
         let mut user_agent_string = format!("uv/{}", version());
 
         // Add linehaul metadata.
@@ -583,15 +593,6 @@ impl<'a> BaseClientBuilder<'a> {
             let _ = write!(user_agent_string, " {output}");
         }
 
-        user_agent_string
-    }
-
-    fn create_secure_and_insecure_clients(
-        &self,
-        read_timeout: Duration,
-        connect_timeout: Duration,
-    ) -> Result<(Client, Option<Client>, CertificateSource), ClientBuildError> {
-        let user_agent_string = self.user_agent();
         let certificate_source = if self.custom_certificates.is_some() {
             CertificateSource::Custom
         } else if self.system_certs {
@@ -600,96 +601,20 @@ impl<'a> BaseClientBuilder<'a> {
             CertificateSource::WebPki
         };
 
-        // Create a secure client that validates certificates.
-        let raw_client = self.create_client(
-            &user_agent_string,
-            read_timeout,
-            connect_timeout,
-            Security::Secure,
-        )?;
-
-        if self.allow_insecure_host.is_empty() {
-            return Ok((raw_client, None, certificate_source));
-        }
-
-        // Create an insecure client that accepts invalid certificates.
-        let raw_dangerous_client = self.create_client(
-            &user_agent_string,
-            read_timeout,
-            connect_timeout,
-            Security::Insecure,
-        )?;
-
-        Ok((raw_client, Some(raw_dangerous_client), certificate_source))
-    }
-
-    fn create_client(
-        &self,
-        user_agent: &str,
-        read_timeout: Duration,
-        connect_timeout: Duration,
-        security: Security,
-    ) -> Result<Client, ClientBuildError> {
-        // Configure the builder.
-        let client_builder = ClientBuilder::new()
-            .http1_title_case_headers()
-            .user_agent(user_agent)
-            .pool_max_idle_per_host(20)
-            .read_timeout(read_timeout)
-            .connect_timeout(connect_timeout)
-            .redirect(self.redirect_policy.reqwest_policy());
-
-        let client_builder = if self.preview.is_enabled(PreviewFeature::Http2KeepAlive) {
-            client_builder
-                .http2_keep_alive_interval(Duration::from_secs(15))
-                .http2_keep_alive_timeout(ping_ack_timeout(read_timeout))
-        } else {
-            client_builder
-        };
-
-        // If necessary, accept invalid certificates.
-        let client_builder = match security {
-            Security::Secure => client_builder,
-            Security::Insecure => client_builder.danger_accept_invalid_certs(true),
-        };
-
-        let client_builder = client_builder.tls_backend_rustls();
-
-        // Configure the certificate source.
-        //
-        // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
-        // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder = if let Some(custom_certs) = &self.custom_certificates {
-            client_builder.tls_certs_only(custom_certs.to_reqwest_certs())
-        } else if self.system_certs {
-            client_builder
-        } else {
-            client_builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs())
-        };
-
-        // Configure mTLS.
-        let client_builder = if let Some(ssl_client_cert) = env::var_os(EnvVars::SSL_CLIENT_CERT) {
-            match read_identity(&ssl_client_cert) {
-                Ok(identity) => client_builder.identity(identity),
+        let identity =
+            env::var_os(EnvVars::SSL_CLIENT_CERT).and_then(|path| match read_identity(&path) {
+                Ok(identity) => Some(identity),
                 Err(err) => {
                     warn_user_once_with_chain!(
                         anyhow::Error::from(err)
                             .context("Ignoring invalid `SSL_CLIENT_CERT`")
                             .as_ref()
                     );
-                    client_builder
+                    None
                 }
-            }
-        } else {
-            client_builder
-        };
+            });
 
-        // apply proxies
-        let mut client_builder = client_builder;
-        for p in &self.proxies {
-            client_builder = client_builder.proxy(p.clone());
-        }
-
+        let mut proxies = self.proxies.clone();
         let no_proxy = self
             .no_proxy
             .as_ref()
@@ -699,17 +624,30 @@ impl<'a> BaseClientBuilder<'a> {
             let proxy = http_proxy
                 .as_proxy(ProxyUrlKind::Http)?
                 .no_proxy(no_proxy.clone());
-            client_builder = client_builder.proxy(proxy);
+            proxies.push(proxy);
         }
 
         if let Some(https_proxy) = &self.https_proxy {
             let proxy = https_proxy
                 .as_proxy(ProxyUrlKind::Https)?
                 .no_proxy(no_proxy);
-            client_builder = client_builder.proxy(proxy);
+            proxies.push(proxy);
         }
 
-        client_builder.build().map_err(Into::into)
+        Ok(ClientConfig {
+            user_agent: user_agent_string,
+            read_timeout: self.read_timeout,
+            connect_timeout: self.connect_timeout,
+            redirect_policy: self.redirect_policy,
+            http2_keep_alive: self.preview.is_enabled(PreviewFeature::Http2KeepAlive),
+            certificate_source,
+            custom_certs: self
+                .custom_certificates
+                .as_ref()
+                .map(Certificates::to_reqwest_certs),
+            identity,
+            proxies,
+        })
     }
 
     fn apply_middleware(&self, client: Client) -> ClientWithMiddleware {
@@ -769,6 +707,64 @@ impl<'a> BaseClientBuilder<'a> {
     }
 }
 
+/// Wrapping a client can introduce TLS exceptions even if the original client had none.
+#[derive(Debug, Clone)]
+enum InsecureClient {
+    Deferred(Arc<ClientConfig>),
+    Ready(Client),
+}
+
+#[derive(Debug)]
+struct ClientConfig {
+    user_agent: String,
+    read_timeout: Duration,
+    connect_timeout: Duration,
+    redirect_policy: RedirectPolicy,
+    http2_keep_alive: bool,
+    certificate_source: CertificateSource,
+    custom_certs: Option<Vec<Certificate>>,
+    identity: Option<Identity>,
+    proxies: Vec<Proxy>,
+}
+
+impl ClientConfig {
+    fn build(&self, security: Security) -> Result<Client, ClientBuildError> {
+        let mut builder = ClientBuilder::new()
+            .http1_title_case_headers()
+            .user_agent(&self.user_agent)
+            .pool_max_idle_per_host(20)
+            .read_timeout(self.read_timeout)
+            .connect_timeout(self.connect_timeout)
+            .redirect(self.redirect_policy.reqwest_policy())
+            .tls_backend_rustls();
+
+        if self.http2_keep_alive {
+            builder = builder
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(ping_ack_timeout(self.read_timeout));
+        }
+        if let Security::Insecure = security {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        // Non-empty SSL_CERT_FILE and SSL_CERT_DIR override the default roots even
+        // when no valid certificates could be loaded from the configured paths.
+        if let Some(custom_certs) = &self.custom_certs {
+            builder = builder.tls_certs_only(custom_certs.clone());
+        } else if self.certificate_source == CertificateSource::WebPki {
+            builder = builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs());
+        }
+
+        if let Some(identity) = &self.identity {
+            builder = builder.identity(identity.clone());
+        }
+        for proxy in &self.proxies {
+            builder = builder.proxy(proxy.clone());
+        }
+        builder.build().map_err(Into::into)
+    }
+}
+
 /// A base client for HTTP requests
 #[derive(Debug, Clone)]
 pub struct BaseClient {
@@ -778,8 +774,7 @@ pub struct BaseClient {
     dangerous_client: Option<RedirectClientWithMiddleware>,
     /// The HTTP client without middleware.
     raw_client: Client,
-    /// The HTTP client that accepts invalid certificates without middleware.
-    raw_dangerous_client: Option<Client>,
+    raw_dangerous_client: InsecureClient,
     /// The connectivity mode to use.
     connectivity: Connectivity,
     /// Configured client read timeout.
