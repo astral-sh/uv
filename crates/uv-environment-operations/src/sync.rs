@@ -289,16 +289,16 @@ pub async fn sync_from_lock(
     // Read the build constraints from the lockfile.
     let build_constraints = target.build_constraints();
 
+    // Build dependencies can overlap with any locked package, including unselected extras.
+    let locked_artifacts = target
+        .lock()
+        .locked_artifacts(target.install_path(), &FxHashSet::default())?;
     let build_hasher = HashStrategy::from_constraints(
         &build_constraints,
         Some(&venv.interpreter().to_resolver_marker_environment()),
         build_hash_checking,
-    )?;
-    // Also verify artifacts in the full lockfile, including unselected extras and groups.
-    let build_hasher = target
-        .lock()
-        .hash_strategy(target.install_path(), &FxHashSet::default())?
-        .with_constraint_hashes(&build_hasher)?;
+    )?
+    .with_locked(locked_artifacts);
 
     // Resolve the flat indexes from `--find-links`.
     let flat_index = FlatIndex::load(&client, cache, index_locations).await?;

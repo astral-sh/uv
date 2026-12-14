@@ -69,7 +69,10 @@ impl<'a> ArtifactHashPolicy<'a> {
 
     /// Index hashes are a fallback unless the caller or proxy supplies its own check.
     fn index_fallback(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
-        if !self.cache.is_empty() || !self.required.is_empty() || index_hashes.is_empty() {
+        if !self.cache.is_empty()
+            || !self.required.requires_index_hashes()
+            || index_hashes.is_empty()
+        {
             ExpectedHashes::none()
         } else {
             ExpectedHashes::all(index_hashes)
@@ -102,6 +105,12 @@ mod tests {
         assert!(direct.can_reuse(&cached_hashes, &cached_hashes));
         assert!(!direct.can_reuse(&cached_hashes, &advertised));
         assert!(!direct.can_reuse(&Vec::new(), &advertised));
+
+        let locked = ArtifactHashPolicy::required(ExpectedHashes::locked(&advertised));
+        assert!(!locked.can_reuse(&cached_hashes, &advertised));
+        let explicit =
+            ExpectedHashes::any(&cached_hashes).and(ExpectedHashes::locked(&cached_hashes));
+        assert!(ArtifactHashPolicy::required(explicit).can_reuse(&cached_hashes, &advertised));
 
         let caller = ArtifactHashPolicy::required(ExpectedHashes::any(&advertised));
         assert!(caller.can_reuse(&cached_hashes, &advertised));

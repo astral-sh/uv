@@ -66,7 +66,7 @@ use uv_resolver_types::{
     ResolutionGraphNode, ResolverOutput, UniversalMarker,
 };
 use uv_small_str::SmallString;
-use uv_types::{BuildContext, HashStrategy};
+use uv_types::{BuildContext, HashStrategy, LockedArtifacts};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::dependency_groups::{DependencyGroupError, FlatDependencyGroups};
 use uv_workspace::{Editability, WorkspaceMember};
@@ -3122,30 +3122,31 @@ impl Lock {
         upgrade_packages
     }
 
-    /// Return a [`HashStrategy`] that verifies artifacts recorded in this lockfile.
-    ///
-    /// Registry hashes apply to package names and versions; direct archive hashes apply to URLs
-    /// or paths. Packages in `excluded_packages` are skipped. This strategy does not generate hashes.
-    pub fn hash_strategy(
+    /// Collect the exact artifacts in this lock, excluding packages being upgraded.
+    pub fn locked_artifacts(
         &self,
         root: &Path,
         excluded_packages: &FxHashSet<PackageName>,
-    ) -> Result<HashStrategy, LockError> {
-        let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
-
+    ) -> Result<LockedArtifacts, LockError> {
+        let mut locked = LockedArtifacts::default();
         for package in &self.packages {
             if excluded_packages.contains(package.name()) {
                 continue;
             }
             let (id, package_hashes) = match &package.id.source {
                 Source::Registry(_) => {
-                    let Some(version) = &package.id.version else {
+                    let (Some(version), Some(index)) = (&package.id.version, package.index(root)?)
+                    else {
                         continue;
                     };
-                    (
-                        VersionId::from_registry(package.id.name.clone(), version.clone()),
-                        package.hashes(),
-                    )
+                    let wheels = package.wheels.iter().filter_map(|wheel| {
+                        Some((Some(wheel.filename.to_string()), wheel.hash.clone()?))
+                    });
+                    let sdist = package.sdist.as_ref().and_then(|sdist| {
+                        Some((sdist.filename().map(Cow::into_owned), sdist.hash()?.clone()))
+                    });
+                    locked.insert_registry(package.name(), version, &index, wheels.chain(sdist));
+                    continue;
                 }
                 Source::Direct(url, source) => (
                     VersionId::from_archive(
@@ -3166,19 +3167,9 @@ impl Lock {
             if package_hashes.is_empty() {
                 continue;
             }
-            let digests = hashes.entry(id).or_default();
-            for hash in package_hashes {
-                if !digests.contains(&hash) {
-                    digests.push(hash);
-                }
-            }
+            locked.insert(id, package_hashes);
         }
-
-        if hashes.is_empty() {
-            Ok(HashStrategy::default())
-        } else {
-            Ok(HashStrategy::verify(Arc::new(hashes)))
-        }
+        Ok(locked)
     }
 
     /// Return whether every registry artifact in the lockfile has a hash using its index's
@@ -11325,9 +11316,10 @@ wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae
         )
         .expect("valid lock");
         let root = std::env::current_dir().expect("current directory");
-        let hasher = lock
-            .hash_strategy(&root, &FxHashSet::default())
-            .expect("valid source paths");
+        let hasher = HashStrategy::default().with_locked(
+            lock.locked_artifacts(&root, &FxHashSet::default())
+                .expect("valid source paths"),
+        );
         let digest = HashDigest::from_str(
             "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb",
         )

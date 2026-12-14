@@ -16,6 +16,7 @@ use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 #[cfg(unix)]
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
@@ -34,6 +35,7 @@ use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
+use uv_test::packse::WheelBuilder;
 use uv_test::{uv_snapshot, venv_bin_path};
 
 /// Add a PyPI requirement.
@@ -1298,6 +1300,142 @@ fn add_unnamed() -> Result<()> {
     ----- stderr -----
     Checked 1 package in [TIME]
     ");
+
+    Ok(())
+}
+
+/// Check the locked hash of a shared wheel before running the backend to
+/// discover the name of a path dependency.
+#[test]
+fn add_locked_unnamed_build_requirement_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "shared".parse()?;
+    let version = "1.0".parse()?;
+    let (filename, original) = WheelBuilder::new(&name, &version).build();
+    let wheel = context.temp_dir.child(filename);
+    wheel.write_binary(&original)?;
+    let url = SafeUrl::from_file_path(wheel.path()).expect("absolute wheel path");
+
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["shared @ {url}"]
+    "#})?;
+    let dependency = context.temp_dir.child("dependency");
+    dependency
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [build-system]
+        requires = ["shared @ {url}"]
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    dependency.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        Path(__file__).with_name("backend-ran").touch()
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "dependency-1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text("Metadata-Version: 2.1\nName: dependency\nVersion: 1.0\n")
+            return info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("../dependency")
+        .arg("--no-sync")
+        .arg("--offline")
+        .current_dir(project.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 3 packages in [TIME]
+    ");
+
+    fs_err::remove_file(dependency.child("backend-ran"))?;
+
+    // The lock records this wheel's hash for the extra, but the build URL has no hash.
+    uv_snapshot!(context.filters(), context.add()
+        .arg("../dependency")
+        .arg("--locked")
+        .arg("--no-sync")
+        .arg("--no-cache")
+        .arg("--offline")
+        .arg("--require-build-hashes")
+        .arg("--preview-features=build-dependency-hashes")
+        .current_dir(project.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `shared @ file://[TEMP_DIR]/shared-1.0-py3-none-any.whl`
+      cause: Hash-checking is required, but no trusted hash was provided for: `shared`
+    ");
+    dependency
+        .child("backend-ran")
+        .assert(predicate::path::missing());
+
+    let (_, changed) = WheelBuilder::new(&name, &version)
+        .files(&[("shared/extra.py", "")])
+        .build();
+    wheel.write_binary(&changed)?;
+    let context = context
+        .with_filter((hex::encode(Sha256::digest(&original)), "[ORIGINAL]"))
+        .with_filter((hex::encode(Sha256::digest(&changed)), "[CHANGED]"));
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("../dependency")
+        .arg("--no-sync")
+        .arg("--no-cache")
+        .arg("--offline")
+        .current_dir(project.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `shared @ file://[TEMP_DIR]/shared-1.0-py3-none-any.whl`
+      cause: Hash mismatch for `shared @ file://[TEMP_DIR]/shared-1.0-py3-none-any.whl`
+
+             Expected:
+               sha256:[ORIGINAL]
+
+             Computed:
+               sha256:[CHANGED]
+    ");
+    dependency
+        .child("backend-ran")
+        .assert(predicate::path::missing());
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("../dependency")
+        .arg("--locked")
+        .args(["--no-install-package", "dependency"])
+        .arg("--no-cache")
+        .arg("--offline")
+        .current_dir(project.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: .venv
+    error: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `shared @ file://[TEMP_DIR]/shared-1.0-py3-none-any.whl`
+      cause: Hash mismatch for `shared @ file://[TEMP_DIR]/shared-1.0-py3-none-any.whl`
+
+             Expected:
+               sha256:[ORIGINAL]
+
+             Computed:
+               sha256:[CHANGED]
+    ");
+    dependency
+        .child("backend-ran")
+        .assert(predicate::path::missing());
 
     Ok(())
 }

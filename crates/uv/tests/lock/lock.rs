@@ -2279,7 +2279,7 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
         .mount(&server)
         .await;
     Mock::given(path(trusted_wheel_path))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(trusted))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(trusted.clone()))
         .mount(&server)
         .await;
     Mock::given(path(replacement_wheel_path))
@@ -2343,7 +2343,7 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("cache-control", "max-age=31536000")
-                .set_body_bytes(replacement),
+                .set_body_bytes(replacement.clone()),
         )
         .mount_as_scoped(&server)
         .await;
@@ -2452,10 +2452,41 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
     ");
     assert!(!sentinel.exists());
 
-    // A hash mismatch without another wheel download must come from the cached replacement.
-    let request_count = replacement_wheel.received_requests().await.len();
-    uv_snapshot!(context.filters(), context.sync().arg("--frozen")
-        .arg("--reinstall-package").arg("demo-pkg"), @"
+    // The cached replacement is still fresh, but the index and lock agree on the original
+    // digest. Fetch the restored wheel before importing the build dependency.
+    drop(replacement_wheel);
+    let restored_wheel = Mock::given(method("GET"))
+        .and(path(wheel_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(trusted))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+    drop(restored_wheel);
+    assert!(
+        !sentinel.exists(),
+        "the cached build dependency was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+
+    Mock::given(path("/replacement-links"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"<a href="{replacement_wheel_path}#sha256={replacement_digest}">review_dep-1.0.0-2-py3-none-any.whl</a>"#),
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+
+    // Changing the Python requirement forces fresh resolution without upgrading review-dep.
+    let pyproject = context.read("pyproject.toml");
+    let manifest = context.temp_dir.child("pyproject.toml");
+    manifest.write_str(&pyproject.replace(">=3.12", ">=3.12.1"))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache")
+        .arg("--no-index").arg("--find-links").arg(format!("{}/replacement-links", server.uri())), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
@@ -2468,18 +2499,13 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
 
              Computed:
                sha256:[REPLACEMENT_HASH]
-
-    hint: `demo-pkg` was included because `project` (v0.1.0) depends on `demo-pkg`
     ");
     assert!(
         !sentinel.exists(),
-        "the cached build dependency was executed"
+        "the replacement build dependency was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    assert_eq!(
-        replacement_wheel.received_requests().await.len(),
-        request_count
-    );
+    manifest.write_str(&pyproject)?;
 
     // Explicitly unlocked resolution retains its existing update policy.
     uv_snapshot!(context.filters(), context.lock().arg("--upgrade").arg("--no-cache")
@@ -2496,11 +2522,7 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
     // Current explicit hashes can replace older lockfile hashes during an unlocked update.
     fs_err::remove_file(&sentinel)?;
     context.temp_dir.child("uv.lock").write_str(&locked)?;
-    let pyproject = context.read("pyproject.toml");
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(&formatdoc! {r#"
+    manifest.write_str(&formatdoc! {r#"
         {pyproject}
 
         [tool.uv]
@@ -2508,13 +2530,6 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
             {{ requirement = "review-dep==1.0.0", hashes = ["sha256:{replacement_digest}"] }},
         ]
     "#})?;
-    Mock::given(path("/replacement-links"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!(r#"<a href="{replacement_wheel_path}#sha256={replacement_digest}">review_dep-1.0.0-2-py3-none-any.whl</a>"#),
-            "text/html",
-        ))
-        .mount(&server)
-        .await;
     uv_snapshot!(context.filters(), context.lock().arg("--upgrade").arg("--no-cache")
         .arg("--no-index").arg("--find-links").arg(format!("{}/replacement-links", server.uri())), @"
     exit_code: 0 (success)
@@ -2525,6 +2540,11 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
 
     // Frozen installation enforces the updated lockfile and its explicit build constraints.
     fs_err::remove_file(&sentinel)?;
+    Mock::given(method("GET"))
+        .and(path(wheel_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement))
+        .mount(&server)
+        .await;
     uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--no-cache").arg("--reinstall"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -2534,6 +2554,116 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
      ~ demo-pkg==1.0.0 (from http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz)
     ");
     assert!(sentinel.exists());
+    Ok(())
+}
+
+/// A wheel locked for one build tag cannot substitute for the selected build tag.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let first =
+        locked_build_dependency_wheel("from pathlib import Path\nPath('backend-ran').touch()\n")?;
+    let second = locked_build_dependency_wheel("pass\n")?;
+    let first_hash = hex::encode(Sha256::digest(&first));
+    let second_hash = hex::encode(Sha256::digest(&second));
+    let context = context
+        .with_filter((first_hash.clone(), "[FIRST_HASH]"))
+        .with_filter((second_hash.clone(), "[SECOND_HASH]"));
+
+    let server = MockServer::start().await;
+    let selected = "review_dep-1.0.0-2-py3-none-any.whl";
+    Mock::given(path("/simple/review-dep/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            formatdoc! {r#"
+                <a href="/review_dep-1.0.0-1-py3-none-any.whl#sha256={first_hash}">review_dep-1.0.0-1-py3-none-any.whl</a>
+                <a href="/{selected}#sha256={second_hash}" data-core-metadata="true">{selected}</a>
+            "#},
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{selected}.metadata")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
+            Metadata-Version: 2.3
+            Name: review-dep
+            Version: 1.0.0
+        "}))
+        .mount(&server)
+        .await;
+    // Serve the first wheel's bytes at the second wheel's URL.
+    Mock::given(path(format!("/{selected}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let manifest = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["review-dep==1.0.0"]
+
+        [[tool.uv.index]]
+        url = "{}/simple"
+        default = true
+    "#, server.uri()};
+    manifest.write_str(&project)?;
+    context
+        .lock()
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .assert()
+        .success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(&first_hash));
+    assert!(locked.contains(&second_hash));
+
+    // A dynamic version forces a metadata build using the already locked package.
+    let project = project.replace(r#"version = "1.0""#, r#"dynamic = ["version"]"#);
+    manifest.write_str(&formatdoc! {r#"
+        {project}
+
+        [build-system]
+        requires = ["review-dep==1.0.0"]
+        build-backend = "review_dep.payload"
+    "#})?;
+
+    // An unselected runtime extra supplies no explicit build constraint.
+    uv_snapshot!(context.filters(), context.lock().args(["--no-cache", "--require-build-hashes"])
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `review-dep==1.0.0`
+      cause: Hash-checking is required, but no trusted hash was provided for: `review-dep`
+    ");
+    assert!(!context.temp_dir.child("backend-ran").exists());
+    assert_eq!(context.read("uv.lock"), locked);
+
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to download `review-dep==1.0.0`
+      cause: Hash mismatch for `review-dep==1.0.0`
+
+             Expected:
+               sha256:[SECOND_HASH]
+
+             Computed:
+               sha256:[FIRST_HASH]
+    ");
+    assert!(!context.temp_dir.child("backend-ran").exists());
+    assert_eq!(context.read("uv.lock"), locked);
     Ok(())
 }
 

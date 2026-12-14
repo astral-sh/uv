@@ -7,9 +7,7 @@ use tracing::debug;
 use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::Printer;
-use uv_configuration::{
-    Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall, Upgrade,
-};
+use uv_configuration::{Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall};
 use uv_dispatch::{BuildDispatch, UniversalState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
@@ -31,7 +29,7 @@ use uv_resolver::{
     FlatIndex, OptionsBuilder, PythonRequirement, ResolverEnvironment, UniversalMarker,
 };
 use uv_settings::{LockedSource, ResolverSettings};
-use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
+use uv_types::{BuildIsolation, HashStrategy, LockedArtifacts, SourceTreeEditablePolicy};
 use uv_warnings::{warn_user, warn_user_once, warn_user_with_chain};
 use uv_workspace::WorkspaceCache;
 
@@ -709,52 +707,38 @@ async fn do_lock(
         LockInput::Missing => (None, true),
     };
 
-    // Checking an existing lockfile may build metadata and install build dependencies. Verify any
-    // artifacts recorded in that lockfile, including for an ordinary unlocked command.
-    let (locked_hasher, locked_build_hasher) = if let Some(existing_lock) = existing_lock.as_ref() {
-        let locked_hasher =
-            existing_lock.hash_strategy(target.install_path(), &FxHashSet::default())?;
+    // Validating the existing lockfile can install build dependencies to read metadata.
+    // Check those builds against the original artifacts and build constraints.
+    let (locked_build_hasher, locked_artifacts) = if let Some(lock) = existing_lock.as_deref() {
+        let artifacts = lock.locked_artifacts(target.install_path(), &FxHashSet::default())?;
         let build_hasher = HashStrategy::from_constraints(
-            &existing_lock.build_constraints(target.install_path()),
+            &lock.build_constraints(target.install_path()),
             Some(&interpreter.to_resolver_marker_environment()),
             *build_hash_checking,
-        )?;
-        let locked_build_hasher = locked_hasher
-            .clone()
-            .with_constraint_hashes(&build_hasher)?;
-        (locked_hasher, locked_build_hasher)
-    } else {
-        (HashStrategy::default(), HashStrategy::default())
-    };
-    // Re-resolving an outdated lock does not authorize replacing known artifacts. Only an
-    // explicit unlocked upgrade releases the selected packages' hashes.
-    let hash_upgrade = match mode {
-        LockMode::Locked(..) => &Upgrade::default(),
-        LockMode::Write(_) | LockMode::DryRun(_) | LockMode::Frozen(_) => upgrade,
-    };
-    let resolution_hasher = if hash_upgrade.is_none() {
-        locked_hasher.clone()
-    } else if let Some(existing_lock) = existing_lock.as_ref() {
-        // An explicit upgrade allows replacing the selected packages' files, so do not require
-        // them to match the hashes recorded in the lockfile.
-        let upgrade_packages = existing_lock.upgrade_packages(hash_upgrade);
-        existing_lock.hash_strategy(target.install_path(), &upgrade_packages)?
-    } else {
-        HashStrategy::default()
-    };
-    let hasher = HashStrategy::collect(HashOutput::Direct)
-        .with_verification(resolution_hasher.verification().clone());
+        )?
+        .with_locked(artifacts.clone());
 
-    let build_hasher = HashStrategy::from_constraints(
+        // Fresh resolution can replace artifacts only for packages explicitly upgraded
+        // by an unlocked command.
+        let artifacts =
+            if !upgrade.is_none() && matches!(mode, LockMode::Write(_) | LockMode::DryRun(_)) {
+                let upgrade_packages = lock.upgrade_packages(upgrade);
+                lock.locked_artifacts(target.install_path(), &upgrade_packages)?
+            } else {
+                artifacts
+            };
+        (build_hasher, artifacts)
+    } else {
+        (HashStrategy::default(), LockedArtifacts::default())
+    };
+
+    let hasher = HashStrategy::collect(HashOutput::Direct).with_locked(locked_artifacts.clone());
+    let resolution_build_hasher = HashStrategy::from_constraints(
         &build_constraints,
         Some(&interpreter.to_resolver_marker_environment()),
         *build_hash_checking,
-    )?;
-    // Explicit build constraints apply even when fresh resolution can replace lockfile hashes.
-    let resolution_build_hasher = match mode {
-        LockMode::Locked(..) => locked_hasher.with_constraint_hashes(&build_hasher)?,
-        LockMode::Write(_) | LockMode::DryRun(_) | LockMode::Frozen(_) => build_hasher,
-    };
+    )?
+    .with_locked(locked_artifacts);
 
     // TODO(charlie): These are all default values. We should consider whether we want to make them
     // optional on the downstream APIs.

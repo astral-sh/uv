@@ -66,11 +66,25 @@ impl IndexEntry<'_> {
 
     fn matches_source(&self, source: &RegistrySourceDist) -> bool {
         // We currently assume that source distributions build wheels without a variant label.
-        self.built
-            && self.index.url() == &source.index
-            && self.dist.filename.variant().is_none()
-            && self.dist.filename.name == source.name
-            && self.dist.filename.version == source.version
+        if !self.built
+            || self.index.url() != &source.index
+            || self.dist.filename.variant().is_some()
+            || self.dist.filename.name != source.name
+            || self.dist.filename.version != source.version
+        {
+            return false;
+        }
+        if source.size_is_authoritative
+            && let Some(expected) = source.file.size
+            && self.size != Some(expected)
+        {
+            debug!(
+                "Skipping cached wheel `{}`: expected source archive size {expected}, cached archive size {:?}",
+                self.dist.filename, self.size,
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -125,9 +139,13 @@ impl<'a> RegistryWheelIndex<'a> {
     ) -> Option<&CachedRegistryDist> {
         let wheel = distribution.best_wheel();
         let is_proxy = self.index_locations.proxy_route_for(&wheel.index).is_some();
-        let expected = self
-            .hasher
-            .expected_for_package(&wheel.filename.name, &wheel.filename.version);
+        let hasher = self.hasher;
+        let expected = hasher.expected_for_registry(
+            &wheel.filename.name,
+            &wheel.filename.version,
+            &wheel.index,
+            &wheel.file.filename,
+        );
         self.matching(&wheel.filename.name, |entry| {
             if !entry.matches_wheel(&wheel.index, &wheel.filename, no_build, no_binary) {
                 return false;
@@ -142,26 +160,33 @@ impl<'a> RegistryWheelIndex<'a> {
                 );
                 return false;
             }
-            let index_hashes = if entry.built {
-                // Built wheels record the source archive's hashes. A hashed wheel can only be
-                // replaced by a source whose bytes we can verify.
-                let source = distribution.sdist.as_ref().filter(|source| entry.matches_source(source));
-                if is_proxy && source.is_none() {
+            let (required, index_hashes) = if entry.built {
+                // A built wheel records the source archive's hashes. Verify the source
+                // selected for this index, even if a published wheel has the same filename.
+                let Some(source) = &distribution.sdist else {
+                    return !is_proxy && expected.is_empty() && wheel.file.hashes.is_empty();
+                };
+                if !entry.matches_source(source) {
                     return false;
                 }
-                let source_hashes = source.map_or(&[][..], |source| source.file.hashes.as_slice());
-                if source_hashes.is_empty()
-                    && !wheel.file.hashes.is_empty()
-                    && expected.is_empty()
+                let required = hasher.expected_for_registry(
+                    &source.name,
+                    &source.version,
+                    &source.index,
+                    &source.file.filename,
+                );
+                if required.is_empty()
+                    && (!expected.is_empty()
+                        || (source.file.hashes.is_empty() && !wheel.file.hashes.is_empty()))
                 {
                     return false;
                 }
-                source_hashes
+                (required, source.file.hashes.as_slice())
             } else {
-                wheel.file.hashes.as_slice()
+                (expected.clone(), wheel.file.hashes.as_slice())
             };
-            ArtifactHashPolicy::for_registry(expected.clone(), is_proxy, index_hashes)
-                .can_reuse(&entry.dist, index_hashes)
+            let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes);
+            entry.dist.satisfies(&hashes.for_download(index_hashes))
         })
         .next()
         .map(IndexEntry::dist)
@@ -184,25 +209,16 @@ impl<'a> RegistryWheelIndex<'a> {
             .index_locations
             .proxy_route_for(&source.index)
             .is_some();
-        let required = self
-            .hasher
-            .expected_for_package(&source.name, &source.version);
-        let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes);
+        let required = self.hasher.expected_for_registry(
+            &source.name,
+            &source.version,
+            &source.index,
+            &source.file.filename,
+        );
+        let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes)
+            .for_download(index_hashes);
         self.matching(&source.name, |entry| {
-            if !entry.matches_source(source) {
-                return false;
-            }
-            if source.size_is_authoritative
-                && let Some(expected) = source.file.size
-                && entry.size != Some(expected)
-            {
-                debug!(
-                    "Skipping cached wheel `{}`: expected source archive size {expected}, cached archive size {:?}",
-                    entry.dist.filename, entry.size,
-                );
-                return false;
-            }
-            hashes.can_reuse(&entry.dist, index_hashes)
+            entry.matches_source(source) && entry.dist.satisfies(&hashes)
         })
         .next()
         .map(IndexEntry::dist)
