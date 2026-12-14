@@ -59,15 +59,6 @@ pub(crate) type FxRegisteredEntry<'a, K, V> =
     RegisteredEntry<'a, K, V, BuildHasherDefault<FxHasher>>;
 
 impl InMemoryIndex {
-    /// Reuse registry listings while fetching distribution metadata under a new hash policy.
-    #[must_use]
-    pub fn with_fresh_metadata(&self) -> Self {
-        Self {
-            registry: self.registry.clone(),
-            metadata: Arc::default(),
-        }
-    }
-
     /// Returns a reference to the distribution metadata map.
     pub fn distributions(&self) -> &DistributionMetadataIndex {
         &self.metadata.distributions
