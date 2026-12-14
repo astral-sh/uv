@@ -211,7 +211,6 @@ impl<'a, Context: BuildContext, InstalledPackages: InstalledPackagesProvider>
     ) -> Result<Self, ResolveError> {
         let provider = DefaultResolverProvider::new(
             database,
-            index,
             flat_index,
             tags,
             python_requirement.target(),
@@ -1912,26 +1911,22 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             && self.dependency_mode.is_transitive()
         {
             Some(|| {
-                requests.request_metadata(
-                    MetadataRequest::Resolved(dist.for_resolution()),
-                    |request| {
-                        if name != request.name() {
-                            return Err(ResolveError::MismatchedPackageName {
-                                request: "distribution",
-                                expected: name.clone(),
-                                actual: request.name().clone(),
-                            });
-                        }
-                        // Verify that the package is allowed under the hash-checking policy.
-                        if !self
-                            .hasher
-                            .allows_package(candidate.name(), candidate.version())
-                        {
-                            return Err(ResolveError::UnhashedPackage(candidate.name().clone()));
-                        }
-                        Ok(())
-                    },
-                )
+                let request = MetadataRequest::Resolved(dist.for_resolution());
+                if name != request.name() {
+                    return Err(ResolveError::MismatchedPackageName {
+                        request: "distribution",
+                        expected: name.clone(),
+                        actual: request.name().clone(),
+                    });
+                }
+                // Metadata from a previous request cannot authorize this package.
+                if !self
+                    .hasher
+                    .allows_package(candidate.name(), candidate.version())
+                {
+                    return Err(ResolveError::UnhashedPackage(candidate.name().clone()));
+                }
+                requests.request_metadata(request)
             })
         } else {
             None
@@ -2314,7 +2309,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         Dist::Source(_) => "source",
                     };
                     trace!("Received {dist_kind} distribution metadata for: {dist}");
-                    if let MetadataResponse::Unavailable(reason) = &metadata {
+                    if let MetadataResponse::Unavailable(reason) = metadata.as_ref() {
                         let message = UnavailableVersion::from(reason).singular_message();
                         if let Some(err) = reason.source() {
                             // Show the detailed error for metadata parse errors.
@@ -2325,7 +2320,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                     self.index
                         .distributions()
-                        .done(dist.distribution_id(), Arc::new(metadata));
+                        .done(dist.distribution_id(), metadata);
                 }
                 Some(Response::VariantsJson {
                     variants_json,
@@ -2341,6 +2336,66 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
 
         Ok::<(), ResolveError>(())
+    }
+
+    /// Fetch metadata under this resolver's hash policy, including for speculative requests.
+    async fn fetch_metadata<Provider: ResolverProvider>(
+        &self,
+        provider: &Provider,
+        dist: &Dist,
+    ) -> Result<Arc<MetadataResponse>, ResolveError> {
+        let hashes = self.hasher.hash_options_for_metadata(dist);
+        let response = self
+            .index
+            .shared
+            .get_or_fetch_metadata(dist, &hashes, async || {
+                if let Some(metadata) = self.registry_metadata(dist)
+                    && metadata.can_reuse(dist, &hashes)
+                {
+                    debug!("Found registry-provided metadata for: {dist}");
+                    return Ok(MetadataResponse::Found(metadata));
+                }
+                provider
+                    .get_or_build_wheel_metadata(dist)
+                    .boxed_local()
+                    .await
+            })
+            .await?;
+        if let MetadataResponse::Found(metadata) = response.as_ref()
+            && &metadata.metadata.name != dist.name()
+        {
+            return Err(ResolveError::MismatchedPackageName {
+                request: "distribution metadata",
+                expected: dist.name().clone(),
+                actual: metadata.metadata.name.clone(),
+            });
+        }
+        Ok(response)
+    }
+
+    /// Look for metadata supplied with the package listing for the selected index.
+    fn registry_metadata(&self, dist: &Dist) -> Option<ArchiveMetadata> {
+        let version = dist.version()?;
+        let index = dist.index()?;
+        let find = |response: Arc<VersionsResponse>| {
+            let VersionsResponse::Found(maps) = response.as_ref() else {
+                return None;
+            };
+            maps.iter()
+                .filter(|map| map.index() == Some(index))
+                .find_map(|map| map.get_metadata(version))
+        };
+        self.index
+            .implicit()
+            .get(dist.name())
+            .and_then(find)
+            .or_else(|| {
+                self.index
+                    .explicit()
+                    .get(&(dist.name().clone(), index.clone()))
+                    .and_then(find)
+            })
+            .map(ArchiveMetadata::from_metadata23)
     }
 
     #[instrument(skip_all, fields(%request))]
@@ -2424,68 +2479,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
             // Fetch distribution metadata from the distribution database.
             Request::Dist(dist) => {
-                if let Some(version) = dist.version() {
-                    if let Some(index) = dist.index() {
-                        // Check the implicit indexes for pre-provided metadata.
-                        let versions_response = self.index.implicit().get(dist.name());
-                        if let Some(VersionsResponse::Found(version_maps)) =
-                            versions_response.as_deref()
-                        {
-                            for version_map in version_maps {
-                                if version_map.index() == Some(index) {
-                                    let Some(metadata) = version_map.get_metadata(version) else {
-                                        continue;
-                                    };
-                                    debug!("Found registry-provided metadata for: {dist}");
-                                    return Ok(Some(Response::Dist {
-                                        dist,
-                                        metadata: MetadataResponse::Found(
-                                            ArchiveMetadata::from_metadata23(metadata),
-                                        ),
-                                    }));
-                                }
-                            }
-                        }
-
-                        // Check the explicit indexes for pre-provided metadata.
-                        let versions_response = self
-                            .index
-                            .explicit()
-                            .get(&(dist.name().clone(), index.clone()));
-                        if let Some(VersionsResponse::Found(version_maps)) =
-                            versions_response.as_deref()
-                        {
-                            for version_map in version_maps {
-                                let Some(metadata) = version_map.get_metadata(version) else {
-                                    continue;
-                                };
-                                debug!("Found registry-provided metadata for: {dist}");
-                                return Ok(Some(Response::Dist {
-                                    dist,
-                                    metadata: MetadataResponse::Found(
-                                        ArchiveMetadata::from_metadata23(metadata),
-                                    ),
-                                }));
-                            }
-                        }
-                    }
-                }
-
-                let metadata = provider
-                    .get_or_build_wheel_metadata(&dist)
-                    .boxed_local()
-                    .await?;
-
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "distribution metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
+                let metadata = self.fetch_metadata(provider, &dist).await?;
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
@@ -2569,41 +2563,6 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Ok(None);
                 };
 
-                // If the registry provided metadata for this distribution, use it.
-                for version_map in version_map {
-                    if let Some(metadata) = version_map.get_metadata(candidate.version()) {
-                        let dist = dist.for_resolution();
-                        if version_map.index() == dist.index() {
-                            debug!("Found registry-provided metadata for: {dist}");
-
-                            let metadata =
-                                MetadataResponse::Found(ArchiveMetadata::from_metadata23(metadata));
-
-                            let dist = dist.to_owned();
-                            if &package_name != dist.name() {
-                                return Err(ResolveError::MismatchedPackageName {
-                                    request: "distribution",
-                                    expected: package_name,
-                                    actual: dist.name().clone(),
-                                });
-                            }
-
-                            let response = match dist {
-                                ResolvedDist::Installable { dist, .. } => Response::Dist {
-                                    dist: (*dist).clone(),
-                                    metadata,
-                                },
-                                ResolvedDist::Installed { dist } => Response::Installed {
-                                    dist: (*dist).clone(),
-                                    metadata,
-                                },
-                            };
-
-                            return Ok(Some(response));
-                        }
-                    }
-                }
-
                 // Avoid prefetching source distributions with unbounded lower-bound ranges. This
                 // often leads to failed attempts to build legacy versions of packages that are
                 // incompatible with modern build tools.
@@ -2649,10 +2608,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                     let response = match dist {
                         ResolvedDist::Installable { dist, .. } => {
-                            let metadata = provider
-                                .get_or_build_wheel_metadata(&dist)
-                                .boxed_local()
-                                .await?;
+                            let metadata = self.fetch_metadata(provider, &dist).await?;
 
                             Response::Dist {
                                 dist: (*dist).clone(),
@@ -3732,7 +3688,7 @@ enum Response {
     /// The returned metadata for a distribution.
     Dist {
         dist: Dist,
-        metadata: MetadataResponse,
+        metadata: Arc<MetadataResponse>,
     },
     /// The returned metadata for an already-installed distribution.
     Installed {

@@ -1711,13 +1711,6 @@ pub async fn resolve_environment(
         preview,
     );
 
-    // The index caches wheel compatibility. Universal resolution ignores platform tags,
-    // so keep its index separate from the one used to resolve build requirements.
-    let resolution_state: &SharedState = match resolution_scope {
-        EnvironmentResolution::Specific => state,
-        EnvironmentResolution::Universal => &state.fork(),
-    };
-
     // Resolve the requirements.
     Ok(uv_resolve_operations::resolve(
         requirements,
@@ -1742,7 +1735,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        resolution_state.index(),
+        state.index(),
         &resolve_dispatch,
         concurrency,
         options,

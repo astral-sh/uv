@@ -837,6 +837,16 @@ impl std::ops::Deref for PlatformState {
 }
 
 impl PlatformState {
+    /// Discard interpreter-specific metadata and prepared build environments.
+    #[must_use]
+    pub fn fork_for_interpreter(&self) -> Self {
+        Self(SharedState {
+            git: self.0.git.clone(),
+            capabilities: self.0.capabilities.clone(),
+            ..SharedState::default()
+        })
+    }
+
     /// Fork the [`PlatformState`] to create a [`UniversalState`].
     pub fn fork(&self) -> UniversalState {
         UniversalState(self.0.fork())

@@ -44,8 +44,7 @@ use uv_requirements::{
 };
 use uv_resolver::{
     AnnotationStyle, DependencyMode, DisplayResolutionGraph, ExcludeNewer, FlatIndex, ForkStrategy,
-    InMemoryIndex, OptionsBuilder, Prerelease, PythonRequirement, ResolutionMode,
-    ResolverEnvironment,
+    OptionsBuilder, Prerelease, PythonRequirement, ResolutionMode, ResolverEnvironment,
 };
 use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_static::EnvVars;
@@ -360,14 +359,6 @@ pub async fn pip_compile(
     // Create the shared state.
     let state = SharedState::default();
 
-    // Universal or cross-version resolution ranks artifacts differently from build dependencies,
-    // which use the installed interpreter. Keep their policy-dependent version maps separate.
-    let top_level_index = if universal || python_version.is_some() {
-        InMemoryIndex::default()
-    } else {
-        state.index().clone()
-    };
-
     // Determine the Python requirement, if the user requested a specific version.
     let python_requirement = if universal {
         let requires_python = if let Some(python_version) = python_version.as_ref() {
@@ -514,7 +505,7 @@ pub async fn pip_compile(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state,
+        state.clone(),
         index_strategy,
         &config_settings,
         &config_settings_package,
@@ -583,7 +574,7 @@ pub async fn pip_compile(
         Conflicts::empty(),
         &client,
         &flat_index,
-        &top_level_index,
+        state.index(),
         &build_dispatch,
         &concurrency,
         options,
@@ -636,7 +627,7 @@ pub async fn pip_compile(
             if include_marker_expression {
                 if let Some(marker_env) = resolver_env.marker_environment() {
                     let relevant_markers =
-                        resolution.marker_tree(top_level_index.distributions(), marker_env)?;
+                        resolution.marker_tree(state.index().distributions(), marker_env)?;
                     if let Some(relevant_markers) = relevant_markers.contents() {
                         writeln!(
                             writer,

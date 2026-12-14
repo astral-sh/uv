@@ -121,14 +121,14 @@ impl VersionMap {
 
     #[instrument(skip_all, fields(package_name))]
     pub(crate) fn from_flat_metadata(
-        flat_metadata: &[FlatIndexEntry],
+        flat_metadata: Vec<FlatIndexEntry>,
         tags: Option<&Tags>,
         hasher: &HashStrategy,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) -> Self {
         FlatDistributions::from_entries(
-            flat_metadata.iter().cloned(),
+            flat_metadata,
             tags,
             hasher,
             build_options,

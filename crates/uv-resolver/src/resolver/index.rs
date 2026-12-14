@@ -3,78 +3,34 @@ use std::sync::Arc;
 
 use papaya::HashMap;
 use rustc_hash::FxHasher;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use uv_client::MetadataFormat;
-use uv_distribution_types::{IndexMetadata, IndexUrl, VariantsJsonContent};
+use uv_distribution::{DistributionDatabase, Metadata};
+use uv_distribution_types::{
+    ArchiveHashOptions, BuildableSource, Dist, DistributionId, Identifier, IndexUrl,
+    VariantsJsonContent,
+};
 use uv_normalize::PackageName;
 use uv_once_map::{RegisteredEntry, RegisteredOnceMap};
 use uv_resolver_types::DistributionMetadataIndex;
+use uv_types::BuildContext;
 
 use crate::prioritized_distribution::RegistryVariantsJson;
-use crate::resolver::provider::{MetadataUnavailable, VersionsResponse};
+use crate::resolver::provider::{
+    MetadataResponse, MetadataUnavailable, VersionsResponse, WheelMetadataResult,
+};
 
-/// Metadata shared by resolvers using the same registry configuration.
+/// Distribution metadata shared during resolution and lockfile validation.
 #[derive(Default, Clone)]
 pub struct InMemoryIndex {
-    pub(super) registry: Arc<RegistryIndex>,
     metadata: Arc<DistributionIndex>,
-}
-
-type PackageListings = Arc<[(IndexUrl, MetadataFormat)]>;
-type RegistryEntry = OnceCell<Option<PackageListings>>;
-
-/// Package listings before applying the resolver's selection policies.
-#[derive(Default)]
-pub(super) struct RegistryIndex {
-    listings: HashMap<(PackageName, Option<IndexMetadata>), Arc<RegistryEntry>>,
-}
-
-impl RegistryIndex {
-    /// Share successful listings across resolutions and misses across concurrent lookups.
-    pub(super) async fn get_or_fetch<'a>(
-        &self,
-        name: &PackageName,
-        index: Option<&IndexMetadata>,
-        fetch: impl AsyncFnOnce() -> Result<Vec<(&'a IndexUrl, MetadataFormat)>, uv_client::Error>,
-    ) -> Result<Option<PackageListings>, uv_client::Error> {
-        let entry = self
-            .listings
-            .pin()
-            .get_or_insert_with((name.clone(), index.cloned()), Arc::default)
-            .clone();
-        entry
-            .get_or_try_init(|| async {
-                match fetch().await {
-                    Ok(listings) => Ok(Some(
-                        listings
-                            .into_iter()
-                            .map(|(url, metadata)| (url.clone(), metadata))
-                            .collect(),
-                    )),
-                    Err(err)
-                        if matches!(err.kind(), uv_client::ErrorKind::RemotePackageNotFound(_)) =>
-                    {
-                        // A miss can reflect missing credentials. Remove the cell before waking
-                        // its waiters so they share the miss, but a later lookup can retry.
-                        self.listings.pin().remove(&(name.clone(), index.cloned()));
-                        Ok(None)
-                    }
-                    Err(err) => Err(err),
-                }
-            })
-            .await
-            .cloned()
-    }
 }
 
 #[derive(Default)]
 struct DistributionIndex {
-    /// A map from a concrete distribution to its metadata.
+    /// Completed metadata available to other resolvers using the same build configuration.
     distributions: DistributionMetadataIndex,
-
-    /// A map from an index variant metadata file to its parsed contents.
-    variants_json: FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>>,
+    wheel_locks: HashMap<DistributionId, Arc<Mutex<()>>>,
 }
 
 pub(crate) type ParsedVariantsJsonResponse = Result<VariantsJsonContent, MetadataUnavailable>;
@@ -92,6 +48,92 @@ impl InMemoryIndex {
     pub fn distributions_mut(&mut self) -> Option<&mut DistributionMetadataIndex> {
         Arc::get_mut(&mut self.metadata).map(|index| &mut index.distributions)
     }
+
+    /// Fetch metadata for a named requirement during input preparation.
+    pub async fn get_or_build_wheel_metadata<T>(
+        &self,
+        dist: &Dist,
+        hashes: ArchiveHashOptions<'_>,
+        database: &DistributionDatabase<'_, impl BuildContext>,
+        extract: impl FnOnce(&Metadata) -> T,
+    ) -> Result<T, uv_distribution::Error> {
+        let id = dist.distribution_id();
+        let _guard = self.lock_wheel(dist, &id).await;
+        if let Some(response) = self.distributions().get(&id)
+            && let MetadataResponse::Found(archive) = response.as_ref()
+            && archive.can_reuse(dist, &hashes)
+        {
+            return Ok(extract(&archive.metadata));
+        }
+
+        let archive = database.get_or_build_wheel_metadata(dist, hashes).await?;
+        let result = extract(&archive.metadata);
+        self.distributions()
+            .done(id, Arc::new(MetadataResponse::Found(archive)));
+        Ok(result)
+    }
+
+    /// Fetch metadata for a source whose name is still unknown.
+    pub async fn build_wheel_metadata<T>(
+        &self,
+        source: &BuildableSource<'_>,
+        hashes: ArchiveHashOptions<'_>,
+        database: &DistributionDatabase<'_, impl BuildContext>,
+        extract: impl FnOnce(&Metadata) -> T,
+    ) -> Result<T, uv_distribution::Error> {
+        let id = source.distribution_id();
+        if let Some(response) = self.distributions().get(&id)
+            && let MetadataResponse::Found(archive) = response.as_ref()
+            && archive.can_reuse_source(source, &hashes)
+        {
+            return Ok(extract(&archive.metadata));
+        }
+
+        let archive = database.build_wheel_metadata(source, hashes).await?;
+        let result = extract(&archive.metadata);
+        self.distributions()
+            .done(id, Arc::new(MetadataResponse::Found(archive)));
+        Ok(result)
+    }
+
+    /// Serialize concurrent requests for the same wheel. The distribution database
+    /// already locks sources, which may recursively resolve their build requirements.
+    async fn lock_wheel(&self, dist: &Dist, id: &DistributionId) -> Option<OwnedMutexGuard<()>> {
+        let Dist::Built(_) = dist else {
+            return None;
+        };
+        let lock = self
+            .metadata
+            .wheel_locks
+            .pin()
+            .get_or_insert_with(id.clone(), Arc::default)
+            .clone();
+        Some(lock.lock_owned().await)
+    }
+
+    /// Share successful responses across lookahead and resolution. Each caller checks
+    /// its own hash requirements, including hashes discovered during lookahead.
+    pub(super) async fn get_or_fetch_metadata(
+        &self,
+        dist: &Dist,
+        hashes: &ArchiveHashOptions<'_>,
+        fetch: impl AsyncFnOnce() -> WheelMetadataResult,
+    ) -> Result<Arc<MetadataResponse>, uv_distribution::Error> {
+        let id = dist.distribution_id();
+        let _guard = self.lock_wheel(dist, &id).await;
+        if let Some(response) = self.distributions().get(&id)
+            && let MetadataResponse::Found(archive) = response.as_ref()
+            && archive.can_reuse(dist, hashes)
+        {
+            return Ok(response);
+        }
+
+        let response = Arc::new(fetch().await?);
+        if let MetadataResponse::Found(_) = response.as_ref() {
+            self.distributions().done(id, response.clone());
+        }
+        Ok(response)
+    }
 }
 
 /// The in-memory index for a single resolver.
@@ -100,7 +142,11 @@ impl InMemoryIndex {
 /// which yanked releases the manifest pins. Each resolver owns its version maps
 /// even when it shares an [`InMemoryIndex`] with another resolver.
 pub(crate) struct ResolverIndex {
-    metadata: Arc<DistributionIndex>,
+    pub(super) shared: InMemoryIndex,
+    // Only this resolver's fetcher can complete these registrations. Cancelled requests
+    // and failures must never leave another resolver waiting on a previous fetcher.
+    distributions: DistributionMetadataIndex,
+    variants_json: FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>>,
     implicit: FxOnceMap<PackageName, Arc<VersionsResponse>>,
     explicit: FxOnceMap<(PackageName, IndexUrl), Arc<VersionsResponse>>,
 }
@@ -108,7 +154,9 @@ pub(crate) struct ResolverIndex {
 impl ResolverIndex {
     pub(super) fn new(index: &InMemoryIndex) -> Self {
         Self {
-            metadata: index.metadata.clone(),
+            shared: index.clone(),
+            distributions: DistributionMetadataIndex::default(),
+            variants_json: FxOnceMap::default(),
             implicit: FxOnceMap::default(),
             explicit: FxOnceMap::default(),
         }
@@ -125,43 +173,12 @@ impl ResolverIndex {
     }
 
     pub(crate) fn distributions(&self) -> &DistributionMetadataIndex {
-        &self.metadata.distributions
+        &self.distributions
     }
 
     pub(crate) fn variants_json(
         &self,
     ) -> &FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>> {
-        &self.metadata.variants_json
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use uv_normalize::PackageName;
-
-    use super::RegistryIndex;
-
-    #[tokio::test]
-    async fn concurrent_registry_misses() -> Result<(), Box<dyn std::error::Error>> {
-        let registry = RegistryIndex::default();
-        let name = "demo".parse::<PackageName>()?;
-
-        // Hold the first request open until the second lookup is waiting on it.
-        let (first, second) = tokio::join!(
-            biased;
-            registry.get_or_fetch(&name, None, async || {
-                tokio::task::yield_now().await;
-                Err(uv_client::ErrorKind::RemotePackageNotFound(name.clone()).into())
-            }),
-            registry.get_or_fetch(&name, None, async || { Ok(Vec::new()) }),
-        );
-        assert!(first?.is_none());
-        assert!(second?.is_none());
-
-        let retry = registry
-            .get_or_fetch(&name, None, async || Ok(Vec::new()))
-            .await?;
-        assert!(retry.is_some());
-        Ok(())
+        &self.variants_json
     }
 }

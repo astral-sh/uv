@@ -25,9 +25,7 @@ use fs_err::{File, read};
 use fs_err::{read_to_string, remove_file, write};
 #[cfg(feature = "test-python-managed")]
 use http::StatusCode;
-#[cfg(feature = "test-universal")]
-use indoc::formatdoc;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 #[cfg(feature = "test-universal")]
 use regex::Regex;
 use sha2::{Digest, Sha256, Sha512};
@@ -5392,6 +5390,64 @@ fn generate_hashes_registry() -> Result<()> {
     Resolved 3 packages in [TIME]
     "
     );
+
+    Ok(())
+}
+
+/// Preparing dynamic metadata reads a build requirement without collecting its hash.
+/// Compiling the same wheel as a runtime requirement must still generate a hash.
+#[test]
+fn generate_hashes_for_build_and_runtime_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"shared".parse()?, &"1.0.0".parse()?).build();
+    let path = context.temp_dir.child(filename);
+    path.write_binary(&wheel)?;
+    let url = SafeUrl::from_file_path(path.path()).expect("absolute wheel path");
+    let context = context.with_filter((hex::encode(Sha256::digest(&wheel)), "[SHA256]"));
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dynamic = ["dependencies"]
+
+        [build-system]
+        requires = ["shared @ {url}"]
+        backend-path = ["."]
+        build-backend = "backend"
+    "#})?;
+    context
+        .temp_dir
+        .child("backend.py")
+        .write_str(&formatdoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "project-0.1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(
+                "Metadata-Version: 2.3\nName: project\nVersion: 0.1.0\n"
+                "Requires-Dist: shared @ {url}\n"
+            )
+            return info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("pyproject.toml")
+        .arg("--no-header")
+        .arg("--generate-hashes"), @r"
+    exit_code: 0 (success)
+    ----- stdout -----
+    shared @ file://[TEMP_DIR]/shared-1.0.0-py3-none-any.whl \
+        --hash=sha256:[SHA256]
+        # via project (pyproject.toml)
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
 
     Ok(())
 }
