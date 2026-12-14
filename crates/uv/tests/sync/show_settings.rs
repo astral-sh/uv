@@ -2168,41 +2168,124 @@ fn resolve_user_configuration() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A project boolean overrides the user boolean. The system package list still applies.
+/// The project overrides the user's `no-build = false`. The system's rule for
+/// `foo` still matters because `--no-binary foo` in a requirements file can
+/// override a global build ban.
+#[test]
 #[cfg_attr(
     windows,
     ignore = "Configuration tests are not yet supported on Windows"
 )]
-#[test_case("no-build"; "no_build")]
-#[test_case("no-binary"; "no_binary")]
-fn resolve_pip_build_packages_across_files(setting: &str) -> anyhow::Result<()> {
+fn resolve_pip_no_build_across_files() -> anyhow::Result<()> {
     let context = uv_test::test_context!("3.12");
-    let user = assert_fs::TempDir::new()?;
-    let system = assert_fs::TempDir::new()?;
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_compile())
+            .arg("--show-settings")
+            .arg("requirements.in")
+    );
+
     context
         .temp_dir
         .child("uv.toml")
-        .write_str(&format!("{setting} = true"))?;
+        .write_str("no-build = true")?;
+    let system = assert_fs::TempDir::new()?;
     system
         .child("uv/uv.toml")
-        .write_str(&format!(r#"{setting}-package = ["foo"]"#))?;
+        .write_str(r#"no-build-package = ["foo"]"#)?;
 
-    let show_settings = || {
-        let mut command = add_shared_args(context.pip_compile());
-        command
-            .args(["--show-settings", "requirements.in"])
-            .env(EnvVars::XDG_CONFIG_HOME, user.path())
-            .env(EnvVars::XDG_CONFIG_DIRS, system.path())
-            .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
-        command
-    };
-    let baseline = capture_uv_snapshot!(context.filters(), show_settings());
-    assert!(baseline.contains(r#""foo""#));
+    let configured = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::XDG_CONFIG_DIRS, system.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG), @r#"
+    ...
+                     packages: [],
+                 },
+                 no_build: NoBuild {
+    -                all: false,
+    -                packages: [],
+    +                all: true,
+    +                packages: [
+    +                    PackageName(
+    +                        "foo",
+    +                    ),
+    +                ],
+                 },
+             },
+             allow_empty_requirements: false,
+    ...
+    "#);
 
-    user.child("uv/uv.toml")
-        .write_str(&format!("{setting} = false"))?;
-    let overridden = capture_uv_snapshot!(context.filters(), show_settings());
-    assert_eq!(baseline, overridden);
+    context
+        .user_config_dir
+        .child("uv/uv.toml")
+        .write_str("no-build = false")?;
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::XDG_CONFIG_DIRS, system.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG), @"");
+    Ok(())
+}
+
+/// A user-level `no-binary = false` cannot clear the system's named wheel ban
+/// when the project sets `no-binary = true`.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn resolve_pip_no_binary_across_files() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_compile())
+            .arg("--show-settings")
+            .arg("requirements.in")
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-binary = true")?;
+    let system = assert_fs::TempDir::new()?;
+    system
+        .child("uv/uv.toml")
+        .write_str(r#"no-binary-package = ["foo"]"#)?;
+
+    let configured = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::XDG_CONFIG_DIRS, system.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG), @r#"
+    ...
+             ),
+             build_options: BuildOptions {
+                 no_binary: NoBinary {
+    -                all: false,
+    -                packages: [],
+    +                all: true,
+    +                packages: [
+    +                    PackageName(
+    +                        "foo",
+    +                    ),
+    +                ],
+                 },
+                 no_build: NoBuild {
+                     all: false,
+    ...
+    "#);
+
+    context
+        .user_config_dir
+        .child("uv/uv.toml")
+        .write_str("no-binary = false")?;
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::XDG_CONFIG_DIRS, system.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG), @"");
     Ok(())
 }
 
