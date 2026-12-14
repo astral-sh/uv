@@ -141,7 +141,7 @@ pub(super) async fn resolve_names(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,

@@ -4202,6 +4202,43 @@ fn tool_install_upgrade() {
     });
 }
 
+/// Python 3.11 rules out the latest wheel, then the older release's `Requires-Python`
+/// triggers a retry with Python 3.12. The latest wheel is compatible on the retry.
+#[test]
+fn tool_install_reresolve_python_wheel_tags() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        entry_points = ["demo"]
+        requires_python = ">=3.12"
+
+        [packages.demo.versions."2.0.0"]
+        entry_points = ["demo"]
+        requires_python = ">=3.12"
+        sdist = false
+        wheel_tags = ["cp312-none-any"]
+    "#})?;
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==2.0.0
+    Installed 1 executable: demo
+    ");
+
+    Ok(())
+}
+
 /// Test reinstalling tools with varying `--python` requests.
 #[test]
 fn tool_install_python_requests() {

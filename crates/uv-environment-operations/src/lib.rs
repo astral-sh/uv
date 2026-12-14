@@ -37,8 +37,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1691,7 +1691,7 @@ pub async fn resolve_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -1708,13 +1708,6 @@ pub async fn resolve_environment(
         concurrency.clone(),
         preview,
     );
-
-    // The index caches wheel compatibility. Universal resolution ignores platform tags,
-    // so keep its index separate from the one used to resolve build requirements.
-    let resolution_state: &SharedState = match resolution_scope {
-        EnvironmentResolution::Specific => state,
-        EnvironmentResolution::Universal => &state.fork(),
-    };
 
     // Resolve the requirements.
     Ok(uv_resolve_operations::resolve(
@@ -1740,7 +1733,8 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        resolution_state.index(),
+        // A tool can retry this resolution with a different interpreter.
+        &InMemoryIndex::default(),
         &resolve_dispatch,
         concurrency,
         options,
@@ -1840,7 +1834,7 @@ pub async fn sync_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
@@ -2091,7 +2085,7 @@ pub async fn update_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,

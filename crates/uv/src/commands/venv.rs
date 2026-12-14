@@ -321,7 +321,7 @@ pub(crate) async fn venv(
             index_locations,
             &flat_index,
             &dependency_metadata,
-            state.clone(),
+            &state,
             index_strategy,
             &config_settings,
             &config_settings_package,

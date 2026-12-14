@@ -28,7 +28,7 @@ pub struct HashStrategy {
 }
 
 /// The trusted hashes to enforce when retrieving distributions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum HashVerification {
     /// No resolution-wide hash verification policy is configured.
     #[default]

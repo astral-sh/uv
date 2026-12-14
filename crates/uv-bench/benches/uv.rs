@@ -650,7 +650,7 @@ mod resolver {
             &index_locations,
             &flat_index,
             &dependency_metadata,
-            state,
+            &state,
             IndexStrategy::default(),
             &config_settings,
             &config_settings_package,

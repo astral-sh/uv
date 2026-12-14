@@ -801,7 +801,7 @@ async fn do_lock(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.fork().into_inner(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,

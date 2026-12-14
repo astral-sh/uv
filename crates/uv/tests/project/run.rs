@@ -6467,6 +6467,55 @@ fn run_pep723_script_with_constraints() -> Result<()> {
     Ok(())
 }
 
+/// The script's unpinned requirement excludes the yanked release, but the exact
+/// pin in the `--with` environment allows it.
+#[test]
+fn run_pep723_script_with_yanked_pin() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        sdist = false
+
+        [packages.demo.versions."2.0.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+
+    let test_script = context.temp_dir.child("main.py");
+    test_script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["demo"]
+        # ///
+
+        import importlib.metadata
+
+        print(importlib.metadata.version("demo"))
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--default-index").arg(server.index_url())
+        .arg("--with").arg("demo==2.0.0")
+        .arg("main.py"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    2.0.0
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==2.0.0
+    warning: `demo==2.0.0` is yanked
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn run_no_sync_incompatible_python() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12", "3.11", "3.9"]);

@@ -929,7 +929,8 @@ pub async fn run(
                 python_platform.as_ref(),
                 &settings,
                 &client_builder,
-                &sync_state,
+                // The overlay has its own requirements and version preferences.
+                &lock_state.fork(),
                 if show_resolution {
                     Box::new(DefaultResolveLogger)
                 } else {

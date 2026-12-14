@@ -496,7 +496,7 @@ impl ToolLock {
             index_locations,
             &flat_index,
             dependency_metadata,
-            state.clone().into_inner(),
+            state,
             *index_strategy,
             config_setting,
             config_settings_package,
