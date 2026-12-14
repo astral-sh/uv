@@ -5019,14 +5019,6 @@ fn offline_env_false_overrides_config() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn system_certs_command(context: &TestContext) -> Command {
-    let mut command = add_shared_args(context.version());
-    command
-        .arg("--show-settings")
-        .env_remove(EnvVars::UV_SYSTEM_CERTS);
-    command
-}
-
 #[test]
 fn system_certs_cli_overrides_env() {
     let context = uv_test::test_context_with_versions!(&[]);
@@ -5124,13 +5116,18 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        system_certs_command(&context).arg("--no-system-certs")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--no-system-certs")
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
 
     let config = context.temp_dir.child("uv.toml");
     config.write_str("system-certs = true\n")?;
 
-    diff_uv_snapshot!(context.filters(), &baseline, system_certs_command(&context), @"
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
@@ -5148,7 +5145,9 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            system_certs_command(&context).env(EnvVars::UV_SYSTEM_CERTS, "0")
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
+                .env(EnvVars::UV_SYSTEM_CERTS, "0")
         )
     );
 
@@ -5165,33 +5164,58 @@ fn system_certs_platform_default() {
     };
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        system_certs_command(&context).arg(expected)
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .arg(expected)
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
 
-    diff_uv_snapshot!(context.filters(), &baseline, system_certs_command(&context), @"");
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"");
 }
 
 #[test]
 fn system_certs_default_preview_feature() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
-    let preview = || {
-        let mut command = system_certs_command(&context);
-        command.args(["--preview-features", "system-certs-default"]);
-        command
-    };
     let expected = if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
         "--system-certs"
     } else {
         "--no-system-certs"
     };
-    let baseline = capture_uv_snapshot!(context.filters(), preview().arg(expected));
-    diff_uv_snapshot!(context.filters(), &baseline, preview(), @"");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .arg(expected)
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
 
-    let disabled = capture_uv_snapshot!(context.filters(), preview().arg("--no-system-certs"));
+    let disabled = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .arg("--no-system-certs")
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
     diff_uv_snapshot!(
         context.filters(),
         &disabled,
-        preview().env(EnvVars::UV_SYSTEM_CERTS, "false"),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env(EnvVars::UV_SYSTEM_CERTS, "false"),
         @""
     );
 
@@ -5199,7 +5223,15 @@ fn system_certs_default_preview_feature() -> anyhow::Result<()> {
         .temp_dir
         .child("uv.toml")
         .write_str("system-certs = false\n")?;
-    diff_uv_snapshot!(context.filters(), &disabled, preview(), @"");
+    diff_uv_snapshot!(
+        context.filters(),
+        &disabled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
     Ok(())
 }
 
