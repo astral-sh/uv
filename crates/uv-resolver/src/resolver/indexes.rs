@@ -1,7 +1,11 @@
+use std::collections::BTreeSet;
+
 use crate::resolver::ForkMap;
 use crate::{DependencyMode, Manifest, PythonRequirement, ResolverEnvironment};
 use uv_distribution_types::{IndexMetadata, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
+use uv_pep508::MarkerTree;
+use uv_preview::PreviewFeature;
 
 /// A map of package names to their explicit index.
 ///
@@ -18,8 +22,10 @@ use uv_normalize::PackageName;
 /// [`Indexes`] would contain a single entry mapping `torch` to `https://download.pytorch.org/whl/cu130`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Indexes {
-    indexes: ForkMap<IndexMetadata>,
+    pins: ForkMap<IndexMetadata>,
     recorder: Option<ResolutionRecorder>,
+    /// Each index pin's marker paired with the unpinned requirement it can affect.
+    pub(super) fork_markers: BTreeSet<(MarkerTree, MarkerTree)>,
 }
 
 impl Indexes {
@@ -30,7 +36,7 @@ impl Indexes {
         dependencies: DependencyMode,
         python_requirement: &PythonRequirement,
     ) -> Self {
-        let mut indexes = ForkMap::default();
+        let mut pins = ForkMap::default();
 
         for requirement in manifest.requirements(env, dependencies) {
             let RequirementSource::Registry {
@@ -46,11 +52,34 @@ impl Indexes {
             {
                 continue;
             }
-            indexes.add(requirement.as_ref(), index.clone());
+            pins.add(requirement.as_ref(), index.clone());
+        }
+
+        // Restrict index forks to workspace locks. `uv pip compile --universal`
+        // can emit only one set of hashes for a given package and version.
+        let mut fork_markers = BTreeSet::new();
+        if env.marker_environment().is_none()
+            && manifest.workspace_members.is_some()
+            && uv_preview::is_enabled(PreviewFeature::LockWithoutMetadata)
+        {
+            // As in ordinary dependency forks, the Python bounds can include
+            // excluded releases such as 3.14 in `>=3.13, !=3.14.*`.
+            let python = python_requirement.to_marker_tree();
+            // A constraint alone doesn't request a package.
+            for requirement in manifest.user_requirements(env, dependencies) {
+                let RequirementSource::Registry { index: None, .. } = &requirement.source else {
+                    continue;
+                };
+                let requested = requirement.marker.without_extras().and(python);
+                for (marker, _) in pins.matching_entries(&requirement.name, env) {
+                    fork_markers.insert((marker.without_extras(), requested));
+                }
+            }
         }
 
         Self {
-            indexes,
+            pins,
+            fork_markers,
             recorder: manifest.recorder.clone(),
         }
     }
@@ -60,7 +89,7 @@ impl Indexes {
         if let Some(recorder) = &self.recorder {
             recorder.source_policy(name);
         }
-        self.indexes.contains_key(name)
+        self.pins.contains_key(name)
     }
 
     /// Return the explicit index used for a package in the given fork.
@@ -68,6 +97,6 @@ impl Indexes {
         if let Some(recorder) = &self.recorder {
             recorder.source_policy(name);
         }
-        self.indexes.get(name, env)
+        self.pins.get(name, env)
     }
 }

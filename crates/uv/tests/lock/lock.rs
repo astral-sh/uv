@@ -35745,6 +35745,120 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     Ok(())
 }
 
+/// The base dependency can select an index before uv processes the group. The group's
+/// Linux pin must still leave the base dependency on the default index elsewhere.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_group_index_platform() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [dependency-groups]
+        cpu = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu", group = "cpu", marker = "sys_platform == 'linux'" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.export().args([
+        "--frozen", "--group", "cpu", "--no-header", "--no-hashes", "--no-annotate"
+    ]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    torch==1.0.0 ; sys_platform != 'linux'
+    torch==1.0.0+cpu ; sys_platform == 'linux'
+    ");
+
+    Ok(())
+}
+
+/// A workspace with only dependency groups has no members. The Linux pin from
+/// a local dependency must still leave the group's macOS request on the default index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_without_workspace_members() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [dependency-groups]
+        dev = ["torch", "child"]
+
+        [tool.uv.sources]
+        child = { path = "child" }
+        "#})?;
+    context
+        .temp_dir
+        .child("child/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "child"
+        version = "1.0.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch; sys_platform == 'linux'"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+        "#, cpu.index_url()})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--no-install-package")
+        .arg("child")
+        .arg("--python-platform")
+        .arg("aarch64-apple-darwin")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + torch==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// A group index that only applies outside `requires-python` must not pin the base dependency.
 #[cfg(feature = "test-universal")]
 #[test]
