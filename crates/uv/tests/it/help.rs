@@ -23,6 +23,26 @@ fn cert_is_limited_to_pip() {
 }
 
 #[test]
+fn isolated_is_not_global() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .arg("--isolated")
+        .arg("run")
+        .arg("--help"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--isolated' found
+
+      tip: 'run --isolated' exists
+
+    Usage: uv --cache-dir [CACHE_DIR] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
 fn help() {
     let context = uv_test::test_context_with_versions!(&[]);
 

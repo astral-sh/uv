@@ -246,8 +246,8 @@ impl EnvVars {
     #[attr_added_in("0.11.16")]
     pub const UV_NO_SYSTEM_CONFIG: &'static str = "UV_NO_SYSTEM_CONFIG";
 
-    /// Equivalent to the `--isolated` command-line argument. If set, uv will avoid discovering
-    /// a `pyproject.toml` or `uv.toml` file.
+    /// Use an isolated virtual environment for commands that support `--isolated`, such as
+    /// `uv run`, `uv check`, and `uv tool run`.
     #[attr_added_in("0.8.14")]
     pub const UV_ISOLATED: &'static str = "UV_ISOLATED";
 
