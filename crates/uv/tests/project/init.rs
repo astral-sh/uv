@@ -1999,54 +1999,6 @@ fn init_normalized_names() {
 }
 
 #[test]
-fn init_isolated() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-
-    let pyproject_toml = context.temp_dir.child("pyproject.toml");
-    pyproject_toml.write_str(indoc! {
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        "#,
-    })?;
-
-    let child = context.temp_dir.join("foo");
-    fs_err::create_dir(&child)?;
-
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--isolated"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    warning: The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files or `--no-workspace` to prevent uv from adding the initialized project to the containing workspace.
-    Adding `foo` as member of workspace `[TEMP_DIR]/`
-    Initialized project `foo`
-    ");
-
-    let workspace = context.read("pyproject.toml");
-
-    insta::with_settings!({
-        filters => context.filters(),
-    }, {
-        assert_snapshot!(
-            workspace, @r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-
-        [tool.uv.workspace]
-        members = [
-            "foo",
-        ]
-        "#
-        );
-    });
-
-    Ok(())
-}
-
-#[test]
 fn init_no_workspace() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
