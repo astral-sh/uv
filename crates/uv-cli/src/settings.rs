@@ -58,9 +58,9 @@ use crate::comma::CommaSeparatedRequirements;
 use crate::{
     AddArgs, AuditArgs, AuditCommonArgs, AuditOutputFormat, AuthLoginArgs, AuthLogoutArgs,
     AuthTokenArgs, ColorChoice, DependencyConstraintsArgs, ExternalCommand, GlobalArgs, InitArgs,
-    ListFormat, LockArgs, Maybe, MetadataArgs, PipBuildOptionsArgs, PipCheckArgs, PipCompileArgs,
-    PipFreezeArgs, PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs,
-    PipTreeArgs, PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
+    ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs, PipFreezeArgs,
+    PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs, PipTreeArgs,
+    PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
     PythonListArgs, PythonListFormat, PythonPinArgs, PythonUninstallArgs, PythonUpgradeArgs,
     RemoveArgs, RunArgs, SyncArgs, SyncFormat, ToolAuditArgs, ToolDirArgs, ToolInstallArgs,
     ToolListArgs, ToolRunArgs, ToolUninstallArgs, TreeArgs, TreeFormat, UpgradeArgs, VenvArgs,
@@ -3502,8 +3502,8 @@ impl PipCompileSettings {
                     annotation_style,
                     torch_backend,
                     ..resolver.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
-                Some(build),
+                }
+                .combine(PipOptions::try_from(build)?),
                 filesystem,
                 environment,
             )?,
@@ -3620,8 +3620,8 @@ impl PipSyncSettings {
                     group: Some(group),
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
-                Some(build),
+                }
+                .combine(PipOptions::try_from(build)?),
                 filesystem,
                 environment,
             )?,
@@ -3821,8 +3821,8 @@ impl PipInstallSettings {
                     verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
-                Some(build),
+                }
+                .combine(PipOptions::try_from(build)?),
                 filesystem,
                 environment,
             )?,
@@ -3879,7 +3879,6 @@ impl PipUninstallSettings {
                     keyring_provider,
                     ..PipOptions::default()
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -3930,7 +3929,6 @@ impl PipFreezeSettings {
                     prefix,
                     ..PipOptions::default()
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -3987,7 +3985,6 @@ impl PipListSettings {
                     prefix,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -4035,7 +4032,6 @@ impl PipShowSettings {
                     prefix,
                     ..PipOptions::default()
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -4090,7 +4086,6 @@ impl PipTreeSettings {
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -4128,7 +4123,6 @@ impl PipCheckSettings {
                     python_platform,
                     ..PipOptions::default()
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -4352,7 +4346,6 @@ impl VenvSettings {
                     link_mode,
                     ..index_args.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
-                None,
                 filesystem,
                 environment,
             )?,
@@ -4536,10 +4529,9 @@ pub struct PipSettings {
 }
 
 impl PipSettings {
-    /// Resolve the [`PipSettings`] from the CLI, environment, and filesystem configuration.
+    /// Resolve the [`PipSettings`] from the CLI and filesystem configuration.
     fn combine(
         args: PipOptions,
-        build: Option<PipBuildOptionsArgs>,
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Result<Self> {
@@ -4698,27 +4690,6 @@ impl PipSettings {
             .unwrap_or_default();
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
-        let (no_binary, only_binary, no_build) = match build {
-            Some(args) => (
-                args.no_binary.combine(no_binary),
-                args.only_binary.combine(only_binary),
-                flag(args.no_build, args.build, "build")?.combine(no_build),
-            ),
-            None => (no_binary, only_binary, no_build),
-        };
-        let no_binary =
-            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(NoBinary::from_args(
-                top_level_no_binary,
-                top_level_no_binary_package.unwrap_or_default(),
-            ));
-        let no_build = NoBuild::from_pip_args(
-            only_binary.unwrap_or_default(),
-            no_build.unwrap_or_default(),
-        )
-        .combine(NoBuild::from_args(
-            top_level_no_build,
-            top_level_no_build_package.unwrap_or_default(),
-        ));
         let no_sources = no_sources.combine(top_level_no_sources);
         let no_sources_package = no_sources_package.combine(top_level_no_sources_package);
         let upgrade = upgrade.combine(top_level_upgrade);
@@ -4924,7 +4895,21 @@ impl PipSettings {
                 reinstall_package.unwrap_or_default(),
             ))
             .unwrap_or_default(),
-            build_options: BuildOptions::new(no_binary, no_build),
+            build_options: BuildOptions::new(
+                NoBinary::from_pip_args(args.no_binary.combine(no_binary).unwrap_or_default())
+                    .combine(NoBinary::from_args(
+                        top_level_no_binary,
+                        top_level_no_binary_package.unwrap_or_default(),
+                    )),
+                NoBuild::from_pip_args(
+                    args.only_binary.combine(only_binary).unwrap_or_default(),
+                    args.no_build.combine(no_build).unwrap_or_default(),
+                )
+                .combine(NoBuild::from_args(
+                    top_level_no_build,
+                    top_level_no_build_package.unwrap_or_default(),
+                )),
+            ),
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
