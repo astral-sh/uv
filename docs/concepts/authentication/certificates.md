@@ -26,8 +26,9 @@ to try system certificates by default. Other platforms use bundled Mozilla roots
 
 !!! warning
 
-    When using system certificates, uv does not fall back to bundled roots. Minimal Linux
-    containers may need to install `ca-certificates` before enabling the preview.
+    If you enable system certificates on Linux, uv does not fall back to bundled roots when
+    the CA store is missing. Set `UV_BUNDLED_CERTS=1` or install `ca-certificates`. See
+    [TLS certificates in Docker](../../guides/integration/docker.md#tls-certificates).
 
 To enable system certificates explicitly, use [`--system-certs`](../../reference/cli.md#uv), set
 [`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or set

@@ -96,9 +96,38 @@ impl fmt::Display for OsRelease {
     }
 }
 
+/// A distribution identifier from the `ID` field in `os-release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxDistributionId {
+    Alpine,
+    Debian,
+    Ubuntu,
+    Fedora,
+    Rocky,
+    AlmaLinux,
+    /// An unrecognized distribution identifier, preserved as written.
+    Other(String),
+}
+
+impl From<&str> for LinuxDistributionId {
+    fn from(id: &str) -> Self {
+        match id {
+            "alpine" => Self::Alpine,
+            "debian" => Self::Debian,
+            "ubuntu" => Self::Ubuntu,
+            "fedora" => Self::Fedora,
+            "rocky" => Self::Rocky,
+            "almalinux" => Self::AlmaLinux,
+            id => Self::Other(id.to_string()),
+        }
+    }
+}
+
 /// Parsed fields from `/etc/os-release`.
 #[derive(Debug, Clone, Default)]
 pub struct LinuxOsRelease {
+    /// Distribution identifier (e.g., [`LinuxDistributionId::Ubuntu`]).
+    pub id: Option<LinuxDistributionId>,
     /// Distribution name (e.g., `"Ubuntu"`).
     pub name: Option<String>,
     /// Version identifier (e.g., `"22.04"`).
@@ -142,6 +171,7 @@ impl FromStr for LinuxOsRelease {
             };
             let value = unquote(value);
             match key {
+                "ID" => release.id = Some(LinuxDistributionId::from(value)),
                 "NAME" => release.name = Some(value.to_string()),
                 "VERSION_ID" => release.version_id = Some(value.to_string()),
                 "VERSION_CODENAME" => release.version_codename = Some(value.to_string()),
@@ -181,6 +211,9 @@ ID=ubuntu
         let release: LinuxOsRelease = contents.parse().unwrap();
         assert_debug_snapshot!(release, @r#"
         LinuxOsRelease {
+            id: Some(
+                Ubuntu,
+            ),
             name: Some(
                 "Ubuntu",
             ),
@@ -197,9 +230,19 @@ ID=ubuntu
     #[test]
     fn test_parse_os_release_empty() {
         let release: LinuxOsRelease = "".parse().unwrap();
+        assert_eq!(release.id, None);
         assert_eq!(release.name, None);
         assert_eq!(release.version_id, None);
         assert_eq!(release.version_codename, None);
+    }
+
+    #[test]
+    fn test_parse_os_release_unknown_id() {
+        let release: LinuxOsRelease = "ID='example'".parse().unwrap();
+        assert_eq!(
+            release.id,
+            Some(LinuxDistributionId::Other("example".to_string()))
+        );
     }
 
     #[test]
