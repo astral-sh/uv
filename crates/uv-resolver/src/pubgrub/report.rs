@@ -14,7 +14,7 @@ use pubgrub::{DerivationTree, Derived, External, Map, ReportFormatter, Term};
 use reqwest::StatusCode;
 use rustc_hash::FxHashMap;
 
-use uv_configuration::{IndexStrategy, NoBinary, NoBuild};
+use uv_configuration::IndexStrategy;
 use uv_distribution_types::{
     Index, IndexCapabilities, IndexLocations, IndexMetadata, IndexUrl, RequiresPython,
 };
@@ -820,13 +820,13 @@ impl PubGrubReportFormatter<'_> {
                                 IncompatibleDist::Wheel(IncompatibleWheel::NoBinary) => {
                                     output_hints.insert(PubGrubHint::NoBinary {
                                         package: name.clone(),
-                                        option: options.build_options.no_binary().clone(),
+                                        all: options.build_options.no_binary().all,
                                     });
                                 }
                                 IncompatibleDist::Source(IncompatibleSource::NoBuild) => {
                                     output_hints.insert(PubGrubHint::NoBuild {
                                         package: name.clone(),
-                                        option: options.build_options.no_build().clone(),
+                                        all: options.build_options.no_build().all,
                                     });
                                 }
                                 // Check for unavailable versions due to incompatible tags.
@@ -1711,13 +1711,13 @@ pub enum PubGrubHint {
     NoBuild {
         package: PackageName,
         // excluded from `PartialEq` and `Hash`
-        option: NoBuild,
+        all: bool,
     },
     /// No source distributions are available for a package, and using pre-built wheels was disabled.
     NoBinary {
         package: PackageName,
         // excluded from `PartialEq` and `Hash`
-        option: NoBinary,
+        all: bool,
     },
     /// An index returned an Unauthorized (401) response.
     UnauthorizedIndex { index: IndexUrl },
@@ -2302,13 +2302,11 @@ impl std::fmt::Display for PubGrubHint {
                     )
                 }
             }
-            Self::NoBuild { package, option } => {
-                let option = match option {
-                    NoBuild::All => "for all packages (i.e., with `--no-build`)".to_string(),
-                    NoBuild::Packages(_) => {
-                        format!("for `{package}` (i.e., with `--no-build-package {package}`)")
-                    }
-                    NoBuild::None => unreachable!(),
+            Self::NoBuild { package, all } => {
+                let option = if *all {
+                    "for all packages (i.e., with `--no-build`)".to_string()
+                } else {
+                    format!("for `{package}` (i.e., with `--no-build-package {package}`)")
                 };
                 write!(
                     f,
@@ -2316,13 +2314,11 @@ impl std::fmt::Display for PubGrubHint {
                     package.cyan(),
                 )
             }
-            Self::NoBinary { package, option } => {
-                let option = match option {
-                    NoBinary::All => "for all packages (i.e., with `--no-binary`)".to_string(),
-                    NoBinary::Packages(_) => {
-                        format!("for `{package}` (i.e., with `--no-binary-package {package}`)")
-                    }
-                    NoBinary::None => unreachable!(),
+            Self::NoBinary { package, all } => {
+                let option = if *all {
+                    "for all packages (i.e., with `--no-binary`)".to_string()
+                } else {
+                    format!("for `{package}` (i.e., with `--no-binary-package {package}`)")
                 };
                 write!(
                     f,

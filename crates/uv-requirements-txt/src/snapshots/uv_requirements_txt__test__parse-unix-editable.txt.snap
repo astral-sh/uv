@@ -472,6 +472,12 @@ RequirementsTxt {
     find_links: [],
     no_index: false,
     require_hashes: false,
-    no_binary: None,
-    only_binary: None,
+    no_binary: NoBinary {
+        all: false,
+        packages: [],
+    },
+    only_binary: NoBuild {
+        all: false,
+        packages: [],
+    },
 }
