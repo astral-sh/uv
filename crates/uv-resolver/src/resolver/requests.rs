@@ -14,13 +14,13 @@ use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
 use crate::resolved::ResolvedDistRef;
 use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
-use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
+use crate::resolver::{MetadataResponse, Request, ResolverIndex, VersionsResponse};
 use crate::{PythonRequirement, ResolveError};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
 #[derive(Clone)]
 pub(crate) struct MetadataRequests {
-    index: InMemoryIndex,
+    index: Arc<ResolverIndex>,
     sender: Sender<Request>,
     recorder: Option<ResolutionRecorder>,
 }
@@ -103,7 +103,7 @@ impl RegisteredVariantsJson<'_> {
 
 impl MetadataRequests {
     pub(crate) fn new(
-        index: InMemoryIndex,
+        index: Arc<ResolverIndex>,
         sender: Sender<Request>,
         recorder: Option<ResolutionRecorder>,
     ) -> Self {

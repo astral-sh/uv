@@ -2219,6 +2219,73 @@ fn build_requirement_hash_on_prerelease_python() -> Result<()> {
     Ok(())
 }
 
+/// The wheel hook adds a hash for a dependency already prepared for the sdist.
+/// Reusing that download would skip the new hash check.
+#[test]
+fn build_hooks_verify_their_own_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let url = SafeUrl::from_file_path(wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context
+        .temp_dir
+        .child("backend.py")
+        .write_str(&formatdoc! {r#"
+        import tarfile
+        from pathlib import Path
+
+        requirement = "ok @ {url}"
+
+        def get_requires_for_build_sdist(config_settings=None):
+            return [requirement]
+
+        def build_sdist(sdist_directory, config_settings=None):
+            filename = "project-1.0.tar.gz"
+            tarfile.open(Path(sdist_directory) / filename, "w:gz").close()
+            return filename
+
+        def get_requires_for_build_wheel(config_settings=None):
+            # Keep the plain URL last so both hooks select the same distribution.
+            return [requirement + '#sha256=' + '0' * 64, requirement]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--sdist")
+        .arg("--wheel")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building source distribution...
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn build_transitive_url_build_requirement_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));

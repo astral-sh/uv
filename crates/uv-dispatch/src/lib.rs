@@ -392,18 +392,17 @@ impl BuildContext for BuildDispatch<'_> {
         }
         .map_err(uv_requirements::Error::from)?;
 
-        // Walk any URL requirements transitively so their sub-URLs (for example, a workspace
-        // member that depends on another workspace member) are known before the resolver runs
-        // its URL allow-list check. This mirrors what the project resolver does in
-        // `uv_requirements::LookaheadResolver` and prevents a `DisallowedUrl` error when one
-        // `build-system.requires` entry pulls in another URL dependency.
+        // Discover transitive URLs before the resolver checks its URL allow-list.
+        // A URL dependency can supply additional hashes, so keep the metadata
+        // fetched during lookahead local to this resolution.
+        let local_index = self.shared_state.index.with_fresh_metadata();
         let modifiers = DependencyModifiers::default();
         let (lookaheads, hasher) = LookaheadResolver::new(
             requirements,
             self.constraints,
             &modifiers,
             &hasher,
-            &self.shared_state.index,
+            &local_index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -413,6 +412,12 @@ impl BuildContext for BuildDispatch<'_> {
         )
         .resolve(&resolver_env)
         .await?;
+
+        let index = if lookaheads.is_empty() && &hasher == self.base_hasher {
+            self.shared_state.index()
+        } else {
+            &local_index
+        };
 
         let manifest = Manifest::simple(requirements.to_vec())
             .with_constraints(self.constraints.clone())
@@ -433,7 +438,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            &self.shared_state.index,
+            index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -544,9 +549,14 @@ impl BuildContext for BuildDispatch<'_> {
                 remote.iter().map(ToString::to_string).join(", ")
             );
 
-            preparer
-                .prepare(remote, &self.shared_state.in_flight, resolution)
-                .await?
+            // A backend can supply additional hashes. A hit in the shared download
+            // cache would skip verification against those hashes.
+            let in_flight = if hasher.verification() == self.base_hasher.verification() {
+                self.shared_state.in_flight()
+            } else {
+                &InFlight::default()
+            };
+            preparer.prepare(remote, in_flight, resolution).await?
         };
 
         // Remove any unnecessary packages.
@@ -747,7 +757,7 @@ pub struct SharedState {
     git: GitResolver,
     /// The discovered capabilities for each registry index.
     capabilities: IndexCapabilities,
-    /// The fetched package versions and metadata.
+    /// Registry listings and distribution metadata.
     index: InMemoryIndex,
     /// The downloaded distributions.
     in_flight: InFlight,

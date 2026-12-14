@@ -12078,6 +12078,37 @@ fn install_unsupported_environment_yml() -> Result<()> {
     Ok(())
 }
 
+/// The runtime pin allows the yanked Hatchling stub. The sdist's unpinned build
+/// requirement must still select the vendored backend, even with identical wheel tags.
+#[test]
+fn runtime_pin_does_not_allow_yanked_build_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("demo")
+        .arg("hatchling==2.0.0")
+        .arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0.0
+     + hatchling==2.0.0
+    warning: `hatchling==2.0.0` is yanked
+    ");
+
+    Ok(())
+}
+
 /// Include a `build_constraints.txt` file with an incompatible constraint.
 #[test]
 fn incompatible_build_constraint() -> Result<()> {

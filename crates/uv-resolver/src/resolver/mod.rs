@@ -77,6 +77,7 @@ use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requir
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
+pub(crate) use crate::resolver::index::ResolverIndex;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
 pub use crate::resolver::provider::{
@@ -149,7 +150,7 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     conflicts: Conflicts,
     workspace_members: BTreeSet<PackageName>,
     selector: CandidateSelector,
-    index: InMemoryIndex,
+    index: Arc<ResolverIndex>,
     installed_packages: InstalledPackages,
     // Papaya's maps are large on Windows, so box them to keep resolver futures small.
     /// Incompatibilities for packages that are entirely unavailable.
@@ -209,6 +210,7 @@ impl<'a, Context: BuildContext, InstalledPackages: InstalledPackagesProvider>
     ) -> Result<Self, ResolveError> {
         let provider = DefaultResolverProvider::new(
             database,
+            index,
             flat_index,
             tags,
             python_requirement.target(),
@@ -261,7 +263,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         installed_packages: InstalledPackages,
     ) -> Self {
         let state = ResolverState {
-            index: index.clone(),
+            index: Arc::new(ResolverIndex::new(index)),
             git: git.clone(),
             capabilities: capabilities.clone(),
             selector: CandidateSelector::for_resolution(&options, &manifest, &env),
@@ -2867,7 +2869,7 @@ impl KnownVersions {
     /// package is not a registry package.
     fn get_or_update<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a mut self,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
         source: PackageSource<'_>,
         package: &PubGrubPackage,
@@ -3149,7 +3151,7 @@ impl<'index> ForkState<'index> {
         for_package: Id<PubGrubPackage>,
         for_version: &Version,
         dependencies: Vec<PubGrubDependency>,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) {
         for dependency in &dependencies {
@@ -3204,7 +3206,7 @@ impl<'index> ForkState<'index> {
     fn widen_version_to_gap<InstalledPackages: InstalledPackagesProvider>(
         &mut self,
         version: &Version,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) -> Range<Version> {
         widen_to_gap(
@@ -3342,7 +3344,7 @@ impl<'index> ForkState<'index> {
         &mut self,
         version: Version,
         reason: UnavailableVersion,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) {
         let versions = self.widen_version_to_gap(&version, index, installed_packages);

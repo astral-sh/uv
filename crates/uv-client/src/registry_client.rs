@@ -321,7 +321,7 @@ impl From<bool> for MetadataRangeRequest {
 #[derive(Debug)]
 pub enum MetadataFormat {
     /// The metadata adheres to the Simple Repository API format.
-    Simple(OwnedArchive<SimpleDetailMetadata>),
+    Simple(Arc<OwnedArchive<SimpleDetailMetadata>>),
     /// The metadata consists of a list of distributions from a "flat" index.
     Flat(Vec<FlatIndexEntry>),
 }
@@ -652,7 +652,7 @@ impl RegistryClient {
         };
 
         match result {
-            Ok(metadata) => Ok(SimpleMetadataSearchOutcome::Found(metadata)),
+            Ok(metadata) => Ok(SimpleMetadataSearchOutcome::Found(Arc::new(metadata))),
             Err(err) => match err.kind() {
                 // The package could not be found in the remote index.
                 ErrorKind::WrappedReqwestError(.., reqwest_err) => {
@@ -1524,7 +1524,7 @@ impl RegistryClient {
 #[derive(Debug)]
 enum SimpleMetadataSearchOutcome {
     /// Simple metadata was found
-    Found(OwnedArchive<SimpleDetailMetadata>),
+    Found(Arc<OwnedArchive<SimpleDetailMetadata>>),
     /// Simple metadata was not found
     NotFound,
     /// A status code failure was encountered when searching for
