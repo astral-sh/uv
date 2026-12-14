@@ -20,8 +20,8 @@ use uv_warnings::warn_user;
 
 use crate::proxy_index::{build_routes, select_proxy};
 use crate::{
-    ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
-    ProxyIndexUpstream, ProxyRoute, Verbatim,
+    ExcludeNewerOverride, File, Index, IndexName, IndexRequestPolicy, ProxyIndex,
+    ProxyIndexConfigError, ProxyIndexUpstream, ProxyRoute, Verbatim,
 };
 
 pub static PYPI_URL: LazyLock<SafeUrl> =
@@ -635,6 +635,14 @@ impl<'a> IndexLocations {
             })
             .map(Index::request_policy)
             .unwrap_or_default()
+    }
+
+    /// Return the size to check for a file advertised by this canonical index.
+    pub fn file_size(&self, url: &IndexUrl, file: &File) -> Option<u64> {
+        file.size.filter(|_| {
+            self.index_for_url(url)
+                .is_none_or(|index| !index.ignore_file_sizes)
+        })
     }
 
     /// Return the hash algorithm required for distributions resolved from a canonical index.

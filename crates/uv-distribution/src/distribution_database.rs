@@ -818,6 +818,15 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .await
     }
 
+    fn expected_wheel_size(&self, dist: &BuiltDist) -> Option<u64> {
+        if let BuiltDist::Registry(wheels) = dist {
+            return wheels
+                .best_wheel()
+                .expected_size(self.build_context.locations());
+        }
+        dist.size()
+    }
+
     fn can_reuse_wheel(
         &self,
         archive: &Archive,
@@ -867,7 +876,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         hashes: ArtifactHashPolicy<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<Archive, Error> {
-        let expected_size = dist.size();
+        let expected_size = self.expected_wheel_size(dist);
 
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
@@ -1025,7 +1034,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         hashes: ArtifactHashPolicy<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<Archive, Error> {
-        let expected_size = dist.size();
+        let expected_size = self.expected_wheel_size(dist);
 
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
@@ -1446,7 +1455,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(&wheel_entry, filename).await?;
 
-        let expected_size = dist.size();
+        let expected_size = self.expected_wheel_size(dist);
         let metadata = fs_err::metadata(path).map_err(Error::CacheRead)?;
         let modified = Timestamp::from_metadata(&metadata);
 

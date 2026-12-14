@@ -2536,6 +2536,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
     }
 
+    fn expected_source_size(&self, source: &BuildableSource<'_>) -> Option<u64> {
+        if let BuildableSource::Dist(SourceDist::Registry(dist)) = source {
+            return dist.expected_size(self.build_context.locations());
+        }
+        source.as_dist().and_then(RemoteSource::size)
+    }
+
     fn can_reuse_revision(
         &self,
         source: &BuildableSource<'_>,
@@ -2548,7 +2555,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             return Ok(false);
         }
 
-        if let Some(expected) = source.as_dist().and_then(RemoteSource::size) {
+        if let Some(expected) = self.expected_source_size(source) {
             let Some(actual) = revision.size() else {
                 return Ok(false);
             };
@@ -2589,7 +2596,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 extra_algorithms: &HTTP_DEFAULT_HASH_ALGORITHMS,
                 hash_policy,
                 existing_hashes,
-                expected_size: source.as_dist().and_then(RemoteSource::size),
+                expected_size: self.expected_source_size(source),
             },
         )
         .instrument(info_span!("download_source_dist", source_dist = %source))
@@ -2621,7 +2628,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 extra_algorithms: self.output_hash.as_slice(),
                 hash_policy: ArtifactHashPolicy::required(hash_policy),
                 existing_hashes,
-                expected_size: source.as_dist().and_then(RemoteSource::size),
+                expected_size: self.expected_source_size(source),
             },
         )
         .await?;

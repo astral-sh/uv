@@ -440,6 +440,26 @@ that otherwise disable caching, often unintentionally. We typically recommend fo
 approach to caching headers, i.e., setting `api = "max-age=600"` and
 `files = "max-age=365000000, immutable"`.
 
+### Ignoring incorrect file sizes
+
+uv checks the size of each wheel or source distribution against the size reported by the index or
+recorded in `uv.lock`, if available.
+
+If an index reports incorrect sizes, set `ignore-file-sizes = true` for that index. uv will still
+verify hashes.
+
+```toml
+[[tool.uv.index]]
+name = "internal"
+url = "https://internal.example.com/simple"
+ignore-file-sizes = true
+```
+
+uv still records the advertised sizes in `uv.lock`. Both `uv sync --locked` and `uv sync --frozen`
+respect the setting, so you can enable or disable size checks without updating the lockfile.
+
+The setting does not affect how uv checks sizes when installing from `pylock.toml`.
+
 ### Requiring a hash algorithm
 
 When an index advertises multiple hashes for a distribution, uv selects a single hash to record in

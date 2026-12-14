@@ -6460,6 +6460,47 @@ fn pep_751_validates_cached_remote_archive_size() -> Result<()> {
     Ok(())
 }
 
+/// An explicit size in pylock.toml takes precedence over the index's opt-out.
+#[test]
+fn pep_751_validates_registry_wheel_size_with_ignore_file_sizes() -> Result<()> {
+    let server = PackseServer::new("simple/single-package.toml");
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&formatdoc! {r#"
+        [[index]]
+        url = "{}"
+        ignore-file-sizes = true
+    "#, server.index_url()})?;
+    context.temp_dir.child("pylock.toml").write_str(&formatdoc! {
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+
+        [[packages]]
+        name = "a"
+        version = "1.0.0"
+        index = "{index}"
+        wheels = [{{ url = "{wheel_url}", size = 1, hashes = {{ sha256 = "f936eedc194aa91ca01a4c6c9981136ca6c75ce6df47e3951b12522881dce809" }} }}]
+        "#,
+        index = server.index_url(),
+        wheel_url = server.file_url("a-1.0.0-py3-none-any.whl"),
+    })?;
+
+    uv_snapshot!(context.filters(), context.pip_sync().arg("--preview").arg("pylock.toml"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `a==1.0.0`
+      cause: Size mismatch for `a==1.0.0`: expected 1 bytes, but downloaded 921 bytes
+    ");
+    context
+        .cache_bucket(CacheBucket::Archive)
+        .assert(predicates::path::missing());
+
+    Ok(())
+}
+
 #[test]
 fn pep_751_validates_cached_registry_wheel_size() -> Result<()> {
     let server = PackseServer::new("simple/single-package.toml");

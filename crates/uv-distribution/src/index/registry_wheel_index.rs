@@ -137,7 +137,7 @@ impl<'a> RegistryWheelIndex<'a> {
         no_binary: bool,
     ) -> Option<&CachedRegistryDist> {
         let wheel = distribution.best_wheel();
-        let wheel_size = wheel.file.size;
+        let wheel_size = wheel.expected_size(self.index_locations);
         let is_proxy = self.index_locations.proxy_route_for(&wheel.index).is_some();
         let expected = self
             .hasher
@@ -160,7 +160,8 @@ impl<'a> RegistryWheelIndex<'a> {
                 if is_proxy && source.is_none() {
                     return false;
                 }
-                let source_size = source.and_then(|source| source.file.size);
+                let source_size =
+                    source.and_then(|source| source.expected_size(self.index_locations));
                 if !entry.matches_size(source_size) {
                     return false;
                 }
@@ -196,7 +197,7 @@ impl<'a> RegistryWheelIndex<'a> {
             return None;
         }
         let index_hashes = source.file.hashes.as_slice();
-        let expected_size = source.file.size;
+        let expected_size = source.expected_size(self.index_locations);
         let is_proxy = self
             .index_locations
             .proxy_route_for(&source.index)

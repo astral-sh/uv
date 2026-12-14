@@ -9355,6 +9355,93 @@ fn flat_index_sdist_size_mismatch() -> Result<()> {
     Ok(())
 }
 
+/// Ignoring an incorrect sdist size still requires the advertised hash to match.
+#[tokio::test]
+async fn registry_sdist_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-999.0.0.tar.gz";
+    let sdist = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(
+            filename,
+            &sdist,
+            Some(&"0".repeat(64)),
+            json!({ "size": 2128 }),
+        )
+        .await;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&formatdoc! {r#"
+            [[index]]
+            url = "{}"
+            default = true
+            ignore-file-sizes = true
+        "#, server.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg("tqdm==999.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Hash mismatch for `tqdm==999.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:89fa05cffa7f457658373b85de302d24d0c205ceda2819a8739e324b75e9430b
+    ");
+    Ok(())
+}
+
+/// Only the first flat index opts out of checking the HTML listing's `data-size`.
+#[test]
+fn flat_index_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let links = context.workspace_root.join("test/links");
+    let first = "ok-1.0.0-py3-none-any.whl";
+    let second = "tqdm-1000.0.0-py3-none-any.whl";
+    fs::copy(links.join(first), context.temp_dir.child(first))?;
+    fs::copy(links.join(second), context.temp_dir.child(second))?;
+    context
+        .temp_dir
+        .child("first.html")
+        .write_str(&format!(r#"<a href="{first}" data-size="1">{first}</a>"#))?;
+    context
+        .temp_dir
+        .child("second.html")
+        .write_str(&format!(r#"<a href="{second}" data-size="1">{second}</a>"#))?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        url = "./first.html"
+        format = "flat"
+        ignore-file-sizes = true
+
+        [[index]]
+        url = "./second.html"
+        format = "flat"
+        default = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install().arg("tqdm==1000.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `tqdm==1000.0.0`
+      cause: Size mismatch for `tqdm==1000.0.0`: expected 1 bytes, but downloaded 1017 bytes
+    ");
+    Ok(())
+}
+
 /// A wheel without a RECORD must still track all installed files for uninstallation.
 #[test]
 fn install_without_record() -> Result<()> {

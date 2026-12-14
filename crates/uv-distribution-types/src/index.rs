@@ -270,6 +270,20 @@ pub struct Index {
     /// ```
     #[serde(default)]
     pub ignore_error_codes: Option<Vec<SerializableStatusCode>>,
+    /// Ignore the file sizes advertised by this index.
+    ///
+    /// By default, uv checks the size of each wheel or source distribution when downloading
+    /// it or reusing it from the cache. Set this to `true` to skip that check, including sizes
+    /// recorded in `uv.lock`. This leaves `uv.lock` and hash verification unchanged.
+    ///
+    /// ```toml
+    /// [[tool.uv.index]]
+    /// name = "internal"
+    /// url = "https://internal.example.com/simple"
+    /// ignore-file-sizes = true
+    /// ```
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_file_sizes: bool,
     /// Cache control configuration for this index.
     ///
     /// When set, these headers will override the server's cache control headers
@@ -408,6 +422,7 @@ impl PartialEq for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
             hash_algorithm,
             exclude_newer,
@@ -422,6 +437,7 @@ impl PartialEq for Index {
             && *publish_url == other.publish_url
             && *authenticate == other.authenticate
             && *ignore_error_codes == other.ignore_error_codes
+            && *ignore_file_sizes == other.ignore_file_sizes
             && *cache_control == other.cache_control
             && *hash_algorithm == other.hash_algorithm
             && *exclude_newer == other.exclude_newer
@@ -450,6 +466,7 @@ impl Ord for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
             hash_algorithm,
             exclude_newer,
@@ -464,6 +481,7 @@ impl Ord for Index {
             .then_with(|| publish_url.cmp(&other.publish_url))
             .then_with(|| authenticate.cmp(&other.authenticate))
             .then_with(|| ignore_error_codes.cmp(&other.ignore_error_codes))
+            .then_with(|| ignore_file_sizes.cmp(&other.ignore_file_sizes))
             .then_with(|| cache_control.cmp(&other.cache_control))
             .then_with(|| hash_algorithm.cmp(&other.hash_algorithm))
             .then_with(|| exclude_newer.cmp(&other.exclude_newer))
@@ -484,6 +502,7 @@ impl std::hash::Hash for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
             hash_algorithm,
             exclude_newer,
@@ -498,6 +517,7 @@ impl std::hash::Hash for Index {
         publish_url.hash(state);
         authenticate.hash(state);
         ignore_error_codes.hash(state);
+        ignore_file_sizes.hash(state);
         cache_control.hash(state);
         hash_algorithm.hash(state);
         exclude_newer.hash(state);
@@ -579,6 +599,7 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
             hash_algorithm: None,
             exclude_newer: None,
@@ -599,6 +620,7 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
             hash_algorithm: None,
             exclude_newer: None,
@@ -619,6 +641,7 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
             hash_algorithm: None,
             exclude_newer: None,
@@ -726,6 +749,7 @@ impl From<IndexUrl> for Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
             hash_algorithm: None,
             exclude_newer: None,
@@ -755,6 +779,7 @@ impl FromStr for Index {
                 publish_url: None,
                 authenticate: AuthPolicy::default(),
                 ignore_error_codes: None,
+                ignore_file_sizes: false,
                 cache_control: None,
                 hash_algorithm: None,
                 exclude_newer: None,
@@ -775,6 +800,7 @@ impl FromStr for Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
             hash_algorithm: None,
             exclude_newer: None,
@@ -871,6 +897,8 @@ struct IndexWire {
     #[serde(default)]
     ignore_error_codes: Option<Vec<SerializableStatusCode>>,
     #[serde(default)]
+    ignore_file_sizes: bool,
+    #[serde(default)]
     cache_control: Option<IndexCacheControl>,
     #[serde(default)]
     hash_algorithm: Option<IndexHashAlgorithm>,
@@ -905,6 +933,7 @@ impl<'de> Deserialize<'de> for Index {
             publish_url: wire.publish_url.map(|url| url.with_policy(Stripped)),
             authenticate: wire.authenticate,
             ignore_error_codes: wire.ignore_error_codes,
+            ignore_file_sizes: wire.ignore_file_sizes,
             cache_control: wire.cache_control,
             hash_algorithm: wire.hash_algorithm,
             exclude_newer: wire.exclude_newer,

@@ -243,7 +243,7 @@ pub struct RegistryBuiltWheel {
     pub filename: WheelFilename,
     pub file: Box<File>,
     pub index: IndexUrl,
-    /// Whether the recorded size must be validated when the wheel is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -330,7 +330,7 @@ pub struct RegistrySourceDist {
     /// skip emitting wheels to the lockfile just because the host generating
     /// the lockfile didn't have any compatible wheels available.
     pub wheels: Vec<RegistryBuiltWheel>,
-    /// Whether the recorded size must be validated when the source distribution is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -857,6 +857,28 @@ impl RegistryBuiltDist {
     /// Returns the best or "most compatible" wheel in this distribution.
     pub fn best_wheel(&self) -> &RegistryBuiltWheel {
         &self.wheels[self.best_wheel_index]
+    }
+}
+
+impl RegistryBuiltWheel {
+    /// The wheel size to check when downloading or reusing this wheel.
+    pub fn expected_size(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
+    }
+}
+
+impl RegistrySourceDist {
+    /// The source archive size to check when downloading or reusing this distribution.
+    pub fn expected_size(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
     }
 }
 

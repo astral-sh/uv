@@ -1352,6 +1352,10 @@
             "$ref": "#/definitions/StatusCode"
           }
         },
+        "ignore-file-sizes": {
+          "description": "Ignore the file sizes advertised by this index.\n\nBy default, uv checks the size of each wheel or source distribution when downloading\nit or reusing it from the cache. Set this to `true` to skip that check, including sizes\nrecorded in `uv.lock`. This leaves `uv.lock` and hash verification unchanged.\n\n```toml\n[[tool.uv.index]]\nname = \"internal\"\nurl = \"https://internal.example.com/simple\"\nignore-file-sizes = true\n```",
+          "type": "boolean"
+        },
         "name": {
           "description": "The name of the index.\n\nIndex names can be used to reference indexes elsewhere in the configuration. For example,\nyou can pin a package to a specific index by name:\n\n```toml\n[[tool.uv.index]]\nname = \"pytorch\"\nurl = \"https://download.pytorch.org/whl/cu130\"\n\n[tool.uv.sources]\ntorch = { index = \"pytorch\" }\n```",
           "anyOf": [
