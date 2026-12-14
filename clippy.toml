@@ -19,7 +19,6 @@ doc-valid-idents = [
   "UV_ISOLATED",
   "UV_LOCKED",
   "UV_MANAGED_PYTHON",
-  "UV_NATIVE_TLS",
   "UV_SYSTEM_CERTS",
   "UV_TLS_CA_STORE",
   "UV_NO_DEV",
