@@ -1563,51 +1563,8 @@ pub struct PipCompileArgs {
     #[arg(long, overrides_with("generate_hashes"), hide = true)]
     pub no_generate_hashes: bool,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
-    /// Clear previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
-    /// Clear previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// The Python version to use for resolution.
     ///
@@ -1893,51 +1850,8 @@ pub struct PipSyncArgs {
     #[arg(long, conflicts_with = "target", value_hint = ValueHint::DirPath)]
     pub prefix: Option<PathBuf>,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// Allow sync of empty requirements, which will clear the environment of all packages.
     #[arg(long, overrides_with("no_allow_empty_requirements"))]
@@ -2197,51 +2111,8 @@ pub struct PipInstallArgs {
     #[arg(long, conflicts_with = "target", value_hint = ValueHint::DirPath)]
     pub prefix: Option<PathBuf>,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// The minimum Python version that should be supported by the requirements (e.g., `3.7` or
     /// `3.7.9`).
@@ -6958,6 +6829,57 @@ pub struct RefreshArgs {
     /// Refresh cached data for a specific package.
     #[arg(long, help_heading = "Cache options", value_hint = ValueHint::Other)]
     refresh_package: Vec<PackageName>,
+}
+
+/// Build options shared by `uv pip compile`, `uv pip install`, and `uv pip sync`.
+#[derive(Args)]
+#[group(skip)]
+pub struct PipBuildOptionsArgs {
+    /// Don't build source distributions.
+    ///
+    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
+    /// operations that require building a source distribution will exit with an error. uv may
+    /// still build editable requirements, and their build backends may run arbitrary Python code.
+    ///
+    /// Alias for `--only-binary :all:`.
+    #[arg(
+        long,
+        conflicts_with = "no_binary",
+        conflicts_with = "only_binary",
+        overrides_with("build")
+    )]
+    no_build: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "no_binary",
+        conflicts_with = "only_binary",
+        overrides_with("no_build"),
+        hide = true
+    )]
+    build: bool,
+
+    /// Don't install pre-built wheels.
+    ///
+    /// The given packages will be built and installed from source. The resolver will still use
+    /// pre-built wheels to extract package metadata, if available.
+    ///
+    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
+    /// previously specified packages with `:none:`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
+    no_binary: Option<Vec<PackageNameSpecifier>>,
+
+    /// Only use pre-built wheels; don't build source distributions.
+    ///
+    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
+    /// operations that require building a source distribution for the given packages will exit
+    /// with an error. uv may still build editable requirements, and their build backends may run
+    /// arbitrary Python code.
+    ///
+    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
+    /// previously specified packages with `:none:`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
+    only_binary: Option<Vec<PackageNameSpecifier>>,
 }
 
 #[derive(Args)]
