@@ -37,7 +37,7 @@ use tracing::instrument;
 use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
-    DependencyGroups, ExcludeDependency, NoBinary, NoBuild, Override, PackageOverride,
+    DependencyGroups, ExcludeDependency, Override, PackageNameSpecifier, PackageOverride,
     RequirementsInput,
 };
 use uv_distribution_types::{Index, Requirement};
@@ -88,10 +88,27 @@ pub struct RequirementsSpecification {
     pub require_hashes: bool,
     /// The `--find-links` locations to use for fetching packages.
     pub find_links: Vec<IndexUrl>,
-    /// The `--no-binary` flags to enforce when selecting distributions.
-    pub no_binary: NoBinary,
-    /// The `--no-build` flags to enforce when selecting distributions.
-    pub no_build: NoBuild,
+    /// Keep `--no-binary` directives in input order so a later file can reset earlier ones.
+    pub no_binary: Vec<PackageNameSpecifier>,
+    /// The `--only-binary` directives, including any `:none:` resets.
+    pub only_binary: Vec<PackageNameSpecifier>,
+}
+
+/// Express a script's build settings in the same form as requirements file directives.
+fn package_specifiers(
+    all: Option<bool>,
+    packages: Option<&[PackageName]>,
+) -> Vec<PackageNameSpecifier> {
+    let mut specifiers = Vec::new();
+    match all {
+        Some(false) => return specifiers,
+        Some(true) => specifiers.push(PackageNameSpecifier::All),
+        None => {}
+    }
+    if let Some(packages) = packages {
+        specifiers.extend(packages.iter().cloned().map(PackageNameSpecifier::Package));
+    }
+    specifiers
 }
 
 impl RequirementsSpecification {
@@ -176,21 +193,13 @@ impl RequirementsSpecification {
                     .into_iter()
                     .flat_map(|urls| urls.iter().map(|index| Index::from(index.clone()).url))
                     .collect(),
-                no_binary: NoBinary::from_args(
+                no_binary: package_specifiers(
                     tool_uv.top_level.no_binary,
-                    tool_uv
-                        .top_level
-                        .no_binary_package
-                        .clone()
-                        .unwrap_or_default(),
+                    tool_uv.top_level.no_binary_package.as_deref(),
                 ),
-                no_build: NoBuild::from_args(
+                only_binary: package_specifiers(
                     tool_uv.top_level.no_build,
-                    tool_uv
-                        .top_level
-                        .no_build_package
-                        .clone()
-                        .unwrap_or_default(),
+                    tool_uv.top_level.no_build_package.as_deref(),
                 ),
                 ..Self::default()
             }
@@ -234,10 +243,8 @@ impl RequirementsSpecification {
                 .into_iter()
                 .map(IndexUrl::from)
                 .collect(),
-            // Resolve `:none:` after flattening includes so it can clear earlier directives
-            // from either the parent or an included file.
-            no_binary: NoBinary::from_pip_args(requirements_txt.no_binary),
-            no_build: NoBuild::from_pip_args(requirements_txt.only_binary, false),
+            no_binary: requirements_txt.no_binary,
+            only_binary: requirements_txt.only_binary,
             require_hashes: requirements_txt.require_hashes,
             ..Self::default()
         }
@@ -548,6 +555,11 @@ impl RequirementsSpecification {
             requirement_sources.push(source);
         }
 
+        // pip applies top-level constraint files before requirements files. Defer the
+        // requirements' build options so a constraint's `:none:` cannot clear them.
+        let mut requirement_no_binary = Vec::new();
+        let mut requirement_only_binary = Vec::new();
+
         // Read all requirements, and keep track of all requirements _and_ constraints.
         // A `requirements.txt` can contain a `-c constraints.txt` directive within it, so reading
         // a requirements file can also add constraints.
@@ -592,8 +604,8 @@ impl RequirementsSpecification {
             spec.no_index |= source.no_index;
             spec.extra_index_urls.extend(source.extra_index_urls);
             spec.find_links.extend(source.find_links);
-            spec.no_binary.extend(source.no_binary);
-            spec.no_build.extend(source.no_build);
+            requirement_no_binary.extend(source.no_binary);
+            requirement_only_binary.extend(source.only_binary);
             spec.require_hashes |= source.require_hashes;
         }
 
@@ -633,9 +645,12 @@ impl RequirementsSpecification {
             spec.extra_index_urls.extend(source.extra_index_urls);
             spec.find_links.extend(source.find_links);
             spec.no_binary.extend(source.no_binary);
-            spec.no_build.extend(source.no_build);
+            spec.only_binary.extend(source.only_binary);
             spec.require_hashes |= source.require_hashes;
         }
+
+        spec.no_binary.extend(requirement_no_binary);
+        spec.only_binary.extend(requirement_only_binary);
 
         // Read all overrides, treating both requirements _and_ overrides as overrides.
         // Constraints are ignored.
@@ -661,7 +676,7 @@ impl RequirementsSpecification {
             spec.extra_index_urls.extend(source.extra_index_urls);
             spec.find_links.extend(source.find_links);
             spec.no_binary.extend(source.no_binary);
-            spec.no_build.extend(source.no_build);
+            spec.only_binary.extend(source.only_binary);
             spec.require_hashes |= source.require_hashes;
         }
 

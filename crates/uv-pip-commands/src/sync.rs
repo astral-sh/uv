@@ -10,8 +10,8 @@ use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
     BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun, ExtrasSpecification,
-    HashCheckingMode, IndexStrategy, KeyringProviderType, Modifications, NoSources,
-    PipInstallFormat, Reinstall, TargetTriple, Upgrade,
+    HashCheckingMode, IndexStrategy, KeyringProviderType, Modifications, NoBinary, NoBuild,
+    NoSources, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
@@ -137,7 +137,7 @@ pub async fn pip_sync(
         require_hashes,
         find_links,
         no_binary,
-        no_build,
+        only_binary,
         extras: _,
     } = uv_resolve_operations::read_requirements(
         requirements,
@@ -149,6 +149,8 @@ pub async fn pip_sync(
         &client_builder,
     )
     .await?;
+    let no_binary = NoBinary::from_pip_args(no_binary);
+    let no_build = NoBuild::from_pip_args(only_binary, false);
 
     let hash_checking = HashCheckingMode::from_requirements_txt(hash_checking, require_hashes);
     let build_hash_checking = resolve_build_hash_checking(hash_checking, build_hash_checking);

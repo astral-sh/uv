@@ -225,7 +225,7 @@ pub async fn pip_compile(
         require_hashes: _,
         find_links,
         no_binary,
-        no_build,
+        only_binary,
     } = RequirementsSpecification::from_sources(
         requirements,
         constraints,
@@ -235,6 +235,8 @@ pub async fn pip_compile(
         &client_builder,
     )
     .await?;
+    let no_binary = NoBinary::from_pip_args(no_binary);
+    let no_build = NoBuild::from_pip_args(only_binary, false);
 
     override_dependencies.extend(overrides_from_workspace);
 

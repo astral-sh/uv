@@ -37,10 +37,10 @@
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tracing::instrument;
 use unscanny::{Pattern, Scanner};
 
@@ -51,7 +51,7 @@ use uv_configuration::{PackageNameSpecifier, RequirementsInput, RequirementsInpu
 use uv_distribution_types::{
     Requirement, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
-use uv_fs::Simplified;
+use uv_fs::{Simplified, normalize_path};
 use uv_pep508::{Pep508Error, RequirementOrigin, VerbatimUrl, expand_env_vars};
 use uv_pypi_types::VerbatimParsedUrl;
 #[cfg(feature = "http")]
@@ -190,15 +190,13 @@ impl RequirementsTxt {
         cache: &mut SourceCache,
     ) -> Result<Self, RequirementsTxtFileError> {
         let requirements_txt = requirements_txt.into();
-        let mut visited = VisitedFiles::Requirements {
-            requirements: &mut FxHashMap::default(),
-            constraints: &mut FxHashSet::default(),
-        };
+        let working_dir = working_dir.as_ref();
         Self::parse_impl(
             &requirements_txt,
             working_dir,
             client_builder,
-            &mut visited,
+            FileKey::new(FileKind::Requirements, &requirements_txt, working_dir),
+            &mut VisitedFiles::default(),
             cache,
         )
         .await
@@ -216,17 +214,13 @@ impl RequirementsTxt {
         let requirements_txt = requirements_txt.into();
         let working_dir = working_dir.as_ref();
 
-        let mut visited = VisitedFiles::Requirements {
-            requirements: &mut FxHashMap::default(),
-            constraints: &mut FxHashSet::default(),
-        };
-
         Self::parse_inner(
             content,
             working_dir,
             client_builder,
             &requirements_txt,
-            &mut visited,
+            FileKey::new(FileKind::Requirements, &requirements_txt, working_dir),
+            &mut VisitedFiles::default(),
             source_contents,
         )
         .await
@@ -240,13 +234,12 @@ impl RequirementsTxt {
     #[instrument(skip_all, fields(requirements_txt = %requirements_txt.user_display()))]
     async fn parse_impl(
         requirements_txt: &RequirementsInput,
-        working_dir: impl AsRef<Path>,
+        working_dir: &Path,
         client_builder: &BaseClientBuilder<'_>,
-        visited: &mut VisitedFiles<'_>,
+        file: FileKey,
+        visited: &mut VisitedFiles,
         cache: &mut SourceCache,
     ) -> Result<Self, RequirementsTxtFileError> {
-        let working_dir = working_dir.as_ref();
-
         let content = if let Some(content) = cache.get(requirements_txt) {
             // Use cached content if available.
             content.clone()
@@ -320,6 +313,7 @@ impl RequirementsTxt {
             working_dir,
             client_builder,
             requirements_txt,
+            file,
             visited,
             cache,
         )
@@ -343,21 +337,16 @@ impl RequirementsTxt {
         working_dir: &Path,
         client_builder: &BaseClientBuilder<'_>,
         requirements_txt: &RequirementsInput,
-        visited: &mut VisitedFiles<'_>,
+        file: FileKey,
+        visited: &mut VisitedFiles,
         cache: &mut SourceCache,
     ) -> Result<Self, RequirementsTxtParserError> {
         let mut s = Scanner::new(content);
 
         let mut directives = Vec::new();
-        let file = visited_file(requirements_txt, working_dir);
-        let is_root = if let VisitedFiles::Requirements { requirements, .. } = visited {
-            let is_root = requirements.is_empty();
-            // Mark the file as visited before following any recursive includes.
-            requirements.insert(file.clone(), Vec::new());
-            is_root
-        } else {
-            false
-        };
+        let is_root = visited.is_empty();
+        // Mark the file as visited before following any recursive includes.
+        visited.insert(file.clone(), Vec::new());
 
         let mut data = Self::default();
         while let Some(statement) = parse_entry(&mut s, content, working_dir, requirements_txt)? {
@@ -375,30 +364,17 @@ impl RequirementsTxt {
                             start,
                             end,
                         })?;
-                    let key = visited_file(&sub_file, working_dir);
-                    match visited {
-                        VisitedFiles::Requirements { requirements, .. } => {
-                            // Each dependency is read once, but a later include can reapply
-                            // build options after a `:none:` reset.
-                            let seen = requirements.contains_key(&key);
-                            directives.push(BuildDirective::Include(key));
-                            if seen {
-                                continue;
-                            }
-                        }
-                        // Treat any nested requirements or constraints as constraints. This differs
-                        // from `pip`, which seems to treat `-r` requirements in constraints files as
-                        // _requirements_, but we don't want to support that.
-                        VisitedFiles::Constraints { constraints } => {
-                            if !constraints.insert(key) {
-                                continue;
-                            }
-                        }
+                    // A nested `-r` in a constraint file also contributes constraints.
+                    let key = FileKey::new(file.kind, &sub_file, working_dir);
+                    directives.push(BuildDirective::Include(key.clone()));
+                    if visited.contains_key(&key) {
+                        continue;
                     }
                     let sub_requirements = Box::pin(Self::parse_impl(
                         &sub_file,
                         working_dir,
                         client_builder,
+                        key,
                         visited,
                         cache,
                     ))
@@ -441,27 +417,17 @@ impl RequirementsTxt {
                             end,
                         })?;
 
-                    // Switch to constraints mode, if we aren't in it already.
-                    let mut visited = match visited {
-                        VisitedFiles::Requirements { constraints, .. } => {
-                            if !constraints.insert(visited_file(&sub_file, working_dir)) {
-                                continue;
-                            }
-                            VisitedFiles::Constraints { constraints }
-                        }
-                        VisitedFiles::Constraints { constraints } => {
-                            if !constraints.insert(visited_file(&sub_file, working_dir)) {
-                                continue;
-                            }
-                            VisitedFiles::Constraints { constraints }
-                        }
-                    };
+                    let key = FileKey::new(FileKind::Constraints, &sub_file, working_dir);
+                    if visited.contains_key(&key) {
+                        continue;
+                    }
 
                     let sub_constraints = Box::pin(Self::parse_impl(
                         &sub_file,
                         working_dir,
                         client_builder,
-                        &mut visited,
+                        key,
+                        visited,
                         cache,
                     ))
                     .await
@@ -565,12 +531,10 @@ impl RequirementsTxt {
                 },
             }
         }
-        if let VisitedFiles::Requirements { requirements, .. } = visited {
-            if is_root {
-                data.apply_build_directives(directives, requirements);
-            } else {
-                requirements.insert(file, directives);
-            }
+        if is_root {
+            data.apply_build_directives(directives, visited);
+        } else {
+            visited.insert(file, directives);
         }
         Ok(data)
     }
@@ -583,7 +547,7 @@ impl RequirementsTxt {
     fn apply_build_directives(
         &mut self,
         mut pending: Vec<BuildDirective>,
-        files: &mut FxHashMap<RequirementsInput, Vec<BuildDirective>>,
+        files: &mut VisitedFiles,
     ) {
         while let Some(directive) = pending.pop() {
             match directive {
@@ -1513,49 +1477,51 @@ impl RequirementsTxtParserError {
 
 #[derive(Debug)]
 enum BuildDirective {
-    Include(RequirementsInput),
+    Include(FileKey),
     NoBinary(PackageNameSpecifier),
     OnlyBinary(PackageNameSpecifier),
 }
 
-/// Avoid infinite recursion through recursive inclusions, while also being mindful of nested
-/// requirements and constraint inclusions.
-#[derive(Debug)]
-enum VisitedFiles<'a> {
-    /// The requirements are included as regular requirements, and can recursively include both
-    /// requirements and constraints.
-    Requirements {
-        requirements: &'a mut FxHashMap<RequirementsInput, Vec<BuildDirective>>,
-        constraints: &'a mut FxHashSet<RequirementsInput>,
-    },
-    /// The requirements are included as constraints, all recursive inclusions are considered
-    /// constraints.
-    Constraints {
-        constraints: &'a mut FxHashSet<RequirementsInput>,
-    },
+/// Record every include so a later one can reapply rules after a `:none:` reset.
+type VisitedFiles = FxHashMap<FileKey, Vec<BuildDirective>>;
+
+/// A file may contribute both requirements and constraints. Parse it once in each role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FileKind {
+    Requirements,
+    Constraints,
 }
 
-/// Identify the file without changing the base for its relative includes.
-fn visited_file(input: &RequirementsInput, working_dir: &Path) -> RequirementsInput {
-    match input {
-        RequirementsInput::Stdin => RequirementsInput::Stdin,
-        RequirementsInput::Local(path) => {
-            let path = working_dir.join(path);
-            // Windows resolves `..` before following directory junctions. Two paths through
-            // different junctions can therefore resolve the same include differently.
-            if cfg!(windows) {
-                return RequirementsInput::Local(std::path::absolute(&path).unwrap_or(path));
-            }
-            // On Unix, `link/..` refers to the parent of the symlink target. Resolve only
-            // the directory, since includes are relative to the path of the file itself.
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(directory) = parent.simple_canonicalize()
-            {
-                return RequirementsInput::Local(directory.join(name));
-            }
-            RequirementsInput::Local(path)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileKey {
+    kind: FileKind,
+    input: RequirementsInput,
+    directory: Option<PathBuf>,
+}
+
+impl FileKey {
+    fn new(kind: FileKind, input: &RequirementsInput, working_dir: &Path) -> Self {
+        let RequirementsInput::Local(path) = input else {
+            return Self {
+                kind,
+                input: input.clone(),
+                directory: None,
+            };
+        };
+
+        // Keep distinct paths to a file separate. Each can contribute its own relative
+        // `--find-links` URLs and its position determines which hashes apply to a pin.
+        // On Unix, `link/..` can reach a different directory than its normalized path,
+        // so also compare the directories where the files are actually read.
+        let path = working_dir.join(path);
+        let directory = path
+            .parent()
+            .and_then(|parent| parent.simple_canonicalize().ok());
+        Self {
+            kind,
+            input: RequirementsInput::Local(normalize_path(path).into_owned()),
+            directory,
         }
-        RequirementsInput::Remote(url) => RequirementsInput::Remote(url.clone()),
     }
 }
 
@@ -1614,6 +1580,7 @@ mod test {
     use test_case::test_case;
     use unscanny::Scanner;
 
+    use uv_configuration::PackageNameSpecifier as Specifier;
     use uv_fs::Simplified;
 
     use crate::{RequirementsTxt, calculate_row_column, eat_option};
@@ -2140,8 +2107,6 @@ mod test {
     /// requirement only once. A recursive include must still stop at the cycle.
     #[tokio::test]
     async fn repeated_build_directives() -> Result<()> {
-        use uv_configuration::PackageNameSpecifier as Specifier;
-
         let temp_dir = assert_fs::TempDir::new()?;
         let requirements = indoc! {"
             -r child.txt
@@ -2173,8 +2138,6 @@ mod test {
     /// Entering the cycle through `b.in` must visit `a.in` again after the reset.
     #[tokio::test]
     async fn build_directives_in_include_cycle() -> Result<()> {
-        use uv_configuration::PackageNameSpecifier as Specifier;
-
         let temp_dir = assert_fs::TempDir::new()?;
         let root = temp_dir.child("root.in");
         root.write_str(indoc! {"
@@ -2195,6 +2158,51 @@ mod test {
         let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
         assert_eq!(parsed.only_binary, [Specifier::None, Specifier::All]);
         assert_eq!(parsed.no_binary, [Specifier::None, "flask".parse()?]);
+        Ok(())
+    }
+
+    /// The last hash list for a pin wins, even if it comes from a directory alias.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hashes_through_directory_symlink() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("root.in");
+        root.write_str(indoc! {"
+            -r shared/pins.in
+            flask==3.1.0 --hash=sha256:bbbb
+            -r alias/pins.in
+        "})?;
+        temp_dir
+            .child("shared/pins.in")
+            .write_str("flask==3.1.0 --hash=sha256:aaaa\n")?;
+        fs::os::unix::fs::symlink("shared", temp_dir.child("alias").path())?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert_eq!(parsed.requirements.len(), 3);
+        assert_eq!(parsed.requirements[2].hashes, ["sha256:aaaa"]);
+        Ok(())
+    }
+
+    /// Relative `--find-links` URLs can differ between two paths to the same file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn find_links_through_directory_symlink() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("root.in");
+        root.write_str("-r team/alias/rules.in\n-r shared/rules.in\n")?;
+        temp_dir
+            .child("shared/rules.in")
+            .write_str("--find-links ../wheels\n")?;
+        let wheels = temp_dir.child("wheels");
+        wheels.create_dir_all()?;
+        let team_wheels = temp_dir.child("team/wheels");
+        team_wheels.create_dir_all()?;
+        fs::os::unix::fs::symlink("../shared", temp_dir.child("team/alias").path())?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert_eq!(parsed.find_links.len(), 2);
+        assert_eq!(parsed.find_links[0].as_path()?, team_wheels.path());
+        assert_eq!(parsed.find_links[1].as_path()?, wheels.path());
         Ok(())
     }
 
