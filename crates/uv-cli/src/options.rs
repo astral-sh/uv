@@ -16,8 +16,8 @@ use uv_warnings::owo_colors::OwoColorize;
 use crate::{
     BuildIsolationArgs, BuildOptionsArgs, CompileBytecodeArgs, ExcludeNewerArgs, FetchArgs,
     IndexArgs, InstallerArgs, Maybe, PackageBuildIsolationArgs, PackageExcludeNewerArgs,
-    RefreshArgs, RegistryClientArgs, ReinstallArgs, ResolverArgs, ResolverInstallerArgs,
-    SourcesArgs, UpgradeArgs, VersionSelectionArgs,
+    PipBuildOptionsArgs, RefreshArgs, RegistryClientArgs, ReinstallArgs, ResolverArgs,
+    ResolverInstallerArgs, SourcesArgs, UpgradeArgs, VersionSelectionArgs,
 };
 
 /// An error caused by an invalid combination of command-line arguments.
@@ -229,6 +229,26 @@ impl TryFrom<RefreshArgs> for Refresh {
             flag(refresh, no_refresh, "refresh")?,
             refresh_package,
         ))
+    }
+}
+
+impl TryFrom<PipBuildOptionsArgs> for PipOptions {
+    type Error = anyhow::Error;
+
+    fn try_from(args: PipBuildOptionsArgs) -> anyhow::Result<Self> {
+        let PipBuildOptionsArgs {
+            no_build,
+            build,
+            no_binary,
+            only_binary,
+        } = args;
+
+        Ok(Self {
+            no_build: flag(no_build, build, "build")?,
+            no_binary,
+            only_binary,
+            ..Self::default()
+        })
     }
 }
 
