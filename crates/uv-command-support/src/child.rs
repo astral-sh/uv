@@ -367,13 +367,21 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
     // the signals anyway.
     #[cfg(not(unix))]
     let status = {
-        let _ctrl_c_handler =
-            tokio::spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
-        // Ctrl+Break is only ignored while a listener is alive, so hold it until the child exits.
-        #[cfg(windows)]
-        let _ctrl_break = tokio::signal::windows::ctrl_break()?;
-        handle.wait().await?
-    };
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+C: {err}"))
+            .ok();
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+Break: {err}"))
+            .ok();
+
+        loop {
+            tokio::select! {
+                result = handle.wait() => break result,
+                Some(()) = async { ctrl_c.as_mut()?.recv().await } => {}
+                Some(()) = async { ctrl_break.as_mut()?.recv().await } => {}
+            }
+        }
+    }?;
 
     // Exit based on the result of the command.
     if let Some(code) = status.code() {
