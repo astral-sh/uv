@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use uv_fs::Simplified;
 use uv_static::EnvVars;
 
+use uv_test::archive::generate_source_archive;
 use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{TestContext, copy_dir_ignore, uv_snapshot};
 
@@ -6115,6 +6116,45 @@ fn tool_install_lock_supports_local_wheel() {
         ]
         "#);
     });
+}
+
+/// Inferring the name of an archive reads its metadata before the tool lock
+/// collects the archive's hash.
+#[test]
+fn tool_install_lock_unnamed_archive() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    let archive = generate_source_archive(&"dependency".parse()?, &"1.0".parse()?, "", None)?;
+    context
+        .temp_dir
+        .child("release.tar.gz")
+        .write_binary(&archive)?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg(wheel)
+        .args(["--with", "./release.tar.gz"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 2 packages in [TIME]
+     + dependency==1.0 (from file://[TEMP_DIR]/release.tar.gz)
+     + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
+    Installed 1 executable: simple_launcher
+    ");
+    let digest = hex::encode(Sha256::digest(&archive));
+    context
+        .temp_dir
+        .child("tools/simple-launcher/uv.lock")
+        .assert(predicate::str::contains(format!("sha256:{digest}")));
+
+    Ok(())
 }
 
 #[test]

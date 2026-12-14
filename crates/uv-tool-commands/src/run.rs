@@ -1258,7 +1258,7 @@ async fn get_or_create_environment(
                     python_platform.as_ref(),
                     settings,
                     client_builder,
-                    &state,
+                    &state.fork_for_interpreter(),
                     if show_resolution {
                         Box::new(DefaultResolveLogger)
                     } else {

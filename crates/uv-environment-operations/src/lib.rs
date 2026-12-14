@@ -37,8 +37,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1626,9 +1626,13 @@ pub async fn resolve_environment(
     // optional on the downstream APIs.
     let extras = ExtrasSpecification::default();
     let groups = BTreeMap::new();
-    let hasher = match resolution_scope {
-        EnvironmentResolution::Specific => HashStrategy::default(),
-        EnvironmentResolution::Universal => HashStrategy::collect(HashOutput::Direct),
+    let (hasher, index) = match resolution_scope {
+        EnvironmentResolution::Specific => (HashStrategy::default(), state.index()),
+        // Name discovery can cache metadata without the archive hashes needed by a tool lock.
+        EnvironmentResolution::Universal => (
+            HashStrategy::collect(HashOutput::Direct),
+            &InMemoryIndex::default(),
+        ),
     };
     let build_hasher = HashStrategy::from_constraints(
         &build_constraints,
@@ -1693,7 +1697,7 @@ pub async fn resolve_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -1710,13 +1714,6 @@ pub async fn resolve_environment(
         concurrency.clone(),
         preview,
     );
-
-    // The index caches wheel compatibility. Universal resolution ignores platform tags,
-    // so keep its index separate from the one used to resolve build requirements.
-    let resolution_state: &SharedState = match resolution_scope {
-        EnvironmentResolution::Specific => state,
-        EnvironmentResolution::Universal => &state.fork(),
-    };
 
     // Resolve the requirements.
     Ok(uv_resolve_operations::resolve(
@@ -1742,7 +1739,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        resolution_state.index(),
+        index,
         &resolve_dispatch,
         concurrency,
         options,
@@ -1844,7 +1841,7 @@ pub async fn sync_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
@@ -2097,7 +2094,7 @@ pub async fn update_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,

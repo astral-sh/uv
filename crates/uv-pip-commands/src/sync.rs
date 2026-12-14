@@ -347,6 +347,7 @@ pub async fn pip_sync(
     } else {
         HashStrategy::default()
     };
+
     // Initialize any shared state.
     let state = SharedState::default();
 
@@ -365,7 +366,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -490,7 +491,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,

@@ -469,6 +469,7 @@ pub async fn pip_install(
     } else {
         HashStrategy::default()
     };
+
     // Initialize any shared state.
     let state = SharedState::default();
 
@@ -482,7 +483,7 @@ pub async fn pip_install(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -617,7 +618,7 @@ pub async fn pip_install(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,

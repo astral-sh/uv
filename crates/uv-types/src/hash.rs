@@ -21,22 +21,47 @@ use uv_redacted::SafeUrl;
 ///
 /// Verification takes precedence for distributions with trusted hashes. The collection policy
 /// applies to the remaining distributions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HashStrategy {
     output: HashOutput,
     verification: HashVerification,
 }
 
+/// Trusted digests for one package version or direct reference.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashPin {
+    pub digests: Vec<HashDigest>,
+    /// A registry lock entry can cover many files. Each file must also match its index hashes.
+    locked_registry: bool,
+}
+
+impl HashPin {
+    /// Registry lock entries group the hashes of all wheels and source archives for a version.
+    pub fn locked(id: &VersionId) -> Self {
+        Self {
+            digests: Vec::new(),
+            locked_registry: matches!(id, VersionId::NameVersion(..)),
+        }
+    }
+
+    fn explicit(digests: Vec<HashDigest>) -> Self {
+        Self {
+            digests,
+            locked_registry: false,
+        }
+    }
+}
+
 /// The trusted hashes to enforce when retrieving distributions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum HashVerification {
     /// No resolution-wide hash verification policy is configured.
     #[default]
     Unspecified,
     /// Validate known hashes, without requiring hashes for other distributions.
-    IfPresent(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
+    IfPresent(Arc<FxHashMap<VersionId, HashPin>>),
     /// Every distribution must have a matching trusted hash.
-    Required(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
+    Required(Arc<FxHashMap<VersionId, HashPin>>),
 }
 
 impl HashStrategy {
@@ -49,12 +74,12 @@ impl HashStrategy {
     }
 
     /// Validate hashes when present.
-    pub fn verify(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
+    pub fn verify(hashes: Arc<FxHashMap<VersionId, HashPin>>) -> Self {
         Self::default().with_verification(HashVerification::IfPresent(hashes))
     }
 
     /// Require a matching trusted hash for every distribution.
-    fn require(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
+    fn require(hashes: Arc<FxHashMap<VersionId, HashPin>>) -> Self {
         Self::default().with_verification(HashVerification::Required(hashes))
     }
 
@@ -87,32 +112,32 @@ impl HashStrategy {
             HashVerification::Required(hashes) => (hashes, HashCheckingMode::Require),
         };
 
-        let mut constraints = constraints.clone();
-        let constraint_hashes = match &mut constraints.verification {
+        let mut constraint_hashes = match &constraints.verification {
             HashVerification::Unspecified => return Ok(self),
             HashVerification::IfPresent(hashes) | HashVerification::Required(hashes) => {
-                Arc::make_mut(hashes)
+                hashes.clone()
             }
         };
         if mode.is_require() {
-            constraint_hashes.retain(|_, digests| {
-                digests.retain(satisfies_require_hashes);
-                !digests.is_empty()
+            Arc::make_mut(&mut constraint_hashes).retain(|_, pin| {
+                pin.digests.retain(satisfies_require_hashes);
+                !pin.digests.is_empty()
             });
         }
-        let mut hashes = constraint_hashes.clone();
-        for (id, digests) in requirement_hashes.iter() {
-            let mut digests = digests.clone();
+        let mut hashes = constraint_hashes.as_ref().clone();
+        for (id, pin) in requirement_hashes.iter() {
+            let mut pin = pin.clone();
             if mode.is_require() {
-                digests.retain(satisfies_require_hashes);
+                pin.digests.retain(satisfies_require_hashes);
             }
-            let digests = if let Some(constraint) = constraints.hashes_for_id(id) {
-                combine_constraint_hashes(id, digests, constraint, id, mode)?
-            } else {
-                digests
-            };
-            if !digests.is_empty() {
-                hashes.insert(id.clone(), digests);
+            if let Some(constraint) = hashes_for_pin(&constraint_hashes, id) {
+                pin.digests =
+                    combine_constraint_hashes(id, pin.digests, &constraint.digests, id, mode)?;
+                // An explicit hash takes precedence over the index, even when it also matches the lock.
+                pin.locked_registry &= constraint.locked_registry;
+            }
+            if !pin.digests.is_empty() {
+                hashes.insert(id.clone(), pin);
             }
         }
         self.verification = match mode {
@@ -171,12 +196,16 @@ impl HashStrategy {
     fn lookup_for_verification(
         &self,
         id: impl FnOnce() -> VersionId,
-    ) -> Option<(VersionId, &[HashDigest])> {
-        let missing: Option<&[HashDigest]> = match self.verification {
+    ) -> Option<(VersionId, &HashPin)> {
+        static MISSING: HashPin = HashPin {
+            digests: Vec::new(),
+            locked_registry: false,
+        };
+        let missing = match self.verification {
             HashVerification::Unspecified => return None,
             HashVerification::IfPresent(_) => None,
             // An empty list rejects every archive when a hash is required.
-            HashVerification::Required(_) => Some(&[]),
+            HashVerification::Required(_) => Some(&MISSING),
         };
         let id = id();
         let hashes = self.hashes_for_id(&id).or(missing)?;
@@ -184,27 +213,11 @@ impl HashStrategy {
     }
 
     /// Look up supplied hashes, including public-version pins in verification mode.
-    fn hashes_for_id(&self, id: &VersionId) -> Option<&[HashDigest]> {
+    fn hashes_for_id(&self, id: &VersionId) -> Option<&HashPin> {
         match &self.verification {
             HashVerification::Unspecified => None,
-            HashVerification::IfPresent(hashes) => hashes
-                .get(id)
-                .or_else(|| {
-                    // `==1.0.0` can also select `1.0.0+local`. If the local version has no hash
-                    // of its own, check it against the hash for `1.0.0`.
-                    if let VersionId::NameVersion(name, version) = id
-                        && version.is_local()
-                    {
-                        hashes.get(&VersionId::from_registry(
-                            name.clone(),
-                            version.clone().without_local(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .map(Vec::as_slice),
-            HashVerification::Required(hashes) => hashes.get(id).map(Vec::as_slice),
+            HashVerification::IfPresent(hashes) => hashes_for_pin(hashes, id),
+            HashVerification::Required(hashes) => hashes.get(id),
         }
     }
 
@@ -215,7 +228,7 @@ impl HashStrategy {
         version: &Version,
     ) -> Option<&[HashDigest]> {
         self.lookup_for_verification(|| VersionId::from_registry(name.clone(), version.clone()))
-            .map(|(_, hashes)| hashes)
+            .map(|(_, pin)| pin.digests.as_slice())
     }
 
     /// Returns `true` if the given registry-based package is allowed.
@@ -288,7 +301,7 @@ impl HashStrategy {
         marker_env: Option<&ResolverMarkerEnvironment>,
         mode: HashCheckingMode,
     ) -> Result<Self, HashStrategyError> {
-        let mut constraint_hashes = FxHashMap::<VersionId, Vec<HashDigest>>::default();
+        let mut constraint_hashes = FxHashMap::<VersionId, HashPin>::default();
 
         // First, index the constraints by name.
         for (requirement, digests) in constraints {
@@ -320,7 +333,7 @@ impl HashStrategy {
         }
 
         // For each requirement, map from hash identity to allowed hashes.
-        let mut requirement_hashes = FxHashMap::<VersionId, Vec<HashDigest>>::default();
+        let mut requirement_hashes = FxHashMap::<VersionId, HashPin>::default();
         for (requirement, digests) in requirements {
             if !requirement
                 .evaluate_markers(marker_env.map(ResolverMarkerEnvironment::markers), &[])
@@ -358,7 +371,7 @@ impl HashStrategy {
                 if digests.is_empty() && requirement_hashes.contains_key(&id) {
                     continue;
                 }
-                combine_constraint_hashes(&id, digests, constraint, requirement, mode)?
+                combine_constraint_hashes(&id, digests, &constraint.digests, requirement, mode)?
             } else {
                 digests
             };
@@ -386,7 +399,7 @@ impl HashStrategy {
         }
 
         // Requirements take precedence because each matching constraint is already applied.
-        let hashes: FxHashMap<VersionId, Vec<HashDigest>> = constraint_hashes
+        let hashes: FxHashMap<VersionId, HashPin> = constraint_hashes
             .into_iter()
             .chain(requirement_hashes)
             .collect();
@@ -418,7 +431,7 @@ impl HashStrategy {
         resolution: &Resolution,
         mode: HashCheckingMode,
     ) -> Result<Self, HashStrategyError> {
-        let mut hashes = FxHashMap::<VersionId, Vec<HashDigest>>::default();
+        let mut hashes = FxHashMap::<VersionId, HashPin>::default();
 
         for (dist, digests) in resolution.hashes() {
             if digests.is_empty() {
@@ -431,7 +444,7 @@ impl HashStrategy {
                 }
                 continue;
             }
-            hashes.insert(dist.version_id(), digests.to_vec());
+            hashes.insert(dist.version_id(), HashPin::explicit(digests.to_vec()));
         }
 
         match mode {
@@ -449,9 +462,9 @@ impl HashStrategy {
     ///
     /// Returns `Ok(None)` if no new hashes were added or updated.
     fn augment_hashes<'a>(
-        existing: &FxHashMap<VersionId, Vec<HashDigest>>,
+        existing: &FxHashMap<VersionId, HashPin>,
         requirements: impl Iterator<Item = &'a Requirement>,
-    ) -> Result<Option<FxHashMap<VersionId, Vec<HashDigest>>>, HashStrategyError> {
+    ) -> Result<Option<FxHashMap<VersionId, HashPin>>, HashStrategyError> {
         let mut hashes = None;
 
         for requirement in requirements {
@@ -464,7 +477,7 @@ impl HashStrategy {
                 continue;
             };
             let current = hashes.as_ref().unwrap_or(existing);
-            let current_digests = current.get(&id);
+            let current_digests = current.get(&id).map(|pin| &pin.digests);
             let mut merged = current_digests.cloned().unwrap_or_default();
             merge_digests(&mut merged, &digests, requirement)?;
 
@@ -474,7 +487,7 @@ impl HashStrategy {
 
             hashes
                 .get_or_insert_with(|| existing.clone())
-                .insert(id, merged);
+                .insert(id, HashPin::explicit(merged));
         }
 
         Ok(hashes)
@@ -543,8 +556,30 @@ impl HashStrategy {
     }
 }
 
-fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
+/// A public pin like `==1.0` also constrains `1.0+local`. Apply it when merging
+/// constraints even if verification will later require an exact version match.
+fn hashes_for_pin<'a>(
+    hashes: &'a FxHashMap<VersionId, HashPin>,
+    id: &VersionId,
+) -> Option<&'a HashPin> {
+    if let Some(digests) = hashes.get(id) {
+        return Some(digests);
+    }
+    if let VersionId::NameVersion(name, version) = id
+        && version.is_local()
+    {
+        return hashes.get(&VersionId::from_registry(
+            name.clone(),
+            version.clone().without_local(),
+        ));
+    }
+    None
+}
+
+fn expected_hashes<'a>(id: &VersionId, pin: &'a HashPin) -> ExpectedHashes<'a> {
+    let digests = pin.digests.as_slice();
     match id {
+        VersionId::NameVersion { .. } if pin.locked_registry => ExpectedHashes::locked(digests),
         VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
         VersionId::ArchiveUrl { .. }
         | VersionId::Git { .. }
@@ -621,7 +656,7 @@ fn parse_declared_hashes(
 
 /// Merge repeated hashes for a requirement or constraint into the hash map.
 fn merge_hashes(
-    hashes: &mut FxHashMap<VersionId, Vec<HashDigest>>,
+    hashes: &mut FxHashMap<VersionId, HashPin>,
     id: VersionId,
     incoming: Vec<HashDigest>,
     requirement: impl Display,
@@ -631,17 +666,17 @@ fn merge_hashes(
     }
 
     if !matches!(&id, VersionId::ArchiveUrl { .. }) {
-        hashes.insert(id, incoming);
+        hashes.insert(id, HashPin::explicit(incoming));
         return Ok(());
     }
 
     if let Some(existing) = hashes.get_mut(&id) {
-        return merge_digests(existing, &incoming, requirement);
+        return merge_digests(&mut existing.digests, &incoming, requirement);
     }
 
     let mut merged = Vec::new();
     merge_digests(&mut merged, &incoming, requirement)?;
-    hashes.insert(id, merged);
+    hashes.insert(id, HashPin::explicit(merged));
     Ok(())
 }
 
@@ -718,7 +753,7 @@ mod tests {
     use uv_redacted::SafeUrl;
     use uv_redacted::policy::Raw;
 
-    use super::{HashStrategy, HashVerification};
+    use super::{HashPin, HashStrategy, HashStrategyError, HashVerification};
 
     fn requirement(url: &str) -> Requirement {
         Requirement {
@@ -809,10 +844,13 @@ mod tests {
             "sha256:cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f",
         )?;
         let hashes = FxHashMap::from_iter([
-            (VersionId::from_url(&url), vec![digest.clone()]),
+            (
+                VersionId::from_url(&url),
+                HashPin::explicit(vec![digest.clone()]),
+            ),
             (
                 VersionId::from_registry(name.clone(), version.clone()),
-                vec![digest.clone()],
+                HashPin::explicit(vec![digest.clone()]),
             ),
         ]);
         let strategy = HashStrategy::collect(HashOutput::All)
@@ -872,12 +910,15 @@ mod tests {
             "sha256:cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f",
         )?;
         let constraints = HashStrategy::verify(Arc::new(FxHashMap::from_iter([
-            (VersionId::from_url(&url), vec![digest.clone()]),
+            (
+                VersionId::from_url(&url),
+                HashPin::explicit(vec![digest.clone()]),
+            ),
             (
                 VersionId::from_registry(name.clone(), version.clone()),
-                vec![HashDigest::from_str(
+                HashPin::explicit(vec![HashDigest::from_str(
                     "md5:420d85e19168705cdf0223621b18831a",
-                )?],
+                )?]),
             ),
         ])));
         for strategy in [
@@ -894,6 +935,38 @@ mod tests {
             );
             assert!(!strategy.allows_package(&name, &version));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn required_public_pin_constrains_local_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let name: PackageName = "backend".parse()?;
+        let local: Version = "1.0+vendor".parse()?;
+        let constraints = HashStrategy::require(Arc::new(FxHashMap::from_iter([(
+            VersionId::from_registry(name.clone(), "1.0".parse()?),
+            HashPin::explicit(vec![HashDigest::from_str(
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )?]),
+        )])));
+        let id = VersionId::from_registry(name.clone(), local.clone());
+        let mut pin = HashPin::locked(&id);
+        pin.digests.push(HashDigest::from_str(
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )?);
+        let locked = HashStrategy::verify(Arc::new(FxHashMap::from_iter([(id, pin)])));
+
+        assert!(!constraints.allows_package(&name, &local));
+        assert_eq!(
+            constraints.expected_for_package(&name, &local),
+            ExpectedHashes::any(&[])
+        );
+        assert!(matches!(
+            locked.with_constraint_hashes(&constraints),
+            Err(HashStrategyError::NoIntersection(
+                _,
+                HashCheckingMode::Require
+            ))
+        ));
         Ok(())
     }
 
@@ -936,23 +1009,25 @@ mod tests {
                 vec![digest.clone(), sha512],
             ),
         ] {
+            let mut pin = HashPin::locked(&id);
+            pin.digests.push(digest.clone());
             let locked = HashStrategy::collect(HashOutput::All).with_verification(
-                HashVerification::IfPresent(Arc::new(FxHashMap::from_iter([(
-                    id.clone(),
-                    vec![digest.clone()],
-                )]))),
+                HashVerification::IfPresent(Arc::new(FxHashMap::from_iter([(id.clone(), pin)]))),
             );
             let constraints = HashStrategy::verify(Arc::new(FxHashMap::from_iter([(
                 constraint_id.clone(),
-                vec![constraint],
+                HashPin::explicit(vec![constraint]),
             )])));
             let combined = locked.clone().with_constraint_hashes(&constraints)?;
             assert_eq!(combined.output(), HashOutput::All);
-            assert_eq!(combined.hashes_for_id(&id), Some(expected.as_slice()));
+            assert_eq!(
+                combined.hashes_for_id(&id),
+                Some(&HashPin::explicit(expected))
+            );
 
             let conflicting = HashStrategy::verify(Arc::new(FxHashMap::from_iter([(
                 constraint_id,
-                vec![other.clone()],
+                HashPin::explicit(vec![other.clone()]),
             )])));
             assert!(locked.with_constraint_hashes(&conflicting).is_err());
         }
