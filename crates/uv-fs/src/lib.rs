@@ -614,7 +614,7 @@ pub async fn rename_with_retry(
         let from = from.as_ref();
         let to = to.as_ref();
 
-        let rename = async || fs_err::rename(from, to);
+        let rename = || fs_err::tokio::rename(from, to);
 
         rename
             .retry(backoff_file_move())
@@ -792,7 +792,7 @@ async fn persist_with_retry(
     }
     #[cfg(not(windows))]
     {
-        async { fs_err::rename(from, to) }.await
+        fs_err::tokio::rename(from, to).await
     }
 }
 
