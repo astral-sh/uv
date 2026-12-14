@@ -4754,13 +4754,13 @@ impl PipSettings {
             NoBinary::from_pip_args(cli_no_binary),
             NoBuild::from_pip_args(cli_only_binary, args.no_build.unwrap_or_default()),
         );
-        let mut layers = vec![cli, env];
         reset_binary |= env_no_binary == Some(false);
         reset_build |= env_no_build == Some(false);
 
         // All `[pip]` sections outrank all top-level settings. Within each section
         // read the project, user and system files in that order. A `:none:` in a
         // higher-priority file resets that list in all lower-priority settings.
+        let mut pip = Vec::with_capacity(build_config.len());
         let mut use_no_build = true;
         for file in &mut build_config {
             let no_binary = file
@@ -4778,7 +4778,7 @@ impl PipSettings {
             use_no_build &= file.no_build.is_none();
             reset_binary |= no_binary.contains(&PackageNameSpecifier::None);
             reset_build |= only_binary.contains(&PackageNameSpecifier::None);
-            layers.push(BuildOptions::new(
+            pip.push(BuildOptions::new(
                 NoBinary::from_pip_args(no_binary),
                 NoBuild::from_pip_args(only_binary, no_build),
             ));
@@ -4786,12 +4786,13 @@ impl PipSettings {
 
         // The first top-level boolean wins. A lower-priority `false` cannot
         // clear package lists when a higher-priority file sets `true`.
+        let mut top_level = Vec::with_capacity(build_config.len());
         let mut no_binary = reset_binary.then_some(false);
         let mut no_build = reset_build.then_some(false);
         for file in build_config {
             no_binary = no_binary.or(file.top_level_no_binary);
             no_build = no_build.or(file.top_level_no_build);
-            layers.push(BuildOptions::new(
+            top_level.push(BuildOptions::new(
                 NoBinary::from_pip_config(
                     no_binary,
                     file.top_level_no_binary_package.unwrap_or_default(),
@@ -4802,7 +4803,12 @@ impl PipSettings {
                 ),
             ));
         }
-        let build_options = PipBuildOptions { layers };
+        let build_options = PipBuildOptions {
+            cli,
+            environment: env,
+            pip,
+            top_level,
+        };
 
         Ok(Self {
             index_options,

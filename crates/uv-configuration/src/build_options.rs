@@ -1,4 +1,6 @@
-use std::fmt;
+use std::{fmt, slice};
+
+use rustc_hash::FxHashSet;
 
 use uv_normalize::PackageName;
 pub use uv_pypi_types::BuildKind;
@@ -74,28 +76,50 @@ impl BuildOptions {
 
 /// Keep the sources separate until we know whether the requirements files ban
 /// all builds. That determines which inherited wheel requirements can take effect.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct PipBuildOptions {
-    /// CLI, environment, `[pip]` and top-level settings, in descending priority.
-    pub layers: Vec<BuildOptions>,
+    pub cli: BuildOptions,
+    pub environment: BuildOptions,
+    /// Files in descending priority within each section.
+    pub pip: Vec<BuildOptions>,
+    pub top_level: Vec<BuildOptions>,
 }
 
 impl PipBuildOptions {
     /// Resolve the settings from highest to lowest priority, then apply the file's rules.
-    pub fn resolve(self, no_binary: NoBinary, no_build: NoBuild) -> BuildOptions {
-        let builds_disabled = no_build.all || self.layers.iter().any(|layer| layer.no_build.all);
-
-        let mut options = BuildOptions::default();
-        for mut layer in self.layers {
-            // A build ban overrides inherited requests to build from source.
-            // If the same settings forbid both formats, keep both restrictions.
-            if options.no_build.all {
-                layer
-                    .no_binary
-                    .packages
-                    .retain(|name| layer.no_build.packages.contains(name));
+    pub fn resolve(mut self, no_binary: NoBinary, no_build: NoBuild) -> BuildOptions {
+        // A build ban overrides lower-priority requests to build from source.
+        // Package lists within each section accumulate across files, so an
+        // explicit conflict must still rule out both formats.
+        let mut builds_disabled = self.cli.no_build.all;
+        for source in [
+            slice::from_mut(&mut self.environment),
+            self.pip.as_mut_slice(),
+            self.top_level.as_mut_slice(),
+        ] {
+            let wheel_only = source
+                .iter()
+                .flat_map(|layer| &layer.no_build.packages)
+                .cloned()
+                .collect::<FxHashSet<_>>();
+            for layer in source {
+                if builds_disabled {
+                    layer
+                        .no_binary
+                        .packages
+                        .retain(|name| wheel_only.contains(name));
+                }
+                builds_disabled |= layer.no_build.all;
             }
+        }
 
+        builds_disabled |= no_build.all;
+        let layers = [self.cli, self.environment]
+            .into_iter()
+            .chain(self.pip)
+            .chain(self.top_level);
+        let mut options = BuildOptions::default();
+        for mut layer in layers {
             // When both defaults apply, a lower-priority wheel requirement cannot lift
             // the wheel ban. Keep both restrictions explicit for that package so a later
             // `--no-binary` in a requirements file cannot enable a source build.
@@ -331,7 +355,9 @@ mod tests {
             NoBuild::from_pip_config(Some(true), vec![inherited.clone(), explicit.clone()]),
         );
         let settings = PipBuildOptions {
-            layers: vec![cli, environment],
+            cli,
+            environment,
+            ..PipBuildOptions::default()
         };
         let options = settings.resolve(
             NoBinary::from_pip_config(None, vec![inherited.clone()]),
