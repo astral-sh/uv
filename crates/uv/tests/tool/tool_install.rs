@@ -6142,7 +6142,7 @@ fn tool_install_lock_unnamed_archive() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
-    Prepared 2 packages in [TIME]
+    Prepared 1 package in [TIME]
     Installed 2 packages in [TIME]
      + dependency==1.0 (from file://[TEMP_DIR]/release.tar.gz)
      + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
