@@ -137,7 +137,8 @@ When running a command that mutates an environment such as `uv pip sync` or `uv 
 will search for a virtual environment in the following order:
 
 - An activated virtual environment based on the `VIRTUAL_ENV` environment variable.
-- An activated Conda environment based on the `CONDA_PREFIX` environment variable.
+- An activated Conda environment based on the `CONDA_PREFIX` environment variable. This excludes
+  the base environment, which uv treats as a system Python installation.
 - A virtual environment at `.venv` in the current directory, or in the nearest parent directory.
 
 If no virtual environment is found, uv will prompt the user to create one in the current directory
