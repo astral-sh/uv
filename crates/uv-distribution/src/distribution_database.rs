@@ -821,6 +821,38 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .await
     }
 
+    fn can_reuse_wheel(
+        &self,
+        archive: &Archive,
+        dist: &BuiltDist,
+        expected_size: Option<u64>,
+        hashes: &ArtifactHashPolicy<'_>,
+        output_hash: Option<HashAlgorithm>,
+    ) -> Result<bool, Error> {
+        if let Some(actual) = archive.size {
+            Self::validate_size(dist, expected_size, actual)?;
+        } else if expected_size.is_some() {
+            return Ok(false);
+        }
+
+        Ok(hashes.can_reuse(archive, wheel_index_hashes(dist))
+            && archive.has_output_hash(output_hash)
+            && archive.exists(self.build_context.cache()))
+    }
+
+    fn validate_size(dist: &BuiltDist, expected: Option<u64>, actual: u64) -> Result<(), Error> {
+        if let Some(expected) = expected
+            && actual != expected
+        {
+            return Err(Error::MismatchedSize {
+                distribution: dist.to_string(),
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     /// Stream a wheel from a URL, unzipping it into the cache as it's downloaded.
     ///
     /// Note that `progress_size_hint` is a size hint for the progress reporter,
@@ -898,15 +930,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 // Exhaust the reader to compute the hashes.
                 hasher.finish().await.map_err(Error::HashExhaustion)?;
                 let actual_size = hasher.bytes_read();
-                if let Some(expected) = expected_size
-                    && actual_size != expected
-                {
-                    return Err(Error::MismatchedSize {
-                        distribution: dist.to_string(),
-                        expected,
-                        actual: actual_size,
-                    });
-                }
+                Self::validate_size(dist, expected_size, actual_size)?;
                 let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
                 // Before we make the wheel accessible by persisting it, ensure that the RECORD is
@@ -972,24 +996,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 CachedClientError::Client(err) => Error::Client(err),
             })?;
 
-        if let (Some(expected), Some(actual)) = (expected_size, archive.size)
-            && expected != actual
-        {
-            return Err(Error::MismatchedSize {
-                distribution: dist.to_string(),
-                expected,
-                actual,
-            });
-        }
-
-        // If the archive is missing the required hashes or size, or has since been removed, force a refresh.
-        let archive = Some(archive)
-            .filter(|archive| hashes.can_reuse(archive, wheel_index_hashes(dist)))
-            .filter(|archive| archive.has_output_hash(output_hash))
-            .filter(|archive| archive.exists(self.build_context.cache()))
-            .filter(|archive| expected_size.is_none() || archive.size.is_some());
-
-        let archive = if let Some(archive) = archive {
+        let can_reuse =
+            self.can_reuse_wheel(&archive, dist, expected_size, &hashes, output_hash)?;
+        let archive = if can_reuse {
             archive
         } else {
             self.client
@@ -1103,24 +1112,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 CachedClientError::Client(err) => Error::Client(err),
             })?;
 
-        if let (Some(expected), Some(actual)) = (expected_size, archive.size)
-            && expected != actual
-        {
-            return Err(Error::MismatchedSize {
-                distribution: dist.to_string(),
-                expected,
-                actual,
-            });
-        }
-
-        // If the archive is missing the required hashes or size, or has since been removed, force a refresh.
-        let archive = Some(archive)
-            .filter(|archive| hashes.can_reuse(archive, wheel_index_hashes(dist)))
-            .filter(|archive| archive.has_output_hash(output_hash))
-            .filter(|archive| archive.exists(self.build_context.cache()))
-            .filter(|archive| expected_size.is_none() || archive.size.is_some());
-
-        let archive = if let Some(archive) = archive {
+        let can_reuse =
+            self.can_reuse_wheel(&archive, dist, expected_size, &hashes, output_hash)?;
+        let archive = if can_reuse {
             archive
         } else {
             self.client
@@ -1422,15 +1416,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         // We've left the resumption loop.
         // Sanity check: we should have written as many bytes as we expected.
-        if let Some(expected) = expected_size
-            && bytes_retrieved != expected
-        {
-            return Err(Error::MismatchedSize {
-                distribution: dist.to_string(),
-                expected,
-                actual: bytes_retrieved,
-            });
-        }
+        Self::validate_size(dist, expected_size, bytes_retrieved)?;
 
         // Unzip the wheel to a temporary directory.
         let extractor = WheelExtractor::new(
