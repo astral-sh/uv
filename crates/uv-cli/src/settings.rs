@@ -335,18 +335,25 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        let system_certs = flag(args.system_certs, args.no_system_certs, "system-certs")?
-            .or(environment.system_certs.value)
-            .or_else(|| workspace.and_then(|workspace| workspace.globals.system_certs))
-            .unwrap_or_else(|| {
-                cfg!(any(target_os = "macos", windows))
-                    || (cfg!(target_os = "linux")
-                        && preview.is_enabled(PreviewFeature::SystemCertsDefault))
-            });
+        let configured_system_certs =
+            flag(args.system_certs, args.no_system_certs, "system-certs")?
+                .or(environment.system_certs.value)
+                .or_else(|| workspace.and_then(|workspace| workspace.globals.system_certs));
+        let system_certs = configured_system_certs.unwrap_or_else(|| {
+            cfg!(any(target_os = "macos", windows))
+                || (cfg!(target_os = "linux")
+                    && preview.is_enabled(PreviewFeature::SystemCertsDefault))
+        });
 
+        // Disabling system trust implicitly selects bundled roots unless the user opts
+        // into explicit selection. With no configuration, use the platform default.
         let bundled_certs = flag(args.bundled_certs, args.no_bundled_certs, "bundled-certs")?
             .or(environment.bundled_certs.value)
-            .unwrap_or(!system_certs);
+            .unwrap_or_else(|| match configured_system_certs {
+                Some(true) => false,
+                Some(false) => !preview.is_enabled(PreviewFeature::ExplicitBundledCerts),
+                None => !system_certs,
+            });
 
         let allow_insecure_host = args
             .allow_insecure_host

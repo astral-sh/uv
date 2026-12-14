@@ -165,6 +165,8 @@ impl EnvVars {
     /// Equivalent to the `--bundled-certs` command-line argument. Set to `1` to trust bundled
     /// Mozilla roots, even when system certificates are enabled. Set to `0` to exclude them.
     /// On Linux, uv uses bundled roots by default unless you enable system certificates.
+    /// With the `explicit-bundled-certs` preview feature, disabling system certificates
+    /// no longer enables bundled roots.
     /// Custom certificates override both sources.
     #[attr_added_in("next release")]
     pub const UV_BUNDLED_CERTS: &'static str = "UV_BUNDLED_CERTS";

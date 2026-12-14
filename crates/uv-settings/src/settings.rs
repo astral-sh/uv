@@ -278,7 +278,10 @@ pub struct GlobalOptions {
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
     /// uv uses system certificates by default on macOS and Windows, and on Linux with the
-    /// `system-certs-default` preview feature. Otherwise, uv uses bundled Mozilla root certificates.
+    /// `system-certs-default` preview feature. Other platforms default to bundled Mozilla roots.
+    ///
+    /// By default, setting this option to `false` enables bundled roots. With the
+    /// `explicit-bundled-certs` preview feature, set `UV_BUNDLED_CERTS=1` to enable them.
     #[option(
         default = "true (macOS and Windows) or false (other platforms)",
         value_type = "bool",

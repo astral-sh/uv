@@ -212,6 +212,12 @@ mod tests {
         environment. These conflicts can cause imports to depend on installation order, even when
         the packages have different distribution names.
 
+        ### `explicit-bundled-certs` {#explicit-bundled-certs}
+
+        Disabling system certificates with `--no-system-certs`, `UV_SYSTEM_CERTS=false`, or
+        `system-certs = false` no longer enables bundled Mozilla roots. Set `UV_BUNDLED_CERTS=1` to
+        include them. With neither source configured, uv uses the platform default.
+
         ### `extra-build-dependencies` {#extra-build-dependencies}
 
         The [`extra-build-dependencies`](./projects/config.md#augmenting-build-dependencies) setting

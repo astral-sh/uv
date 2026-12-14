@@ -61,6 +61,12 @@ To exclude bundled roots, use `--no-bundled-certs` or set `UV_BUNDLED_CERTS=0`. 
 system certificate setting unchanged. If you disable both sources, uv's built-in HTTP client
 trusts no roots by default. [Custom certificates](#custom-certificates) override both sources.
 
+With the [`explicit-bundled-certs`](../preview.md#explicit-bundled-certs) preview feature,
+disabling system certificates with `--no-system-certs`, `UV_SYSTEM_CERTS=false`, or
+`system-certs = false` no longer enables bundled roots. To trust only bundled roots, use
+`--no-system-certs --bundled-certs` or set `UV_SYSTEM_CERTS=0` and `UV_BUNDLED_CERTS=1`.
+If you leave both sources unconfigured, uv uses the [platform default](#system-certificates).
+
 Git uses its own CA configuration for HTTPS fetches. Cloud credential providers may use a
 separate HTTP client with its own trusted roots to request tokens.
 
