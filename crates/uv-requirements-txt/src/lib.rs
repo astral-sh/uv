@@ -51,7 +51,7 @@ use uv_configuration::{PackageNameSpecifier, RequirementsInput, RequirementsInpu
 use uv_distribution_types::{
     Requirement, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
-use uv_fs::normalize_path;
+use uv_fs::Simplified;
 use uv_pep508::{Pep508Error, RequirementOrigin, VerbatimUrl, expand_env_vars};
 use uv_pypi_types::VerbatimParsedUrl;
 #[cfg(feature = "http")]
@@ -159,9 +159,9 @@ pub struct RequirementsTxt {
     pub no_index: bool,
     /// Whether all requirements must be hashed, specified with `--require-hashes`.
     pub require_hashes: bool,
-    /// The `--no-binary` directives in file order, including `:none:` resets.
+    /// The `--no-binary` directives in order of last inclusion, including `:none:` resets.
     pub no_binary: Vec<PackageNameSpecifier>,
-    /// The `--only-binary` directives in file order, including `:none:` resets.
+    /// The `--only-binary` directives in order of last inclusion, including `:none:` resets.
     pub only_binary: Vec<PackageNameSpecifier>,
 }
 
@@ -191,7 +191,7 @@ impl RequirementsTxt {
     ) -> Result<Self, RequirementsTxtFileError> {
         let requirements_txt = requirements_txt.into();
         let mut visited = VisitedFiles::Requirements {
-            requirements: &mut FxHashSet::default(),
+            requirements: &mut FxHashMap::default(),
             constraints: &mut FxHashSet::default(),
         };
         Self::parse_impl(
@@ -217,7 +217,7 @@ impl RequirementsTxt {
         let working_dir = working_dir.as_ref();
 
         let mut visited = VisitedFiles::Requirements {
-            requirements: &mut FxHashSet::default(),
+            requirements: &mut FxHashMap::default(),
             constraints: &mut FxHashSet::default(),
         };
 
@@ -348,6 +348,17 @@ impl RequirementsTxt {
     ) -> Result<Self, RequirementsTxtParserError> {
         let mut s = Scanner::new(content);
 
+        let mut directives = Vec::new();
+        let file = visited_file(requirements_txt, working_dir);
+        let is_root = if let VisitedFiles::Requirements { requirements, .. } = visited {
+            let is_root = requirements.is_empty();
+            // Mark the file as visited before following any recursive includes.
+            requirements.insert(file.clone(), Vec::new());
+            is_root
+        } else {
+            false
+        };
+
         let mut data = Self::default();
         while let Some(statement) = parse_entry(&mut s, content, working_dir, requirements_txt)? {
             match statement {
@@ -364,9 +375,14 @@ impl RequirementsTxt {
                             start,
                             end,
                         })?;
+                    let key = visited_file(&sub_file, working_dir);
                     match visited {
                         VisitedFiles::Requirements { requirements, .. } => {
-                            if !requirements.insert(visited_file(&sub_file)) {
+                            // Each dependency is read once, but a later include can reapply
+                            // build options after a `:none:` reset.
+                            let seen = requirements.contains_key(&key);
+                            directives.push(BuildDirective::Include(key));
+                            if seen {
                                 continue;
                             }
                         }
@@ -374,7 +390,7 @@ impl RequirementsTxt {
                         // from `pip`, which seems to treat `-r` requirements in constraints files as
                         // _requirements_, but we don't want to support that.
                         VisitedFiles::Constraints { constraints } => {
-                            if !constraints.insert(visited_file(&sub_file)) {
+                            if !constraints.insert(key) {
                                 continue;
                             }
                         }
@@ -428,13 +444,13 @@ impl RequirementsTxt {
                     // Switch to constraints mode, if we aren't in it already.
                     let mut visited = match visited {
                         VisitedFiles::Requirements { constraints, .. } => {
-                            if !constraints.insert(visited_file(&sub_file)) {
+                            if !constraints.insert(visited_file(&sub_file, working_dir)) {
                                 continue;
                             }
                             VisitedFiles::Constraints { constraints }
                         }
                         VisitedFiles::Constraints { constraints } => {
-                            if !constraints.insert(visited_file(&sub_file)) {
+                            if !constraints.insert(visited_file(&sub_file, working_dir)) {
                                 continue;
                             }
                             VisitedFiles::Constraints { constraints }
@@ -512,10 +528,10 @@ impl RequirementsTxt {
                     data.require_hashes = true;
                 }
                 RequirementsTxtStatement::NoBinary(no_binary) => {
-                    data.no_binary.push(no_binary);
+                    directives.push(BuildDirective::NoBinary(no_binary));
                 }
                 RequirementsTxtStatement::OnlyBinary(only_binary) => {
-                    data.only_binary.push(only_binary);
+                    directives.push(BuildDirective::OnlyBinary(only_binary));
                 }
                 RequirementsTxtStatement::UnsupportedOption(flag) => match requirements_txt {
                     RequirementsInput::Stdin => {
@@ -549,7 +565,39 @@ impl RequirementsTxt {
                 },
             }
         }
+        if let VisitedFiles::Requirements { requirements, .. } = visited {
+            if is_root {
+                data.apply_build_directives(directives, requirements);
+            } else {
+                requirements.insert(file, directives);
+            }
+        }
         Ok(data)
+    }
+
+    /// Only the last inclusion of a file can affect a build rule. An earlier copy
+    /// is either cleared by a later `:none:` or repeated by the last copy.
+    ///
+    /// Walk backwards so we can visit each file once, even when a cycle is entered
+    /// through different files. Removing a file on first use also breaks cycles.
+    fn apply_build_directives(
+        &mut self,
+        mut pending: Vec<BuildDirective>,
+        files: &mut FxHashMap<RequirementsInput, Vec<BuildDirective>>,
+    ) {
+        while let Some(directive) = pending.pop() {
+            match directive {
+                BuildDirective::Include(file) => {
+                    if let Some(directives) = files.remove(&file) {
+                        pending.extend(directives);
+                    }
+                }
+                BuildDirective::NoBinary(rule) => self.no_binary.push(rule),
+                BuildDirective::OnlyBinary(rule) => self.only_binary.push(rule),
+            }
+        }
+        self.no_binary.reverse();
+        self.only_binary.reverse();
     }
 
     /// Merge the data from a nested `requirements` file (`other`) into this one.
@@ -563,8 +611,9 @@ impl RequirementsTxt {
             find_links,
             no_index,
             require_hashes,
-            no_binary,
-            only_binary,
+            // Build directives are applied once all includes have been read.
+            no_binary: _,
+            only_binary: _,
         } = other;
         self.requirements.extend(requirements);
         self.constraints.extend(constraints);
@@ -576,8 +625,6 @@ impl RequirementsTxt {
         self.find_links.extend(find_links);
         self.no_index = self.no_index || no_index;
         self.require_hashes = self.require_hashes || require_hashes;
-        self.no_binary.extend(no_binary);
-        self.only_binary.extend(only_binary);
     }
 }
 
@@ -1464,6 +1511,13 @@ impl RequirementsTxtParserError {
     }
 }
 
+#[derive(Debug)]
+enum BuildDirective {
+    Include(RequirementsInput),
+    NoBinary(PackageNameSpecifier),
+    OnlyBinary(PackageNameSpecifier),
+}
+
 /// Avoid infinite recursion through recursive inclusions, while also being mindful of nested
 /// requirements and constraint inclusions.
 #[derive(Debug)]
@@ -1471,7 +1525,7 @@ enum VisitedFiles<'a> {
     /// The requirements are included as regular requirements, and can recursively include both
     /// requirements and constraints.
     Requirements {
-        requirements: &'a mut FxHashSet<RequirementsInput>,
+        requirements: &'a mut FxHashMap<RequirementsInput, Vec<BuildDirective>>,
         constraints: &'a mut FxHashSet<RequirementsInput>,
     },
     /// The requirements are included as constraints, all recursive inclusions are considered
@@ -1481,12 +1535,25 @@ enum VisitedFiles<'a> {
     },
 }
 
-/// Return a stable identity for a requirements input without changing the input used to read it.
-fn visited_file(input: &RequirementsInput) -> RequirementsInput {
+/// Identify the file without changing the base for its relative includes.
+fn visited_file(input: &RequirementsInput, working_dir: &Path) -> RequirementsInput {
     match input {
         RequirementsInput::Stdin => RequirementsInput::Stdin,
         RequirementsInput::Local(path) => {
-            RequirementsInput::Local(normalize_path(path).into_owned())
+            let path = working_dir.join(path);
+            // Windows resolves `..` before following directory junctions. Two paths through
+            // different junctions can therefore resolve the same include differently.
+            if cfg!(windows) {
+                return RequirementsInput::Local(std::path::absolute(&path).unwrap_or(path));
+            }
+            // On Unix, `link/..` refers to the parent of the symlink target. Resolve only
+            // the directory, since includes are relative to the path of the file itself.
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(directory) = parent.simple_canonicalize()
+            {
+                return RequirementsInput::Local(directory.join(name));
+            }
+            RequirementsInput::Local(path)
         }
         RequirementsInput::Remote(url) => RequirementsInput::Remote(url.clone()),
     }
@@ -2066,6 +2133,114 @@ mod test {
             "#);
         });
 
+        Ok(())
+    }
+
+    /// Repeating an include after a reset reapplies its build rules, but includes each
+    /// requirement only once. A recursive include must still stop at the cycle.
+    #[tokio::test]
+    async fn repeated_build_directives() -> Result<()> {
+        use uv_configuration::PackageNameSpecifier as Specifier;
+
+        let temp_dir = assert_fs::TempDir::new()?;
+        let requirements = indoc! {"
+            -r child.txt
+            --only-binary :none:
+            --no-binary :none:
+            -r ./child.txt
+        "};
+        temp_dir.child("child.txt").write_str(indoc! {"
+            flask
+            --only-binary flask
+            -r requirements.txt
+            --no-binary :all:
+        "})?;
+
+        let parsed = RequirementsTxt::parse_str(
+            requirements,
+            Path::new("requirements.txt"),
+            temp_dir.path(),
+            &uv_client::BaseClientBuilder::default(),
+            &mut crate::SourceCache::default(),
+        )
+        .await?;
+        assert_eq!(parsed.requirements.len(), 1);
+        assert_eq!(parsed.only_binary, [Specifier::None, "flask".parse()?]);
+        assert_eq!(parsed.no_binary, [Specifier::None, Specifier::All]);
+        Ok(())
+    }
+
+    /// Entering the cycle through `b.in` must visit `a.in` again after the reset.
+    #[tokio::test]
+    async fn build_directives_in_include_cycle() -> Result<()> {
+        use uv_configuration::PackageNameSpecifier as Specifier;
+
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("root.in");
+        root.write_str(indoc! {"
+            -r a.in
+            --only-binary :none:
+            -r b.in
+        "})?;
+        temp_dir.child("a.in").write_str(indoc! {"
+            --only-binary :all:
+            -r b.in
+            --no-binary flask
+        "})?;
+        temp_dir.child("b.in").write_str(indoc! {"
+            --no-binary :none:
+            -r a.in
+        "})?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert_eq!(parsed.only_binary, [Specifier::None, Specifier::All]);
+        assert_eq!(parsed.no_binary, [Specifier::None, "flask".parse()?]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn include_through_directory_symlink() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("project/requirements.txt");
+        root.write_str("-r current/../requirements.txt\n")?;
+        let target = temp_dir.child("releases/v2");
+        target.create_dir_all()?;
+        fs::os::unix::fs::symlink(target.path(), temp_dir.child("project/current").path())?;
+        temp_dir
+            .child("releases/requirements.txt")
+            .write_str(indoc! {"
+            --require-hashes
+            flask
+        "})?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert!(parsed.require_hashes);
+        assert_eq!(parsed.requirements.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn include_through_directory_junction() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("root.in");
+        root.write_str("-r shared/rules.in\n-r team/alias/rules.in\n")?;
+        temp_dir
+            .child("shared/rules.in")
+            .write_str("-r ../policy.in\n")?;
+        temp_dir.child("policy.in").write_str("flask\n")?;
+        temp_dir
+            .child("team/policy.in")
+            .write_str("--require-hashes\n")?;
+        uv_fs::create_symlink(
+            temp_dir.child("shared").path(),
+            temp_dir.child("team/alias").path(),
+        )?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert!(parsed.require_hashes);
+        assert_eq!(parsed.requirements.len(), 1);
         Ok(())
     }
 
