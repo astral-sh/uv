@@ -5041,6 +5041,22 @@ fn system_certs_cli_overrides_env() {
 }
 
 #[test]
+fn native_tls_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .arg("--native-tls"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--native-tls' found
+
+    Usage: uv [OPTIONS] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
 fn native_tls_env_is_ignored() {
     let context = uv_test::test_context_with_versions!(&[]);
 

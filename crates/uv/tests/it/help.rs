@@ -1,6 +1,6 @@
 use uv_static::EnvVars;
 
-use uv_test::{get_bin, uv_snapshot};
+use uv_test::uv_snapshot;
 
 #[test]
 fn cert_is_limited_to_pip() {
@@ -62,16 +62,34 @@ fn isolated_is_not_global() {
 }
 
 #[test]
-fn native_tls_flag_is_removed() {
+fn venv_system_is_rejected() {
     let context = uv_test::test_context_with_versions!(&[]);
 
-    uv_snapshot!(context.filters(), context.external_command(get_bin!())
-        .arg("--native-tls"), @"
+    uv_snapshot!(context.filters(), context.venv().arg("--system"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: unexpected argument '--native-tls' found
+    error: unexpected argument '--system' found
 
-    Usage: uv [OPTIONS] <COMMAND>
+      tip: a similar argument exists: '--system-certs'
+
+    Usage: uv venv --cache-dir [CACHE_DIR] --system-certs [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn venv_no_system_is_rejected() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.venv().arg("--no-system"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--no-system' found
+
+      tip: a similar argument exists: '--no-system-certs'
+
+    Usage: uv venv --cache-dir [CACHE_DIR] [PATH]
 
     For more information, try '--help'.
     ");
