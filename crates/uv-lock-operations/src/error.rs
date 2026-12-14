@@ -140,6 +140,9 @@ pub enum LockError {
     )]
     MissingLockfile(MissingLockfileSource, PathBuf),
 
+    #[error("Unable to find lockfile for Python script, but {0} was provided.")]
+    MissingScriptLockfile(MissingLockfileSource),
+
     #[error(
         "The lockfile at `uv.lock` needs to be updated, but {1} was provided: Missing workspace member `{0}`."
     )]
@@ -274,6 +277,7 @@ impl From<LockError> for UvError {
             | LockError::Preview(_)
             | LockError::LockFormat(..)
             | LockError::MissingLockfile(..)
+            | LockError::MissingScriptLockfile(..)
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
             LockError::Resolve(error) => Self::from(*error),
             error @ (LockError::UnsupportedLockVersion(..)
@@ -313,6 +317,10 @@ impl Hinted for LockError {
             Self::LockMismatch { .. } | Self::LockWorkspaceMismatch(..) => {
                 Hints::from("To update the lockfile, run `uv lock`.")
             }
+            Self::MissingScriptLockfile(_) => Hints::from(format!(
+                "To create a lockfile, run `{}`.",
+                "uv lock --script".green()
+            )),
             Self::LockFormat(..) => Hints::from(
                 "To regenerate the lockfile, run `uv lock --refresh --preview-features lockfile-format-check`.",
             ),
