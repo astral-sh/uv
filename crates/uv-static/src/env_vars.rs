@@ -156,15 +156,6 @@ impl EnvVars {
     #[attr_added_in("0.1.32")]
     pub const UV_BREAK_SYSTEM_PACKAGES: &'static str = "UV_BREAK_SYSTEM_PACKAGES";
 
-    /// Equivalent to the `--native-tls` command-line argument. If set to `true`, uv will
-    /// load TLS certificates from the platform's native certificate store instead of the
-    /// bundled Mozilla root certificates.
-    ///
-    /// This variable is deprecated. Replace `UV_NATIVE_TLS=true` with `UV_TLS_CA_STORE=system`
-    /// and `UV_NATIVE_TLS=false` with `UV_TLS_CA_STORE=bundled`.
-    #[attr_added_in("0.1.19")]
-    pub const UV_NATIVE_TLS: &'static str = "UV_NATIVE_TLS";
-
     /// Equivalent to the `--system-certs` command-line argument. If set to `true`, uv will
     /// load TLS certificates from the platform's native certificate store instead of the
     /// bundled Mozilla root certificates.

@@ -349,7 +349,6 @@ impl TestClient {
     /// variables, then apply the accumulated overrides.
     fn ssl_vars(&self) -> Vec<(&'static str, Option<&str>)> {
         let mut vars: Vec<(&'static str, Option<&str>)> = vec![
-            (EnvVars::UV_NATIVE_TLS, None),
             (EnvVars::UV_SYSTEM_CERTS, None),
             (EnvVars::UV_TLS_CA_STORE, None),
             (EnvVars::SSL_CERT_FILE, None),
