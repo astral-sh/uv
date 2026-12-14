@@ -9,75 +9,43 @@ use uv_pep508::{Pep508Error, Pep508Url, Requirement};
 
 use crate::VerbatimParsedUrl;
 
-enum FixUp {
-    Specifier(fn(&str) -> Cow<'_, str>),
-    TrailingComma,
-}
-
-impl FixUp {
-    fn apply<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let replace = match self {
-            Self::Specifier(replace) => replace,
-            // A trailing comma can follow the marker.
-            Self::TrailingComma => return regex!(r",\s*$").replace(input, ""),
-        };
-
-        // Quoted marker values can look like invalid version specifiers.
-        let Some(marker_start) = input.find(';') else {
-            return replace(input);
-        };
-        let (requirement, marker) = input.split_at(marker_start);
-        let patched = replace(requirement);
-        if patched == requirement {
-            return Cow::Borrowed(input);
-        }
-        let mut patched = patched.into_owned();
-        patched.push_str(marker);
-        Cow::Owned(patched)
-    }
-}
+type FixUp = fn(&str) -> Cow<'_, str>;
 
 /// A list of fixups with a corresponding message about what was fixed.
 static FIXUPS: &[(FixUp, &str)] = &[
     // Given `>=7.2.0<8.0.0`, rewrite to `>=7.2.0,<8.0.0`.
     (
-        FixUp::Specifier(|input| regex!(r"(\d)([<>=~^!])").replace_all(input, r"$1,$2")),
+        |input| regex!(r"(\d)([<>=~^!])").replace_all(input, r"$1,$2"),
         "inserting missing comma",
     ),
     // Given `!=~5.0,>=4.12`, rewrite to `!=5.0.*,>=4.12`.
     (
-        FixUp::Specifier(|input| regex!(r"!=~((?:\d\.)*\d)").replace_all(input, r"!=${1}.*")),
+        |input| regex!(r"!=~((?:\d\.)*\d)").replace_all(input, r"!=${1}.*"),
         "replacing invalid tilde with wildcard",
     ),
     // Given `>=1.9.*`, rewrite to `>=1.9`.
     (
-        FixUp::Specifier(|input| {
-            regex!(r"(<=|>=|<|>)\s*(\d+(\.\d+)*)\.\*").replace_all(input, r"${1}${2}")
-        }),
+        |input| regex!(r"(<=|>=|<|>)\s*(\d+(\.\d+)*)\.\*").replace_all(input, r"${1}${2}"),
         "removing star after comparison operator other than equal and not equal",
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        FixUp::Specifier(|input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*")),
+        |input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*"),
         "inserting missing dot",
     ),
-    // Given `>=3.6,`, rewrite to `>=3.6`
-    (FixUp::TrailingComma, "removing trailing comma"),
     // Given `>dev`, rewrite to `>0.0.0dev`
     (
-        FixUp::Specifier(|input| regex!(r">dev").replace_all(input, r">0.0.0dev")),
+        |input| regex!(r">dev").replace_all(input, r">0.0.0dev"),
         "assuming 0.0.0dev",
     ),
     // Given `>=9.0.0a1.0`, rewrite to `>=9.0.0a1`
     (
-        FixUp::Specifier(|input| {
-            regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}")
-        }),
+        |input| regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}"),
         "removing trailing zero",
     ),
     // Given `>= 2.7'`, rewrite to `>= 2.7`.
     (
-        FixUp::Specifier(|input| regex!(r#"['"]"#).replace_all(input, "")),
+        |input| regex!(r#"['"]"#).replace_all(input, ""),
         "removing stray quotes",
     ),
 ];
@@ -86,13 +54,18 @@ fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -
     match T::from_str(input) {
         Ok(requirement) => Ok(requirement),
         Err(err) => {
-            let mut patched_input = input.to_string();
+            // Quoted marker values can look like invalid specifiers, so only patch the
+            // part before the first semicolon.
+            let (requirement, marker) = input.split_at(input.find(';').unwrap_or(input.len()));
+            let mut patched_requirement = requirement.to_string();
             let mut messages = Vec::new();
             for (fixup, message) in FIXUPS {
-                let patched = fixup.apply(&patched_input);
-                if patched != patched_input {
+                let patched = fixup(&patched_requirement);
+                if patched != patched_requirement {
                     messages.push(*message);
+                    patched_requirement = patched.into_owned();
 
+                    let patched = format!("{patched_requirement}{marker}");
                     if let Ok(requirement) = T::from_str(&patched) {
                         warn!(
                             "Fixing invalid {type_name} by {} (before: `{input}`; after: `{patched}`)",
@@ -100,8 +73,6 @@ fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -
                         );
                         return Ok(requirement);
                     }
-
-                    patched_input = patched.to_string();
                 }
             }
 
@@ -279,14 +250,14 @@ mod tests {
     }
 
     #[test]
-    fn requirement_trailing_comma_after_marker() {
-        let actual: Requirement =
-            LenientRequirement::from_str("pyzmq>=3.6; sys_platform == 'linux',")
-                .unwrap()
-                .into();
-        let expected: Requirement =
-            Requirement::from_str("pyzmq>=3.6; sys_platform == 'linux'").unwrap();
-        assert_eq!(actual, expected);
+    fn requirement_invalid_trailing_comma() {
+        assert!("pyzmq,".parse::<LenientRequirement>().is_err());
+        assert!("pyzmq>=3.6,,".parse::<LenientRequirement>().is_err());
+        assert!(
+            "pyzmq>=3.6; sys_platform == 'linux',"
+                .parse::<LenientRequirement>()
+                .is_err()
+        );
     }
 
     #[test]
@@ -362,6 +333,8 @@ mod tests {
             LenientVersionSpecifiers::from_str(">=3.6,").unwrap().into();
         let expected: VersionSpecifiers = VersionSpecifiers::from_str(">=3.6").unwrap();
         assert_eq!(actual, expected);
+        assert!(LenientVersionSpecifiers::from_str(">=3.6,,").is_err());
+        assert!(LenientVersionSpecifiers::from_str(",").is_err());
     }
 
     #[test]
