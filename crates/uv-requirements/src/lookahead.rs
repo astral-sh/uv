@@ -81,7 +81,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
     pub async fn resolve(
         self,
         env: &ResolverEnvironment,
-        index_for: impl Fn(&HashStrategy) -> &'a InMemoryIndex,
+        index_for: impl Fn(&HashStrategy) -> InMemoryIndex,
     ) -> Result<(Vec<RequestedRequirements>, HashStrategy), Error> {
         let mut results = Vec::new();
         let mut futures = FuturesUnordered::new();
@@ -166,7 +166,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         &self,
         requirement: Requirement,
         hasher: HashStrategy,
-        index: &InMemoryIndex,
+        index: InMemoryIndex,
     ) -> Result<Option<RequestedRequirements>, Error> {
         trace!("Performing lookahead for {requirement}");
 

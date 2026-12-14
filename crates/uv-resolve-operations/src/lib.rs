@@ -320,7 +320,7 @@ pub async fn resolve(
                 .with_recorder(recorder.clone()),
             )
             .with_reporter(Arc::new(ResolverReporter::from(printer)))
-            .resolve(&resolver_env, |_| index)
+            .resolve(&resolver_env, |_| index.clone())
             .await?;
             hasher = updated_hasher;
             lookaheads

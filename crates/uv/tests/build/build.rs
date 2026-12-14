@@ -2219,6 +2219,82 @@ fn build_requirement_hash_on_prerelease_python() -> Result<()> {
     Ok(())
 }
 
+/// Both builds add the same URL hash to the build constraints. They can share
+/// the registry listing, metadata, and prepared wheel for the backend.
+#[tokio::test]
+async fn build_reuses_backend_with_matching_url_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let backend = indoc! {r#"
+        from pathlib import Path
+
+        def build_sdist(sdist_directory, config_settings=None):
+            filename = "demo-1.0.tar.gz"
+            Path(sdist_directory, filename).touch()
+            return filename
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            filename = "demo-1.0-py3-none-any.whl"
+            Path(wheel_directory, filename).touch()
+            return filename
+    "#};
+    let (filename, wheel) = WheelBuilder::new(&"shared".parse()?, &"1.0".parse()?)
+        .files(&[("shared/backend.py", backend)])
+        .build();
+    let server = MockServer::start().await;
+    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "no-store");
+    Mock::given(path("/simple/shared/"))
+        .respond_with(response.clone().set_body_raw(
+            format!(r#"<a href="/{filename}" data-core-metadata="true">{filename}</a>"#),
+            "text/html",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{filename}.metadata")))
+        .respond_with(
+            response
+                .clone()
+                .set_body_string("Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{filename}")))
+        .respond_with(response.set_body_bytes(wheel))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let local = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let hash = hex::encode(Sha256::digest(context.read_bytes(&local)));
+    let url = SafeUrl::from_file_path(local).map_err(|()| anyhow!("invalid wheel path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [build-system]
+        requires = ["shared", "ok @ {url}#sha256={hash}"]
+        build-backend = "shared.backend"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--sdist")
+        .arg("--wheel")
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--default-index").arg(format!("{}/simple", server.uri())), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building source distribution...
+    Building wheel...
+    Successfully built dist/demo-1.0.tar.gz
+    Successfully built dist/demo-1.0-py3-none-any.whl
+    ");
+    Ok(())
+}
+
 /// The wheel hook adds a hash for a dependency already prepared for the sdist.
 /// Reusing that download would skip the new hash check.
 #[test]

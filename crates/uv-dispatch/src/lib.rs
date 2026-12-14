@@ -2,10 +2,11 @@
 //! [installer][`uv_installer`] and [build frontend][`uv_build_frontend`] through [`BuildDispatch`]
 //! implementing [`BuildContext`].
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::future::{self, Future};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -161,7 +162,7 @@ pub struct BuildDispatch<'a> {
     flat_index: &'a FlatIndex,
     git: GitResolver,
     capabilities: IndexCapabilities,
-    state: BuildState,
+    state: Arc<BuildState>,
     dependency_metadata: &'a DependencyMetadata,
     build_isolation: BuildIsolation<'a>,
     extra_build_requires: &'a ExtraBuildRequires,
@@ -254,7 +255,7 @@ impl<'a> BuildDispatch<'a> {
     #[must_use]
     pub fn fork(&self, hasher: &HashStrategy) -> Self {
         Self {
-            state: BuildState::new(hasher, BuildArena::default()),
+            state: Arc::new(BuildState::new(hasher, BuildArena::default())),
             source_build_context: SourceBuildContext::new(
                 self.concurrency.builds_semaphore.clone(),
             ),
@@ -391,17 +392,6 @@ impl BuildContext for BuildDispatch<'_> {
         }
         .map_err(uv_requirements::Error::from)?;
 
-        // A build hook or a transitive URL can supply additional hashes. Only reuse
-        // build metadata while the hash policy matches the one it was fetched with.
-        let local_index = LazyLock::new(InMemoryIndex::default);
-        let index_for = |hasher: &HashStrategy| {
-            if hasher == &self.state.hasher {
-                &self.state.index
-            } else {
-                &local_index
-            }
-        };
-
         // Discover transitive URLs before the resolver checks its URL allow-list.
         let modifiers = DependencyModifiers::default();
         let (lookaheads, hasher) = LookaheadResolver::new(
@@ -416,13 +406,17 @@ impl BuildContext for BuildDispatch<'_> {
             )
             .with_build_stack(build_stack),
         )
-        .resolve(&resolver_env, index_for)
+        .resolve(&resolver_env, |hasher| {
+            self.state.caches_for(hasher).index.clone()
+        })
         .await?;
 
         let manifest = Manifest::simple(requirements.to_vec())
             .with_constraints(self.constraints.clone())
             .with_lookaheads(lookaheads);
 
+        // A transitive URL can add hashes during lookahead.
+        let caches = self.state.caches_for(&hasher);
         let resolver = Resolver::new(
             manifest,
             OptionsBuilder::new()
@@ -438,7 +432,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            index_for(&hasher),
+            &caches.index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -549,14 +543,10 @@ impl BuildContext for BuildDispatch<'_> {
                 remote.iter().map(ToString::to_string).join(", ")
             );
 
-            // A backend can supply additional hashes. A hit in the shared download
-            // cache would skip verification against those hashes.
-            let in_flight = if hasher.verification() == self.state.hasher.verification() {
-                &self.state.in_flight
-            } else {
-                &InFlight::default()
-            };
-            preparer.prepare(remote, in_flight, resolution).await?
+            let caches = self.state.caches_for(hasher);
+            preparer
+                .prepare(remote, &caches.in_flight, resolution)
+                .await?
         };
 
         // Remove any unnecessary packages.
@@ -748,12 +738,58 @@ impl BuildContext for BuildDispatch<'_> {
     }
 }
 
-/// Metadata and wheels prepared for build requirements under one hash policy.
-#[derive(Clone)]
-struct BuildState {
-    hasher: HashStrategy,
+/// Cache entries for the hash policies encountered during a command.
+#[derive(Default)]
+struct ByHashPolicy<T> {
+    /// Most builds use a single policy and never need to acquire the mutex.
+    first: OnceLock<(HashStrategy, T)>,
+    additional: Mutex<VecDeque<(HashStrategy, T)>>,
+}
+
+impl<T: Clone> ByHashPolicy<T> {
+    // Each transitive URL can extend the previous hash map. Retaining every
+    // intermediate policy would use quadratic space for long dependency chains.
+    const MAX_ADDITIONAL_POLICIES: usize = 8;
+
+    fn get_or_init(&self, hasher: &HashStrategy, init: impl Fn() -> T) -> T {
+        let (policy, value) = self.first.get_or_init(|| (hasher.clone(), init()));
+        if policy == hasher {
+            return value.clone();
+        }
+
+        let mut entries = self
+            .additional
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, value)) = entries.iter().find(|(policy, _)| policy == hasher) {
+            return value.clone();
+        }
+
+        let value = init();
+        entries.push_back((hasher.clone(), value.clone()));
+        if entries.len() > Self::MAX_ADDITIONAL_POLICIES {
+            // Dropping a build arena can remove temporary environments from disk.
+            let evicted = entries.pop_front();
+            drop(entries);
+            drop(evicted);
+        }
+        value
+    }
+}
+
+/// Metadata and wheels prepared under the same hash policy.
+#[derive(Default)]
+struct BuildCaches {
     index: InMemoryIndex,
     in_flight: InFlight,
+}
+
+/// State shared by dispatches with the same initial hash policy.
+#[derive(Default)]
+struct BuildState {
+    hasher: HashStrategy,
+    /// Build hooks and transitive URLs can introduce additional hashes.
+    caches: ByHashPolicy<Arc<BuildCaches>>,
     build_arena: BuildArena<SourceBuild>,
 }
 
@@ -761,10 +797,13 @@ impl BuildState {
     fn new(hasher: &HashStrategy, build_arena: BuildArena<SourceBuild>) -> Self {
         Self {
             hasher: hasher.clone(),
-            index: InMemoryIndex::default(),
-            in_flight: InFlight::default(),
+            caches: ByHashPolicy::default(),
             build_arena,
         }
+    }
+
+    fn caches_for(&self, hasher: &HashStrategy) -> Arc<BuildCaches> {
+        self.caches.get_or_init(hasher, Arc::default)
     }
 }
 
@@ -779,24 +818,18 @@ pub struct SharedState {
     index: InMemoryIndex,
     /// Wheels prepared for the runtime environment.
     in_flight: InFlight,
-    /// Build environments created while resolving metadata can be reused to build wheels.
-    build_arena: BuildArena<SourceBuild>,
-    /// Build dependencies can have different constraints and hashes than runtime requirements.
-    builds: Arc<OnceLock<BuildState>>,
+    /// Locking and installation can reuse a metadata build's environment if its hashes match.
+    build_arenas: Arc<ByHashPolicy<BuildArena<SourceBuild>>>,
+    /// Build metadata and downloads are private to this resolution scope.
+    builds: Arc<ByHashPolicy<Arc<BuildState>>>,
 }
 
 impl SharedState {
-    /// Share the first build policy's caches between resolution and installation.
-    /// A dispatch with a different policy gets its own build state.
-    fn build_state(&self, hasher: &HashStrategy) -> BuildState {
-        let state = self
-            .builds
-            .get_or_init(|| BuildState::new(hasher, self.build_arena.clone()));
-        if &state.hasher == hasher {
-            state.clone()
-        } else {
-            BuildState::new(hasher, BuildArena::default())
-        }
+    fn build_state(&self, hasher: &HashStrategy) -> Arc<BuildState> {
+        self.builds.get_or_init(hasher, || {
+            let arena = self.build_arenas.get_or_init(hasher, BuildArena::default);
+            Arc::new(BuildState::new(hasher, arena))
+        })
     }
 
     /// Fork the [`SharedState`], creating a new in-memory index and in-flight cache.
@@ -808,7 +841,7 @@ impl SharedState {
         Self {
             git: self.git.clone(),
             capabilities: self.capabilities.clone(),
-            build_arena: self.build_arena.clone(),
+            build_arenas: self.build_arenas.clone(),
             ..Default::default()
         }
     }
