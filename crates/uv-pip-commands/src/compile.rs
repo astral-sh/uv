@@ -677,31 +677,21 @@ pub async fn pip_compile(
 
             // If necessary, include the `--no-binary` and `--only-binary` options.
             if include_build_options {
-                match build_options.no_binary() {
-                    NoBinary::None => {}
-                    NoBinary::All => {
-                        writeln!(writer, "--no-binary :all:")?;
-                        wrote_preamble = true;
-                    }
-                    NoBinary::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--no-binary {package}")?;
-                            wrote_preamble = true;
-                        }
-                    }
+                if build_options.no_binary().all {
+                    writeln!(writer, "--no-binary :all:")?;
+                    wrote_preamble = true;
                 }
-                match build_options.no_build() {
-                    NoBuild::None => {}
-                    NoBuild::All => {
-                        writeln!(writer, "--only-binary :all:")?;
-                        wrote_preamble = true;
-                    }
-                    NoBuild::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--only-binary {package}")?;
-                            wrote_preamble = true;
-                        }
-                    }
+                for package in &build_options.no_binary().packages {
+                    writeln!(writer, "--no-binary {package}")?;
+                    wrote_preamble = true;
+                }
+                if build_options.no_build().all {
+                    writeln!(writer, "--only-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                for package in &build_options.no_build().packages {
+                    writeln!(writer, "--only-binary {package}")?;
+                    wrote_preamble = true;
                 }
             }
 

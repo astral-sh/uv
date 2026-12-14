@@ -310,7 +310,7 @@ pub(crate) async fn venv(
         let sources = NoSources::All;
 
         // Do not allow builds
-        let build_options = BuildOptions::new(NoBinary::None, NoBuild::All);
+        let build_options = BuildOptions::new(NoBinary::default(), NoBuild::all());
         let extra_build_requires = ExtraBuildRequires::default();
         let extra_build_variables = uv_distribution_types::ExtraBuildVariables::default();
         // Prep the build context.
