@@ -281,6 +281,8 @@ pub enum PreviewFeature {
     /// output and a machine-readable byte count; enabling this feature silences the preview
     /// warning.
     CacheSize,
+    /// The `uv config` command inspects discovered configuration files and resolved settings.
+    Config,
     /// Cache cleanup reports the physical disk space reclaimed, accounting for hardlinks and
     /// copy-on-write clones on macOS and Linux. If an entry's allocated size cannot be measured, uv
     /// reports a lower bound; other platforms continue to use a coarser estimate. See [clearing the

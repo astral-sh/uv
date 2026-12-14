@@ -29,11 +29,13 @@ use uv_warnings::warn_user;
 
 pub use crate::combine::*;
 pub use crate::index_environment::{IndexSettingsError, PipIndexOptions};
+pub use crate::inspect::*;
 pub use crate::resolved::*;
 pub use crate::settings::*;
 
 mod combine;
 mod index_environment;
+mod inspect;
 mod resolved;
 mod settings;
 

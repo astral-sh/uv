@@ -482,6 +482,12 @@ pub enum Commands {
         after_long_help = ""
     )]
     Workspace(WorkspaceNamespace),
+    /// Inspect uv configuration.
+    #[command(
+        after_help = "Use `uv help config` for more details.",
+        after_long_help = ""
+    )]
+    Config(ConfigNamespace),
     /// The implementation of the build backend.
     ///
     /// These commands are not directly exposed to the user, instead users invoke their build
@@ -7590,6 +7596,62 @@ pub struct PublishArgs {
 pub struct WorkspaceNamespace {
     #[command(subcommand)]
     pub command: WorkspaceCommand,
+}
+
+#[derive(Args)]
+pub struct ConfigNamespace {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Subcommand)]
+pub enum ConfigCommand {
+    /// Show the user configuration directory.
+    Dir,
+    /// Show the discovered configuration files in precedence order.
+    Files(ConfigFilesArgs),
+    /// List active configuration settings.
+    List(ConfigListArgs),
+    /// Get the value of a configuration setting.
+    Get(ConfigGetArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ConfigFilesArgs {
+    /// The output format.
+    #[arg(long, value_enum, default_value_t = ConfigOutputFormat::Text)]
+    pub output_format: ConfigOutputFormat,
+}
+
+#[derive(Args, Debug)]
+pub struct ConfigListArgs {
+    /// Show the source file and origin for each setting.
+    #[arg(long)]
+    pub show_origin: bool,
+    /// The output format.
+    #[arg(long, value_enum, default_value_t = ConfigOutputFormat::Text)]
+    pub output_format: ConfigOutputFormat,
+}
+
+#[derive(Args, Debug)]
+pub struct ConfigGetArgs {
+    /// The configuration key to inspect (e.g., `exclude-newer` or `pip.index-url`).
+    pub key: String,
+    /// Show the source file and origin for the setting.
+    #[arg(long)]
+    pub show_origin: bool,
+    /// The output format.
+    #[arg(long, value_enum, default_value_t = ConfigOutputFormat::Text)]
+    pub output_format: ConfigOutputFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ConfigOutputFormat {
+    /// Human-readable text output.
+    #[default]
+    Text,
+    /// JSON output.
+    Json,
 }
 
 #[derive(Subcommand)]

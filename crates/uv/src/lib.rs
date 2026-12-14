@@ -34,9 +34,10 @@ use uv_cli::settings::{
 use uv_cli::SelfUpdateArgs;
 use uv_cli::{
     AuthCommand, AuthHelperCommand, AuthNamespace, BuildBackendCommand, CacheCommand,
-    CacheNamespace, CacheSizeOutputFormat, Cli, Commands, PipCommand, PipNamespace, ProjectCommand,
-    PythonCommand, PythonNamespace, SelfCommand, SelfNamespace, ToolCommand, ToolNamespace,
-    TopLevelArgs, WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
+    CacheNamespace, CacheSizeOutputFormat, Cli, Commands, ConfigCommand, ConfigNamespace,
+    PipCommand, PipNamespace, ProjectCommand, PythonCommand, PythonNamespace, SelfCommand,
+    SelfNamespace, ToolCommand, ToolNamespace, TopLevelArgs, WorkspaceCommand, WorkspaceNamespace,
+    compat::CompatArgs, options::ArgumentError,
 };
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
@@ -310,6 +311,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         cli.top_level.cache_args.cache_dir.clone(),
     )?;
     let workspace_cache = WorkspaceCache::default();
+    let mut config_discovery_root = project_dir.to_path_buf();
     let filesystem = if let Some(config_file) = cli.top_level.config_file.as_ref() {
         if config_file
             .file_name()
@@ -335,6 +337,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     )
     .await
     {
+        config_discovery_root = workspace.install_path().to_path_buf();
         let project =
             FilesystemOptions::find(workspace.install_path()).map_err(map_settings_error)?;
         let system = FilesystemOptions::system().map_err(map_settings_error)?;
@@ -661,6 +664,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
     // Configure the global network settings.
     let client_builder = base_client_builder(&globals);
+    let config_file = cli.top_level.config_file;
 
     match *cli.command {
         Commands::Auth(AuthNamespace {
@@ -2185,6 +2189,36 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 )
                 .await
             }
+        },
+        Commands::Config(ConfigNamespace { command }) => match command {
+            ConfigCommand::Dir => commands::config_dir(printer, globals.preview),
+            ConfigCommand::Files(args) => commands::config_files(
+                &config_discovery_root,
+                config_file.as_deref(),
+                config_discovery.enabled(),
+                args.output_format,
+                printer,
+                globals.preview,
+            ),
+            ConfigCommand::List(args) => commands::config_list(
+                &config_discovery_root,
+                config_file.as_deref(),
+                config_discovery.enabled(),
+                args.show_origin,
+                args.output_format,
+                printer,
+                globals.preview,
+            ),
+            ConfigCommand::Get(args) => commands::config_get(
+                &args.key,
+                &config_discovery_root,
+                config_file.as_deref(),
+                config_discovery.enabled(),
+                args.show_origin,
+                args.output_format,
+                printer,
+                globals.preview,
+            ),
         },
         Commands::BuildBackend { command } => spawn_blocking(move || match command {
             BuildBackendCommand::BuildSdist { sdist_directory } => {
