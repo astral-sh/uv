@@ -13,9 +13,9 @@ use tracing::debug;
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BuildIsolation, BuildOptions, Concurrency, Constraints, ExcludeDependency, ExtrasSpecification,
-    HashCheckingMode, IndexStrategy, NoBinary, NoBuild, NoSources, Override, PipCompileFormat,
-    Reinstall, Upgrade,
+    BuildIsolation, Concurrency, Constraints, ExcludeDependency, ExtrasSpecification,
+    HashCheckingMode, IndexStrategy, NoBinary, NoBuild, NoSources, Override, PipBuildOptions,
+    PipCompileFormat, Reinstall, Upgrade,
 };
 use uv_configuration::{KeyringProviderType, TargetTriple};
 use uv_dispatch::{BuildDispatch, SharedState};
@@ -115,7 +115,7 @@ pub async fn pip_compile(
     build_isolation: BuildIsolation,
     extra_build_dependencies: &ExtraBuildDependencies,
     extra_build_variables: &ExtraBuildVariables,
-    build_options: BuildOptions,
+    build_options: PipBuildOptions,
     install_mirrors: PythonInstallMirrors,
     mut python_version: Option<PythonVersion>,
     python_platform: Option<TargetTriple>,
@@ -475,8 +475,28 @@ pub async fn pip_compile(
         state.git().insert(reference, sha);
     }
 
-    // Combine the `--no-binary` and `--no-build` flags from the requirements files.
-    let build_options = build_options.combine(no_binary, no_build);
+    // Include build restrictions from the requirements files.
+    let build_options = build_options.resolve(no_binary, no_build);
+    if include_build_options && matches!(format, PipCompileFormat::RequirementsTxt) {
+        let no_binary = build_options.no_binary();
+        let no_build = build_options.no_build();
+        if no_binary.all && no_build.all {
+            return Err(anyhow!(
+                "Cannot emit both `--no-binary :all:` and `--only-binary :all:` because pip only honors the last one"
+            ));
+        }
+        // A downstream install can include dependencies omitted by `--no-deps`.
+        // Check every named restriction, even for packages outside the resolution.
+        if let Some(name) = no_binary
+            .packages
+            .iter()
+            .find(|name| no_build.packages.contains(name))
+        {
+            return Err(anyhow!(
+                "Cannot emit both `--no-binary {name}` and `--only-binary {name}` because pip only honors the last one"
+            ));
+        }
+    }
 
     // Resolve the flat indexes from `--find-links`.
     let flat_index = FlatIndex::load(&client, &cache, &index_locations).await?;
@@ -677,16 +697,17 @@ pub async fn pip_compile(
 
             // If necessary, include the `--no-binary` and `--only-binary` options.
             if include_build_options {
+                // pip clears both lists on `:all:`, so emit the default before any exceptions.
                 if build_options.no_binary().all {
                     writeln!(writer, "--no-binary :all:")?;
                     wrote_preamble = true;
                 }
-                for package in &build_options.no_binary().packages {
-                    writeln!(writer, "--no-binary {package}")?;
-                    wrote_preamble = true;
-                }
                 if build_options.no_build().all {
                     writeln!(writer, "--only-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                for package in &build_options.no_binary().packages {
+                    writeln!(writer, "--no-binary {package}")?;
                     wrote_preamble = true;
                 }
                 for package in &build_options.no_build().packages {

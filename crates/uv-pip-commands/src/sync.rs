@@ -9,9 +9,9 @@ use tracing::{debug, warn};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun, ExtrasSpecification,
-    HashCheckingMode, IndexStrategy, KeyringProviderType, Modifications, NoBinary, NoBuild,
-    NoSources, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
+    BuildIsolation, Concurrency, Constraints, DryRun, ExtrasSpecification, HashCheckingMode,
+    IndexStrategy, KeyringProviderType, Modifications, NoBinary, NoBuild, NoSources,
+    PipBuildOptions, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
@@ -86,7 +86,7 @@ pub async fn pip_sync(
     build_isolation: BuildIsolation,
     extra_build_dependencies: &ExtraBuildDependencies,
     extra_build_variables: &ExtraBuildVariables,
-    build_options: BuildOptions,
+    build_options: PipBuildOptions,
     python_version: Option<PythonVersion>,
     python_platform: Option<TargetTriple>,
     python_downloads: PythonDownloads,
@@ -329,8 +329,8 @@ pub async fn pip_sync(
         .platform(interpreter.platform())
         .build()?;
 
-    // Combine the `--no-binary` and `--no-build` flags from the requirements files.
-    let build_options = build_options.combine(no_binary, no_build);
+    // Include build restrictions from the requirements files.
+    let build_options = build_options.resolve(no_binary, no_build);
 
     // Resolve the flat indexes from `--find-links`.
     let flat_index = FlatIndex::load(&client, &cache, &index_locations).await?;

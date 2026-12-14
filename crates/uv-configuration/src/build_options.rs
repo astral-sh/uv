@@ -1,7 +1,9 @@
+use std::fmt;
+
 use uv_normalize::PackageName;
 pub use uv_pypi_types::BuildKind;
 
-use crate::{PackageNameSpecifier, PackageNameSpecifiers};
+use crate::{PackageNameSpecifier, split_package_specifiers};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum BuildOutput {
@@ -31,7 +33,7 @@ impl BuildOptions {
     }
 
     #[must_use]
-    pub fn combine(self, no_binary: NoBinary, no_build: NoBuild) -> Self {
+    fn combine(self, no_binary: NoBinary, no_build: NoBuild) -> Self {
         Self {
             no_binary: self.no_binary.combine(no_binary),
             no_build: self.no_build.combine(no_build),
@@ -70,6 +72,61 @@ impl BuildOptions {
     }
 }
 
+/// Keep the sources separate until we know whether the requirements files ban
+/// all builds. That determines which inherited wheel requirements can take effect.
+#[derive(Clone, Default)]
+pub struct PipBuildOptions {
+    pub cli: BuildOptions,
+    pub environment: BuildOptions,
+    pub pip: BuildOptions,
+    pub top_level: BuildOptions,
+}
+
+impl PipBuildOptions {
+    /// Resolve the settings from highest to lowest priority, then apply the file's rules.
+    pub fn resolve(self, no_binary: NoBinary, no_build: NoBuild) -> BuildOptions {
+        let layers = [self.cli, self.environment, self.pip, self.top_level];
+        let builds_disabled = no_build.all || layers.iter().any(|layer| layer.no_build.all);
+
+        let mut options = BuildOptions::default();
+        for mut layer in layers {
+            // A build ban overrides inherited requests to build from source.
+            // If the same settings forbid both formats, keep both restrictions.
+            if options.no_build.all {
+                layer
+                    .no_binary
+                    .packages
+                    .retain(|name| layer.no_build.packages.contains(name));
+            }
+
+            // When both defaults apply, a lower-priority wheel requirement cannot lift
+            // the wheel ban. Keep both restrictions explicit for that package so a later
+            // `--no-binary` in a requirements file cannot enable a source build.
+            if options.no_binary.all && builds_disabled {
+                for name in &layer.no_build.packages {
+                    if !options.no_build.packages.contains(name)
+                        && !options.no_binary.packages.contains(name)
+                        && !layer.no_binary.packages.contains(name)
+                    {
+                        layer.no_binary.packages.push(name.clone());
+                    }
+                }
+            }
+            options = options.combine(layer.no_binary, layer.no_build);
+        }
+        options.combine(no_binary, no_build)
+    }
+}
+
+impl fmt::Debug for PipBuildOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `--show-settings` reports the effective defaults before reading requirements.
+        self.clone()
+            .resolve(NoBinary::default(), NoBuild::default())
+            .fmt(f)
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NoBinary {
@@ -80,7 +137,7 @@ pub struct NoBinary {
 }
 
 impl NoBinary {
-    pub fn all() -> Self {
+    fn all() -> Self {
         Self {
             all: true,
             packages: Vec::new(),
@@ -98,23 +155,26 @@ impl NoBinary {
         }
     }
 
-    /// Determine the binary installation strategy to use for the given arguments from the pip CLI.
-    pub fn from_pip_args(no_binary: Vec<PackageNameSpecifier>) -> Self {
-        match PackageNameSpecifiers::from_iter(no_binary.into_iter()) {
-            PackageNameSpecifiers::All => Self::all(),
-            PackageNameSpecifiers::None => Self::default(),
-            PackageNameSpecifiers::Packages(packages) => Self {
-                all: false,
+    /// Pip can combine a global default with a named restriction from the same input.
+    /// An explicit `false` clears both.
+    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+        match all {
+            Some(false) => Self::default(),
+            all => Self {
+                all: all.unwrap_or_default(),
                 packages,
             },
         }
     }
 
+    pub fn from_pip_args(no_binary: Vec<PackageNameSpecifier>) -> Self {
+        let (all, packages) = split_package_specifiers(no_binary);
+        Self { all, packages }
+    }
+
     #[must_use]
-    pub fn combine(mut self, other: Self) -> Self {
-        if self.all || other.all {
-            return Self::all();
-        }
+    fn combine(mut self, other: Self) -> Self {
+        self.all |= other.all;
         self.packages.extend(other.packages);
         self
     }
@@ -152,26 +212,29 @@ impl NoBuild {
         }
     }
 
-    /// Determine the build strategy to use for the given arguments from the pip CLI.
-    pub fn from_pip_args(only_binary: Vec<PackageNameSpecifier>, no_build: bool) -> Self {
-        if no_build {
-            return Self::all();
-        }
-        match PackageNameSpecifiers::from_iter(only_binary.into_iter()) {
-            PackageNameSpecifiers::All => Self::all(),
-            PackageNameSpecifiers::None => Self::default(),
-            PackageNameSpecifiers::Packages(packages) => Self {
-                all: false,
+    /// Pip can combine a global default with a named restriction from the same input.
+    /// An explicit `false` clears both.
+    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+        match all {
+            Some(false) => Self::default(),
+            all => Self {
+                all: all.unwrap_or_default(),
                 packages,
             },
         }
     }
 
-    #[must_use]
-    pub fn combine(mut self, other: Self) -> Self {
-        if self.all || other.all {
-            return Self::all();
+    pub fn from_pip_args(only_binary: Vec<PackageNameSpecifier>, no_build: bool) -> Self {
+        let (all, packages) = split_package_specifiers(only_binary);
+        Self {
+            all: no_build || all,
+            packages,
         }
+    }
+
+    #[must_use]
+    fn combine(mut self, other: Self) -> Self {
+        self.all |= other.all;
         self.packages.extend(other.packages);
         self
     }
@@ -232,6 +295,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conflicting_global_defaults() -> Result<(), Error> {
+        let wheel = PackageName::from_str("wheel-only")?;
+        let source = PackageName::from_str("source-only")?;
+        let both = PackageName::from_str("both")?;
+        let other = PackageName::from_str("other")?;
+        let options = BuildOptions::new(
+            NoBinary::from_pip_config(Some(true), vec![source.clone(), both.clone()]),
+            NoBuild::from_pip_config(Some(true), vec![wheel.clone(), both.clone()]),
+        );
+
+        // Each named rule overrides the opposite default.
+        assert!(options.no_build_package(&wheel));
+        assert!(!options.no_binary_package(&wheel));
+        assert!(!options.no_build_package(&source));
+        assert!(options.no_binary_package(&source));
+
+        // Equally specific rules apply together.
+        assert!(options.no_build_package(&both));
+        assert!(options.no_binary_package(&both));
+        assert!(options.no_build_package(&other));
+        assert!(options.no_binary_package(&other));
+        Ok(())
+    }
+
+    /// A requirements file can name a source-only exception to a global build ban,
+    /// but it cannot override a wheel requirement for the same package.
+    #[test]
+    fn inherited_wheel_requirement_with_wheel_ban() -> Result<(), Error> {
+        let inherited = PackageName::from_str("inherited")?;
+        let explicit = PackageName::from_str("explicit")?;
+        let cli = BuildOptions::new(
+            NoBinary::all(),
+            NoBuild::from_pip_config(None, vec![explicit.clone()]),
+        );
+        let environment = BuildOptions::new(
+            NoBinary::default(),
+            NoBuild::from_pip_config(Some(true), vec![inherited.clone(), explicit.clone()]),
+        );
+        let settings = PipBuildOptions {
+            cli,
+            environment,
+            ..PipBuildOptions::default()
+        };
+        let options = settings.resolve(
+            NoBinary::from_pip_config(None, vec![inherited.clone()]),
+            NoBuild::default(),
+        );
+        assert!(options.no_build_package(&explicit));
+        assert!(!options.no_binary_package(&explicit));
+        assert!(options.no_binary_package(&inherited));
+        assert!(options.no_build_package(&inherited));
+        Ok(())
+    }
+
+    #[test]
     fn no_build_from_args() -> Result<(), Error> {
         assert_eq!(
             NoBuild::from_pip_args(vec![PackageNameSpecifier::from_str(":all:")?], false),
@@ -270,7 +388,10 @@ mod tests {
                 ],
                 false
             ),
-            NoBuild::all(),
+            NoBuild {
+                all: true,
+                packages: vec![PackageName::from_str("test")?],
+            },
         );
         assert_eq!(
             NoBuild::from_pip_args(
