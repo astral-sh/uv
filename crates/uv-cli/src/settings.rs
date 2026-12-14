@@ -4741,8 +4741,8 @@ impl PipSettings {
 
         // Apply resets before merging layers. For example, `--only-binary :none:`
         // cancels a `[pip]` build ban before it can mask `no-binary-package`.
-        let reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
-        let reset_build =
+        let mut reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
+        let mut reset_build =
             args.no_build == Some(false) || cli_only_binary.contains(&PackageNameSpecifier::None);
         let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
         let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
@@ -4755,8 +4755,8 @@ impl PipSettings {
             NoBuild::from_pip_args(cli_only_binary, args.no_build.unwrap_or_default()),
         );
         let mut layers = vec![cli, env];
-        let mut use_binary_config = !reset_binary && env_no_binary != Some(false);
-        let mut use_build_config = !reset_build && env_no_build != Some(false);
+        reset_binary |= env_no_binary == Some(false);
+        reset_build |= env_no_build == Some(false);
 
         // All `[pip]` sections outrank all top-level settings. Within each section
         // read the project, user and system files in that order. A `:none:` in a
@@ -4766,43 +4766,40 @@ impl PipSettings {
             let no_binary = file
                 .no_binary
                 .take()
-                .filter(|_| use_binary_config)
+                .filter(|_| !reset_binary)
                 .unwrap_or_default();
             let only_binary = file
                 .only_binary
                 .take()
-                .filter(|_| use_build_config)
+                .filter(|_| !reset_build)
                 .unwrap_or_default();
             // `no-build` is a scalar, so only the first file that sets it counts.
-            let no_build = use_build_config && use_no_build && file.no_build == Some(true);
+            let no_build = !reset_build && use_no_build && file.no_build == Some(true);
             use_no_build &= file.no_build.is_none();
-            use_binary_config &= !no_binary.contains(&PackageNameSpecifier::None);
-            use_build_config &= !only_binary.contains(&PackageNameSpecifier::None);
+            reset_binary |= no_binary.contains(&PackageNameSpecifier::None);
+            reset_build |= only_binary.contains(&PackageNameSpecifier::None);
             layers.push(BuildOptions::new(
                 NoBinary::from_pip_args(no_binary),
                 NoBuild::from_pip_args(only_binary, no_build),
             ));
         }
+
+        // The first top-level boolean wins. A lower-priority `false` cannot
+        // clear package lists when a higher-priority file sets `true`.
+        let mut no_binary = reset_binary.then_some(false);
+        let mut no_build = reset_build.then_some(false);
         for file in build_config {
-            use_binary_config &= file.top_level_no_binary != Some(false);
-            use_build_config &= file.top_level_no_build != Some(false);
+            no_binary = no_binary.or(file.top_level_no_binary);
+            no_build = no_build.or(file.top_level_no_build);
             layers.push(BuildOptions::new(
-                if use_binary_config {
-                    NoBinary::from_pip_config(
-                        file.top_level_no_binary,
-                        file.top_level_no_binary_package.unwrap_or_default(),
-                    )
-                } else {
-                    NoBinary::default()
-                },
-                if use_build_config {
-                    NoBuild::from_pip_config(
-                        file.top_level_no_build,
-                        file.top_level_no_build_package.unwrap_or_default(),
-                    )
-                } else {
-                    NoBuild::default()
-                },
+                NoBinary::from_pip_config(
+                    no_binary,
+                    file.top_level_no_binary_package.unwrap_or_default(),
+                ),
+                NoBuild::from_pip_config(
+                    no_build,
+                    file.top_level_no_build_package.unwrap_or_default(),
+                ),
             ));
         }
         let build_options = PipBuildOptions { layers };

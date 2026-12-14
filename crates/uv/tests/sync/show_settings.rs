@@ -2168,6 +2168,44 @@ fn resolve_user_configuration() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A project boolean overrides the user boolean. The system package list still applies.
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+#[test_case("no-build"; "no_build")]
+#[test_case("no-binary"; "no_binary")]
+fn resolve_pip_build_packages_across_files(setting: &str) -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let user = assert_fs::TempDir::new()?;
+    let system = assert_fs::TempDir::new()?;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&format!("{setting} = true"))?;
+    system
+        .child("uv/uv.toml")
+        .write_str(&format!(r#"{setting}-package = ["foo"]"#))?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(context.pip_compile());
+        command
+            .args(["--show-settings", "requirements.in"])
+            .env(EnvVars::XDG_CONFIG_HOME, user.path())
+            .env(EnvVars::XDG_CONFIG_DIRS, system.path())
+            .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
+        command
+    };
+    let baseline = capture_uv_snapshot!(context.filters(), show_settings());
+    assert!(baseline.contains(r#""foo""#));
+
+    user.child("uv/uv.toml")
+        .write_str(&format!("{setting} = false"))?;
+    let overridden = capture_uv_snapshot!(context.filters(), show_settings());
+    assert_eq!(baseline, overridden);
+    Ok(())
+}
+
 /// Verify that system configuration can be disabled with `UV_NO_SYSTEM_CONFIG`.
 #[test]
 #[cfg_attr(
