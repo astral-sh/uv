@@ -404,21 +404,29 @@ fn run_pep723_script() -> Result<()> {
     Hello, world!
     ");
 
-    // Running a script with `--locked` should error.
+    // The project's `uv.lock` doesn't cover the script, even when it omits `dependencies`.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
     ");
 
-    // Running a script with `UV_LOCKED` should warn (not error).
-    uv_snapshot!(context.filters(), context.run().env("UV_LOCKED", "1").arg("main.py"), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    Hello, world!
-
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--script")
+        .arg("main.py")
+        .env(EnvVars::UV_LOCKED, "1"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    warning: No lockfile found for Python script (ignoring `UV_LOCKED=1`); run `uv lock --script` to generate a lockfile
+    error: Unable to find lockfile for Python script, but `UV_LOCKED=1` was provided. To create a lockfile, run `uv lock --script`.
+    ");
+
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--script")
+        .arg("main.py")
+        .env(EnvVars::UV_FROZEN, "1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile for Python script, but `UV_FROZEN=1` was provided. To create a lockfile, run `uv lock --script`.
     ");
 
     // If the script can't be resolved, we should reference the script.
@@ -1278,6 +1286,19 @@ fn run_pep723_script_lock() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     error: The lockfile at `main.py.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements changed from `iniconfig` to `anyio`
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--script")
+        .arg("main.py")
+        .env(EnvVars::UV_LOCKED, "1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `main.py.lock` needs to be updated, but `UV_LOCKED=1` was provided.
       cause: Requirements changed from `iniconfig` to `anyio`
 
     hint: To update the lockfile, run `uv lock`.
