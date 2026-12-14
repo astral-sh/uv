@@ -733,7 +733,7 @@ async fn do_lock(
         LockMode::Write(_) | LockMode::DryRun(_) | LockMode::Frozen(_) => upgrade,
     };
     let resolution_hasher = if hash_upgrade.is_none() {
-        locked_hasher.clone()
+        locked_hasher
     } else if let Some(existing_lock) = existing_lock.as_ref() {
         // An explicit upgrade allows replacing the selected packages' files, so do not require
         // them to match the hashes recorded in the lockfile.
@@ -750,11 +750,8 @@ async fn do_lock(
         Some(&interpreter.to_resolver_marker_environment()),
         *build_hash_checking,
     )?;
-    // Explicit build constraints apply even when fresh resolution can replace lockfile hashes.
-    let resolution_build_hasher = match mode {
-        LockMode::Locked(..) => locked_hasher.with_constraint_hashes(&build_hasher)?,
-        LockMode::Write(_) | LockMode::DryRun(_) | LockMode::Frozen(_) => build_hasher,
-    };
+    // Metadata builds must also verify locked artifacts unless explicitly upgraded.
+    let resolution_build_hasher = resolution_hasher.with_constraint_hashes(&build_hasher)?;
 
     // TODO(charlie): These are all default values. We should consider whether we want to make them
     // optional on the downstream APIs.

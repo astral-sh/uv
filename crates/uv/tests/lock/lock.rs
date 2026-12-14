@@ -2481,6 +2481,40 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
         request_count
     );
 
+    Mock::given(path("/replacement-links"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"<a href="{replacement_wheel_path}#sha256={replacement_digest}">review_dep-1.0.0-2-py3-none-any.whl</a>"#),
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+
+    // Changing the Python requirement forces fresh resolution without upgrading review-dep.
+    let pyproject = context.read("pyproject.toml");
+    let manifest = context.temp_dir.child("pyproject.toml");
+    manifest.write_str(&pyproject.replace(">=3.12", ">=3.12.1"))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache")
+        .arg("--no-index").arg("--find-links").arg(format!("{}/replacement-links", server.uri())), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to download `review-dep==1.0.0`
+      cause: Hash mismatch for `review-dep==1.0.0`
+
+             Expected:
+               sha256:[TRUSTED_HASH]
+
+             Computed:
+               sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replacement build dependency was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    manifest.write_str(&pyproject)?;
+
     // Explicitly unlocked resolution retains its existing update policy.
     uv_snapshot!(context.filters(), context.lock().arg("--upgrade").arg("--no-cache")
         .arg("--no-index").arg("--find-links").arg(format!("{}/links", server.uri())), @"
@@ -2496,11 +2530,7 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
     // Current explicit hashes can replace older lockfile hashes during an unlocked update.
     fs_err::remove_file(&sentinel)?;
     context.temp_dir.child("uv.lock").write_str(&locked)?;
-    let pyproject = context.read("pyproject.toml");
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(&formatdoc! {r#"
+    manifest.write_str(&formatdoc! {r#"
         {pyproject}
 
         [tool.uv]
@@ -2508,13 +2538,6 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
             {{ requirement = "review-dep==1.0.0", hashes = ["sha256:{replacement_digest}"] }},
         ]
     "#})?;
-    Mock::given(path("/replacement-links"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!(r#"<a href="{replacement_wheel_path}#sha256={replacement_digest}">review_dep-1.0.0-2-py3-none-any.whl</a>"#),
-            "text/html",
-        ))
-        .mount(&server)
-        .await;
     uv_snapshot!(context.filters(), context.lock().arg("--upgrade").arg("--no-cache")
         .arg("--no-index").arg("--find-links").arg(format!("{}/replacement-links", server.uri())), @"
     exit_code: 0 (success)
