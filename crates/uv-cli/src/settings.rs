@@ -4691,15 +4691,17 @@ impl PipSettings {
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
         let build_options = BuildOptions::new(
-            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(NoBinary::from_args(
-                top_level_no_binary,
-                top_level_no_binary_package.unwrap_or_default(),
-            )),
+            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(
+                NoBinary::from_pip_config(
+                    top_level_no_binary,
+                    top_level_no_binary_package.unwrap_or_default(),
+                ),
+            ),
             NoBuild::from_pip_args(
                 only_binary.unwrap_or_default(),
                 no_build.unwrap_or_default(),
             )
-            .combine(NoBuild::from_args(
+            .combine(NoBuild::from_pip_config(
                 top_level_no_build,
                 top_level_no_build_package.unwrap_or_default(),
             )),

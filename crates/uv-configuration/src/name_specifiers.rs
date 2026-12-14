@@ -7,7 +7,7 @@ use uv_normalize::PackageName;
 /// A specifier used for (e.g.) pip's `--no-binary` flag.
 ///
 /// This is a superset of the package name format, allowing for special values `:all:` and `:none:`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageNameSpecifier {
     All,
     None,
@@ -78,42 +78,21 @@ impl schemars::JsonSchema for PackageNameSpecifier {
     }
 }
 
-/// A repeated specifier used for (e.g.) pip's `--no-binary` flag.
-///
-/// This is a superset of the package name format, allowing for special values `:all:` and `:none:`.
-#[derive(Debug, Clone)]
-pub enum PackageNameSpecifiers {
-    All,
-    None,
-    Packages(Vec<PackageName>),
-}
-
-impl PackageNameSpecifiers {
-    pub(crate) fn from_iter(specifiers: impl Iterator<Item = PackageNameSpecifier>) -> Self {
-        let mut packages = Vec::new();
-        let mut all: bool = false;
-
-        for specifier in specifiers {
-            match specifier {
-                PackageNameSpecifier::None => {
-                    packages.clear();
-                    all = false;
-                }
-                PackageNameSpecifier::All => {
-                    all = true;
-                }
-                PackageNameSpecifier::Package(name) => {
-                    packages.push(name);
-                }
+/// `:all:` sets a global default. Only `:none:` clears earlier package names.
+pub(crate) fn split_package_specifiers(
+    specifiers: Vec<PackageNameSpecifier>,
+) -> (bool, Vec<PackageName>) {
+    let mut all = false;
+    let mut packages = Vec::new();
+    for specifier in specifiers {
+        match specifier {
+            PackageNameSpecifier::All => all = true,
+            PackageNameSpecifier::None => {
+                all = false;
+                packages.clear();
             }
-        }
-
-        if all {
-            Self::All
-        } else if packages.is_empty() {
-            Self::None
-        } else {
-            Self::Packages(packages)
+            PackageNameSpecifier::Package(name) => packages.push(name),
         }
     }
+    (all, packages)
 }

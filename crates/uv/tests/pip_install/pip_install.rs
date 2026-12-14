@@ -4603,6 +4603,42 @@ fn only_binary_requirements_txt() {
     );
 }
 
+/// A global build ban must preserve the explicit wheel requirement for `a`.
+/// Otherwise the file's `--no-binary a` would allow building it from source.
+#[test]
+fn install_only_binary_conflicts_with_requirements_no_binary() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-build = true")?;
+    let requirements = context.temp_dir.child("requirements.txt");
+    requirements.write_str(indoc! {r"
+        --no-binary a
+        a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--only-binary")
+        .arg("a"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
 /// `--only-binary` does not apply to editable requirements
 #[test]
 fn only_binary_editable() {

@@ -1,7 +1,7 @@
 use uv_normalize::PackageName;
 pub use uv_pypi_types::BuildKind;
 
-use crate::{PackageNameSpecifier, PackageNameSpecifiers};
+use crate::{PackageNameSpecifier, split_package_specifiers};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum BuildOutput {
@@ -39,8 +39,9 @@ impl BuildOptions {
         no_build: Option<bool>,
     ) -> Self {
         // Check for resets before parsing, since `:none:,foo` and `foo` produce the same list.
-        let reset_binary = resets_build_policy(&no_binary);
-        let reset_build = no_build.is_some() || resets_build_policy(&only_binary);
+        let reset_binary = no_binary.contains(&PackageNameSpecifier::None);
+        let reset_build =
+            no_build == Some(false) || only_binary.contains(&PackageNameSpecifier::None);
         let overrides = Self::new(
             NoBinary::from_pip_args(no_binary),
             NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default()),
@@ -105,14 +106,6 @@ impl BuildOptions {
     }
 }
 
-/// Whether the pip specifiers replace the inherited package selection.
-fn resets_build_policy(specifiers: &[PackageNameSpecifier]) -> bool {
-    specifiers.iter().any(|specifier| match specifier {
-        PackageNameSpecifier::None | PackageNameSpecifier::All => true,
-        PackageNameSpecifier::Package(_) => false,
-    })
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NoBinary {
@@ -141,16 +134,21 @@ impl NoBinary {
         }
     }
 
-    /// Determine the binary installation strategy to use for the given arguments from the pip CLI.
-    pub fn from_pip_args(no_binary: Vec<PackageNameSpecifier>) -> Self {
-        match PackageNameSpecifiers::from_iter(no_binary.into_iter()) {
-            PackageNameSpecifiers::All => Self::all(),
-            PackageNameSpecifiers::None => Self::default(),
-            PackageNameSpecifiers::Packages(packages) => Self {
-                all: false,
+    /// Pip can combine a global default with a named restriction from the same input.
+    /// An explicit `false` clears both.
+    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+        match all {
+            Some(false) => Self::default(),
+            all => Self {
+                all: all.unwrap_or_default(),
                 packages,
             },
         }
+    }
+
+    pub fn from_pip_args(no_binary: Vec<PackageNameSpecifier>) -> Self {
+        let (all, packages) = split_package_specifiers(no_binary);
+        Self { all, packages }
     }
 
     /// Determine the binary installation strategy to use for the given argument from the pip CLI.
@@ -165,11 +163,8 @@ impl NoBinary {
     }
 
     pub fn extend(&mut self, other: Self) {
-        if self.all || other.all {
-            *self = Self::all();
-        } else {
-            self.packages.extend(other.packages);
-        }
+        self.all |= other.all;
+        self.packages.extend(other.packages);
     }
 
     pub fn is_none(&self) -> bool {
@@ -205,18 +200,23 @@ impl NoBuild {
         }
     }
 
-    /// Determine the build strategy to use for the given arguments from the pip CLI.
-    pub fn from_pip_args(only_binary: Vec<PackageNameSpecifier>, no_build: bool) -> Self {
-        if no_build {
-            return Self::all();
-        }
-        match PackageNameSpecifiers::from_iter(only_binary.into_iter()) {
-            PackageNameSpecifiers::All => Self::all(),
-            PackageNameSpecifiers::None => Self::default(),
-            PackageNameSpecifiers::Packages(packages) => Self {
-                all: false,
+    /// Pip can combine a global default with a named restriction from the same input.
+    /// An explicit `false` clears both.
+    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+        match all {
+            Some(false) => Self::default(),
+            all => Self {
+                all: all.unwrap_or_default(),
                 packages,
             },
+        }
+    }
+
+    pub fn from_pip_args(only_binary: Vec<PackageNameSpecifier>, no_build: bool) -> Self {
+        let (all, packages) = split_package_specifiers(only_binary);
+        Self {
+            all: no_build || all,
+            packages,
         }
     }
 
@@ -232,11 +232,8 @@ impl NoBuild {
     }
 
     pub fn extend(&mut self, other: Self) {
-        if self.all || other.all {
-            *self = Self::all();
-        } else {
-            self.packages.extend(other.packages);
-        }
+        self.all |= other.all;
+        self.packages.extend(other.packages);
     }
 
     pub fn is_none(&self) -> bool {
@@ -295,6 +292,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conflicting_global_defaults() -> Result<(), Error> {
+        let wheel = PackageName::from_str("wheel-only")?;
+        let source = PackageName::from_str("source-only")?;
+        let both = PackageName::from_str("both")?;
+        let other = PackageName::from_str("other")?;
+        let options = BuildOptions::new(
+            NoBinary::from_pip_config(Some(true), vec![source.clone(), both.clone()]),
+            NoBuild::from_pip_config(Some(true), vec![wheel.clone(), both.clone()]),
+        );
+
+        // Each named rule overrides the opposite default.
+        assert!(options.no_build_package(&wheel));
+        assert!(!options.no_binary_package(&wheel));
+        assert!(!options.no_build_package(&source));
+        assert!(options.no_binary_package(&source));
+
+        // Equally specific rules apply together.
+        assert!(options.no_build_package(&both));
+        assert!(options.no_binary_package(&both));
+        assert!(options.no_build_package(&other));
+        assert!(options.no_binary_package(&other));
+        Ok(())
+    }
+
+    #[test]
     fn no_build_from_args() -> Result<(), Error> {
         assert_eq!(
             NoBuild::from_pip_args(vec![PackageNameSpecifier::from_str(":all:")?], false),
@@ -333,7 +355,10 @@ mod tests {
                 ],
                 false
             ),
-            NoBuild::all(),
+            NoBuild {
+                all: true,
+                packages: vec![PackageName::from_str("test")?],
+            },
         );
         assert_eq!(
             NoBuild::from_pip_args(
