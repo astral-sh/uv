@@ -7986,6 +7986,54 @@ fn emit_build_options_from_configuration_files() -> Result<()> {
     Ok(())
 }
 
+/// A project reset also clears names from lower-priority files. A reset in a
+/// lower-priority file cannot clear names from the project.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn emit_build_options_config_file_resets() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    let xdg = assert_fs::TempDir::new()?;
+    xdg.child("uv/uv.toml").write_str(indoc! {r#"
+        [pip]
+        only-binary = ["discarded"]
+        no-binary = [":none:", "user"]
+    "#})?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-binary-package = ["discarded-global"]
+
+        [pip]
+        only-binary = [":none:", "a"]
+        no-binary = ["project"]
+    "#})?;
+    context.temp_dir.child("requirements.in").write_str("a")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options")
+        .env(EnvVars::XDG_CONFIG_HOME, xdg.path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --no-binary project
+    --no-binary user
+    --only-binary a
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {

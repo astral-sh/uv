@@ -74,22 +74,19 @@ impl BuildOptions {
 
 /// Keep the sources separate until we know whether the requirements files ban
 /// all builds. That determines which inherited wheel requirements can take effect.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PipBuildOptions {
-    pub cli: BuildOptions,
-    pub environment: BuildOptions,
-    pub pip: BuildOptions,
-    pub top_level: BuildOptions,
+    /// CLI, environment, `[pip]` and top-level settings, in descending priority.
+    pub layers: Vec<BuildOptions>,
 }
 
 impl PipBuildOptions {
     /// Resolve the settings from highest to lowest priority, then apply the file's rules.
     pub fn resolve(self, no_binary: NoBinary, no_build: NoBuild) -> BuildOptions {
-        let layers = [self.cli, self.environment, self.pip, self.top_level];
-        let builds_disabled = no_build.all || layers.iter().any(|layer| layer.no_build.all);
+        let builds_disabled = no_build.all || self.layers.iter().any(|layer| layer.no_build.all);
 
         let mut options = BuildOptions::default();
-        for mut layer in layers {
+        for mut layer in self.layers {
             // A build ban overrides inherited requests to build from source.
             // If the same settings forbid both formats, keep both restrictions.
             if options.no_build.all {
@@ -334,9 +331,7 @@ mod tests {
             NoBuild::from_pip_config(Some(true), vec![inherited.clone(), explicit.clone()]),
         );
         let settings = PipBuildOptions {
-            cli,
-            environment,
-            ..PipBuildOptions::default()
+            layers: vec![cli, environment],
         };
         let options = settings.resolve(
             NoBinary::from_pip_config(None, vec![inherited.clone()]),
