@@ -39,7 +39,6 @@ use uv_metadata::read_archive_wheel_variant;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Tags;
-use uv_preview::PreviewFeature;
 use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, PyProjectToml, ResolutionMetadata};
 use uv_python_types::PythonVariant;
 use uv_redacted::SafeUrl;
@@ -89,8 +88,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         // When ZIP validation is disabled, the extracted tree can contain files that aren't
         // represented in the central directory and therefore aren't included in its digest.
         // Avoid using an incomplete digest as a content-addressed archive ID.
-        let content_addressed_cache = uv_preview::is_enabled(PreviewFeature::ContentAddressedCache)
-            && !uv_extract::insecure_no_validate();
+        let content_addressed_cache = !uv_extract::insecure_no_validate();
         Self {
             recorder: None,
             build_context,

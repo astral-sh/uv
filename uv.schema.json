@@ -2303,7 +2303,6 @@
             "reject-dynamic-version-exact",
             "index-by-name",
             "artifact-hash-filtering",
-            "content-addressed-cache",
             "missing-exclude-newer-package-lock",
             "resolution-inputs",
             "batch-export",
