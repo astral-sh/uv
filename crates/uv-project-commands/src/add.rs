@@ -34,6 +34,7 @@ use uv_errors::HintOrdering;
 use uv_fs::Simplified;
 use uv_git::store_credentials;
 use uv_install_operations::loggers::DefaultInstallLogger;
+use uv_lock::Lock;
 use uv_lock_operations::{LockError, LockMode, LockSession, LockState, LockTarget};
 use uv_normalize::{DEV_DEPENDENCIES, DefaultExtras, DefaultGroups, ExtraName, PackageName};
 use uv_pep508::{MarkerTree, VersionOrUrl};
@@ -1131,111 +1132,31 @@ async fn lock_and_sync(
     } else {
         LockMode::Write(python_target.interpreter())
     };
-    let mut session = LockSession::new(mode, &settings.resolver, client_builder, cache);
-    let mut lock = Box::pin(
-        session
-            .operation(
-                &lock_state,
-                Box::new(DefaultResolveLogger),
-                concurrency,
-                &WorkspaceCache::default(),
-                printer,
-                preview,
-            )
-            .with_constraints(constraints.clone())
-            .with_first_party_exclusions(first_party_exclusions.clone())
-            .execute((&target).into()),
-    )
-    .await?
-    .into_lock();
+    // Share registry listings between lock passes and release them before installation.
+    let lock = {
+        let mut session = LockSession::new(mode, &settings.resolver, client_builder, cache);
+        let mut lock = Box::pin(
+            session
+                .operation(
+                    &lock_state,
+                    Box::new(DefaultResolveLogger),
+                    concurrency,
+                    &WorkspaceCache::default(),
+                    printer,
+                    preview,
+                )
+                .with_constraints(constraints.clone())
+                .with_first_party_exclusions(first_party_exclusions.clone())
+                .execute((&target).into()),
+        )
+        .await?
+        .into_lock();
 
-    // Avoid modifying the user request further if `--raw-sources` is set.
-    if !raw {
-        // Extract the minimum-supported version for each dependency.
-        let mut minimum_version =
-            FxHashMap::with_capacity_and_hasher(lock.packages().len(), FxBuildHasher);
-        for dist in lock.packages() {
-            let name = dist.name();
-            let Some(version) = dist.version() else {
-                continue;
-            };
-            match minimum_version.entry(name) {
-                Entry::Vacant(entry) => {
-                    entry.insert(version);
-                }
-                Entry::Occupied(mut entry) => {
-                    if version < *entry.get() {
-                        entry.insert(version);
-                    }
-                }
-            }
-        }
-
-        // If any of the requirements were added without version specifiers, add a lower bound.
-        let mut modified = false;
-        for edit in edits {
-            // Only set a minimum version for newly-added dependencies (as opposed to updates).
-            let ArrayEdit::Add(index) = &edit.edit else {
-                continue;
-            };
-
-            // Only set a minimum version for registry requirements.
-            if edit
-                .source
-                .as_ref()
-                .is_some_and(|source| !matches!(source, Source::Registry { .. }))
-            {
-                continue;
-            }
-
-            // Only set a minimum version for registry requirements.
-            let is_empty = match edit.requirement.version_or_url.as_ref() {
-                Some(VersionOrUrl::VersionSpecifier(version)) => version.is_empty(),
-                Some(VersionOrUrl::Url(_)) => false,
-                None => true,
-            };
-            if !is_empty {
-                if let Some(bound_kind) = bound_kind {
-                    writeln!(
-                        printer.stderr(),
-                        "{} Using explicit requirement `{}` over bounds preference `{}`",
-                        "note:".bold(),
-                        edit.requirement,
-                        bound_kind
-                    )?;
-                }
-                continue;
-            }
-
-            // Set the minimum version.
-            let Some(minimum) = minimum_version.get(&edit.requirement.name) else {
-                continue;
-            };
-
-            // Drop the local version identifier, which isn't permitted in `>=` constraints.
-            // For example, convert `1.2.3+local` to `1.2.3`.
-            let minimum = (*minimum).clone().without_local();
-
-            toml.set_dependency_bound(
-                &edit.dependency_type,
-                *index,
-                minimum,
-                bound_kind.unwrap_or_default(),
-            )?;
-
-            modified = true;
-        }
-
-        // Save the modified `pyproject.toml`. No need to check for changes in the underlying
-        // string content, since the above loop _must_ change an empty specifier to a non-empty
-        // specifier.
-        if modified {
+        if !raw && set_dependency_bounds(toml, edits, &lock, bound_kind, printer)? {
             let content = toml.to_string();
 
-            // Write the updated `pyproject.toml` to disk.
+            // Update the project or script on disk and in memory.
             target.write(&content)?;
-
-            // Update the `pypackage.toml` in-memory.
             target = target.update(&content, &WorkspaceCache::default())?;
 
             // Invalidate any cached project metadata. Reusing a metadata-free lock may not
@@ -1251,8 +1172,7 @@ async fn lock_and_sync(
                     .remove(&distribution_id);
             }
 
-            // If the file was modified, we have to lock again, though the only expected change is
-            // the addition of the minimum version specifiers.
+            // Lock again to include the new version bounds.
             lock = Box::pin(
                 session
                     .operation(
@@ -1270,10 +1190,8 @@ async fn lock_and_sync(
             .await?
             .into_lock();
         }
-    }
-
-    // Release the cached registry listings before installing the locked packages.
-    drop(session);
+        lock
+    };
 
     let EditTarget::Project(project) = target else {
         // If we're not adding to a project, exit early.
@@ -1317,6 +1235,92 @@ async fn lock_and_sync(
     .await?;
 
     Ok(())
+}
+
+/// Set version bounds for newly added registry requirements. Return whether any changed.
+fn set_dependency_bounds(
+    toml: &mut PyProjectTomlMut,
+    edits: &[DependencyEdit],
+    lock: &Lock,
+    bound_kind: Option<AddBoundsKind>,
+    printer: Printer,
+) -> Result<bool, ProjectError> {
+    // Extract the minimum-supported version for each dependency.
+    let mut minimum_version =
+        FxHashMap::with_capacity_and_hasher(lock.packages().len(), FxBuildHasher);
+    for dist in lock.packages() {
+        let name = dist.name();
+        let Some(version) = dist.version() else {
+            continue;
+        };
+        match minimum_version.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(version);
+            }
+            Entry::Occupied(mut entry) => {
+                if version < *entry.get() {
+                    entry.insert(version);
+                }
+            }
+        }
+    }
+
+    // If any of the requirements were added without version specifiers, add a lower bound.
+    let mut modified = false;
+    for edit in edits {
+        // Only set a minimum version for newly-added dependencies (as opposed to updates).
+        let ArrayEdit::Add(index) = &edit.edit else {
+            continue;
+        };
+
+        // Only set a minimum version for registry requirements.
+        if edit
+            .source
+            .as_ref()
+            .is_some_and(|source| !matches!(source, Source::Registry { .. }))
+        {
+            continue;
+        }
+
+        // Keep any version specifier or URL provided by the user.
+        let is_empty = match edit.requirement.version_or_url.as_ref() {
+            Some(VersionOrUrl::VersionSpecifier(version)) => version.is_empty(),
+            Some(VersionOrUrl::Url(_)) => false,
+            None => true,
+        };
+        if !is_empty {
+            if let Some(bound_kind) = bound_kind {
+                writeln!(
+                    printer.stderr(),
+                    "{} Using explicit requirement `{}` over bounds preference `{}`",
+                    "note:".bold(),
+                    edit.requirement,
+                    bound_kind
+                )?;
+            }
+            continue;
+        }
+
+        // Set the minimum version.
+        let Some(minimum) = minimum_version.get(&edit.requirement.name) else {
+            continue;
+        };
+
+        // Drop the local version identifier, which isn't permitted in `>=` constraints.
+        // For example, convert `1.2.3+local` to `1.2.3`.
+        let minimum = (*minimum).clone().without_local();
+
+        toml.set_dependency_bound(
+            &edit.dependency_type,
+            *index,
+            minimum,
+            bound_kind.unwrap_or_default(),
+        )?;
+
+        modified = true;
+    }
+
+    Ok(modified)
 }
 
 /// Resolves the source for a requirement and processes it into a PEP 508 compliant format.
