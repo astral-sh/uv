@@ -2560,6 +2560,101 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
     Ok(())
 }
 
+/// A wheel locked for one build tag cannot substitute for the selected build tag.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let first =
+        locked_build_dependency_wheel("from pathlib import Path\nPath('backend-ran').touch()\n")?;
+    let second = locked_build_dependency_wheel("pass\n")?;
+    let first_hash = hex::encode(Sha256::digest(&first));
+    let second_hash = hex::encode(Sha256::digest(&second));
+    let context = context
+        .with_filter((first_hash.clone(), "[FIRST_HASH]"))
+        .with_filter((second_hash.clone(), "[SECOND_HASH]"));
+
+    let server = MockServer::start().await;
+    let selected = "review_dep-1.0.0-2-py3-none-any.whl";
+    Mock::given(path("/simple/review-dep/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            formatdoc! {r#"
+                <a href="/review_dep-1.0.0-1-py3-none-any.whl#sha256={first_hash}">review_dep-1.0.0-1-py3-none-any.whl</a>
+                <a href="/{selected}#sha256={second_hash}" data-core-metadata="true">{selected}</a>
+            "#},
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{selected}.metadata")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
+            Metadata-Version: 2.3
+            Name: review-dep
+            Version: 1.0.0
+        "}))
+        .mount(&server)
+        .await;
+    // Serve the first wheel's bytes at the second wheel's URL.
+    Mock::given(path(format!("/{selected}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let manifest = context.temp_dir.child("pyproject.toml");
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["review-dep==1.0.0"]
+
+        [[tool.uv.index]]
+        url = "{}/simple"
+        default = true
+    "#, server.uri()};
+    manifest.write_str(&project)?;
+    context
+        .lock()
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .assert()
+        .success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(&first_hash));
+    assert!(locked.contains(&second_hash));
+
+    // A dynamic version forces a metadata build using the already locked package.
+    let project = project.replace(r#"version = "1.0""#, r#"dynamic = ["version"]"#);
+    manifest.write_str(&formatdoc! {r#"
+        {project}
+
+        [build-system]
+        requires = ["review-dep==1.0.0"]
+        build-backend = "review_dep.payload"
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to download `review-dep==1.0.0`
+      cause: Hash mismatch for `review-dep==1.0.0`
+
+             Expected:
+               sha256:[SECOND_HASH]
+
+             Computed:
+               sha256:[FIRST_HASH]
+    ");
+    assert!(!context.temp_dir.child("backend-ran").exists());
+    assert_eq!(context.read("uv.lock"), locked);
+    Ok(())
+}
+
 /// Relocking retains a local wheel's hash for installation unless explicitly upgraded.
 #[cfg(feature = "test-universal")]
 #[test]
