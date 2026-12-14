@@ -1471,7 +1471,7 @@ impl PythonInstallMirrors {
 /// The build restrictions that apply to `uv pip` from one configuration file.
 /// Keep `[pip]` and top-level settings separate because `[pip]` takes precedence
 /// even when the top-level setting comes from a higher-priority file.
-#[derive(Debug, Clone, Default, Eq, PartialEq, CombineOptions)]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct PipBuildConfig {
     pub no_build: Option<bool>,
     pub no_binary: Option<Vec<PackageNameSpecifier>>,

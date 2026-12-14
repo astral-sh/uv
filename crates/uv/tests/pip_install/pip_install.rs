@@ -4453,6 +4453,43 @@ fn install_no_build_env_overrides_configured_no_binary() -> Result<()> {
     Ok(())
 }
 
+/// A source-only exception in the user configuration cannot lift a project build ban.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn install_project_no_build_overrides_user_no_binary() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+    let xdg = assert_fs::TempDir::new()?;
+    xdg.child("uv/uv.toml").write_str(indoc! {r#"
+        [pip]
+        no-binary = [":all:", "a"]
+    "#})?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r"
+        [pip]
+        no-build = true
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::XDG_CONFIG_HOME, xdg.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
 /// `--no-binary :all:` sets a new default without restoring the source-only
 /// exception for `a` that `UV_NO_BINARY=0` clears.
 #[test]

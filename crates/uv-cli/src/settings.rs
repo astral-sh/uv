@@ -45,10 +45,9 @@ use uv_redacted::SafeUrl;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
-    PipBuildConfig, PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption,
-    PublishOptions, PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions,
-    ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings,
-    resolve_build_hash_checking, resolve_prerelease,
+    PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
+    PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
+    ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -4562,7 +4561,7 @@ impl PipSettings {
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Result<Self> {
-        let (options, build_config) = filesystem
+        let (options, mut build_config) = filesystem
             .map(FilesystemOptions::into_pip_options)
             .unwrap_or_default();
         let Options {
@@ -4764,54 +4763,6 @@ impl PipSettings {
         let reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
         let reset_build =
             args.no_build == Some(false) || cli_only_binary.contains(&PackageNameSpecifier::None);
-        let use_binary_config = !reset_binary && env_no_binary != Some(false);
-        let use_build_config = !reset_build && env_no_build != Some(false);
-
-        let PipBuildConfig {
-            no_build,
-            no_binary,
-            only_binary,
-            top_level_no_build,
-            top_level_no_build_package,
-            top_level_no_binary,
-            top_level_no_binary_package,
-        } = build_config
-            .into_iter()
-            .reduce(Combine::combine)
-            .unwrap_or_default();
-        let no_binary = no_binary.unwrap_or_default();
-        let only_binary = only_binary.unwrap_or_default();
-        let top_level = BuildOptions::new(
-            if use_binary_config && !no_binary.contains(&PackageNameSpecifier::None) {
-                NoBinary::from_pip_config(
-                    top_level_no_binary,
-                    top_level_no_binary_package.unwrap_or_default(),
-                )
-            } else {
-                NoBinary::default()
-            },
-            if use_build_config && !only_binary.contains(&PackageNameSpecifier::None) {
-                NoBuild::from_pip_config(
-                    top_level_no_build,
-                    top_level_no_build_package.unwrap_or_default(),
-                )
-            } else {
-                NoBuild::default()
-            },
-        );
-        let pip = BuildOptions::new(
-            if use_binary_config {
-                NoBinary::from_pip_args(no_binary)
-            } else {
-                NoBinary::default()
-            },
-            if use_build_config {
-                NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default())
-            } else {
-                NoBuild::default()
-            },
-        );
-
         let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
         let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
         let env = BuildOptions::new(
@@ -4822,12 +4773,58 @@ impl PipSettings {
             NoBinary::from_pip_args(cli_no_binary),
             NoBuild::from_pip_args(cli_only_binary, args.no_build.unwrap_or_default()),
         );
-        let build_options = PipBuildOptions {
-            cli,
-            environment: env,
-            pip,
-            top_level,
-        };
+        let mut layers = vec![cli, env];
+        let mut use_binary_config = !reset_binary && env_no_binary != Some(false);
+        let mut use_build_config = !reset_build && env_no_build != Some(false);
+
+        // All `[pip]` sections outrank all top-level settings. Within each section
+        // read the project, user and system files in that order. A `:none:` in a
+        // higher-priority file resets that list in all lower-priority settings.
+        let mut use_no_build = true;
+        for file in &mut build_config {
+            let no_binary = file
+                .no_binary
+                .take()
+                .filter(|_| use_binary_config)
+                .unwrap_or_default();
+            let only_binary = file
+                .only_binary
+                .take()
+                .filter(|_| use_build_config)
+                .unwrap_or_default();
+            // `no-build` is a scalar, so only the first file that sets it counts.
+            let no_build = use_build_config && use_no_build && file.no_build == Some(true);
+            use_no_build &= file.no_build.is_none();
+            use_binary_config &= !no_binary.contains(&PackageNameSpecifier::None);
+            use_build_config &= !only_binary.contains(&PackageNameSpecifier::None);
+            layers.push(BuildOptions::new(
+                NoBinary::from_pip_args(no_binary),
+                NoBuild::from_pip_args(only_binary, no_build),
+            ));
+        }
+        for file in build_config {
+            use_binary_config &= file.top_level_no_binary != Some(false);
+            use_build_config &= file.top_level_no_build != Some(false);
+            layers.push(BuildOptions::new(
+                if use_binary_config {
+                    NoBinary::from_pip_config(
+                        file.top_level_no_binary,
+                        file.top_level_no_binary_package.unwrap_or_default(),
+                    )
+                } else {
+                    NoBinary::default()
+                },
+                if use_build_config {
+                    NoBuild::from_pip_config(
+                        file.top_level_no_build,
+                        file.top_level_no_build_package.unwrap_or_default(),
+                    )
+                } else {
+                    NoBuild::default()
+                },
+            ));
+        }
+        let build_options = PipBuildOptions { layers };
 
         Ok(Self {
             index_options,
