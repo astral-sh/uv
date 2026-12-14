@@ -4261,8 +4261,6 @@ impl VenvSettings {
     ) -> anyhow::Result<Self> {
         let VenvArgs {
             python,
-            system,
-            no_system,
             seed,
             allow_existing,
             clear,
@@ -4325,7 +4323,6 @@ impl VenvSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
                     index_strategy,
                     keyring_provider,
                     exclude_newer,
