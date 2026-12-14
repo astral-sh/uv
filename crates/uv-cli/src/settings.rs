@@ -1633,7 +1633,7 @@ impl PythonFindSettings {
             no_project,
             system,
             no_system,
-            script: _,
+            script,
             python_downloads_json_url,
         } = args;
 
@@ -1659,9 +1659,14 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
-            system: SystemPythonArgs { system, no_system }
-                .resolve()?
-                .unwrap_or_default(),
+            // Script discovery uses the script's environment, not the interpreter search mode.
+            system: if script.is_some() {
+                SystemPythonRequest::default()
+            } else {
+                SystemPythonArgs { system, no_system }
+                    .resolve()?
+                    .unwrap_or_default()
+            },
             python_downloads_json_url,
         })
     }
