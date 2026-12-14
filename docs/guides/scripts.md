@@ -292,6 +292,10 @@ and `uv tree --script` will reuse the locked dependencies, updating the lockfile
 If no such lockfile is present, commands like `uv export --script` will still function as expected,
 but will not create a lockfile.
 
+When running `example.py`, `uv run --locked` (or `UV_LOCKED=1`) fails if `example.py.lock` is
+missing or out of date. `uv run --frozen` (or `UV_FROZEN=1`) also requires `example.py.lock` but
+uses it without checking whether it's up to date.
+
 ## Improving reproducibility
 
 In addition to locking dependencies, uv supports an `exclude-newer` field in the `tool.uv` section
