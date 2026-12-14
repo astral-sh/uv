@@ -47,9 +47,7 @@ use unscanny::{Pattern, Scanner};
 #[cfg(feature = "http")]
 use uv_client::{BaseClient, ClientBuildError};
 use uv_client::{BaseClientBuilder, Connectivity};
-use uv_configuration::{
-    NoBinary, NoBuild, PackageNameSpecifier, RequirementsInput, RequirementsInputError,
-};
+use uv_configuration::{PackageNameSpecifier, RequirementsInput, RequirementsInputError};
 use uv_distribution_types::{
     Requirement, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
@@ -98,9 +96,9 @@ enum RequirementsTxtStatement {
     /// `--require-hashes`
     RequireHashes,
     /// `--no-binary`
-    NoBinary(NoBinary),
+    NoBinary(PackageNameSpecifier),
     /// `--only-binary`
-    OnlyBinary(NoBuild),
+    OnlyBinary(PackageNameSpecifier),
     /// An unsupported option (e.g., `--trusted-host`).
     UnsupportedOption(UnsupportedOption),
 }
@@ -162,10 +160,10 @@ pub struct RequirementsTxt {
     pub no_index: bool,
     /// Whether all requirements must be hashed, specified with `--require-hashes`.
     pub require_hashes: bool,
-    /// Whether to disallow wheels, specified with `--no-binary`.
-    pub no_binary: NoBinary,
-    /// Whether to allow only wheels, specified with `--only-binary`.
-    pub only_binary: NoBuild,
+    /// The `--no-binary` directives in file order, including `:none:` resets.
+    pub no_binary: Vec<PackageNameSpecifier>,
+    /// The `--only-binary` directives in file order, including `:none:` resets.
+    pub only_binary: Vec<PackageNameSpecifier>,
 }
 
 impl RequirementsTxt {
@@ -515,10 +513,10 @@ impl RequirementsTxt {
                     data.require_hashes = true;
                 }
                 RequirementsTxtStatement::NoBinary(no_binary) => {
-                    data.no_binary.extend(no_binary);
+                    data.no_binary.push(no_binary);
                 }
                 RequirementsTxtStatement::OnlyBinary(only_binary) => {
-                    data.only_binary.extend(only_binary);
+                    data.only_binary.push(only_binary);
                 }
                 RequirementsTxtStatement::UnsupportedOption(flag) => match requirements_txt {
                     RequirementsInput::Stdin => {
@@ -876,7 +874,7 @@ fn parse_entry(
                 end: s.cursor(),
             }
         })?;
-        RequirementsTxtStatement::NoBinary(NoBinary::from_pip_arg(specifier))
+        RequirementsTxtStatement::NoBinary(specifier)
     } else if s.eat_if("--only-binary") {
         let given = parse_value("--only-binary", content, s, |c: char| !is_terminal(c))?;
         let given = unquote(given)
@@ -892,7 +890,7 @@ fn parse_entry(
                 end: s.cursor(),
             }
         })?;
-        RequirementsTxtStatement::OnlyBinary(NoBuild::from_pip_arg(specifier))
+        RequirementsTxtStatement::OnlyBinary(specifier)
     } else if s.at(char::is_ascii_alphanumeric) || s.at(|char| matches!(char, '.' | '/' | '$')) {
         let source = match requirements_txt {
             RequirementsInput::Local(path) => Some(path.as_path()),
@@ -2065,8 +2063,8 @@ mod test {
                 find_links: [],
                 no_index: false,
                 require_hashes: false,
-                no_binary: None,
-                only_binary: None,
+                no_binary: [],
+                only_binary: [],
             }
             "#);
         });
@@ -2126,14 +2124,15 @@ mod test {
                 find_links: [],
                 no_index: false,
                 require_hashes: false,
-                no_binary: Packages(
-                    [
+                no_binary: [
+                    None,
+                    Package(
                         PackageName(
                             "flask",
                         ),
-                    ],
-                ),
-                only_binary: None,
+                    ),
+                ],
+                only_binary: [],
             }
             "#);
         });
@@ -2234,8 +2233,8 @@ mod test {
                 find_links: [],
                 no_index: true,
                 require_hashes: false,
-                no_binary: None,
-                only_binary: None,
+                no_binary: [],
+                only_binary: [],
             }
             "#);
         });
@@ -2486,8 +2485,10 @@ mod test {
                 find_links: [],
                 no_index: false,
                 require_hashes: false,
-                no_binary: All,
-                only_binary: None,
+                no_binary: [
+                    All,
+                ],
+                only_binary: [],
             }
             "#);
         });
@@ -2853,8 +2854,8 @@ mod test {
                 find_links: [],
                 no_index: false,
                 require_hashes: false,
-                no_binary: None,
-                only_binary: None,
+                no_binary: [],
+                only_binary: [],
             }
             "#);
         });

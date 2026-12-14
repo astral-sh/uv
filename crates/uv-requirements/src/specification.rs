@@ -234,8 +234,10 @@ impl RequirementsSpecification {
                 .into_iter()
                 .map(IndexUrl::from)
                 .collect(),
-            no_binary: requirements_txt.no_binary,
-            no_build: requirements_txt.only_binary,
+            // Resolve `:none:` after flattening includes so it can clear earlier directives
+            // from either the parent or an included file.
+            no_binary: NoBinary::from_pip_args(requirements_txt.no_binary),
+            no_build: NoBuild::from_pip_args(requirements_txt.only_binary, false),
             require_hashes: requirements_txt.require_hashes,
             ..Self::default()
         }

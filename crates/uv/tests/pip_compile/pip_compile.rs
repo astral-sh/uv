@@ -7743,6 +7743,47 @@ fn emit_build_options() -> Result<()> {
     Ok(())
 }
 
+/// A reset in an included file clears earlier entries in its parent, and vice versa.
+#[test]
+fn emit_build_options_resets_across_includes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        --only-binary parent
+        -r child.in
+        --no-binary :none:
+        a
+    "})?;
+    context.temp_dir.child("child.in").write_str(indoc! {"
+        --only-binary :none:
+        --only-binary child
+        --no-binary :all:
+        --no-binary a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary child
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {
