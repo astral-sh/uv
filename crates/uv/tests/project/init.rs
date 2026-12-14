@@ -2277,15 +2277,31 @@ fn init_explicit_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` to create a virtual project.
 #[test]
-fn init_virtual_project() -> Result<()> {
+fn init_virtual_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.init().arg("--virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--virtual' found
+
+      tip: to pass '--virtual' as a value, use '-- --virtual'
+
+    Usage: uv init --cache-dir [CACHE_DIR] [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn init_non_package_project() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let child = context.temp_dir.child("foo");
     child.create_dir_all()?;
 
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--virtual"), @"
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--no-package"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Initialized project `foo`
@@ -2387,9 +2403,8 @@ fn init_virtual_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` from within a workspace.
 #[test]
-fn init_nested_virtual_workspace() -> Result<()> {
+fn init_non_package_workspace_member() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -2400,7 +2415,7 @@ fn init_nested_virtual_workspace() -> Result<()> {
         ",
     })?;
 
-    uv_snapshot!(context.filters(), context.init().arg("--virtual").arg("foo"), @"
+    uv_snapshot!(context.filters(), context.init().arg("--no-package").arg("foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Adding `foo` as member of workspace `[TEMP_DIR]/`
