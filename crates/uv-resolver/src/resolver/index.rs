@@ -36,7 +36,7 @@ impl RegistryIndex {
         &self,
         name: &PackageName,
         index: Option<&IndexMetadata>,
-        fetch: impl Future<Output = Result<Vec<(&'a IndexUrl, MetadataFormat)>, uv_client::Error>>,
+        fetch: impl AsyncFnOnce() -> Result<Vec<(&'a IndexUrl, MetadataFormat)>, uv_client::Error>,
     ) -> Result<Option<PackageListings>, uv_client::Error> {
         let entry = self
             .listings
@@ -45,7 +45,7 @@ impl RegistryIndex {
             .clone();
         entry
             .get_or_try_init(|| async {
-                match fetch.await {
+                match fetch().await {
                     Ok(listings) => Ok(Some(
                         listings
                             .into_iter()
@@ -149,17 +149,17 @@ mod tests {
         // Hold the first request open until the second lookup is waiting on it.
         let (first, second) = tokio::join!(
             biased;
-            registry.get_or_fetch(&name, None, async {
+            registry.get_or_fetch(&name, None, async || {
                 tokio::task::yield_now().await;
                 Err(uv_client::ErrorKind::RemotePackageNotFound(name.clone()).into())
             }),
-            registry.get_or_fetch(&name, None, async { Ok(Vec::new()) }),
+            registry.get_or_fetch(&name, None, async || { Ok(Vec::new()) }),
         );
         assert!(first?.is_none());
         assert!(second?.is_none());
 
         let retry = registry
-            .get_or_fetch(&name, None, async { Ok(Vec::new()) })
+            .get_or_fetch(&name, None, async || Ok(Vec::new()))
             .await?;
         assert!(retry.is_some());
         Ok(())

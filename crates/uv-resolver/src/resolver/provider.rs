@@ -225,18 +225,19 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
     ) -> PackageVersionsResult {
         let result = self
             .registry
-            .get_or_fetch(
-                package_name,
-                index,
-                self.fetcher.client().manual(|client, semaphore| {
-                    client.simple_detail(
-                        package_name,
-                        index.map(IndexMetadataRef::from),
-                        self.capabilities,
-                        semaphore,
-                    )
-                }),
-            )
+            .get_or_fetch(package_name, index, async || {
+                self.fetcher
+                    .client()
+                    .manual(|client, semaphore| {
+                        client.simple_detail(
+                            package_name,
+                            index.map(IndexMetadataRef::from),
+                            self.capabilities,
+                            semaphore,
+                        )
+                    })
+                    .await
+            })
             .await;
 
         // If a package is pinned to an explicit index, ignore any `--find-links` entries.
