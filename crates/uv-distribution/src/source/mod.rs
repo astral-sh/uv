@@ -200,6 +200,7 @@ async fn fetch_git_source_tree(
 }
 
 /// Fetch and build a source distribution from a remote source, or from a local cache.
+#[derive(Clone)]
 pub(crate) struct SourceDistributionBuilder<'a, T: BuildContext> {
     build_context: &'a T,
     build_stack: Option<&'a BuildStack>,
@@ -880,83 +881,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         }
 
-        // Otherwise, we either need to build the metadata.
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(
-                source,
-                source_dist_entry.path(),
-                subdirectory,
-                NoSources::None,
-            )
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        // Build the source distribution.
-        let (_disk_filename, _wheel_filename, metadata) = self
-            .build_distribution(
-                source,
-                source_dist_entry.path(),
-                subdirectory,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_dist_entry.path(),
+            subdirectory,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Return the [`Revision`] for a remote URL, refreshing it if necessary.
@@ -1255,77 +1189,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 .await?
         };
 
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(source, source_entry.path(), None, NoSources::None)
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        // Otherwise, we need to build a wheel.
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
-                source,
-                source_entry.path(),
-                None,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_entry.path(),
+            None,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Return the [`Revision`] for a local archive, refreshing it if necessary.
@@ -1993,77 +1866,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         }
 
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(source, source_entry.path(), None, NoSources::None)
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        // Otherwise, we need to build a wheel.
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
-                source,
-                source_entry.path(),
-                None,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_entry.path(),
+            None,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Build a source distribution from a Git repository.
@@ -2820,6 +2632,60 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         source_root: &'path Path,
     ) -> Option<&'path Path> {
         source.is_git_checkout().then_some(source_root)
+    }
+
+    /// Build and cache archive metadata when neither static nor cached metadata is available.
+    async fn build_archive_metadata(
+        &self,
+        source: &BuildableSource<'_>,
+        source_root: &Path,
+        subdirectory: Option<&Path>,
+        hashes: HashDigests,
+        dynamic: bool,
+        cache_shard: &CacheShard,
+        metadata_entry: &CacheEntry,
+    ) -> Result<ArchiveMetadata, Error> {
+        let mut metadata = if let Some(metadata) = self
+            .build_metadata(source, source_root, subdirectory, NoSources::None)
+            .boxed_local()
+            .await?
+        {
+            fs::create_dir_all(metadata_entry.dir())
+                .await
+                .map_err(Error::CacheWrite)?;
+            metadata
+        } else {
+            // Backends without `prepare_metadata_for_build_wheel` require a full wheel build.
+            let task = self
+                .reporter
+                .as_ref()
+                .map(|reporter| reporter.on_build_start(source));
+            let (_, _, metadata) = self
+                .build_distribution(
+                    source,
+                    source_root,
+                    subdirectory,
+                    cache_shard,
+                    NoSources::None,
+                )
+                .await?;
+            if let Some(task) = task
+                && let Some(reporter) = self.reporter.as_ref()
+            {
+                reporter.on_build_complete(source, task);
+            }
+            metadata
+        };
+
+        metadata.dynamic |= dynamic;
+        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
+            .await
+            .map_err(Error::CacheWrite)?;
+
+        Ok(ArchiveMetadata {
+            metadata: Metadata::from_metadata23(metadata),
+            hashes,
+        })
     }
 
     /// Build a source distribution, storing the built wheel in the cache.
