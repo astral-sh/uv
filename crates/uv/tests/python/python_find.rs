@@ -414,6 +414,36 @@ fn python_find_pin() {
 }
 
 #[test]
+fn python_find_virtual_pinned_path() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let python = &context.python_versions[0].1;
+    let pin = context.temp_dir.child(".python-version");
+    pin.write_str(&python.to_string_lossy())?;
+
+    uv_snapshot!(context.filters(), context.python_find().arg("--virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter pinned by `.python-version` is not in a virtual environment
+    ");
+
+    // An explicit interpreter path bypasses discovery.
+    uv_snapshot!(context.filters(), context.python_find().arg("--virtual").arg(python), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.12]
+    ");
+
+    pin.write_str(".venv")?;
+    uv_snapshot!(context.filters(), context.python_find().arg("--no-virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter pinned by `.python-version` is in a virtual environment
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn python_find_pin_arbitrary_name() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
 
@@ -842,6 +872,14 @@ fn python_find_venv() {
         ----- stdout -----
         [TEMP_DIR]/child/.venv/[BIN]/[PYTHON]
         ");
+
+        uv_snapshot!(context.filters(), context.python_find()
+            .arg("--virtual")
+            .env(EnvVars::UV_PYTHON_SEARCH_PATH, &path), @"
+        exit_code: 0 (success)
+        ----- stdout -----
+        [TEMP_DIR]/child/.venv/[BIN]/[PYTHON]
+        ");
     }
 
     // But, if there's an executable _before_ the virtual environment — we prefer that
@@ -857,6 +895,14 @@ fn python_find_venv() {
         exit_code: 0 (success)
         ----- stdout -----
         [PYTHON-3.11]
+        ");
+
+        uv_snapshot!(context.filters(), context.python_find()
+            .arg("--virtual")
+            .env(EnvVars::UV_PYTHON_SEARCH_PATH, &path), @"
+        exit_code: 2 (failure)
+        ----- stderr -----
+        error: No interpreter found in virtual environments
         ");
     }
 }

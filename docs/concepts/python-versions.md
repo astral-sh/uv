@@ -286,7 +286,8 @@ directory is found in the working directory or any of the parent directories or 
 environment variable is set, it will take precedence over any Python executables on the `PATH`.
 
 Use `--virtual` to search only virtual environments. If none match the request, uv exits with an
-error.
+error. If you activate an environment by prepending its executables to `PATH` without setting
+`VIRTUAL_ENV`, only the first Python executable on `PATH` is considered.
 
 ```console
 $ uv python find --virtual
@@ -298,8 +299,8 @@ Use `--no-virtual` (also available as `--system`) to skip virtual environments.
 $ uv python find --no-virtual
 ```
 
-These flags control discovery. If you pass a path to an interpreter or environment, uv uses that
-path directly.
+If you pass a path to an interpreter or environment on the command line, uv uses that path directly.
+A path pinned in `.python-version` must match the requested environment type.
 
 ## Discovery of Python versions
 

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -6,8 +6,10 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
 use uv_fs::Simplified;
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_python_discovery::{
+    ConfigDiscovery, ProjectPythonRequest, PythonInstallation, PythonRequestSource,
+    ScriptInterpreter,
+};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -18,8 +20,6 @@ use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceEr
 
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
-use uv_python_discovery::ProjectPythonRequest;
-use uv_python_discovery::ScriptInterpreter;
 
 /// Find a Python interpreter.
 pub async fn find(
@@ -87,6 +87,30 @@ pub async fn find(
         python_arch,
         cache,
     )?;
+
+    // Path requests bypass discovery filters. Only a path passed on the command line
+    // takes precedence over an explicit environment preference.
+    if let PythonRequestSource::DotPythonVersion(file) = project_python.source()
+        && python_request.is_explicit_system()
+    {
+        if environment_preference == EnvironmentPreference::OnlyVirtual
+            && !python.interpreter().is_virtualenv()
+        {
+            bail!(
+                "The interpreter pinned by `{}` is not in a virtual environment",
+                file.path().user_display()
+            );
+        }
+        if environment_preference == EnvironmentPreference::OnlySystem
+            && python.interpreter().is_virtualenv()
+        {
+            bail!(
+                "The interpreter pinned by `{}` is in a virtual environment",
+                file.path().user_display()
+            );
+        }
+    }
+
     python
         .download_and_warn_if_outdated_prerelease(
             python_request,

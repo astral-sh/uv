@@ -170,6 +170,11 @@ impl ProjectPythonRequest {
         })
     }
 
+    /// The source of the selected Python request.
+    pub fn source(&self) -> &PythonRequestSource {
+        &self.source
+    }
+
     pub fn requires_python(&self) -> Option<&RequiresPython> {
         self.requirement
             .as_ref()
