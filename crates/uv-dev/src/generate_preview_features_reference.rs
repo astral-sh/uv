@@ -423,7 +423,7 @@ mod tests {
 
         ### `system-certs-default` {#system-certs-default}
 
-        Enables [system certificates](../concepts/authentication/certificates.md) by default.
+        Enables [system certificates](../concepts/authentication/certificates.md) by default on Linux.
 
         ### `target-workspace-discovery` {#target-workspace-discovery}
 

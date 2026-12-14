@@ -521,12 +521,11 @@ fn help_subcommand() {
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              uv uses system certificates by default on macOS and Windows. On Linux, enable the
+              `system-certs-default` preview feature to use system certificates by default.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              Otherwise, uv uses bundled Mozilla root certificates. Use `--no-system-certs` to select
+              the bundled certificates explicitly.
 
           --offline
               Disable network access.
@@ -822,12 +821,11 @@ fn help_subsubcommand() {
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              uv uses system certificates by default on macOS and Windows. On Linux, enable the
+              `system-certs-default` preview feature to use system certificates by default.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              Otherwise, uv uses bundled Mozilla root certificates. Use `--no-system-certs` to select
+              the bundled certificates explicitly.
 
           --offline
               Disable network access.

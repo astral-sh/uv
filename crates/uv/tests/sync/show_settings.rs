@@ -20,7 +20,7 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env(EnvVars::UV_SYSTEM_CERTS, "0")
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -4069,15 +4069,6 @@ fn preview_features() {
 
     let preview = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version()).arg("--show-settings").arg("--preview"), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
-             offline: Disabled,
-    -        system_certs: false,
-    +        system_certs: true,
-             custom_certificates: [CERTIFICATES],
-             http_proxy: None,
-             https_proxy: None,
-    ...
          },
          show_settings: true,
          preview: Preview {
@@ -5028,6 +5019,14 @@ fn offline_env_false_overrides_config() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn system_certs_command(context: &TestContext) -> Command {
+    let mut command = add_shared_args(context.version());
+    command
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS);
+    command
+}
+
 #[test]
 fn system_certs_cli_overrides_env() {
     let context = uv_test::test_context_with_versions!(&[]);
@@ -5125,17 +5124,13 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.command())
-            .args(["cache", "dir", "--show-settings"])
-            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        system_certs_command(&context).arg("--no-system-certs")
     );
 
     let config = context.temp_dir.child("uv.toml");
     config.write_str("system-certs = true\n")?;
 
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
-        .args(["cache", "dir", "--show-settings"])
-        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+    diff_uv_snapshot!(context.filters(), &baseline, system_certs_command(&context), @"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
@@ -5153,84 +5148,59 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            add_shared_args(context.command())
-                .args(["cache", "dir", "--show-settings"])
-                .env(EnvVars::UV_SYSTEM_CERTS, "0")
+            system_certs_command(&context).env(EnvVars::UV_SYSTEM_CERTS, "0")
         )
     );
 
     Ok(())
 }
 
-/// Verify that `--preview-features system-certs-default` enables system certificates by default,
-/// and that explicit CLI flags still override it.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Configuration tests are not yet supported on Windows"
-)]
-fn system_certs_default_preview_feature() {
-    let context = uv_test::test_context!("3.12");
-
+fn system_certs_platform_default() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows)) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
+        system_certs_command(&context).arg(expected)
     );
 
-    // With the preview feature enabled, system_certs defaults to true.
-    let preview = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--preview-features")
-        .arg("system-certs-default"), @"
-    ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
-             offline: Disabled,
-    -        system_certs: false,
-    +        system_certs: true,
-             custom_certificates: [CERTIFICATES],
-             http_proxy: None,
-             https_proxy: None,
-    ...
-         },
-         show_settings: true,
-         preview: Preview {
-    -        flags: [],
-    +        flags: [
-    +            SystemCertsDefault,
-    +        ],
-         },
-         python_preference: Managed,
-         python_arch: None,
-    ...
-    "
+    diff_uv_snapshot!(context.filters(), &baseline, system_certs_command(&context), @"");
+}
+
+#[test]
+fn system_certs_default_preview_feature() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let preview = || {
+        let mut command = system_certs_command(&context);
+        command.args(["--preview-features", "system-certs-default"]);
+        command
+    };
+    let expected = if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(context.filters(), preview().arg(expected));
+    diff_uv_snapshot!(context.filters(), &baseline, preview(), @"");
+
+    let disabled = capture_uv_snapshot!(context.filters(), preview().arg("--no-system-certs"));
+    diff_uv_snapshot!(
+        context.filters(),
+        &disabled,
+        preview().env(EnvVars::UV_SYSTEM_CERTS, "false"),
+        @""
     );
 
-    // Explicit `--no-system-certs` overrides the preview feature default.
-    let disabled = diff_uv_snapshot!(context.filters(), &preview, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--preview-features")
-        .arg("system-certs-default")
-        .arg("--no-system-certs"), @"
-    ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
-             offline: Disabled,
-    -        system_certs: true,
-    +        system_certs: false,
-             custom_certificates: [CERTIFICATES],
-             http_proxy: None,
-             https_proxy: None,
-    ...
-    "
-    );
-
-    // Environment variables should still be able to disable system certificates.
-    diff_uv_snapshot!(context.filters(), &disabled, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--preview-features")
-        .arg("system-certs-default")
-        .env(EnvVars::UV_SYSTEM_CERTS, "false"), @"");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("system-certs = false\n")?;
+    diff_uv_snapshot!(context.filters(), &disabled, preview(), @"");
+    Ok(())
 }
 
 /// Track the interactions between `upgrade` and `upgrade-package` across the `uv pip` CLI and a

@@ -277,10 +277,10 @@ pub struct GlobalOptions {
     pub required_version: Option<RequiredVersion>,
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
+    /// uv uses system certificates by default on macOS and Windows, and on Linux with the
+    /// `system-certs-default` preview feature. Otherwise, uv uses bundled Mozilla root certificates.
     #[option(
-        default = "false",
+        default = "true (macOS and Windows) or false (other platforms)",
         value_type = "bool",
         uv_toml_only = true,
         example = r#"

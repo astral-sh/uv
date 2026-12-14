@@ -17,17 +17,23 @@ uv supports the following X.509 certificate signature algorithms:
 
 ## System certificates
 
-By default, uv uses bundled Mozilla root certificates for TLS verification. In some cases, you may
-want to use the platform's native certificate store instead — for example, if you're relying on a
-corporate trust root (e.g., for a mandatory proxy) that's included in your system's certificate
-store.
+On macOS and Windows, uv uses the system certificate store by default. This lets uv trust roots
+installed by your organization, such as a certificate for a corporate proxy.
 
-To use system certificates, pass the [`--system-certs`](../../reference/cli.md#uv) flag, set the
-[`UV_SYSTEM_CERTS`](../../reference/environment.md#uv_system_certs) environment variable to `true`,
-or set [`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
+On Linux, uv uses bundled Mozilla root certificates by default. Enable the
+[`system-certs-default`](../preview.md#system-certs-default) preview feature
+to try system certificates by default. Other platforms use bundled Mozilla roots by default.
 
-To enable system certificates by default, enable the
-[`system-certs-default`](../preview.md#available-preview-features) preview feature.
+!!! warning
+
+    When using system certificates, uv does not fall back to bundled roots. Minimal Linux
+    containers may need to install `ca-certificates` before enabling the preview.
+
+To use system certificates explicitly, pass [`--system-certs`](../../reference/cli.md#uv), set
+[`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or set
+[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`. To use bundled
+Mozilla roots, pass `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
+These settings take precedence over the platform and preview defaults.
 
 When using system certificates, certificate verification is performed by
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier), which delegates to

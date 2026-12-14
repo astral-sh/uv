@@ -337,7 +337,11 @@ impl NetworkSettings {
         let system_certs = flag(args.system_certs, args.no_system_certs, "system-certs")?
             .or(environment.system_certs.value)
             .or_else(|| workspace.and_then(|workspace| workspace.globals.system_certs))
-            .unwrap_or(preview.is_enabled(PreviewFeature::SystemCertsDefault));
+            .unwrap_or_else(|| {
+                cfg!(any(target_os = "macos", windows))
+                    || (cfg!(target_os = "linux")
+                        && preview.is_enabled(PreviewFeature::SystemCertsDefault))
+            });
 
         let allow_insecure_host = args
             .allow_insecure_host
