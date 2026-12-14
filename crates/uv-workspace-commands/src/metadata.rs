@@ -10,7 +10,6 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroupsWithDefaults, DryRun, MetadataOutputVersion,
     Modifications,
 };
-use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::{
     LinkErrorReporting, ProjectEnvironment, ProjectEnvironmentPolicy, ProjectEnvironmentTarget,
@@ -18,7 +17,7 @@ use uv_environment_operations::{
 };
 use uv_lock::{Lock, Metadata, Package};
 use uv_lock_operations::{
-    DiscoveredProject, FrozenWorkspace, LockError, LockMode, LockOperation, LockTarget,
+    DiscoveredProject, FrozenWorkspace, LockError, LockMode, LockOperation, LockState, LockTarget,
 };
 use uv_preview::{Preview, PreviewFeature};
 use uv_python_discovery::ConfigDiscovery;
@@ -97,7 +96,7 @@ pub async fn metadata(
 
     // Don't enable any groups' requires-python for interpreter discovery.
     let groups = DependencyGroupsWithDefaults::none();
-    let state = UniversalState::default();
+    let state = LockState::default();
 
     let resolved_lock;
     let lock: &Lock = match &source {
@@ -302,7 +301,7 @@ pub async fn metadata(
             &environment,
             &settings,
             &client_builder,
-            &state,
+            state.shared(),
             &concurrency,
             cache,
             workspace_cache,

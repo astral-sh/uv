@@ -13,7 +13,6 @@ pub use reporter::Reporter;
 pub use source::{StaticMetadataDatabase, prune};
 pub use variant::supported_variant_properties;
 
-mod archive;
 mod diagnostics;
 mod distribution_database;
 mod download;

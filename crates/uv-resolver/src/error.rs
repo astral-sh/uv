@@ -22,6 +22,7 @@ use uv_pypi_types::ParsedUrl;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
+use crate::Options;
 use crate::candidate_selector::CandidateSelector;
 use crate::dependency_provider::UvDependencyProvider;
 use crate::fork_indexes::ForkIndexes;
@@ -34,9 +35,8 @@ use crate::pubgrub::{
 use crate::python_requirement::PythonRequirement;
 use crate::resolution::ConflictingDistributionError;
 use crate::resolver::{
-    MetadataUnavailable, ResolverEnvironment, UnavailablePackage, UnavailableReason,
+    MetadataUnavailable, ResolverEnvironment, ResolverIndex, UnavailablePackage, UnavailableReason,
 };
-use crate::{InMemoryIndex, Options};
 
 #[derive(DebugNoInline, thiserror::Error)]
 pub enum ResolveError {
@@ -426,7 +426,7 @@ fn narrow_to_known(set: &Range<Version>, versions: &[Version]) -> Range<Version>
 /// A wrapper around [`pubgrub::error::NoSolutionError`] that displays a resolution failure report.
 pub struct NoSolutionError {
     error: StackSafeErrorTree,
-    index: InMemoryIndex,
+    index: Arc<ResolverIndex>,
     /// The versions that were available for each package after `exclude-newer` filtering.
     ///
     /// For versions available before filtering, see [`NoSolutionError::available_versions`].
@@ -461,7 +461,7 @@ impl NoSolutionError {
     /// Create a new [`NoSolutionError`] from a [`pubgrub::NoSolutionError`].
     pub(crate) fn new(
         error: pubgrub::NoSolutionError<UvDependencyProvider>,
-        index: InMemoryIndex,
+        index: Arc<ResolverIndex>,
         included_versions: FxHashMap<PackageName, BTreeSet<Version>>,
         available_versions: FxHashMap<PackageName, BTreeSet<Version>>,
         available_indexes: FxHashMap<PackageName, BTreeSet<IndexUrl>>,

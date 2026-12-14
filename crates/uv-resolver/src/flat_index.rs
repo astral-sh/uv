@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use tracing::instrument;
 
 use uv_cache::Cache;
 use uv_client::{
-    FlatIndexClient, FlatIndexEntries, FlatIndexEntry, FlatIndexError, RegistryClient,
+    FlatIndexClient, FlatIndexEntries, FlatIndexError, FlatIndexPackage, RegistryClient,
 };
 use uv_configuration::BuildOptions;
 use uv_distribution_filename::{DistFilename, SourceDistFilename, WheelFilename};
@@ -29,7 +30,7 @@ use crate::prioritized_distribution::{
 #[derive(Debug, Clone, Default)]
 pub struct FlatIndex {
     /// Entries are ranked using each resolver's platform and hash policies when requested.
-    index: FxHashMap<PackageName, Vec<FlatIndexEntry>>,
+    index: FxHashMap<PackageName, Arc<FlatIndexPackage>>,
     /// Whether any `--find-links` entries could not be resolved due to a lack of network
     /// connectivity.
     offline: bool,
@@ -52,22 +53,13 @@ impl FlatIndex {
     /// Collect all files from a `--find-links` target into a [`FlatIndex`].
     #[instrument(skip_all)]
     fn from_entries(entries: FlatIndexEntries) -> Self {
-        let mut index = FxHashMap::<PackageName, Vec<FlatIndexEntry>>::default();
-        let (entries, offline) = entries.into_parts();
-
-        for entry in entries {
-            index
-                .entry(entry.filename().name().clone())
-                .or_default()
-                .push(entry);
-        }
-
+        let (index, offline) = entries.into_packages();
         Self { index, offline }
     }
 
     /// Get the unfiltered entries for the given package name.
-    pub(crate) fn get(&self, package_name: &PackageName) -> Option<&[FlatIndexEntry]> {
-        self.index.get(package_name).map(Vec::as_slice)
+    pub(crate) fn get(&self, package_name: &PackageName) -> Option<&Arc<FlatIndexPackage>> {
+        self.index.get(package_name)
     }
 
     /// Whether any `--find-links` entries could not be resolved due to a lack of network
@@ -82,62 +74,67 @@ impl FlatIndex {
 #[derive(Debug, Clone, Default)]
 pub struct FlatDistributions(BTreeMap<Version, PrioritizedDist>);
 
-impl FlatDistributions {
-    /// Rank the entries for a package using the resolver's platform and hash policies.
-    #[instrument(skip_all)]
-    pub(crate) fn from_entries(
-        entries: impl IntoIterator<Item = FlatIndexEntry>,
-        tags: Option<&Tags>,
-        hasher: &HashStrategy,
+/// The current resolver's policy for ranking a package's flat-index files.
+#[derive(Debug)]
+pub(crate) struct FlatVersions {
+    package: Arc<FlatIndexPackage>,
+    tags: Option<Tags>,
+    hasher: HashStrategy,
+    no_binary: bool,
+    no_build: bool,
+    minimum_libc_version: Option<MinimumLibcVersion>,
+}
+
+impl FlatVersions {
+    pub(crate) fn new(
+        package: Arc<FlatIndexPackage>,
+        name: &PackageName,
+        tags: Option<Tags>,
+        hasher: HashStrategy,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) -> Self {
-        let mut distributions = Self::default();
-        for entry in entries {
-            let (filename, file, index) = entry.into_parts();
+        Self {
+            package,
+            tags,
+            hasher,
+            no_binary: build_options.no_binary_package(name),
+            no_build: build_options.no_build_package(name),
+            minimum_libc_version,
+        }
+    }
+
+    pub(crate) fn versions(&self) -> impl ExactSizeIterator<Item = &Version> {
+        self.package.versions()
+    }
+
+    /// Rank only the files of the selected version.
+    pub(crate) fn prioritize(&self, version: &Version) -> PrioritizedDist {
+        let mut dist = PrioritizedDist::default();
+        for entry in self.package.files(version) {
+            let (filename, file, index) = entry.clone().into_parts();
             match filename {
-                IndexEntryFilename::DistFilename(filename) => distributions.add_file(
-                    file,
-                    filename,
-                    tags,
-                    hasher,
-                    build_options,
-                    index,
-                    minimum_libc_version,
-                ),
+                IndexEntryFilename::DistFilename(filename) => {
+                    self.add_file(&mut dist, file, filename, index);
+                }
                 IndexEntryFilename::VariantJson(filename) => {
-                    distributions
-                        .0
-                        .entry(filename.version.clone())
-                        .or_default()
-                        .insert_variants_json(RegistryVariantsJson {
-                            filename,
-                            file,
-                            index,
-                        });
+                    dist.insert_variants_json(RegistryVariantsJson {
+                        filename,
+                        file,
+                        index,
+                    });
                 }
             }
         }
-        // Metadata alone does not make a package version installable.
-        distributions.0.retain(|_, dist| !dist.is_empty());
-        distributions
+        dist
     }
 
-    /// Returns an [`Iterator`] over the distributions.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Version, &PrioritizedDist)> {
-        self.0.iter()
-    }
-
-    /// Add the given [`VerbatimFile`] to the [`FlatDistributions`] for the given package.
     fn add_file(
-        &mut self,
+        &self,
+        priority_dist: &mut PrioritizedDist,
         file: VerbatimFile,
         filename: DistFilename,
-        tags: Option<&Tags>,
-        hasher: &HashStrategy,
-        build_options: &BuildOptions,
         index: IndexUrl,
-        minimum_libc_version: Option<MinimumLibcVersion>,
     ) {
         let file = file.assume_canonical();
 
@@ -145,61 +142,39 @@ impl FlatDistributions {
         // for wheels, we read it lazily only when selected.
         match filename {
             DistFilename::WheelFilename(filename) => {
-                let version = filename.version.clone();
-
-                let compatibility = Self::wheel_compatibility(
-                    &filename,
-                    file.hashes.as_slice(),
-                    tags,
-                    hasher,
-                    build_options,
-                );
+                let compatibility = self.wheel_compatibility(&filename, file.hashes.as_slice());
                 let dist = RegistryBuiltWheel {
                     filename,
                     file: Box::new(file),
                     index,
                     size_is_authoritative: false,
                 };
-                self.0.entry(version).or_default().insert_built(
-                    dist,
-                    vec![],
-                    compatibility,
-                    minimum_libc_version,
-                );
+                priority_dist.insert_built(dist, vec![], compatibility, self.minimum_libc_version);
             }
             DistFilename::SourceDistFilename(filename) => {
-                let compatibility = Self::source_dist_compatibility(
-                    &filename,
-                    file.hashes.as_slice(),
-                    hasher,
-                    build_options,
-                );
+                let compatibility =
+                    self.source_dist_compatibility(&filename, file.hashes.as_slice());
                 let dist = RegistrySourceDist {
-                    name: filename.name.clone(),
-                    version: filename.version.clone(),
+                    name: filename.name,
+                    version: filename.version,
                     ext: filename.extension,
                     file: Box::new(file),
                     index,
                     wheels: vec![],
                     size_is_authoritative: false,
                 };
-                self.0.entry(filename.version).or_default().insert_source(
-                    dist,
-                    vec![],
-                    compatibility,
-                );
+                priority_dist.insert_source(dist, vec![], compatibility);
             }
         }
     }
 
     fn source_dist_compatibility(
+        &self,
         filename: &SourceDistFilename,
         hashes: &[HashDigest],
-        hasher: &HashStrategy,
-        build_options: &BuildOptions,
     ) -> SourceDistCompatibility {
         // Check if source distributions are allowed for this package.
-        if build_options.no_build_package(&filename.name) {
+        if self.no_build {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NoBuild);
         }
 
@@ -212,7 +187,8 @@ impl FlatDistributions {
         }
 
         let hash = HashComparison::compare(
-            hasher.hashes_for_package(&filename.name, &filename.version),
+            self.hasher
+                .hashes_for_package(&filename.name, &filename.version),
             hashes,
         );
 
@@ -220,11 +196,9 @@ impl FlatDistributions {
     }
 
     fn wheel_compatibility(
+        &self,
         filename: &WheelFilename,
         hashes: &[HashDigest],
-        tags: Option<&Tags>,
-        hasher: &HashStrategy,
-        build_options: &BuildOptions,
     ) -> WheelCompatibility {
         if filename.variant().is_some() && !uv_preview::is_enabled(PreviewFeature::WheelVariants) {
             return WheelCompatibility::Incompatible(IncompatibleWheel::Tag(
@@ -232,12 +206,12 @@ impl FlatDistributions {
             ));
         }
         // Check if binaries are allowed for this package.
-        if build_options.no_binary_package(&filename.name) {
+        if self.no_binary {
             return WheelCompatibility::Incompatible(IncompatibleWheel::NoBinary);
         }
 
         // Determine a compatibility for the wheel based on tags.
-        let priority = match tags {
+        let priority = match &self.tags {
             Some(tags) => match filename.tag_compatibility(tags) {
                 TagCompatibility::Incompatible(tag) => {
                     return WheelCompatibility::Incompatible(IncompatibleWheel::Tag(tag));
@@ -248,7 +222,8 @@ impl FlatDistributions {
         };
 
         let hash = HashComparison::compare(
-            hasher.hashes_for_package(&filename.name, &filename.version),
+            self.hasher
+                .hashes_for_package(&filename.name, &filename.version),
             hashes,
         );
 

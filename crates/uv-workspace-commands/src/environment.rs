@@ -10,7 +10,7 @@ use uv_configuration::{
     Concurrency, DependencyGroups, DependencyGroupsWithDefaults, DryRun, ExtrasSpecification,
     ExtrasSpecificationWithDefaults, InstallOptions, Modifications, Reinstall,
 };
-use uv_dispatch::UniversalState;
+use uv_dispatch::SharedState;
 use uv_distribution_types::{Dist, InstalledDist, Name, ResolvedDist};
 use uv_environment_operations::install_target::InstallTarget;
 use uv_environment_operations::malware::MalwareCheckContext;
@@ -45,7 +45,7 @@ pub(super) async fn collect_environment(
     venv: &PythonEnvironment,
     settings: &ResolverSettings,
     client_builder: &BaseClientBuilder<'_>,
-    state: &UniversalState,
+    state: &SharedState,
     concurrency: &Concurrency,
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
@@ -93,7 +93,7 @@ pub(super) async fn collect_environment(
             None,
             installer_settings,
             client_builder,
-            &state.fork(),
+            state,
             Box::new(DefaultInstallLogger),
             false,
             concurrency,

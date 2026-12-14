@@ -11,7 +11,7 @@ use uv_preview::Preview;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_requirements::{NamedRequirementsResolver, partition_requirements};
 use uv_resolve_operations::reporters::ResolverReporter;
-use uv_resolver::FlatIndex;
+use uv_resolver::{FlatIndex, InMemoryIndex};
 use uv_settings::ResolverSettings;
 use uv_torch::TorchStrategy;
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -141,7 +141,7 @@ pub(super) async fn resolve_names(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -159,11 +159,12 @@ pub(super) async fn resolve_names(
         preview,
     );
 
-    // Resolve the unnamed requirements.
+    // Name discovery can read a source archive without collecting the hash required
+    // by a tool lock. Keep this metadata local to the lookup.
     requirements.extend(
         NamedRequirementsResolver::new(
             &hasher,
-            state.index(),
+            &InMemoryIndex::default(),
             DistributionDatabase::new(
                 &client,
                 &build_dispatch,

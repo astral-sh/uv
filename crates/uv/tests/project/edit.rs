@@ -34,6 +34,7 @@ use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
+use uv_test::packse::PackseServer;
 use uv_test::{uv_snapshot, venv_bin_path};
 
 /// Add a PyPI requirement.
@@ -14773,6 +14774,65 @@ fn add_optional_normalize() -> Result<()> {
     "#
     );
 
+    Ok(())
+}
+
+/// Adding a lower bound requires a second lock, which should reuse the original
+/// registry listing even if the HTTP cache cannot store it.
+#[tokio::test]
+async fn add_bounds_reuses_registry_listing() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let files = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        sdist = false
+    "#})?;
+    let filename = "demo-1.0.0-py3-none-any.whl";
+    let url = files.file_url(filename);
+    let index = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/demo/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_raw(format!(r#"<a href="{url}">{filename}</a>"#), "text/html"),
+        )
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    uv_snapshot!(context.filters(), context.add()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env(EnvVars::UV_DEFAULT_INDEX, index.uri())
+        .arg("--no-sync")
+        .arg("demo"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("pyproject.toml"), @r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "demo>=1.0.0",
+        ]
+
+        [[tool.uv.index]]
+        url = "http://[LOCALHOST]/"
+        default = true
+        "#);
+    });
     Ok(())
 }
 

@@ -18,7 +18,7 @@ use uv_configuration::{
     DevMode, DryRun, EditableMode, ExtrasSpecification, ExtrasSpecificationWithDefaults,
     GitLfsSetting, InstallOptions, Modifications, NoSources,
 };
-use uv_dispatch::{BuildDispatch, PlatformState, UniversalState};
+use uv_dispatch::BuildDispatch;
 use uv_distribution::{DistributionDatabase, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
     Identifier, Index, IndexLocations, IndexName, IndexUrl, NameRequirementSpecification,
@@ -34,7 +34,7 @@ use uv_errors::HintOrdering;
 use uv_fs::Simplified;
 use uv_git::store_credentials;
 use uv_install_operations::loggers::DefaultInstallLogger;
-use uv_lock_operations::{LockError, LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockError, LockMode, LockSession, LockState, LockTarget};
 use uv_normalize::{DEV_DEPENDENCIES, DefaultExtras, DefaultGroups, ExtraName, PackageName};
 use uv_pep508::{MarkerTree, VersionOrUrl};
 use uv_preview::Preview;
@@ -54,7 +54,7 @@ use uv_requirements::{
 };
 use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
-use uv_resolver::FlatIndex;
+use uv_resolver::{FlatIndex, InMemoryIndex};
 use uv_scripts::Pep723Script;
 use uv_settings::{
     FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
@@ -404,7 +404,7 @@ pub async fn add(
     .await?;
 
     // Initialize any shared state.
-    let state = PlatformState::default();
+    let lock_state = LockState::default();
 
     // Resolve any unnamed requirements.
     let requirements = {
@@ -498,7 +498,7 @@ pub async fn add(
                 &settings.resolver.index_locations,
                 &flat_index,
                 &settings.resolver.dependency_metadata,
-                state.clone().into_inner(),
+                lock_state.shared(),
                 settings.resolver.index_strategy,
                 &settings.resolver.config_setting,
                 &settings.resolver.config_settings_package,
@@ -520,7 +520,7 @@ pub async fn add(
             requirements.extend(
                 NamedRequirementsResolver::new(
                     &hasher,
-                    state.index(),
+                    &InMemoryIndex::default(),
                     DistributionDatabase::new(
                         &client,
                         &build_dispatch,
@@ -785,9 +785,6 @@ pub async fn add(
     // Update the `pypackage.toml` in-memory.
     let target = target.update(&content, &WorkspaceCache::default())?;
 
-    // Use separate state for locking and syncing.
-    let lock_state = state.fork();
-    let sync_state = state;
     let python_minor = python_target.interpreter().python_minor();
 
     match Box::pin(lock_and_sync(
@@ -796,7 +793,6 @@ pub async fn add(
         &mut toml,
         &edits,
         lock_state,
-        sync_state,
         lock_check,
         no_install_project,
         only_install_project,
@@ -1083,8 +1079,7 @@ async fn lock_and_sync(
     python_target: &PythonTarget,
     toml: &mut PyProjectTomlMut,
     edits: &[DependencyEdit],
-    mut lock_state: UniversalState,
-    sync_state: PlatformState,
+    mut lock_state: LockState,
     lock_check: LockCheck,
     no_install_project: bool,
     only_install_project: bool,
@@ -1129,28 +1124,27 @@ async fn lock_and_sync(
         }
         EditTarget::Script(..) => BTreeSet::new(),
     };
+    let mode = if let LockCheck::Enabled(lock_check) = lock_check {
+        LockMode::Locked(python_target.interpreter(), lock_check)
+    } else if dry_run {
+        LockMode::DryRun(python_target.interpreter())
+    } else {
+        LockMode::Write(python_target.interpreter())
+    };
+    let mut session = LockSession::new(mode, &settings.resolver, client_builder, cache);
     let mut lock = Box::pin(
-        LockOperation::new(
-            if let LockCheck::Enabled(lock_check) = lock_check {
-                LockMode::Locked(python_target.interpreter(), lock_check)
-            } else if dry_run {
-                LockMode::DryRun(python_target.interpreter())
-            } else {
-                LockMode::Write(python_target.interpreter())
-            },
-            &settings.resolver,
-            client_builder,
-            &lock_state,
-            Box::new(DefaultResolveLogger),
-            concurrency,
-            cache,
-            &WorkspaceCache::default(),
-            printer,
-            preview,
-        )
-        .with_constraints(constraints.clone())
-        .with_first_party_exclusions(first_party_exclusions.clone())
-        .execute((&target).into()),
+        session
+            .operation(
+                &lock_state,
+                Box::new(DefaultResolveLogger),
+                concurrency,
+                &WorkspaceCache::default(),
+                printer,
+                preview,
+            )
+            .with_constraints(constraints.clone())
+            .with_first_party_exclusions(first_party_exclusions.clone())
+            .execute((&target).into()),
     )
     .await?
     .into_lock();
@@ -1260,32 +1254,26 @@ async fn lock_and_sync(
             // If the file was modified, we have to lock again, though the only expected change is
             // the addition of the minimum version specifiers.
             lock = Box::pin(
-                LockOperation::new(
-                    if let LockCheck::Enabled(lock_check) = lock_check {
-                        LockMode::Locked(python_target.interpreter(), lock_check)
-                    } else if dry_run {
-                        LockMode::DryRun(python_target.interpreter())
-                    } else {
-                        LockMode::Write(python_target.interpreter())
-                    },
-                    &settings.resolver,
-                    client_builder,
-                    &lock_state,
-                    Box::new(SummaryResolveLogger),
-                    concurrency,
-                    cache,
-                    &WorkspaceCache::default(),
-                    printer,
-                    preview,
-                )
-                .with_constraints(constraints)
-                .with_first_party_exclusions(first_party_exclusions)
-                .execute((&target).into()),
+                session
+                    .operation(
+                        &lock_state,
+                        Box::new(SummaryResolveLogger),
+                        concurrency,
+                        &WorkspaceCache::default(),
+                        printer,
+                        preview,
+                    )
+                    .with_constraints(constraints)
+                    .with_first_party_exclusions(first_party_exclusions)
+                    .execute((&target).into()),
             )
             .await?
             .into_lock();
         }
     }
+
+    // Release the cached registry listings before installing the locked packages.
+    drop(session);
 
     let EditTarget::Project(project) = target else {
         // If we're not adding to a project, exit early.
@@ -1315,7 +1303,7 @@ async fn lock_and_sync(
         None,
         settings.into(),
         client_builder,
-        &sync_state,
+        lock_state.shared(),
         Box::new(DefaultInstallLogger),
         installer_metadata,
         concurrency,

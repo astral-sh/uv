@@ -11,7 +11,6 @@ use uv_configuration::{
     ActiveEnvironment, ColorChoice, Concurrency, DependencyGroups, DependencyGroupsWithDefaults,
     DryRun, ExtrasSpecification, InstallOptions, Modifications,
 };
-use uv_dispatch::UniversalState;
 use uv_environment_operations::environment::CachedEnvironment;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
@@ -21,7 +20,7 @@ use uv_environment_operations::{
 };
 use uv_fs::normalize_path;
 use uv_install_operations::loggers::SummaryInstallLogger;
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockState, LockTarget};
 use uv_normalize::{DEV_DEPENDENCIES, DefaultExtras, PackageName};
 use uv_preview::{Preview, PreviewFeature};
 use uv_python_discovery::ConfigDiscovery;
@@ -383,7 +382,7 @@ pub async fn check(
             .into_environment()?
         };
 
-        let state = UniversalState::default();
+        let state = LockState::default();
         let lock_target = LockTarget::Script(script);
         // Scripts always run in an isolated environment, so `--no-sync` has no effect.
         let _environment_lock = venv
@@ -393,7 +392,6 @@ pub async fn check(
                 tracing::warn!("Failed to acquire environment lock: {err}");
             })
             .ok();
-        let sync_state = state.fork();
         let mode = if let Some(frozen_source) = frozen {
             LockMode::Frozen(frozen_source.into())
         } else if let LockCheck::Enabled(lock_check) = lock_check {
@@ -459,7 +457,7 @@ pub async fn check(
             None,
             (&settings).into(),
             &client_builder,
-            &sync_state,
+            state.shared(),
             Box::new(SummaryInstallLogger),
             installer_metadata,
             &concurrency,
@@ -557,7 +555,7 @@ pub async fn check(
             .as_ref()
             .unwrap_or_else(|| venv.interpreter());
 
-        let state = UniversalState::default();
+        let state = LockState::default();
         // Keep the environment locked through synchronization and metadata collection.
         let _environment_lock;
         if !no_sync {
@@ -641,7 +639,6 @@ pub async fn check(
                     &settings.resolver.build_options,
                 )?;
                 store_credentials_from_target(target, &client_builder)?;
-                let ty_state = state.fork();
                 let environment = match CachedEnvironment::from_locked_resolution(
                     &resolution,
                     result
@@ -651,7 +648,7 @@ pub async fn check(
                     &settings,
                     &malware_settings,
                     &client_builder,
-                    &ty_state,
+                    state.shared(),
                     Box::new(SummaryInstallLogger),
                     installer_metadata,
                     &concurrency,
@@ -674,7 +671,6 @@ pub async fn check(
         if no_sync {
             debug!("Skipping environment synchronization due to `--no-sync`");
         } else {
-            let sync_state = state.fork();
             match sync_from_lock(
                 target,
                 &venv,
@@ -686,7 +682,7 @@ pub async fn check(
                 None,
                 (&settings).into(),
                 &client_builder,
-                &sync_state,
+                state.shared(),
                 Box::new(SummaryInstallLogger),
                 installer_metadata,
                 &concurrency,

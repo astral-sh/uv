@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use tracing::debug;
 
+use uv_auth::Credentials;
 use uv_cache::{Cache, Refresh};
-use uv_client::{BaseClientBuilder, RegistryClientBuilder};
+use uv_client::{BaseClientBuilder, RegistryClient, RegistryClientBuilder};
 use uv_command_support::Printer;
 use uv_configuration::{
     Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall, Upgrade,
 };
-use uv_dispatch::{BuildDispatch, UniversalState};
+use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
-    HashOutput, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
+    HashOutput, IndexUrl, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
     UnresolvedRequirementSpecification,
 };
 use uv_git::ResolvedRepositoryReference;
@@ -28,7 +30,8 @@ use uv_resolve_operations::locked_requirements::{LockedRequirements, read_lock_r
 use uv_resolve_operations::loggers::{ResolveLogger, SummaryResolveLogger};
 use uv_resolve_operations::reporters::ResolverReporter;
 use uv_resolver::{
-    FlatIndex, OptionsBuilder, PythonRequirement, ResolverEnvironment, UniversalMarker,
+    FlatIndex, InMemoryIndex, OptionsBuilder, PythonRequirement, ResolverEnvironment,
+    UniversalMarker,
 };
 use uv_settings::{LockedSource, ResolverSettings};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -40,6 +43,30 @@ use crate::{
     LockError, LockMismatchReason, LockTarget, LockValidationError, MissingLockfileSource,
     ValidatedLock,
 };
+
+/// State retained between lock operations on the same project.
+#[derive(Default)]
+pub struct LockState {
+    shared: SharedState,
+    index: InMemoryIndex,
+}
+
+impl LockState {
+    /// State that can also be used for building and installing the locked packages.
+    pub fn shared(&self) -> &SharedState {
+        &self.shared
+    }
+
+    /// Distribution metadata used to validate and resolve the lock.
+    pub fn index(&self) -> &InMemoryIndex {
+        &self.index
+    }
+
+    /// Access the metadata index to invalidate a project after editing its requirements.
+    pub fn index_mut(&mut self) -> &mut InMemoryIndex {
+        &mut self.index
+    }
+}
 
 /// The result of running a lock operation.
 #[derive(Debug, Clone)]
@@ -105,6 +132,69 @@ pub enum LockMode<'env> {
     Frozen(MissingLockfileSource),
 }
 
+/// Consecutive lock operations that use the same interpreter and client configuration.
+///
+/// Retain registry listings when an edit requires a second resolution. The lock state
+/// and workspace cache can be updated independently between operations.
+pub struct LockSession<'env> {
+    mode: LockMode<'env>,
+    settings: &'env ResolverSettings,
+    client_builder: &'env BaseClientBuilder<'env>,
+    cache: &'env Cache,
+    client: SessionClient,
+}
+
+enum SessionClient {
+    Uninitialized,
+    Ready {
+        lock_path: PathBuf,
+        credentials: Vec<(IndexUrl, Credentials)>,
+        client: Box<RegistryClient>,
+    },
+}
+
+impl<'env> LockSession<'env> {
+    pub fn new(
+        mode: LockMode<'env>,
+        settings: &'env ResolverSettings,
+        client_builder: &'env BaseClientBuilder<'env>,
+        cache: &'env Cache,
+    ) -> Self {
+        Self {
+            mode,
+            settings,
+            client_builder,
+            cache,
+            client: SessionClient::Uninitialized,
+        }
+    }
+
+    pub fn operation<'op>(
+        &'op mut self,
+        state: &'op LockState,
+        logger: Box<dyn ResolveLogger>,
+        concurrency: &'op Concurrency,
+        workspace_cache: &'op WorkspaceCache,
+        printer: Printer,
+        preview: Preview,
+    ) -> LockOperation<'op> {
+        let mut operation = LockOperation::new(
+            self.mode,
+            self.settings,
+            self.client_builder,
+            state,
+            logger,
+            concurrency,
+            self.cache,
+            workspace_cache,
+            printer,
+            preview,
+        );
+        operation.session_client = Some(&mut self.client);
+        operation
+    }
+}
+
 /// A lock operation.
 pub struct LockOperation<'env> {
     mode: LockMode<'env>,
@@ -113,9 +203,10 @@ pub struct LockOperation<'env> {
     refresh: Option<&'env Refresh>,
     allow_preview_downgrade: bool,
     check_lockfile_contents: bool,
+    session_client: Option<&'env mut SessionClient>,
     settings: &'env ResolverSettings,
     client_builder: &'env BaseClientBuilder<'env>,
-    state: &'env UniversalState,
+    state: &'env LockState,
     logger: Box<dyn ResolveLogger>,
     concurrency: &'env Concurrency,
     cache: &'env Cache,
@@ -130,7 +221,7 @@ impl<'env> LockOperation<'env> {
         mode: LockMode<'env>,
         settings: &'env ResolverSettings,
         client_builder: &'env BaseClientBuilder<'env>,
-        state: &'env UniversalState,
+        state: &'env LockState,
         logger: Box<dyn ResolveLogger>,
         concurrency: &'env Concurrency,
         cache: &'env Cache,
@@ -145,6 +236,7 @@ impl<'env> LockOperation<'env> {
             refresh: None,
             allow_preview_downgrade: false,
             check_lockfile_contents: false,
+            session_client: None,
             settings,
             client_builder,
             state,
@@ -238,6 +330,7 @@ impl<'env> LockOperation<'env> {
                     self.refresh,
                     self.settings,
                     self.client_builder,
+                    self.session_client,
                     self.state,
                     self.logger,
                     self.concurrency,
@@ -304,6 +397,7 @@ impl<'env> LockOperation<'env> {
                     self.refresh,
                     self.settings,
                     self.client_builder,
+                    self.session_client,
                     self.state,
                     self.logger,
                     self.concurrency,
@@ -339,7 +433,8 @@ async fn do_lock(
     refresh: Option<&Refresh>,
     settings: &ResolverSettings,
     client_builder: &BaseClientBuilder<'_>,
-    state: &UniversalState,
+    session_client: Option<&mut SessionClient>,
+    state: &LockState,
     logger: Box<dyn ResolveLogger>,
     concurrency: &Concurrency,
     cache: &Cache,
@@ -651,8 +746,12 @@ async fn do_lock(
     // Initialize the client.
     let client_builder = client_builder.clone().keyring(*keyring_provider);
 
+    let mut project_credentials = Vec::new();
     for index in target.indexes() {
         if let Some(credentials) = index.credentials()? {
+            if session_client.is_some() {
+                project_credentials.push((index.url.clone(), credentials.clone()));
+            }
             if let Some(root_url) = index.root_url() {
                 client_builder.store_credentials(&root_url, credentials.clone());
             }
@@ -660,13 +759,33 @@ async fn do_lock(
         }
     }
 
-    // Initialize the registry client.
-    let client = RegistryClientBuilder::new(client_builder, cache.clone())
-        .index_locations(index_locations.clone())
-        .index_strategy(*index_strategy)
-        .markers(interpreter.markers())
-        .platform(interpreter.platform())
-        .build()?;
+    // The session fixes the client configuration. Index credentials can also come from
+    // the project being edited, so check them again before reusing registry responses.
+    let client = if let Some(SessionClient::Ready {
+        lock_path,
+        credentials,
+        client,
+    }) = session_client.as_deref()
+        && *lock_path == target.lock_path()
+        && *credentials == project_credentials
+    {
+        client.as_ref().clone()
+    } else {
+        let client = RegistryClientBuilder::new(client_builder, cache.clone())
+            .index_locations(index_locations.clone())
+            .index_strategy(*index_strategy)
+            .markers(interpreter.markers())
+            .platform(interpreter.platform())
+            .build()?;
+        if let Some(slot) = session_client {
+            *slot = SessionClient::Ready {
+                lock_path: target.lock_path(),
+                credentials: project_credentials,
+                client: Box::new(client.clone()),
+            };
+        }
+        client
+    };
 
     // Determine whether to enable build isolation.
     let environment;
@@ -801,7 +920,7 @@ async fn do_lock(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.fork().into_inner(),
+        state.shared(),
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -821,7 +940,7 @@ async fn do_lock(
 
     // If any of the resolution-determining settings changed, invalidate the lock.
     let existing_lock = if let Some(existing_lock) = existing_lock {
-        let validation_build_dispatch = build_dispatch.fork(&locked_build_hasher);
+        let validation_build_dispatch = build_dispatch.with_build_hashes(&locked_build_hasher);
         let database = DistributionDatabase::new(
             &client,
             &validation_build_dispatch,
@@ -954,7 +1073,7 @@ async fn do_lock(
             // Populate the Git resolver.
             for ResolvedRepositoryReference { reference, sha } in git {
                 debug!("Inserting Git reference into resolver: `{reference:?}` at `{sha}`");
-                state.git().insert(reference, sha);
+                state.shared().git().insert(reference, sha);
             }
 
             // Determine whether we can reuse the existing package forks.

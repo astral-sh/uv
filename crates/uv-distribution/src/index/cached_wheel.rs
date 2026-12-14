@@ -1,12 +1,11 @@
 use std::path::Path;
 
-use uv_cache::{Cache, CacheBucket, CacheEntry};
+use uv_cache::{Archive, Cache, CacheBucket, CacheEntry};
 use uv_cache_info::CacheInfo;
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{BuildInfo, CachedDirectUrlDist, CachedRegistryDist, Hashed};
 use uv_pypi_types::{HashDigest, HashDigests, VerbatimParsedUrl};
 
-use crate::archive::Archive;
 use crate::{HttpArchivePointer, PathArchivePointer};
 
 #[derive(Debug, Clone)]

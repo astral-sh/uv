@@ -18,7 +18,7 @@ use uv_static::EnvVars;
 use uv_types::{BuildContext, HashStrategy};
 
 use crate::ExcludeNewer;
-use crate::flat_index::{FlatDistributions, FlatIndex};
+use crate::flat_index::{FlatIndex, FlatVersions};
 use crate::version_map::VersionMap;
 use crate::yanks::AllowedYanks;
 
@@ -223,7 +223,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
             .fetcher
             .client()
             .manual(|client, semaphore| {
-                client.simple_detail(
+                client.simple_detail_for_resolution(
                     package_name,
                     index.map(IndexMetadataRef::from),
                     self.capabilities,
@@ -234,17 +234,20 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
 
         // If a package is pinned to an explicit index, ignore any `--find-links` entries.
         let flat_index = index.is_none().then_some(self.flat_index);
+        let flat_versions = |package| {
+            Arc::new(FlatVersions::new(
+                package,
+                package_name,
+                self.tags.clone(),
+                self.hasher.clone(),
+                self.build_options,
+                self.minimum_libc_version,
+            ))
+        };
         let flat_distributions = flat_index
             .and_then(|flat_index| flat_index.get(package_name))
-            .map(|entries| {
-                FlatDistributions::from_entries(
-                    entries.iter().cloned(),
-                    self.tags.as_ref(),
-                    self.hasher,
-                    self.build_options,
-                    self.minimum_libc_version,
-                )
-            });
+            .cloned()
+            .map(flat_versions);
 
         match result {
             Ok(results) => Ok(VersionsResponse::Found(
@@ -273,13 +276,9 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                                 self.build_options,
                                 self.minimum_libc_version,
                             ),
-                            MetadataFormat::Flat(metadata) => VersionMap::from_flat_metadata(
-                                metadata,
-                                self.tags.as_ref(),
-                                self.hasher,
-                                self.build_options,
-                                self.minimum_libc_version,
-                            ),
+                            MetadataFormat::Flat(metadata) => {
+                                VersionMap::from_flat(flat_versions(metadata))
+                            }
                         }
                     })
                     .collect(),
@@ -287,14 +286,18 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
             Err(err) => match err.kind() {
                 uv_client::ErrorKind::RemotePackageNotFound(_) => {
                     if let Some(flat_index) = flat_distributions {
-                        Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
+                        Ok(VersionsResponse::Found(vec![VersionMap::from_flat(
+                            flat_index,
+                        )]))
                     } else {
                         Ok(VersionsResponse::NotFound)
                     }
                 }
                 uv_client::ErrorKind::NoIndex(_) => {
                     if let Some(flat_index) = flat_distributions {
-                        Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
+                        Ok(VersionsResponse::Found(vec![VersionMap::from_flat(
+                            flat_index,
+                        )]))
                     } else if flat_index.is_some_and(FlatIndex::offline) {
                         Ok(VersionsResponse::Offline)
                     } else {
@@ -303,7 +306,9 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                 }
                 uv_client::ErrorKind::Offline(_) => {
                     if let Some(flat_index) = flat_distributions {
-                        Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
+                        Ok(VersionsResponse::Found(vec![VersionMap::from_flat(
+                            flat_index,
+                        )]))
                     } else {
                         Ok(VersionsResponse::Offline)
                     }

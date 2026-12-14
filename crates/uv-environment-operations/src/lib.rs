@@ -15,7 +15,7 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroupsWithDefaults, DryRun,
     ExtrasSpecification, Modifications, Reinstall, TargetTriple, Upgrade,
 };
-use uv_dispatch::{BuildDispatch, PlatformState, SharedState};
+use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{ExtraBuildRequires, HashOutput, Index, RequiresPython, Resolution};
 use uv_fs::{
@@ -37,8 +37,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1499,7 +1499,7 @@ pub async fn resolve_environment(
     build_constraints: Constraints,
     settings: &ResolverSettings,
     client_builder: &BaseClientBuilder<'_>,
-    state: &PlatformState,
+    state: &SharedState,
     logger: Box<dyn ResolveLogger>,
     concurrency: &Concurrency,
     cache: &Cache,
@@ -1691,7 +1691,7 @@ pub async fn resolve_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -1708,13 +1708,6 @@ pub async fn resolve_environment(
         concurrency.clone(),
         preview,
     );
-
-    // The index caches wheel compatibility. Universal resolution ignores platform tags,
-    // so keep its index separate from the one used to resolve build requirements.
-    let resolution_state: &SharedState = match resolution_scope {
-        EnvironmentResolution::Specific => state,
-        EnvironmentResolution::Universal => &state.fork(),
-    };
 
     // Resolve the requirements.
     Ok(uv_resolve_operations::resolve(
@@ -1740,7 +1733,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        resolution_state.index(),
+        &InMemoryIndex::default(),
         &resolve_dispatch,
         concurrency,
         options,
@@ -1761,7 +1754,7 @@ pub async fn sync_environment(
     build_constraints: Constraints,
     settings: InstallerSettingsRef<'_>,
     client_builder: &BaseClientBuilder<'_>,
-    state: &PlatformState,
+    state: &SharedState,
     logger: Box<dyn InstallLogger>,
     installer_metadata: bool,
     concurrency: &Concurrency,
@@ -1840,7 +1833,7 @@ pub async fn sync_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
@@ -1871,7 +1864,6 @@ pub async fn sync_environment(
         &hasher,
         tags,
         &client,
-        state.in_flight(),
         concurrency,
         &build_dispatch,
         cache,
@@ -2091,7 +2083,7 @@ pub async fn update_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -2133,7 +2125,7 @@ pub async fn update_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        &InMemoryIndex::default(),
         &build_dispatch,
         concurrency,
         options,
@@ -2159,7 +2151,6 @@ pub async fn update_environment(
         &hasher,
         &tags,
         &client,
-        state.in_flight(),
         concurrency,
         &build_dispatch,
         cache,

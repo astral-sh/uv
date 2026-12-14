@@ -24,10 +24,11 @@ use crate::preferences::Preferences;
 use crate::resolution::{AnnotatedDist, ResolutionGraphNode, ResolverOutput};
 use crate::resolution_mode::ResolutionStrategy;
 use crate::resolver::{
-    Resolution, ResolutionDependencyEdge, ResolutionNode, ResolutionPackage, SelectedDistribution,
+    Resolution, ResolutionDependencyEdge, ResolutionNode, ResolutionPackage, ResolverIndex,
+    SelectedDistribution,
 };
 use crate::universal_marker::{ConflictMarker, UniversalMarker};
-use crate::{InMemoryIndex, MetadataResponse, Options, ResolveError, VersionsResponse};
+use crate::{MetadataResponse, Options, ResolveError, VersionsResponse};
 
 /// Merge completed forks without retaining their duplicate graphs or unused artifact pins.
 pub(crate) struct ResolutionGraphBuilder<'a> {
@@ -40,7 +41,7 @@ pub(crate) struct ResolutionGraphBuilder<'a> {
     workspace_members: &'a BTreeSet<PackageName>,
     preferences: &'a Preferences,
     hasher: &'a HashStrategy,
-    index: &'a InMemoryIndex,
+    index: &'a ResolverIndex,
     git: &'a GitResolver,
 }
 
@@ -51,7 +52,7 @@ impl<'a> ResolutionGraphBuilder<'a> {
         workspace_members: &'a BTreeSet<PackageName>,
         preferences: &'a Preferences,
         hasher: &'a HashStrategy,
-        index: &'a InMemoryIndex,
+        index: &'a ResolverIndex,
         git: &'a GitResolver,
     ) -> Self {
         let mut graph = Graph::new();
@@ -282,7 +283,7 @@ fn add_version(
     diagnostics: &mut Vec<ResolutionDiagnostic>,
     preferences: &Preferences,
     hasher: &HashStrategy,
-    in_memory: &InMemoryIndex,
+    in_memory: &ResolverIndex,
     package: &ResolutionPackage,
     selected: SelectedDistribution,
     package_role: PackageRole,
@@ -366,7 +367,7 @@ fn get_hashes(
     version: &Version,
     preferences: &Preferences,
     hasher: &HashStrategy,
-    in_memory: &InMemoryIndex,
+    in_memory: &ResolverIndex,
 ) -> HashDigests {
     // 1. Look for hashes from the lockfile.
     if let Some(digests) = preferences.match_hashes(name, version) {

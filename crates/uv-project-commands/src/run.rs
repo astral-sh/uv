@@ -26,7 +26,6 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroups, DryRun, EditableMode, EnvFile,
     ExtrasSpecification, InstallOptions, Modifications, RequirementsInput, TargetTriple,
 };
-use uv_dispatch::UniversalState;
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::NameRequirementSpecification;
 use uv_environment_operations::environment::CachedEnvironment;
@@ -42,7 +41,7 @@ use uv_fs::{PythonExt, Simplified, create_symlink};
 use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_lock::{Installable, Lock};
-use uv_lock_operations::{LockError, LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockError, LockMode, LockOperation, LockState, LockTarget};
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
@@ -168,8 +167,7 @@ pub async fn run(
     }
 
     // Initialize any shared state.
-    let lock_state = UniversalState::default();
-    let sync_state = lock_state.fork();
+    let lock_state = LockState::default();
 
     let env_file_environment = read_env_files(env_file.as_slice())?;
 
@@ -292,7 +290,7 @@ pub async fn run(
                 python_platform.as_ref(),
                 (&settings).into(),
                 &client_builder,
-                &sync_state,
+                lock_state.shared(),
                 if show_resolution {
                     Box::new(DefaultInstallLogger)
                 } else {
@@ -435,7 +433,7 @@ pub async fn run(
                 script_extra_build_requires,
                 &settings,
                 &client_builder,
-                &sync_state,
+                lock_state.shared(),
                 if show_resolution {
                     Box::new(DefaultResolveLogger)
                 } else {
@@ -777,7 +775,7 @@ pub async fn run(
                     python_platform.as_ref(),
                     (&settings).into(),
                     &client_builder,
-                    &sync_state,
+                    lock_state.shared(),
                     if show_resolution {
                         Box::new(DefaultInstallLogger)
                     } else {
@@ -929,7 +927,7 @@ pub async fn run(
                 python_platform.as_ref(),
                 &settings,
                 &client_builder,
-                &sync_state,
+                lock_state.shared(),
                 if show_resolution {
                     Box::new(DefaultResolveLogger)
                 } else {

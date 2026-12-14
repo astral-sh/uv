@@ -10,18 +10,12 @@ use uv_resolver_types::DistributionMetadataIndex;
 use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::resolver::provider::{MetadataUnavailable, VersionsResponse};
 
-/// In-memory index of package metadata.
+/// An in-memory cache of metadata for concrete distributions and variant files.
 #[derive(Default, Clone)]
 pub struct InMemoryIndex(Arc<SharedInMemoryIndex>);
 
 #[derive(Default)]
 struct SharedInMemoryIndex {
-    /// A map from package name to the metadata for that package and the index where the metadata
-    /// came from.
-    implicit: FxOnceMap<PackageName, Arc<VersionsResponse>>,
-
-    explicit: FxOnceMap<(PackageName, IndexUrl), Arc<VersionsResponse>>,
-
     /// A map from a concrete distribution to its metadata.
     distributions: DistributionMetadataIndex,
 
@@ -35,29 +29,54 @@ pub(crate) type FxRegisteredEntry<'a, K, V> =
     RegisteredEntry<'a, K, V, BuildHasherDefault<FxHasher>>;
 
 impl InMemoryIndex {
-    /// Returns a reference to the package metadata map.
-    pub(crate) fn implicit(&self) -> &FxOnceMap<PackageName, Arc<VersionsResponse>> {
-        &self.0.implicit
-    }
-
-    /// Returns a reference to the package metadata map.
-    pub(crate) fn explicit(&self) -> &FxOnceMap<(PackageName, IndexUrl), Arc<VersionsResponse>> {
-        &self.0.explicit
-    }
-
     /// Returns a reference to the distribution metadata map.
     pub fn distributions(&self) -> &DistributionMetadataIndex {
         &self.0.distributions
     }
 
-    pub(crate) fn variants_json(
-        &self,
-    ) -> &FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>> {
-        &self.0.variants_json
-    }
-
     /// Return exclusive access to distribution metadata when no cloned index can use it.
     pub fn distributions_mut(&mut self) -> Option<&mut DistributionMetadataIndex> {
         Arc::get_mut(&mut self.0).map(|index| &mut index.distributions)
+    }
+}
+
+/// The in-memory index for a single resolver.
+///
+/// A [`VersionsResponse`] depends on the target's wheel tags, Python requirement, and
+/// which yanked releases the manifest pins. Each resolver owns its version maps
+/// even when it shares an [`InMemoryIndex`] with another resolver.
+pub(crate) struct ResolverIndex {
+    metadata: InMemoryIndex,
+    implicit: FxOnceMap<PackageName, Arc<VersionsResponse>>,
+    explicit: FxOnceMap<(PackageName, IndexUrl), Arc<VersionsResponse>>,
+}
+
+impl ResolverIndex {
+    pub(super) fn new(metadata: InMemoryIndex) -> Self {
+        Self {
+            metadata,
+            implicit: FxOnceMap::default(),
+            explicit: FxOnceMap::default(),
+        }
+    }
+
+    /// The package versions fetched from the implicit indexes.
+    pub(crate) fn implicit(&self) -> &FxOnceMap<PackageName, Arc<VersionsResponse>> {
+        &self.implicit
+    }
+
+    /// The package versions fetched from explicitly requested indexes.
+    pub(crate) fn explicit(&self) -> &FxOnceMap<(PackageName, IndexUrl), Arc<VersionsResponse>> {
+        &self.explicit
+    }
+
+    pub(crate) fn distributions(&self) -> &DistributionMetadataIndex {
+        self.metadata.distributions()
+    }
+
+    pub(crate) fn variants_json(
+        &self,
+    ) -> &FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>> {
+        &self.metadata.0.variants_json
     }
 }

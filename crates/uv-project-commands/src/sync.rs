@@ -16,7 +16,7 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroups, DryRun, EditableMode,
     ExtrasSpecification, InstallOptions, Modifications, SyncFormat, TargetTriple,
 };
-use uv_dispatch::{PlatformState, UniversalState};
+use uv_dispatch::SharedState;
 use uv_distribution_types::NameRequirementSpecification;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
@@ -32,7 +32,7 @@ use uv_install_operations::{Changelog, Error as InstallError};
 use uv_lock::{Installable, Lock, PythonReport};
 use uv_lock_operations::{
     DiscoveredProject, FrozenWorkspace, LockError, LockMismatchReason, LockMode, LockOperation,
-    LockResult, LockTarget, MissingLockfileSource,
+    LockResult, LockState, LockTarget, MissingLockfileSource,
 };
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::{Preview, PreviewFeature};
@@ -371,7 +371,7 @@ pub async fn sync(
                 script_extra_build_requires,
                 &settings,
                 &client_builder,
-                &PlatformState::default(),
+                &SharedState::default(),
                 Box::new(DefaultResolveLogger),
                 Box::new(DefaultInstallLogger),
                 installer_metadata,
@@ -417,7 +417,7 @@ pub async fn sync(
     }
 
     // Initialize any shared state.
-    let state = UniversalState::default();
+    let state = LockState::default();
 
     // Determine the lock mode.
     let mode = if let Some(frozen_source) = frozen {
@@ -524,8 +524,6 @@ pub async fn sync(
         }
     }
 
-    let state = state.fork();
-
     // Perform the sync operation.
     let changelog = match sync_from_lock(
         sync_target,
@@ -538,7 +536,7 @@ pub async fn sync(
         python_platform.as_ref(),
         (&settings).into(),
         &client_builder,
-        &state,
+        state.shared(),
         Box::new(DefaultInstallLogger),
         installer_metadata,
         &concurrency,

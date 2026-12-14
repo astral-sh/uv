@@ -9536,6 +9536,60 @@ fn require_hashes_build_dependencies() -> Result<()> {
     Ok(())
 }
 
+/// Resolving the project's dynamic version installs Hatchling in a build environment
+/// before the runtime install. The same wheel must satisfy each requirement's hash.
+#[test]
+fn build_wheel_does_not_bypass_runtime_hash() -> Result<()> {
+    let server = PackseServer::empty();
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "demo"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["hatchling"]
+        build-backend = "hatchling.build"
+
+        [tool.hatch.version]
+        path = "demo.py"
+    "#})?;
+    context
+        .temp_dir
+        .child("demo.py")
+        .write_str(r#"__version__ = "1.0""#)?;
+    context.temp_dir.child("build-constraints.txt").write_str(indoc! {"
+        hatchling==1.20.0 --hash=sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    "})?;
+    context.temp_dir.child("requirements.txt").write_str(indoc! {"
+        hatchling==1.20.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(".")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-deps")
+        .arg("--build-constraint").arg("build-constraints.txt")
+        .arg("-r").arg("requirements.txt"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to download `hatchling==1.20.0`
+      cause: Hash mismatch for `hatchling==1.20.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    ");
+
+    Ok(())
+}
+
 /// Omit hashes for dependencies with `--require-hashes`, which is allowed with `--no-deps`.
 #[test]
 fn require_hashes_no_deps() -> Result<()> {
@@ -12050,6 +12104,37 @@ fn install_unsupported_environment_yml() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Conda environment files (i.e., `environment.yml`) are not supported
+    ");
+
+    Ok(())
+}
+
+/// The runtime pin allows the yanked Hatchling stub. The sdist's unpinned build
+/// requirement must still select the vendored backend, even with identical wheel tags.
+#[test]
+fn runtime_pin_does_not_allow_yanked_build_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("demo")
+        .arg("hatchling==2.0.0")
+        .arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0.0
+     + hatchling==2.0.0
+    warning: `hatchling==2.0.0` is yanked
     ");
 
     Ok(())
@@ -18594,6 +18679,124 @@ fn install_missing_python_version_with_target() {
      + sniffio==1.3.1
     "
     );
+}
+
+/// When runtime and build requirements select the same wheel, fetch its listing,
+/// metadata and archive once, even if the HTTP cache cannot reuse the responses.
+#[tokio::test]
+async fn install_shared_build_requirement_requests() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let backend = PackseServer::empty();
+    context.temp_dir.child("demo.py").touch()?;
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "demo"
+        version = "1.0"
+        dependencies = ["shared"]
+
+        [build-system]
+        requires = ["hatchling", "shared"]
+        build-backend = "hatchling.build"
+    "#})?;
+
+    let index = MockServer::start().await;
+    let (filename, wheel) = WheelBuilder::new(&"shared".parse()?, &"1.0".parse()?).build();
+    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "no-store");
+    Mock::given(method("GET"))
+        .and(path("/shared/"))
+        .respond_with(response.clone().set_body_raw(
+            format!(r#"<a href="/{filename}" data-core-metadata="true">{filename}</a>"#),
+            "text/html",
+        ))
+        .expect(1)
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{filename}.metadata")))
+        .respond_with(response.clone().set_body_string(indoc! {"
+            Metadata-Version: 2.3
+            Name: shared
+            Version: 1.0
+        "}))
+        .expect(1)
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{filename}")))
+        .respond_with(response.set_body_bytes(wheel))
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg(".")
+        .arg("--index").arg(index.uri())
+        .arg("--index-url").arg(backend.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0 (from file://[TEMP_DIR]/)
+     + shared==1.0
+    ");
+
+    Ok(())
+}
+
+/// The Python 3.13 target selects the stub Hatchling wheel. Building the sdist
+/// on Python 3.12 needs the vendored backend. Both should use a single listing.
+#[tokio::test]
+async fn install_cross_version_build_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+        requires = ["hatchling"]
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["py313-none-any"]
+    "#})?;
+
+    // Prevent the HTTP cache from hiding a second request for the same listing.
+    let index = MockServer::start().await;
+    let mut listing = String::new();
+    for (filename, _) in server.files() {
+        if filename.starts_with("hatchling-") {
+            let url = server.file_url(filename);
+            writeln!(listing, r#"<a href="{url}">{filename}</a>"#)?;
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path("/hatchling/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_raw(listing, "text/html"),
+        )
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("demo")
+        .arg("--python-version").arg("3.13")
+        .arg("--index").arg(index.uri())
+        .arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0.0
+     + hatchling==2.0.0
+    ");
+
+    Ok(())
 }
 
 /// Use a wheel that is only compatible with Python 3.13 with Python 3.12 or Python 3.13 to simulate

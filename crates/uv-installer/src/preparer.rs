@@ -8,8 +8,8 @@ use uv_cache::Cache;
 use uv_configuration::BuildOptions;
 use uv_distribution::{DistributionDatabase, LocalWheel};
 use uv_distribution_types::{
-    BuildableSource, CachedDist, DerivationChain, Dist, DistErrorKind, Hashed, Identifier, Name,
-    RemoteSource, Resolution,
+    BuildableSource, BuiltDist, CachedDist, DerivationChain, Dist, DistErrorKind, Hashed,
+    Identifier, Name, RemoteSource, Resolution,
 };
 use uv_normalize::PackageName;
 use uv_platform_tags::Tags;
@@ -134,6 +134,12 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
             }
         }
 
+        // The distribution database coalesces registry wheel downloads and checks each
+        // caller's hashes and variant compatibility. Do not cache the result of those checks.
+        if matches!(dist, Dist::Built(BuiltDist::Registry(_))) {
+            return self.prepare_wheel(dist, resolution).await;
+        }
+
         let id = dist.distribution_id();
         if let Some(result) = in_flight.downloads.register_or_wait(&id).await {
             match result.as_ref() {
@@ -171,26 +177,7 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
                 Err(err) => Err(Error::Thread(err.to_owned())),
             }
         } else {
-            let expected = self.hashes.expected_for(&dist);
-
-            let result = self
-                .database
-                .get_or_build_wheel(&dist, self.tags, expected.clone())
-                .boxed_local()
-                .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
-                .await
-                .and_then(|wheel: LocalWheel| {
-                    if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
-                        let err = uv_distribution::Error::hash_mismatch(
-                            dist.to_string(),
-                            digests,
-                            wheel.hashes(),
-                        );
-                        return Err(Error::from_dist(dist, err, resolution));
-                    }
-                    Ok(wheel)
-                })
-                .map(CachedDist::from);
+            let result = self.prepare_wheel(dist, resolution).await;
             match result {
                 Ok(cached) => {
                     in_flight.downloads.done(id, Ok(cached.clone()));
@@ -202,6 +189,32 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
                 }
             }
         }
+    }
+
+    async fn prepare_wheel(
+        &self,
+        dist: Dist,
+        resolution: &Resolution,
+    ) -> Result<CachedDist, Error> {
+        let expected = self.hashes.expected_for(&dist);
+
+        self.database
+            .get_or_build_wheel(&dist, self.tags, expected.clone())
+            .boxed_local()
+            .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
+            .await
+            .and_then(|wheel: LocalWheel| {
+                if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
+                    let err = uv_distribution::Error::hash_mismatch(
+                        dist.to_string(),
+                        digests,
+                        wheel.hashes(),
+                    );
+                    return Err(Error::from_dist(dist, err, resolution));
+                }
+                Ok(wheel)
+            })
+            .map(CachedDist::from)
     }
 }
 

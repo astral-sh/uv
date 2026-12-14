@@ -173,20 +173,19 @@ impl LatestClient<'_> {
                         }
                     }
                 }
-                MetadataFormat::Flat(entries) => {
-                    for entry in entries {
-                        let (filename, file, _) = entry.into_parts();
-                        let filename = match filename {
+                MetadataFormat::Flat(listing) => {
+                    for entry in listing.entries() {
+                        let filename = match entry.filename() {
                             IndexEntryFilename::DistFilename(filename) => filename,
                             IndexEntryFilename::VariantJson(_) => continue,
                         };
                         if self.consider_candidate(
                             package,
-                            &filename,
-                            &file,
+                            filename,
+                            entry.file(),
                             exclude_newer.as_ref(),
                         ) {
-                            update_latest(filename);
+                            update_latest(filename.clone());
                         }
                     }
                 }

@@ -6,7 +6,7 @@ use crate::{
 };
 use uv_command_support::Printer;
 use uv_configuration::{Concurrency, Constraints, HashCheckingMode, Modifications, TargetTriple};
-use uv_dispatch::PlatformState;
+use uv_dispatch::SharedState;
 use uv_install_operations::loggers::InstallLogger;
 use uv_resolve_operations::loggers::ResolveLogger;
 use uv_settings::ResolverInstallerSettings;
@@ -66,7 +66,7 @@ impl CachedEnvironment {
         python_platform: Option<&TargetTriple>,
         settings: &ResolverInstallerSettings,
         client_builder: &BaseClientBuilder<'_>,
-        state: &PlatformState,
+        state: &SharedState,
         resolve: Box<dyn ResolveLogger>,
         install: Box<dyn InstallLogger>,
         installer_metadata: bool,
@@ -134,7 +134,7 @@ impl CachedEnvironment {
         settings: &ResolverInstallerSettings,
         malware_settings: &MalwareCheckSettings,
         client_builder: &BaseClientBuilder<'_>,
-        state: &PlatformState,
+        state: &SharedState,
         install: Box<dyn InstallLogger>,
         installer_metadata: bool,
         concurrency: &Concurrency,
@@ -181,7 +181,7 @@ impl CachedEnvironment {
         interpreter: &Interpreter,
         settings: &ResolverInstallerSettings,
         client_builder: &BaseClientBuilder<'_>,
-        state: &PlatformState,
+        state: &SharedState,
         install: Box<dyn InstallLogger>,
         installer_metadata: bool,
         concurrency: &Concurrency,

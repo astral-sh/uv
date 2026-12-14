@@ -13,7 +13,6 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DryRun, ExtrasSpecification, InstallOptions,
     Modifications, VersionBump, VersionBumpSpec, VersionFormat,
 };
-use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
 use uv_environment_operations::{
@@ -22,7 +21,7 @@ use uv_environment_operations::{
 };
 use uv_fs::Simplified;
 use uv_install_operations::loggers::DefaultInstallLogger;
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockState, LockTarget};
 use uv_normalize::{DefaultExtras, PackageName};
 use uv_pep440::{BumpCommand, PrereleaseKind, Version};
 use uv_preview::Preview;
@@ -591,7 +590,7 @@ async fn lock_and_sync(
     };
 
     // Initialize any shared state.
-    let state = UniversalState::default();
+    let state = LockState::default();
     let workspace_cache = WorkspaceCache::default();
 
     // Lock and sync the environment, if necessary.
@@ -630,8 +629,6 @@ async fn lock_and_sync(
         PackageSelection::from_args(false, &[], project.project_name()),
     );
 
-    let state = state.fork();
-
     match sync_from_lock(
         target,
         venv,
@@ -643,7 +640,7 @@ async fn lock_and_sync(
         None,
         settings.into(),
         &client_builder,
-        &state,
+        state.shared(),
         Box::new(DefaultInstallLogger),
         installer_metadata,
         concurrency,

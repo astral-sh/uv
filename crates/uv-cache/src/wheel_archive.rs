@@ -1,7 +1,8 @@
-use uv_cache::{ARCHIVE_VERSION, ArchiveId, Cache};
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::Hashed;
 use uv_pypi_types::{HashDigest, HashDigests};
+
+use crate::{ARCHIVE_VERSION, ArchiveId, Cache};
 
 /// An archive (unzipped wheel) that exists in the local cache.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -20,7 +21,7 @@ pub struct Archive {
 
 impl Archive {
     /// Create a new [`Archive`] with the given ID and hashes.
-    pub(crate) fn new(
+    pub fn new(
         id: ArchiveId,
         hashes: HashDigests,
         filename: WheelFilename,
@@ -36,7 +37,7 @@ impl Archive {
     }
 
     /// Returns `true` if the archive exists in the cache.
-    pub(crate) fn exists(&self, cache: &Cache) -> bool {
+    pub fn exists(&self, cache: &Cache) -> bool {
         self.version == ARCHIVE_VERSION && cache.archive(&self.id).exists()
     }
 }

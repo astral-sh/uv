@@ -13,8 +13,9 @@ use uv_resolver_types::PackageNodeKind;
 
 use crate::pins::FilePins;
 use crate::redirect::url_to_precise;
+use crate::resolver::ResolverIndex;
 use crate::universal_marker::ConflictMarker;
-use crate::{InMemoryIndex, MetadataResponse, ResolveError, ResolverEnvironment, UniversalMarker};
+use crate::{MetadataResponse, ResolveError, ResolverEnvironment, UniversalMarker};
 
 /// The resolution from a single fork including the virtual packages and the edges between them.
 #[derive(Debug)]
@@ -57,7 +58,7 @@ impl SelectedDistribution {
         package: &ResolutionPackage,
         version: Version,
         pins: &FilePins<'_>,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         git: &GitResolver,
     ) -> Result<Self, ResolveError> {
         let source = if let Some(url) = package.url.as_deref() {

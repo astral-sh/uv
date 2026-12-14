@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
 use std::collections::Bound;
-use std::ops::RangeBounds;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
 use pubgrub::Ranges;
+use rkyv::primitive::FixedUsize;
 use tracing::{instrument, trace};
 
-use uv_client::{FlatIndexEntry, OwnedArchive, SimpleDetailMetadata, VersionFiles};
+use uv_client::{OwnedArchive, SimpleDetailMetadata, VersionFiles};
 use uv_configuration::BuildOptions;
 use uv_distribution_filename::{DistFilename, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
@@ -22,7 +21,7 @@ use uv_pypi_types::{HashDigest, ResolutionMetadata, Yanked};
 use uv_types::HashStrategy;
 use uv_warnings::warn_user_once;
 
-use crate::flat_index::FlatDistributions;
+use crate::flat_index::{FlatDistributions, FlatVersions};
 use crate::prioritized_distribution::{
     HashComparison, IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
     SourceDistCompatibility, WheelCompatibility,
@@ -32,8 +31,10 @@ use crate::yanks::AllowedYanks;
 /// A map from versions to distributions.
 #[derive(Debug)]
 pub struct VersionMap {
-    /// The inner representation of the version map.
-    inner: VersionMapInner,
+    map: VersionMapLazyIndex,
+    local: bool,
+    simple: Option<SimpleVersions>,
+    flat: Option<Arc<FlatVersions>>,
 }
 
 impl VersionMap {
@@ -48,7 +49,7 @@ impl VersionMap {
     /// PEP 592: <https://peps.python.org/pep-0592/#warehouse-pypi-implementation-notes>
     #[instrument(skip_all, fields(package_name))]
     pub(crate) fn from_simple_metadata(
-        simple_metadata: OwnedArchive<SimpleDetailMetadata>,
+        simple_metadata: Arc<OwnedArchive<SimpleDetailMetadata>>,
         package_name: &PackageName,
         index_route: IndexRoute,
         tags: Option<Tags>,
@@ -57,7 +58,7 @@ impl VersionMap {
         hasher: HashStrategy,
         included_version_cutoff: Option<Timestamp>,
         available_version_cutoff: Option<Timestamp>,
-        flat_index: Option<FlatDistributions>,
+        flat: Option<Arc<FlatVersions>>,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) -> Self {
@@ -83,26 +84,22 @@ impl VersionMap {
             );
             entries.push(VersionMapLazyEntry {
                 version,
-                dist: LazyPrioritizedDist {
-                    flat: None,
-                    simple: Some(SimplePrioritizedDist {
-                        datum_index,
-                        dist: OnceLock::new(),
-                    }),
-                },
+                source: VersionSource::Simple(
+                    FixedUsize::try_from(datum_index).expect("index fits archived vector length"),
+                ),
+                dist: OnceLock::new(),
             });
         }
         let mut map = VersionMapLazyIndex { entries };
-        // If a set of flat distributions have been given, linearly merge the
-        // already sorted flat entries with the archive-ordered simple vector.
-        if let Some(flat_index) = flat_index {
-            map = map.merge_flat(flat_index);
+        if let Some(flat) = &flat {
+            map = map.merge_flat(flat);
         }
         Self {
-            inner: VersionMapInner::Lazy(VersionMapLazy {
+            map,
+            local,
+            flat,
+            simple: Some(SimpleVersions {
                 package_name: package_name.clone(),
-                map,
-                local,
                 simple_metadata,
                 no_binary: build_options.no_binary_package(package_name),
                 no_build: build_options.no_build_package(package_name),
@@ -119,46 +116,67 @@ impl VersionMap {
         }
     }
 
-    #[instrument(skip_all, fields(package_name))]
-    pub(crate) fn from_flat_metadata(
-        flat_metadata: Vec<FlatIndexEntry>,
-        tags: Option<&Tags>,
-        hasher: &HashStrategy,
-        build_options: &BuildOptions,
-        minimum_libc_version: Option<MinimumLibcVersion>,
-    ) -> Self {
-        FlatDistributions::from_entries(
-            flat_metadata,
-            tags,
-            hasher,
-            build_options,
-            minimum_libc_version,
-        )
-        .into()
-    }
-
-    /// Return the [`ResolutionMetadata`] for the given version, if any.
-    pub(crate) fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
-        match self.inner {
-            VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(ref lazy) => lazy.get_metadata(version),
+    /// Construct a flat-only map with a resolver-local slot for each version.
+    pub(crate) fn from_flat(flat: Arc<FlatVersions>) -> Self {
+        let entries = flat
+            .versions()
+            .cloned()
+            .map(VersionMapLazyEntry::flat)
+            .collect();
+        let map = VersionMapLazyIndex { entries };
+        let local = map.keys().any(Version::is_local);
+        Self {
+            local,
+            map,
+            simple: None,
+            flat: Some(flat),
         }
     }
 
-    /// Return the [`DistFile`] for the given version, if any.
+    /// Return the registry-provided metadata for the given version, if any.
+    pub(crate) fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
+        let index = self.map.get(version)?.source.simple()?;
+        let archived = self
+            .simple
+            .as_ref()?
+            .simple_metadata
+            .datum(index as usize)?
+            .metadata
+            .as_deref()?;
+        Some(
+            rkyv::deserialize::<ResolutionMetadata, rkyv::rancor::Error>(archived)
+                .expect("archived metadata always deserializes"),
+        )
+    }
+
+    /// Return the prioritized distribution for the given version, if any.
     pub(crate) fn get(&self, version: &Version) -> Option<&PrioritizedDist> {
-        match self.inner {
-            VersionMapInner::Eager(ref eager) => eager.map.get(version),
-            VersionMapInner::Lazy(ref lazy) => lazy.get(version),
+        self.get_lazy(self.map.get(version)?)
+    }
+
+    /// Materialize only the requested version, merging flat files before registry files.
+    fn get_lazy<'p>(&'p self, entry: &'p VersionMapLazyEntry) -> Option<&'p PrioritizedDist> {
+        match entry.source {
+            VersionSource::Flat => entry
+                .dist
+                .get_or_init(|| {
+                    self.flat
+                        .as_ref()
+                        .map(|flat| flat.prioritize(&entry.version))
+                })
+                .as_ref(),
+            VersionSource::Simple(index) => self.simple.as_ref()?.get_simple(entry, index, None),
+            VersionSource::Both(index) => {
+                self.simple
+                    .as_ref()?
+                    .get_simple(entry, index, self.flat.as_deref())
+            }
         }
     }
 
     /// Return an iterator over the versions in this map.
     pub(crate) fn versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        match &self.inner {
-            VersionMapInner::Eager(eager) => either::Either::Left(eager.map.keys()),
-            VersionMapInner::Lazy(lazy) => either::Either::Right(lazy.map.keys()),
-        }
+        self.map.keys()
     }
 
     /// Returns versions with at least one file not excluded by an upload-time cutoff, in ascending
@@ -169,34 +187,31 @@ impl VersionMap {
     /// and `--no-binary` or `--no-build` policies. Flat-index versions bypass upload-time cutoffs
     /// because their files do not carry upload times.
     pub(crate) fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        match &self.inner {
-            VersionMapInner::Eager(eager) => either::Either::Left(eager.map.keys()),
-            VersionMapInner::Lazy(lazy) => either::Either::Right(lazy.included_versions()),
-        }
+        self.map.entries.iter().filter_map(move |entry| {
+            let included = match entry.source {
+                VersionSource::Flat | VersionSource::Both(_) => true,
+                VersionSource::Simple(index) => self.simple.as_ref()?.any_file_included(index),
+            };
+            included.then_some(&entry.version)
+        })
     }
 
     /// Return the index URL where this package came from.
     pub(crate) fn index(&self) -> Option<&IndexUrl> {
-        match &self.inner {
-            VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(lazy) => Some(lazy.index_route.canonical()),
-        }
+        Some(self.simple.as_ref()?.index_route.canonical())
     }
 
     /// Return an example of a wheel name rejected by this index.
     pub(crate) fn mismatched_wheel_name(&self) -> Option<PackageName> {
-        match &self.inner {
-            VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(lazy) => lazy.simple_metadata.mismatched_wheel_name(),
-        }
+        self.simple
+            .as_ref()?
+            .simple_metadata
+            .mismatched_wheel_name()
     }
 
     /// Return any proxy artifact mapping error encountered during lazy materialization.
     fn proxy_mapping_error(&self) -> Option<ProxyIndexError> {
-        match &self.inner {
-            VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(lazy) => lazy.proxy_mapping_error.get().cloned(),
-        }
+        self.simple.as_ref()?.proxy_mapping_error.get().cloned()
     }
 
     /// Propagate proxy mapping errors through the existing typed client error chain.
@@ -210,74 +225,25 @@ impl VersionMap {
 
     /// Return the included-version cutoff for this version map, if any.
     pub(crate) fn included_version_cutoff(&self) -> Option<&Timestamp> {
-        match &self.inner {
-            VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(lazy) => lazy.included_version_cutoff.as_ref(),
-        }
+        self.simple.as_ref()?.included_version_cutoff.as_ref()
     }
 
-    /// Return an iterator over the versions and distributions.
-    ///
-    /// Note that the value returned in this iterator is a [`VersionMapDist`],
-    /// which can be used to lazily request a [`CompatibleDist`]. This is
-    /// useful in cases where one can skip materializing a full distribution
-    /// for each version.
+    /// Iterate over the bounding range without materializing the distributions.
     pub(crate) fn iter(
         &self,
         range: &Ranges<Version>,
     ) -> impl DoubleEndedIterator<Item = (&Version, VersionMapDistHandle<'_>)> {
-        // Performance optimization: If we only have a single version, return that version directly.
-        if let Some(version) = range.as_singleton() {
-            either::Either::Left(match self.inner {
-                VersionMapInner::Eager(ref eager) => {
-                    either::Either::Left(eager.map.get_key_value(version).into_iter().map(
-                        move |(version, dist)| {
-                            let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Eager(dist),
-                            };
-                            (version, version_map_dist)
-                        },
-                    ))
-                }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.get(version).into_iter().map(move |entry| {
-                        let version_map_dist = VersionMapDistHandle {
-                            inner: VersionMapDistHandleInner::Lazy {
-                                lazy,
-                                dist: &entry.dist,
-                            },
-                        };
-                        (&entry.version, version_map_dist)
-                    }))
-                }
-            })
+        let entries = if let Some(version) = range.as_singleton() {
+            self.map
+                .get(version)
+                .map(std::slice::from_ref)
+                .unwrap_or_default()
         } else {
-            either::Either::Right(match self.inner {
-                VersionMapInner::Eager(ref eager) => {
-                    either::Either::Left(eager.map.range(BoundingRange::from(range)).map(
-                        |(version, dist)| {
-                            let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Eager(dist),
-                            };
-                            (version, version_map_dist)
-                        },
-                    ))
-                }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.range(BoundingRange::from(range)).iter().map(
-                        |entry| {
-                            let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Lazy {
-                                    lazy,
-                                    dist: &entry.dist,
-                                },
-                            };
-                            (&entry.version, version_map_dist)
-                        },
-                    ))
-                }
-            })
-        }
+            self.map.range(range)
+        };
+        entries
+            .iter()
+            .map(|entry| (&entry.version, VersionMapDistHandle { map: self, entry }))
     }
 
     /// Return an iterator over the versions that can be considered for selection.
@@ -294,40 +260,37 @@ impl VersionMap {
 
     /// Return the [`Hashes`] for the given version, if any.
     pub(crate) fn hashes(&self, version: &Version) -> Option<&[HashDigest]> {
-        match self.inner {
-            VersionMapInner::Eager(ref eager) => {
-                eager.map.get(version).map(PrioritizedDist::hashes)
-            }
-            VersionMapInner::Lazy(ref lazy) => lazy.get(version).map(PrioritizedDist::hashes),
-        }
+        self.get(version).map(PrioritizedDist::hashes)
     }
 
-    /// Returns the total number of distinct versions in this map.
-    ///
-    /// Note that this may include versions of distributions that are not
-    /// usable in the current environment.
+    /// Returns the total number of distinct versions in this map, including unusable versions.
     pub(crate) fn len(&self) -> usize {
-        match self.inner {
-            VersionMapInner::Eager(VersionMapEager { ref map, .. }) => map.len(),
-            VersionMapInner::Lazy(VersionMapLazy { ref map, .. }) => map.len(),
-        }
+        self.map.len()
     }
 
     /// Returns `true` if the map contains at least one local version (e.g., `2.6.0+cpu`).
     pub(crate) fn local(&self) -> bool {
-        match self.inner {
-            VersionMapInner::Eager(ref map) => map.local,
-            VersionMapInner::Lazy(ref map) => map.local,
-        }
+        self.local
     }
 }
 
 impl From<FlatDistributions> for VersionMap {
     fn from(flat_index: FlatDistributions) -> Self {
-        let local = flat_index.iter().any(|(version, _)| version.is_local());
-        let map = flat_index.into();
+        let entries = flat_index
+            .into_iter()
+            .map(|(version, dist)| VersionMapLazyEntry {
+                version,
+                source: VersionSource::Flat,
+                dist: OnceLock::from(Some(dist)),
+            })
+            .collect();
+        let map = VersionMapLazyIndex { entries };
+        let local = map.keys().any(Version::is_local);
         Self {
-            inner: VersionMapInner::Eager(VersionMapEager { map, local }),
+            local,
+            map,
+            simple: None,
+            flat: None,
         }
     }
 }
@@ -345,70 +308,64 @@ impl From<FlatDistributions> for VersionMap {
 /// distribution no compatible wheel or source distribution could be found,
 /// then building a `CompatibleDist` will fail.
 pub(crate) struct VersionMapDistHandle<'a> {
-    inner: VersionMapDistHandleInner<'a>,
-}
-
-enum VersionMapDistHandleInner<'a> {
-    Eager(&'a PrioritizedDist),
-    Lazy {
-        lazy: &'a VersionMapLazy,
-        dist: &'a LazyPrioritizedDist,
-    },
+    map: &'a VersionMap,
+    entry: &'a VersionMapLazyEntry,
 }
 
 impl<'a> VersionMapDistHandle<'a> {
     /// Returns whether this distribution can be considered for selection.
     fn is_included(&self) -> bool {
-        match self.inner {
-            VersionMapDistHandleInner::Eager(_) => true,
-            VersionMapDistHandleInner::Lazy { lazy, dist } => match (&dist.flat, &dist.simple) {
-                (Some(_), _) => true,
-                (None, Some(simple)) => lazy.any_file_materializable(simple),
-                (None, None) => false,
-            },
+        match self.entry.source {
+            VersionSource::Flat | VersionSource::Both(_) => true,
+            VersionSource::Simple(index) => self
+                .map
+                .simple
+                .as_ref()
+                .is_some_and(|simple| simple.any_file_materializable(index)),
         }
     }
 
     /// Returns a prioritized distribution from this handle.
     pub(crate) fn prioritized_dist(&self) -> Option<&'a PrioritizedDist> {
-        match self.inner {
-            VersionMapDistHandleInner::Eager(dist) => Some(dist),
-            VersionMapDistHandleInner::Lazy { lazy, dist } => Some(lazy.get_lazy(dist)?),
-        }
+        self.map.get_lazy(self.entry)
     }
 }
 
-/// The kind of internal version map we have.
-#[derive(Debug)]
-#[expect(clippy::large_enum_variant)]
-enum VersionMapInner {
-    /// All distributions are fully materialized in memory.
-    ///
-    /// This usually happens when one needs a `VersionMap` from a
-    /// `FlatDistributions`.
-    Eager(VersionMapEager),
-    /// Some distributions might be fully materialized (i.e., by initializing
-    /// a `VersionMap` with a `FlatDistributions`), but some distributions
-    /// might still be in their "raw" `SimpleDetailMetadata` format. In this case, a
-    /// `PrioritizedDist` isn't actually created in memory until the
-    /// specific version has been requested.
-    Lazy(VersionMapLazy),
+/// Registry offsets fit in the archived vector length, keeping per-version slots compact.
+/// Flat files are indexed by the entry's version.
+#[derive(Debug, Clone, Copy)]
+enum VersionSource {
+    Flat,
+    Simple(FixedUsize),
+    Both(FixedUsize),
 }
 
-/// A map from versions to distributions that are fully materialized in memory.
-#[derive(Debug)]
-struct VersionMapEager {
-    /// A map from version to distribution.
-    map: BTreeMap<Version, PrioritizedDist>,
-    /// Whether the version map contains at least one local version.
-    local: bool,
+impl VersionSource {
+    fn simple(self) -> Option<FixedUsize> {
+        match self {
+            Self::Flat => None,
+            Self::Simple(index) | Self::Both(index) => Some(index),
+        }
+    }
 }
 
 /// An entry in the immutable lazy version index.
 #[derive(Debug)]
 struct VersionMapLazyEntry {
     version: Version,
-    dist: LazyPrioritizedDist,
+    source: VersionSource,
+    /// Materialization can return `None` if there are no usable files.
+    dist: OnceLock<Option<PrioritizedDist>>,
+}
+
+impl VersionMapLazyEntry {
+    fn flat(version: Version) -> Self {
+        Self {
+            version,
+            source: VersionSource::Flat,
+            dist: OnceLock::new(),
+        }
+    }
 }
 
 /// A compact immutable version index, ordered by native PEP 440 versions.
@@ -419,40 +376,23 @@ struct VersionMapLazyIndex {
 
 impl VersionMapLazyIndex {
     /// Merge the sorted flat index into the sorted simple entries in one pass.
-    fn merge_flat(self, flat_index: FlatDistributions) -> Self {
-        let flat_count = flat_index.iter().size_hint().0;
-        let mut merged = Vec::with_capacity(self.entries.len() + flat_count);
-        let mut simple = self.entries.into_iter().peekable();
-        let mut flat = flat_index.into_iter().peekable();
-        let flat_entry = |(version, dist)| VersionMapLazyEntry {
-            version,
-            dist: LazyPrioritizedDist {
-                flat: Some(dist),
-                simple: None,
-            },
-        };
-        while let (Some(simple_entry), Some((flat_version, _))) = (simple.peek(), flat.peek()) {
-            match simple_entry.version.cmp(flat_version) {
-                std::cmp::Ordering::Less => {
-                    if let Some(entry) = simple.next() {
-                        merged.push(entry);
-                    }
-                }
-                std::cmp::Ordering::Greater => {
-                    if let Some(entry) = flat.next() {
-                        merged.push(flat_entry(entry));
-                    }
-                }
-                std::cmp::Ordering::Equal => {
-                    if let (Some(mut entry), Some((_, dist))) = (simple.next(), flat.next()) {
-                        entry.dist.flat = Some(dist);
-                        merged.push(entry);
-                    }
-                }
+    fn merge_flat(self, flat_index: &FlatVersions) -> Self {
+        let mut flat = flat_index.versions().peekable();
+        let mut merged = Vec::with_capacity(self.entries.len() + flat.len());
+        for mut entry in self.entries {
+            while let Some(version) = flat.next_if(|&version| version < &entry.version) {
+                merged.push(VersionMapLazyEntry::flat(version.clone()));
             }
+            if flat.next_if_eq(&&entry.version).is_some() {
+                let index = entry
+                    .source
+                    .simple()
+                    .expect("merging into a registry index");
+                entry.source = VersionSource::Both(index);
+            }
+            merged.push(entry);
         }
-        merged.extend(simple);
-        merged.extend(flat.map(flat_entry));
+        merged.extend(flat.cloned().map(VersionMapLazyEntry::flat));
 
         Self { entries: merged }
     }
@@ -469,8 +409,11 @@ impl VersionMapLazyIndex {
         self.entries.iter().map(|entry| &entry.version)
     }
 
-    fn range(&self, range: BoundingRange<'_>) -> &[VersionMapLazyEntry] {
-        let start = match range.min {
+    fn range(&self, range: &Ranges<Version>) -> &[VersionMapLazyEntry] {
+        let (min, max) = range
+            .bounding_range()
+            .unwrap_or((Bound::Unbounded, Bound::Unbounded));
+        let start = match min {
             Bound::Included(version) => self
                 .entries
                 .partition_point(|entry| entry.version < *version),
@@ -479,7 +422,7 @@ impl VersionMapLazyIndex {
                 .partition_point(|entry| entry.version <= *version),
             Bound::Unbounded => 0,
         };
-        let end = match range.max {
+        let end = match max {
             Bound::Included(version) => self
                 .entries
                 .partition_point(|entry| entry.version <= *version),
@@ -496,25 +439,14 @@ impl VersionMapLazyIndex {
     }
 }
 
-/// A map that lazily materializes some prioritized distributions upon access.
-///
-/// The idea here is that some packages have a lot of versions published, and
-/// needing to materialize a full `VersionMap` with all corresponding metadata
-/// for every version in memory is expensive. Since a `SimpleDetailMetadata` can be
-/// materialized with very little cost (via `rkyv` in the warm cached case),
-/// avoiding another conversion step into a fully filled out `VersionMap` can
-/// provide substantial savings in some cases.
+/// Registry metadata and the current resolver's compatibility policies.
 #[derive(Debug)]
-struct VersionMapLazy {
+struct SimpleVersions {
     /// The normalized package name used to reconstruct cached wheel filenames.
     package_name: PackageName,
-    /// An immutable archive-order index from version to possibly-initialized distribution.
-    map: VersionMapLazyIndex,
-    /// Whether the version map contains at least one local version.
-    local: bool,
     /// The raw simple metadata from which `PrioritizedDist`s should
     /// be constructed.
-    simple_metadata: OwnedArchive<SimpleDetailMetadata>,
+    simple_metadata: Arc<OwnedArchive<SimpleDetailMetadata>>,
     /// When true, wheels aren't allowed.
     no_binary: bool,
     /// When true, source dists aren't allowed.
@@ -556,49 +488,16 @@ impl RegistryFileCandidate {
     }
 }
 
-impl VersionMapLazy {
-    /// Returns the registry-provided metadata for the given version, if it exists.
-    fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
-        let archived = self
-            .map
-            .get(version)
-            .and_then(|entry| entry.dist.simple.as_ref())
-            .and_then(|simple| self.simple_metadata.datum(simple.datum_index))
-            .and_then(|datum| datum.metadata.as_deref())?;
-        Some(
-            rkyv::deserialize::<ResolutionMetadata, rkyv::rancor::Error>(archived)
-                .expect("archived metadata always deserializes"),
-        )
-    }
-
-    /// Returns the distribution for the given version, if it exists.
-    fn get(&self, version: &Version) -> Option<&PrioritizedDist> {
-        self.get_lazy(&self.map.get(version)?.dist)
-    }
-
-    /// Returns an iterator over the versions with at least one file within the exclude-newer
-    /// cutoffs, without materializing the distributions.
-    fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        self.map.entries.iter().filter_map(move |entry| {
-            let included = match (&entry.dist.flat, &entry.dist.simple) {
-                // Flat index files have no upload times and bypass the cutoffs.
-                (Some(_), _) => true,
-                (None, Some(simple)) => self.any_file_included(simple),
-                (None, None) => false,
-            };
-            included.then_some(&entry.version)
-        })
-    }
-
+impl SimpleVersions {
     /// Returns whether at least one file keeps this version inside the candidate universe.
     ///
     /// This mirrors the per-file cutoff handling in [`Self::get_simple`] without materializing the
     /// distribution, including the two cutoff modes' distinct handling of missing upload times.
-    fn any_file_included(&self, simple: &SimplePrioritizedDist) -> bool {
+    fn any_file_included(&self, datum_index: FixedUsize) -> bool {
         if self.included_version_cutoff.is_none() && self.available_version_cutoff.is_none() {
             return true;
         }
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
+        let Some(datum) = self.simple_metadata.datum(datum_index as usize) else {
             return false;
         };
         let files = &datum.files;
@@ -623,7 +522,7 @@ impl VersionMapLazy {
     ///
     /// Missing upload times are retained here, even for `included_version_cutoff`, since
     /// materializing them is what emits the corresponding `exclude-newer` warning.
-    fn any_file_materializable(&self, simple: &SimplePrioritizedDist) -> bool {
+    fn any_file_materializable(&self, datum_index: FixedUsize) -> bool {
         let Some(cutoff) = self
             .included_version_cutoff
             .as_ref()
@@ -631,7 +530,7 @@ impl VersionMapLazy {
         else {
             return true;
         };
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
+        let Some(datum) = self.simple_metadata.datum(datum_index as usize) else {
             return false;
         };
         datum
@@ -645,39 +544,25 @@ impl VersionMapLazy {
             })
     }
 
-    /// Given a reference to a possibly-initialized distribution that is in
-    /// this lazy map, return the corresponding distribution.
-    ///
-    /// When both a flat and simple distribution are present internally, they
-    /// are merged automatically.
-    fn get_lazy<'p>(&'p self, lazy_dist: &'p LazyPrioritizedDist) -> Option<&'p PrioritizedDist> {
-        match (&lazy_dist.flat, &lazy_dist.simple) {
-            (Some(flat), Some(simple)) => self.get_simple(Some(flat), simple),
-            (Some(flat), None) => Some(flat),
-            (None, Some(simple)) => self.get_simple(None, simple),
-            (None, None) => None,
-        }
-    }
-
-    /// Given an optional starting point, return the final form of the
-    /// given simple distribution. If it wasn't initialized yet, then this
-    /// initializes it. If the distribution would otherwise be empty, this
-    /// returns `None`.
+    /// Merge the registry files into the flat-index distribution, if any.
     fn get_simple<'p>(
-        &'p self,
-        init: Option<&'p PrioritizedDist>,
-        simple: &'p SimplePrioritizedDist,
+        &self,
+        entry: &'p VersionMapLazyEntry,
+        datum_index: FixedUsize,
+        flat: Option<&FlatVersions>,
     ) -> Option<&'p PrioritizedDist> {
         let get_or_init = || {
             let files = rkyv::deserialize::<VersionFiles, rkyv::rancor::Error>(
                 &self
                     .simple_metadata
-                    .datum(simple.datum_index)
+                    .datum(datum_index as usize)
                     .expect("index to lazy dist is correct")
                     .files,
             )
             .expect("archived version files always deserializes");
-            let mut priority_dist = init.cloned().unwrap_or_default();
+            let mut priority_dist = flat
+                .map(|flat| flat.prioritize(&entry.version))
+                .unwrap_or_default();
             for (filename, file) in files.all_entries(&self.package_name) {
                 let filename = match filename {
                     IndexEntryFilename::DistFilename(filename) => filename,
@@ -771,8 +656,8 @@ impl VersionMapLazy {
                             continue;
                         }
 
-                        if let Some(flat) = init {
-                            return Some(flat.clone());
+                        if let Some(flat) = flat {
+                            return Some(flat.prioritize(&entry.version));
                         }
 
                         let _ = self.proxy_mapping_error.set(error);
@@ -815,7 +700,7 @@ impl VersionMapLazy {
                 Some(priority_dist)
             }
         };
-        simple.dist.get_or_init(get_or_init).as_ref()
+        entry.dist.get_or_init(get_or_init).as_ref()
     }
 
     fn source_dist_compatibility(
@@ -929,57 +814,5 @@ impl VersionMapLazy {
         );
 
         WheelCompatibility::from_tag_priority(filename, hash, priority)
-    }
-}
-
-/// Represents a possibly initialized [`PrioritizedDist`] for a package version.
-#[derive(Debug)]
-struct LazyPrioritizedDist {
-    /// An eagerly constructed distribution from [`FlatDistributions`], if present.
-    flat: Option<PrioritizedDist>,
-    /// A lazy index into [`SimpleDetailMetadata`], if present.
-    simple: Option<SimplePrioritizedDist>,
-}
-
-/// Represents a lazily initialized `PrioritizedDist`.
-#[derive(Debug)]
-struct SimplePrioritizedDist {
-    /// An offset into `SimpleDetailMetadata` corresponding to a `SimpleMetadatum`.
-    /// This provides access to a `VersionFiles` that is used to construct a
-    /// `PrioritizedDist`.
-    datum_index: usize,
-    /// A lazily initialized distribution.
-    ///
-    /// Note that the `Option` does not represent the initialization state.
-    /// The `Option` can be `None` even after initialization, for example,
-    /// if initialization could not find any usable files from which to
-    /// construct a distribution. (One easy way to effect this, at the time
-    /// of writing, is to use `--exclude-newer 1900-01-01`.)
-    dist: OnceLock<Option<PrioritizedDist>>,
-}
-
-/// A range that can be used to iterate over a subset of a [`BTreeMap`].
-#[derive(Debug)]
-struct BoundingRange<'a> {
-    min: Bound<&'a Version>,
-    max: Bound<&'a Version>,
-}
-
-impl<'a> From<&'a Ranges<Version>> for BoundingRange<'a> {
-    fn from(value: &'a Ranges<Version>) -> Self {
-        let (min, max) = value
-            .bounding_range()
-            .unwrap_or((Bound::Unbounded, Bound::Unbounded));
-        Self { min, max }
-    }
-}
-
-impl<'a> RangeBounds<Version> for BoundingRange<'a> {
-    fn start_bound(&self) -> Bound<&'a Version> {
-        self.min
-    }
-
-    fn end_bound(&self) -> Bound<&'a Version> {
-        self.max
     }
 }

@@ -1,12 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use futures::{FutureExt, StreamExt};
 use reqwest::Response;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use tracing::{Instrument, debug, info_span, warn};
 
 use uv_cache::{Cache, CacheBucket};
 use uv_cache_key::cache_digest;
 use uv_distribution_types::{FileLocation, IndexEntryFilename, IndexUrl, UrlString, VerbatimFile};
+use uv_normalize::PackageName;
+use uv_pep440::Version;
 use uv_pypi_types::HashDigests;
 use uv_redacted::SafeUrl;
 use uv_small_str::SmallString;
@@ -63,9 +69,70 @@ impl FlatIndexEntry {
         &self.filename
     }
 
+    /// Return the file advertised by the index.
+    pub fn file(&self) -> &VerbatimFile {
+        &self.file
+    }
+
     /// Convert the entry into its component parts.
     pub fn into_parts(self) -> (IndexEntryFilename, VerbatimFile, IndexUrl) {
         (self.filename, self.file, self.index)
+    }
+}
+
+/// Raw files for one package, shared across resolutions. Group them on first use
+/// so a large directory does not need to be sorted for packages we never inspect.
+#[derive(Debug, Default)]
+pub struct FlatIndexPackage {
+    entries: Vec<FlatIndexEntry>,
+    versions: OnceLock<BTreeMap<Version, SmallVec<[usize; 1]>>>,
+}
+
+impl FlatIndexPackage {
+    fn new(entries: Vec<FlatIndexEntry>) -> Self {
+        Self {
+            entries,
+            versions: OnceLock::new(),
+        }
+    }
+
+    /// All entries for this package in their original index order.
+    pub fn entries(&self) -> &[FlatIndexEntry] {
+        &self.entries
+    }
+
+    /// Installable versions in ascending order, before compatibility checks.
+    pub fn versions(&self) -> impl ExactSizeIterator<Item = &Version> {
+        self.by_version().keys()
+    }
+
+    /// Files for a version in their original index order.
+    pub fn files(&self, version: &Version) -> impl Iterator<Item = &FlatIndexEntry> {
+        self.by_version()
+            .get(version)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.entries[i])
+    }
+
+    fn by_version(&self) -> &BTreeMap<Version, SmallVec<[usize; 1]>> {
+        self.versions.get_or_init(|| {
+            let mut versions = BTreeMap::<_, SmallVec<[usize; 1]>>::new();
+            for (i, entry) in self.entries.iter().enumerate() {
+                versions
+                    .entry(entry.filename().version().clone())
+                    .or_default()
+                    .push(i);
+            }
+            // Metadata alone does not make a version installable. Within a version
+            // retain the original file order, including variants.json files.
+            versions.retain(|_, files| {
+                files
+                    .iter()
+                    .any(|&i| self.entries[i].filename().is_distribution())
+            });
+            versions
+        })
     }
 }
 
@@ -82,6 +149,22 @@ impl FlatIndexEntries {
     /// Convert the entries into their component parts.
     pub fn into_parts(self) -> (Vec<FlatIndexEntry>, bool) {
         (self.entries, self.offline)
+    }
+
+    /// Group entries for both flat registry indexes and `--find-links` by package name.
+    pub fn into_packages(self) -> (FxHashMap<PackageName, Arc<FlatIndexPackage>>, bool) {
+        let mut packages = FxHashMap::<_, Vec<_>>::default();
+        for entry in self.entries {
+            packages
+                .entry(entry.filename.name().clone())
+                .or_default()
+                .push(entry);
+        }
+        let packages = packages
+            .into_iter()
+            .map(|(name, entries)| (name, Arc::new(FlatIndexPackage::new(entries))))
+            .collect();
+        (packages, self.offline)
     }
 
     /// Create a [`FlatIndexEntries`] from a list of `--find-links` entries.

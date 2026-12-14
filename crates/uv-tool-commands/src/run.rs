@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
-use uv_dispatch::PlatformState;
+use uv_dispatch::SharedState;
 use uv_distribution_types::RequirementScope;
 use uv_environment_operations::environment::CachedEnvironment;
 
@@ -770,7 +770,7 @@ async fn get_or_create_environment(
     let reporter = PythonDownloadReporter::single(printer);
 
     // Initialize any shared state.
-    let state = PlatformState::default();
+    let state = SharedState::default();
 
     let unresolved_target_requirement = match request {
         ToolRequest::Package {

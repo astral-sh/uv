@@ -159,6 +159,9 @@ pub struct BuildDispatch<'a> {
     index_strategy: IndexStrategy,
     flat_index: &'a FlatIndex,
     shared_state: SharedState,
+    /// Metadata and downloads for build requirements use the build hash policy.
+    index: InMemoryIndex,
+    in_flight: InFlight,
     dependency_metadata: &'a DependencyMetadata,
     build_isolation: BuildIsolation<'a>,
     extra_build_requires: &'a ExtraBuildRequires,
@@ -191,7 +194,7 @@ impl<'a> BuildDispatch<'a> {
         index_locations: &'a IndexLocations,
         flat_index: &'a FlatIndex,
         dependency_metadata: &'a DependencyMetadata,
-        shared_state: SharedState,
+        shared_state: &SharedState,
         index_strategy: IndexStrategy,
         config_settings: &'a ConfigSettings,
         config_settings_package: &'a PackageConfigSettings,
@@ -215,7 +218,9 @@ impl<'a> BuildDispatch<'a> {
             interpreter,
             index_locations,
             flat_index,
-            shared_state,
+            shared_state: shared_state.clone(),
+            index: InMemoryIndex::default(),
+            in_flight: InFlight::default(),
             dependency_metadata,
             index_strategy,
             config_settings,
@@ -244,18 +249,20 @@ impl<'a> BuildDispatch<'a> {
         }
     }
 
-    /// Fork the dispatch with a different hash strategy.
+    /// Create a dispatch with a different build hash strategy.
     ///
-    /// In-memory resolution, download, and build caches are reset, since they may depend on the
-    /// previous policy.
+    /// Reset build environments, metadata, and prepared distributions that depend on the
+    /// previous policy. The registry client can still reuse wheels after checking their hashes.
     #[must_use]
-    pub fn fork<'fork>(&'fork self, hasher: &'fork HashStrategy) -> BuildDispatch<'fork> {
+    pub fn with_build_hashes<'b>(&'b self, hasher: &'b HashStrategy) -> BuildDispatch<'b> {
         BuildDispatch {
             base_hasher: hasher,
             shared_state: SharedState {
                 build_arena: BuildArena::default(),
-                ..self.shared_state.fork()
+                ..self.shared_state.clone()
             },
+            index: InMemoryIndex::default(),
+            in_flight: InFlight::default(),
             source_build_context: SourceBuildContext::new(
                 self.concurrency.builds_semaphore.clone(),
             ),
@@ -401,7 +408,7 @@ impl BuildContext for BuildDispatch<'_> {
             self.constraints,
             &modifiers,
             &hasher,
-            &self.shared_state.index,
+            &self.index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -431,7 +438,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            &self.shared_state.index,
+            &self.index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -543,7 +550,7 @@ impl BuildContext for BuildDispatch<'_> {
             );
 
             preparer
-                .prepare(remote, &self.shared_state.in_flight, resolution)
+                .prepare(remote, &self.in_flight, resolution)
                 .await?
         };
 
@@ -745,95 +752,13 @@ pub struct SharedState {
     git: GitResolver,
     /// The discovered capabilities for each registry index.
     capabilities: IndexCapabilities,
-    /// The fetched package versions and metadata.
-    index: InMemoryIndex,
-    /// The downloaded distributions.
-    in_flight: InFlight,
     /// Build directories for any PEP 517 builds executed during resolution or installation.
     build_arena: BuildArena<SourceBuild>,
 }
 
 impl SharedState {
-    /// Fork the [`SharedState`], creating a new in-memory index and in-flight cache.
-    ///
-    /// State that is universally applicable (like the Git resolver and index capabilities)
-    /// are retained.
-    #[must_use]
-    fn fork(&self) -> Self {
-        Self {
-            git: self.git.clone(),
-            capabilities: self.capabilities.clone(),
-            build_arena: self.build_arena.clone(),
-            ..Default::default()
-        }
-    }
-
     /// Return the [`GitResolver`] used by the [`SharedState`].
     pub fn git(&self) -> &GitResolver {
         &self.git
-    }
-
-    /// Return the [`InMemoryIndex`] used by the [`SharedState`].
-    pub fn index(&self) -> &InMemoryIndex {
-        &self.index
-    }
-
-    /// Return mutable access to the index owner. Removing cached entries additionally requires
-    /// exclusive access to the index's shared storage.
-    fn index_mut(&mut self) -> &mut InMemoryIndex {
-        &mut self.index
-    }
-
-    /// Return the [`InFlight`] used by the [`SharedState`].
-    pub fn in_flight(&self) -> &InFlight {
-        &self.in_flight
-    }
-}
-
-/// A [`SharedState`] instance to use for universal resolution.
-#[derive(Default, Clone)]
-pub struct UniversalState(SharedState);
-
-impl std::ops::Deref for UniversalState {
-    type Target = SharedState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl UniversalState {
-    /// Return mutable access to the index owner between lock operations.
-    pub fn index_mut(&mut self) -> &mut InMemoryIndex {
-        self.0.index_mut()
-    }
-
-    /// Fork the [`UniversalState`] to create a [`PlatformState`].
-    pub fn fork(&self) -> PlatformState {
-        PlatformState(self.0.fork())
-    }
-}
-
-/// A [`SharedState`] instance to use for platform-specific resolution.
-#[derive(Default, Clone)]
-pub struct PlatformState(SharedState);
-
-impl std::ops::Deref for PlatformState {
-    type Target = SharedState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl PlatformState {
-    /// Fork the [`PlatformState`] to create a [`UniversalState`].
-    pub fn fork(&self) -> UniversalState {
-        UniversalState(self.0.fork())
-    }
-
-    /// Create a [`SharedState`] from the [`PlatformState`].
-    pub fn into_inner(self) -> SharedState {
-        self.0
     }
 }

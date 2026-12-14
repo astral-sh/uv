@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use std::str::FromStr;
-use uv_dispatch::PlatformState;
+use uv_dispatch::SharedState;
 use uv_distribution_types::RequirementScope;
 use uv_python_discovery::PythonDownloadReporter;
 
@@ -100,7 +100,7 @@ pub async fn install(
     let reporter = PythonDownloadReporter::single(printer);
 
     // Initialize any shared state.
-    let state = PlatformState::default();
+    let state = SharedState::default();
 
     // Parse the input requirement.
     let request = ToolRequest::parse(&package, from.as_deref())?;

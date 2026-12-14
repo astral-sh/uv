@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{Archive, ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -46,7 +46,6 @@ use uv_redacted::SafeUrl;
 use uv_threads::initialize_rayon_once;
 use uv_types::{BuildContext, BuildStack};
 
-use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
 use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor};
@@ -383,74 +382,76 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     request.is_proxy,
                     wheel.file.hashes.as_slice(),
                 );
-                match self
-                    .stream_wheel(
-                        request.url.clone(),
-                        Some(request.index),
-                        &wheel.filename,
-                        size,
-                        &wheel_entry,
-                        dist,
-                        hashes.clone(),
-                        output_hash,
-                    )
-                    .await
-                {
-                    Ok(archive) => Ok(LocalWheel {
-                        dist: Dist::Built(dist.clone()),
-                        archive: self
-                            .build_context
-                            .cache()
-                            .archive(&archive.id)
-                            .into_boxed_path(),
-                        hashes: archive.hashes,
-                        filename: wheel.filename.clone(),
-                        cache: CacheInfo::default(),
-                        build: None,
-                    }),
-                    Err(Error::Extract(name, err)) => {
-                        if err.is_http_streaming_unsupported() {
-                            warn!(
-                                "Streaming unsupported for `{dist}`; downloading wheel to disk ({err})"
-                            );
-                        } else if err.is_http_streaming_failed() {
-                            warn!(
-                                "Streaming failed for `{dist}`; downloading wheel to disk ({err})"
-                            );
-                        } else {
-                            return Err(Error::Extract(name, err));
-                        }
+                // An extracted registry wheel is independent of the target. Serialize downloads
+                // for this file, applying the caller's hash policy on every use. Variant
+                // compatibility is checked by `get_or_build_wheel` for each installation.
+                let entry = self.client.unmanaged.registry_wheel(wheel).await;
+                let mut cached = entry.archive.lock().await;
+                let archive = if let Some(archive) = cached.as_ref().filter(|archive| {
+                    hashes.can_reuse(*archive, wheel.file.hashes.as_slice())
+                        && archive.has_output_hash(output_hash)
+                        && archive.exists(self.build_context.cache())
+                }) {
+                    archive
+                } else {
+                    let archive = match self
+                        .stream_wheel(
+                            request.url.clone(),
+                            Some(request.index),
+                            &wheel.filename,
+                            size,
+                            &wheel_entry,
+                            dist,
+                            hashes.clone(),
+                            output_hash,
+                        )
+                        .await
+                    {
+                        Ok(archive) => archive,
+                        Err(Error::Extract(name, err)) => {
+                            if err.is_http_streaming_unsupported() {
+                                warn!(
+                                    "Streaming unsupported for `{dist}`; downloading wheel to disk ({err})"
+                                );
+                            } else if err.is_http_streaming_failed() {
+                                warn!(
+                                    "Streaming failed for `{dist}`; downloading wheel to disk ({err})"
+                                );
+                            } else {
+                                return Err(Error::Extract(name, err));
+                            }
 
-                        // If the request failed because streaming was unsupported or failed,
-                        // download the wheel directly.
-                        let archive = self
-                            .download_wheel(
+                            // If the request failed because streaming was unsupported or failed,
+                            // download the wheel directly.
+                            self.download_wheel(
                                 request.url,
                                 Some(request.index),
                                 &wheel.filename,
                                 size,
                                 &wheel_entry,
                                 dist,
-                                hashes,
+                                hashes.clone(),
                                 output_hash,
                             )
-                            .await?;
-
-                        Ok(LocalWheel {
-                            dist: Dist::Built(dist.clone()),
-                            archive: self
-                                .build_context
-                                .cache()
-                                .archive(&archive.id)
-                                .into_boxed_path(),
-                            hashes: archive.hashes,
-                            filename: wheel.filename.clone(),
-                            cache: CacheInfo::default(),
-                            build: None,
-                        })
-                    }
-                    Err(err) => Err(err),
-                }
+                            .await?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    cached.insert(archive)
+                };
+                hashes.verify_required(dist, archive.hashes())?;
+                Ok(LocalWheel {
+                    dist: Dist::Built(dist.clone()),
+                    archive: self
+                        .build_context
+                        .cache()
+                        .archive(&archive.id)
+                        .into_boxed_path(),
+                    hashes: archive.hashes.clone(),
+                    filename: wheel.filename.clone(),
+                    cache: CacheInfo::default(),
+                    build: None,
+                })
             }
 
             BuiltDist::DirectUrl(wheel) => {

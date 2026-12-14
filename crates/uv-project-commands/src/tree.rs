@@ -11,14 +11,15 @@ use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, TargetTriple, TreeFormat,
 };
-use uv_dispatch::UniversalState;
 use uv_distribution_types::IndexCapabilities;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::{
     EnvironmentError, ProjectEnvironmentPolicy, ProjectEnvironmentTarget, ProjectInterpreter,
 };
 use uv_lock::{PackageMap, TreeDisplay, TreeJsonTarget};
-use uv_lock_operations::{DiscoveredProject, FrozenWorkspace, LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{
+    DiscoveredProject, FrozenWorkspace, LockMode, LockOperation, LockState, LockTarget,
+};
 use uv_normalize::{DefaultGroups, PackageName};
 use uv_preview::{Preview, PreviewFeature};
 use uv_python_discovery::ConfigDiscovery;
@@ -229,7 +230,7 @@ pub async fn tree(
             } else {
                 LockMode::Write(interpreter.as_ref().unwrap())
             };
-            let state = UniversalState::default();
+            let state = LockState::default();
             resolved_lock = match Box::pin(
                 LockOperation::new(
                     mode,

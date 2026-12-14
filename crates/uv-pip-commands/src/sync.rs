@@ -35,8 +35,8 @@ use uv_python_types::{
 };
 use uv_requirements::{GroupsSpecification, RequirementsSource, RequirementsSpecification};
 use uv_resolver::{
-    DependencyMode, ExcludeNewer, FlatIndex, OptionsBuilder, Prerelease, PythonRequirement,
-    ResolutionMode, ResolverEnvironment,
+    DependencyMode, ExcludeNewer, FlatIndex, InMemoryIndex, OptionsBuilder, Prerelease,
+    PythonRequirement, ResolutionMode, ResolverEnvironment,
 };
 use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_torch::{AmdGpuArchitecture, TorchMode, TorchStrategy};
@@ -363,7 +363,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -456,7 +456,7 @@ pub async fn pip_sync(
             Conflicts::empty(),
             &client,
             &flat_index,
-            state.index(),
+            &InMemoryIndex::default(),
             &build_dispatch,
             &concurrency,
             options,
@@ -487,7 +487,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -518,7 +518,6 @@ pub async fn pip_sync(
         &hasher,
         &tags,
         &client,
-        state.in_flight(),
         &concurrency,
         &build_dispatch,
         &cache,

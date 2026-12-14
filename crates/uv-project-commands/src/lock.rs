@@ -9,14 +9,13 @@ use uv_cache::{Cache, Refresh};
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{ActiveEnvironment, Concurrency, DependencyGroupsWithDefaults, DryRun};
-use uv_dispatch::UniversalState;
 use uv_environment_operations::{
     ProjectEnvironmentPolicy, ProjectEnvironmentTarget, ProjectInterpreter,
 };
 use uv_git_types::GitOid;
 use uv_lock::{Lock, Package};
 use uv_lock_operations::{
-    LockError, LockMode, LockOperation, LockResult, LockTarget, MissingLockfileSource,
+    LockError, LockMode, LockOperation, LockResult, LockState, LockTarget, MissingLockfileSource,
 };
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -157,7 +156,7 @@ pub async fn lock(
     };
 
     // Initialize any shared state.
-    let state = UniversalState::default();
+    let state = LockState::default();
 
     // Perform the lock operation.
     match Box::pin(

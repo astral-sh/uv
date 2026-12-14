@@ -11,11 +11,10 @@ use uv_configuration::{
     ActiveEnvironment, AuditOutputFormat, Concurrency, DependencyGroups, ExtrasSpecification,
     TargetTriple,
 };
-use uv_dispatch::UniversalState;
 use uv_environment_operations::{
     ProjectEnvironmentPolicy, ProjectEnvironmentTarget, ProjectInterpreter,
 };
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockState, LockTarget};
 use uv_normalize::{DefaultExtras, DefaultGroups};
 use uv_preview::{Preview, PreviewFeature};
 use uv_python_discovery::ConfigDiscovery;
@@ -170,7 +169,7 @@ pub async fn audit(
     };
 
     // Initialize any shared state.
-    let state = UniversalState::default();
+    let state = LockState::default();
 
     // Update the lockfile, if necessary.
     let lock = match Box::pin(

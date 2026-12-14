@@ -13,7 +13,7 @@ use uv_client::BaseClientBuilder;
 use uv_configuration::{
     Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, Override, TargetTriple,
 };
-use uv_dispatch::PlatformState;
+use uv_dispatch::SharedState;
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{ExtraBuildRequires, Index, Name, Requirement, RequirementSource};
 use uv_errors::{Hinted, Hints};
@@ -368,7 +368,7 @@ async fn upgrade_tool(
         manifest_excludes,
     );
     // Initialize any shared state.
-    let state = PlatformState::default();
+    let state = SharedState::default();
     // Check if we need to create a new environment — if so, resolve it first, then install the
     // requested tool.
     let requested_interpreter =

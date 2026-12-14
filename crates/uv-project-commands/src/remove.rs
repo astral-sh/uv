@@ -12,7 +12,6 @@ use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DryRun, ExtrasSpecification, InstallOptions,
     Modifications,
 };
-use uv_dispatch::UniversalState;
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
 use uv_environment_operations::{
@@ -21,7 +20,7 @@ use uv_environment_operations::{
 };
 use uv_fs::Simplified;
 use uv_install_operations::loggers::DefaultInstallLogger;
-use uv_lock_operations::{LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{LockMode, LockOperation, LockState, LockTarget};
 use uv_normalize::{DEV_DEPENDENCIES, DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::Preview;
 use uv_project_edit::{DependencyTarget, PyProjectTomlMut};
@@ -334,7 +333,7 @@ pub async fn remove(
     };
 
     // Initialize any shared state.
-    let state = UniversalState::default();
+    let state = LockState::default();
 
     // Lock and sync the environment, if necessary.
     let lock = match Box::pin(
@@ -377,8 +376,6 @@ pub async fn remove(
         PackageSelection::from_args(false, &[], project.project_name()),
     );
 
-    let state = state.fork();
-
     match sync_from_lock(
         target,
         venv,
@@ -390,7 +387,7 @@ pub async fn remove(
         None,
         (&settings).into(),
         &client_builder,
-        &state,
+        state.shared(),
         Box::new(DefaultInstallLogger),
         installer_metadata,
         &concurrency,

@@ -328,7 +328,6 @@ pub async fn install(
     hasher: &HashStrategy,
     tags: &Tags,
     client: &RegistryClient,
-    in_flight: &InFlight,
     concurrency: &Concurrency,
     build_dispatch: &BuildDispatch<'_>,
     cache: &Cache,
@@ -365,7 +364,6 @@ pub async fn install(
         hasher,
         tags,
         client,
-        in_flight,
         concurrency,
         build_dispatch,
         cache,
@@ -391,7 +389,6 @@ impl InstallationPlan {
         hasher: &HashStrategy,
         tags: &Tags,
         client: &RegistryClient,
-        in_flight: &InFlight,
         concurrency: &Concurrency,
         build_dispatch: &BuildDispatch<'_>,
         cache: &Cache,
@@ -454,6 +451,8 @@ impl InstallationPlan {
         let has_isolated_phase = !isolated_phase.is_empty();
         let has_shared_phase = !shared_phase.is_empty();
 
+        // A prepared wheel is specific to this installation's tags and hash policy.
+        let in_flight = InFlight::default();
         let mut installs = vec![];
         let mut uninstalls = vec![];
 
@@ -468,7 +467,7 @@ impl InstallationPlan {
                 hasher,
                 tags,
                 client,
-                in_flight,
+                &in_flight,
                 concurrency,
                 build_dispatch,
                 cache,
@@ -497,7 +496,7 @@ impl InstallationPlan {
                 hasher,
                 tags,
                 client,
-                in_flight,
+                &in_flight,
                 concurrency,
                 build_dispatch,
                 cache,

@@ -17,7 +17,7 @@ use uv_configuration::{
     BuildOptions, Concurrency, Constraints, DependencyGroupsWithDefaults, ExcludeDependency,
     ExtrasSpecification, GitLfsSetting, InstallOptions, Override, TargetTriple,
 };
-use uv_dispatch::{BuildDispatch, PlatformState};
+use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::{
     DistributionDatabase, LoweredExtraBuildDependencies, StaticMetadataDatabase,
 };
@@ -46,7 +46,7 @@ use uv_python_types::{
     PythonVariant, VersionRequest,
 };
 use uv_requirements::RequirementsSpecification;
-use uv_resolver::{FlatIndex, OptionsBuilder, Preference, ResolverOutput};
+use uv_resolver::{FlatIndex, InMemoryIndex, OptionsBuilder, Preference, ResolverOutput};
 use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
 use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
@@ -414,7 +414,7 @@ impl ToolLock {
         interpreter: &Interpreter,
         settings: &ResolverSettings,
         client_builder: &BaseClientBuilder<'_>,
-        state: &PlatformState,
+        state: &SharedState,
         concurrency: &Concurrency,
         cache: &Cache,
         workspace_cache: &WorkspaceCache,
@@ -496,7 +496,7 @@ impl ToolLock {
             index_locations,
             &flat_index,
             dependency_metadata,
-            state.clone().into_inner(),
+            state,
             *index_strategy,
             config_setting,
             config_settings_package,
@@ -547,7 +547,7 @@ impl ToolLock {
             Some(refresh),
             &options,
             &hasher,
-            state.index(),
+            &InMemoryIndex::default(),
             &database,
             preview,
             printer,

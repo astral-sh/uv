@@ -7,7 +7,7 @@ use uv_configuration::{
     Concurrency, DependencyGroupsWithDefaults, DryRun, EditableMode,
     ExtrasSpecificationWithDefaults, HashCheckingMode, InstallOptions, Modifications, TargetTriple,
 };
-use uv_dispatch::{BuildDispatch, PlatformState};
+use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{Dist, Resolution, ResolvedDist, SourceDist};
 use uv_install_operations::editable::apply_editable_mode;
@@ -45,7 +45,7 @@ pub async fn sync_from_lock(
     python_platform: Option<&TargetTriple>,
     settings: InstallerSettingsRef<'_>,
     client_builder: &BaseClientBuilder<'_>,
-    state: &PlatformState,
+    state: &SharedState,
     logger: Box<dyn InstallLogger>,
     installer_metadata: bool,
     concurrency: &Concurrency,
@@ -310,7 +310,7 @@ pub async fn sync_from_lock(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
@@ -351,7 +351,6 @@ pub async fn sync_from_lock(
             &hasher,
             &tags,
             &client,
-            state.in_flight(),
             concurrency,
             &build_dispatch,
             cache,

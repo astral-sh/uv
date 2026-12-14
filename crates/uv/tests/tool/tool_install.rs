@@ -4202,6 +4202,43 @@ fn tool_install_upgrade() {
     });
 }
 
+/// Python 3.11 rules out the latest wheel, then the older release's `Requires-Python`
+/// triggers a retry with Python 3.12. The latest wheel is compatible on the retry.
+#[test]
+fn tool_install_reresolve_python_wheel_tags() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        entry_points = ["demo"]
+        requires_python = ">=3.12"
+
+        [packages.demo.versions."2.0.0"]
+        entry_points = ["demo"]
+        requires_python = ">=3.12"
+        sdist = false
+        wheel_tags = ["cp312-none-any"]
+    "#})?;
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==2.0.0
+    Installed 1 executable: demo
+    ");
+
+    Ok(())
+}
+
 /// Test reinstalling tools with varying `--python` requests.
 #[test]
 fn tool_install_python_requests() {
@@ -6071,6 +6108,44 @@ fn tool_install_lock_dynamic_version_scope() -> Result<()> {
     error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
 
     hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+    ");
+
+    Ok(())
+}
+
+/// The filename forces uv to read the archive to discover its name. Locking the
+/// tool still requires a hash for the same archive.
+#[test]
+fn tool_install_lock_unnamed_archive() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        entry_points = ["demo"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    fs_err::copy(
+        context
+            .workspace_root
+            .join("test/links/tqdm-999.0.0.tar.gz"),
+        context.temp_dir.child("source.tar.gz"),
+    )?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .args(["--with", "./source.tar.gz"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, context.temp_dir.child("bin").as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0.0
+     + tqdm==999.0.0 (from file://[TEMP_DIR]/source.tar.gz)
+    Installed 1 executable: demo
     ");
 
     Ok(())
