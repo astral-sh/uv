@@ -283,8 +283,7 @@ pub fn resolve_preview(
 pub struct NetworkSettings {
     pub connectivity: Connectivity,
     offline: Flag,
-    pub tls_ca_stores: TlsCaStores,
-    pub custom_certificates: Option<Certificates>,
+    pub certificates: CertificateSettings,
     pub http_proxy: Option<ProxyUrl>,
     pub https_proxy: Option<ProxyUrl>,
     pub no_proxy: Option<Vec<String>>,
@@ -330,7 +329,8 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        let tls_ca_stores = resolve_tls_ca_stores(args, workspace, environment)?;
+        let certificates =
+            CertificateSettings::resolve(args, workspace, environment, custom_certificate_file)?;
 
         let allow_insecure_host = args
             .allow_insecure_host
@@ -353,16 +353,10 @@ impl NetworkSettings {
         let https_proxy = workspace.and_then(|workspace| workspace.globals.https_proxy.clone());
         let no_proxy = workspace.and_then(|workspace| workspace.globals.no_proxy.clone());
 
-        let custom_certificates = custom_certificate_file
-            .map(Certificates::from_file)
-            .transpose()?
-            .or_else(Certificates::from_env);
-
         Ok(Self {
             connectivity,
             offline,
-            tls_ca_stores,
-            custom_certificates,
+            certificates,
             http_proxy,
             https_proxy,
             no_proxy,
@@ -389,6 +383,31 @@ impl NetworkSettings {
             check_conflicts(self.offline, Flag::from_cli("refresh"))?;
         }
         Ok(())
+    }
+}
+
+/// The certificate sources used for TLS verification.
+#[derive(Debug, Clone)]
+pub struct CertificateSettings {
+    /// A custom CA bundle overrides both the system and bundled roots.
+    pub custom: Option<Certificates>,
+    pub stores: TlsCaStores,
+}
+
+impl CertificateSettings {
+    fn resolve(
+        args: &GlobalArgs,
+        workspace: Option<&FilesystemOptions>,
+        environment: &EnvironmentOptions,
+        custom_certificate_file: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let stores = resolve_tls_ca_stores(args, workspace, environment)?;
+        let custom = custom_certificate_file
+            .map(Certificates::from_file)
+            .transpose()?
+            .or_else(Certificates::from_env);
+
+        Ok(Self { custom, stores })
     }
 }
 
