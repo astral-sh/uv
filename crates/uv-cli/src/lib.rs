@@ -3000,12 +3000,6 @@ pub struct InitArgs {
     #[arg(long)]
     bare: bool,
 
-    /// Create a virtual project, rather than a package.
-    ///
-    /// This option is deprecated and will be removed in a future release.
-    #[arg(long, hide = true, conflicts_with = "package")]
-    r#virtual: bool,
-
     /// Set up the project to be built as a Python package.
     ///
     /// Defines a `[build-system]` for the project.
