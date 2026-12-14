@@ -20,7 +20,6 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-        .env_remove(EnvVars::UV_NATIVE_TLS)
         .env_remove(EnvVars::UV_SYSTEM_CERTS)
         .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
@@ -5032,71 +5031,90 @@ fn lock_ignores_compile_bytecode() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Configuration tests are not yet supported on Windows"
-)]
-fn system_certs_cli_aliases_override_env() {
-    let context = uv_test::test_context!("3.12");
+fn system_certs_cli_overrides_env() {
+    let context = uv_test::test_context_with_versions!(&[]);
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env(EnvVars::UV_SYSTEM_CERTS, "0")
     );
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--no-native-tls")
-        .env(EnvVars::UV_SYSTEM_CERTS, "1"), @"
-    ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store bundled` instead.
-    ...
-    "
-    );
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--no-system-certs")
-        .env(EnvVars::UV_NATIVE_TLS, "1"), @"
-    ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=system` instead.
-    ...
-    "
-    );
-}
-
-#[cfg_attr(
-    windows,
-    ignore = "Configuration tests are not yet supported on Windows"
-)]
-#[test_case("1"; "enabled")]
-#[test_case("invalid"; "invalid")]
-fn system_certs_env_overrides_native_tls(native_tls: &str) {
-    let context = uv_test::test_context_with_versions!(&[]);
-    let mut command = add_shared_args(context.version());
-    command
-        .arg("--show-settings")
-        .env(EnvVars::UV_SYSTEM_CERTS, "0")
-        .env_remove(EnvVars::UV_NATIVE_TLS);
-    let baseline = capture_uv_snapshot!(context.filters(), &mut command);
 
     assert_eq!(
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            command.env(EnvVars::UV_NATIVE_TLS, native_tls)
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
+                .arg("--no-system-certs")
+                .env(EnvVars::UV_SYSTEM_CERTS, "1")
         )
     );
+}
+
+#[test]
+fn native_tls_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .arg("--native-tls"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--native-tls' found
+
+    Usage: uv [OPTIONS] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn native_tls_env_is_ignored() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .env_remove("UV_NATIVE_TLS")
+    );
+
+    assert_eq!(
+        baseline,
+        capture_uv_snapshot!(
+            context.filters(),
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
+                .env_remove(EnvVars::UV_SYSTEM_CERTS)
+                .env("UV_NATIVE_TLS", "1")
+        )
+    );
+}
+
+#[test]
+fn native_tls_config_is_unknown() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+            cache-dir = "configured-cache"
+            native-tls = true
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .args(["cache", "dir"]), @r"
+    exit_code: 0 (success)
+    ----- stdout -----
+    configured-cache
+
+    ----- stderr -----
+    warning: Ignoring unknown setting `native-tls` in `uv.toml`
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -5104,19 +5122,22 @@ fn system_certs_env_overrides_native_tls(native_tls: &str) {
     windows,
     ignore = "Configuration tests are not yet supported on Windows"
 )]
-fn system_certs_config_aliases() -> anyhow::Result<()> {
-    let context = uv_test::test_context!("3.12");
+fn system_certs_env_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
 
     let config = context.temp_dir.child("uv.toml");
     config.write_str("system-certs = true\n")?;
 
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
@@ -5134,32 +5155,10 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            add_shared_args(context.version())
-                .arg("--show-settings")
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
                 .env(EnvVars::UV_SYSTEM_CERTS, "0")
         )
-    );
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .env(EnvVars::UV_NATIVE_TLS, "0"), @"
-    ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=bundled` instead.
-    ...
-    ");
-
-    config.write_str(indoc::indoc! {r"
-        system-certs = false
-        native-tls = true
-    "})?;
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings"), @""
     );
 
     Ok(())
@@ -5211,7 +5210,6 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
     config.write_str(indoc::indoc! {r#"
         tls-ca-store = ["system", "bundled"]
         system-certs = true
-        native-tls = false
     "#})?;
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
@@ -5302,7 +5300,7 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     let user = context.user_config_dir.child("uv").child("uv.toml");
     let system_dir = context.root.child("system");
     let system = system_dir.child("uv").child("uv.toml");
-    project.write_str("native-tls = true")?;
+    project.write_str("system-certs = true")?;
     user.write_str(r#"tls-ca-store = "webpki""#)?;
 
     let project_selection = diff_uv_snapshot!(context.filters(), &bundled, add_shared_args(context.version())
@@ -5317,13 +5315,6 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
              http_proxy: None,
              https_proxy: None,
     ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `native-tls` setting is deprecated and will be removed in a future release. Use `tls-ca-store = "system"` instead.
-    ...
     "#);
 
     system.write_str("system-certs = false")?;
@@ -5334,9 +5325,9 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
         .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
     diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
 
-    // With only legacy settings, `system-certs` wins even in a lower-priority file.
+    // The project selection also takes precedence over the same key in the user file.
     user.write_str("system-certs = false")?;
-    diff_uv_snapshot!(context.filters(), &bundled, &mut command, @"");
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
 
     // The project must still win if the last file is the first to set `tls-ca-store`.
     system.write_str(r#"tls-ca-store = "bundled""#)?;

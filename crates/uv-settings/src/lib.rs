@@ -515,7 +515,6 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
 /// Validate that an [`Options`] contains no fields that `uv.toml` would mask
 ///
 /// This is essentially the inverse of [`validate_uv_toml`].
-#[allow(deprecated)]
 fn warn_uv_toml_masked_fields(options: &Options) {
     let Options {
         globals:
@@ -523,10 +522,8 @@ fn warn_uv_toml_masked_fields(options: &Options) {
                 required_version,
                 tls:
                     TlsOptions {
-                        first: _,
                         tls_ca_store,
                         system_certs,
-                        native_tls,
                     },
                 offline,
                 no_cache,
@@ -627,9 +624,6 @@ fn warn_uv_toml_masked_fields(options: &Options) {
     }
     if system_certs.is_some() {
         masked_fields.push("system-certs");
-    }
-    if native_tls.is_some() {
-        masked_fields.push("native-tls");
     }
     if offline.is_some() {
         masked_fields.push("offline");
@@ -954,7 +948,6 @@ pub struct EnvironmentOptions {
     pub no_sync: EnvFlag,
     pub managed_python: EnvFlag,
     pub no_managed_python: EnvFlag,
-    pub native_tls: Option<bool>,
     pub system_certs: Option<bool>,
     pub tls_ca_store: Option<String>,
     pub preview: EnvFlag,
@@ -1011,16 +1004,10 @@ impl EnvironmentOptions {
         )?)
         .map(Duration::from_secs);
 
-        // Skip lower-priority variables so a malformed value in e.g. `UV_NATIVE_TLS`
-        // cannot prevent a higher-priority setting from taking effect.
+        // Ignore a malformed `UV_SYSTEM_CERTS` when `UV_TLS_CA_STORE` takes precedence.
         let tls_ca_store = parse_string_environment_variable(EnvVars::UV_TLS_CA_STORE)?;
         let system_certs = if tls_ca_store.is_none() {
             parse_boolish_environment_variable(EnvVars::UV_SYSTEM_CERTS)?
-        } else {
-            None
-        };
-        let native_tls = if tls_ca_store.is_none() && system_certs.is_none() {
-            parse_boolish_environment_variable(EnvVars::UV_NATIVE_TLS)?
         } else {
             None
         };
@@ -1118,7 +1105,6 @@ impl EnvironmentOptions {
             no_sync: EnvFlag::new(EnvVars::UV_NO_SYNC)?,
             managed_python: EnvFlag::new(EnvVars::UV_MANAGED_PYTHON)?,
             no_managed_python: EnvFlag::new(EnvVars::UV_NO_MANAGED_PYTHON)?,
-            native_tls,
             system_certs,
             tls_ca_store,
             preview: EnvFlag::new(EnvVars::UV_PREVIEW)?,
@@ -1188,10 +1174,7 @@ impl EnvironmentOptions {
     /// Resolve the environment's CA stores only when the command line does not select a store.
     pub fn tls_ca_stores(&self) -> Result<Option<TlsCaStores>, Error> {
         let Some(value) = &self.tls_ca_store else {
-            return Ok(self
-                .system_certs
-                .or(self.native_tls)
-                .map(TlsCaStores::from_system_certs));
+            return Ok(self.system_certs.map(TlsCaStores::from_system_certs));
         };
         let stores = value
             .split(',')

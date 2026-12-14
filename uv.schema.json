@@ -411,14 +411,6 @@
         }
       ]
     },
-    "native-tls": {
-      "description": "Whether to load TLS certificates from the platform's native certificate store.\n\nSet [`tls-ca-store`](#tls-ca-store) to `\"system\"` in place of `native-tls = true`\nor `\"bundled\"` in place of `native-tls = false`.",
-      "type": [
-        "boolean",
-        "null"
-      ],
-      "deprecated": true
-    },
     "no-binary": {
       "description": "Don't install pre-built wheels.\n\nThe given packages will be built and installed from source. The resolver will still use\npre-built wheels to extract package metadata, if available.",
       "type": [
@@ -732,7 +724,7 @@
       ]
     },
     "tls-ca-store": {
-      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"bundled\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"bundled\"` can restore trust in roots removed from the system store.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)\nand `system-certs` over the deprecated [`native-tls`](#native-tls).\n\nIf any file sets `tls-ca-store`, the highest-priority file that sets any of these\nthree options determines the entire selection. For example, `system-certs = true`\nor `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = \"bundled\"`\nin the user's `uv.toml`.\n\nIf no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`\neven when `system-certs` comes from a lower-priority file.",
+      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"bundled\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"bundled\"` can restore trust in roots removed from the system store.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs).\nAcross files, the highest-priority file that sets either option determines the\nselection. For example, `system-certs = true` in the project's `uv.toml` overrides\n`tls-ca-store = \"bundled\"` in the user's `uv.toml`.",
       "anyOf": [
         {
           "$ref": "#/definitions/TlsCaStoreOption"
