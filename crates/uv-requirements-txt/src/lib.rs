@@ -419,6 +419,7 @@ impl RequirementsTxt {
                         })?;
 
                     let key = FileKey::new(FileKind::Constraints, &sub_file, working_dir);
+                    directives.push(BuildDirective::Include(key.clone()));
                     if visited.contains_key(&key) {
                         continue;
                     }
@@ -2161,6 +2162,35 @@ mod test {
         let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
         assert_eq!(parsed.only_binary, [Specifier::None, Specifier::All]);
         assert_eq!(parsed.no_binary, [Specifier::None, "flask".parse()?]);
+        Ok(())
+    }
+
+    /// Constraints can require a wheel again after a reset in the parent file.
+    #[tokio::test]
+    async fn build_directives_in_constraints() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let root = temp_dir.child("root.in");
+        root.write_str(indoc! {"
+            --no-binary :all:
+            --no-binary flask
+            -c constraints.in
+            --only-binary :none:
+            -c constraints.in
+            flask
+        "})?;
+        temp_dir
+            .child("constraints.in")
+            .write_str("-r wheels.in\n")?;
+        temp_dir.child("wheels.in").write_str(indoc! {"
+            --only-binary flask
+            flask==3.1.0
+        "})?;
+
+        let parsed = RequirementsTxt::parse(root.path(), temp_dir.path()).await?;
+        assert_eq!(parsed.requirements.len(), 1);
+        assert_eq!(parsed.constraints.len(), 1);
+        assert_eq!(parsed.only_binary, [Specifier::None, "flask".parse()?]);
+        assert_eq!(parsed.no_binary, [Specifier::All, "flask".parse()?]);
         Ok(())
     }
 
