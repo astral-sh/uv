@@ -513,14 +513,12 @@ fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error
 /// Validate that an [`Options`] contains no fields that `uv.toml` would mask
 ///
 /// This is essentially the inverse of [`validate_uv_toml`].
-#[allow(deprecated)]
 fn warn_uv_toml_masked_fields(options: &Options) {
     let Options {
         globals:
             GlobalOptions {
                 required_version,
                 system_certs,
-                native_tls,
                 offline,
                 no_cache,
                 cache_dir,
@@ -617,9 +615,6 @@ fn warn_uv_toml_masked_fields(options: &Options) {
     }
     if system_certs.is_some() {
         masked_fields.push("system-certs");
-    }
-    if native_tls.is_some() {
-        masked_fields.push("native-tls");
     }
     if offline.is_some() {
         masked_fields.push("offline");
@@ -917,7 +912,6 @@ pub struct EnvironmentOptions {
     pub no_sync: EnvFlag,
     pub managed_python: EnvFlag,
     pub no_managed_python: EnvFlag,
-    pub native_tls: EnvFlag,
     pub system_certs: EnvFlag,
     pub preview: EnvFlag,
     pub isolated: EnvFlag,
@@ -972,17 +966,6 @@ impl EnvironmentOptions {
             Some("value should be an integer number of seconds"),
         )?)
         .map(Duration::from_secs);
-
-        // Ignore the deprecated `UV_NATIVE_TLS` variable when its replacement is set.
-        let system_certs = EnvFlag::new(EnvVars::UV_SYSTEM_CERTS)?;
-        let native_tls = if system_certs.value.is_some() {
-            EnvFlag {
-                value: None,
-                env_var: EnvVars::UV_NATIVE_TLS,
-            }
-        } else {
-            EnvFlag::new(EnvVars::UV_NATIVE_TLS)?
-        };
 
         Ok(Self {
             indexes: IndexOptions {
@@ -1077,8 +1060,7 @@ impl EnvironmentOptions {
             no_sync: EnvFlag::new(EnvVars::UV_NO_SYNC)?,
             managed_python: EnvFlag::new(EnvVars::UV_MANAGED_PYTHON)?,
             no_managed_python: EnvFlag::new(EnvVars::UV_NO_MANAGED_PYTHON)?,
-            native_tls,
-            system_certs,
+            system_certs: EnvFlag::new(EnvVars::UV_SYSTEM_CERTS)?,
             preview: EnvFlag::new(EnvVars::UV_PREVIEW)?,
             isolated: EnvFlag::new(EnvVars::UV_ISOLATED)?,
             no_progress: EnvFlag::new(EnvVars::UV_NO_PROGRESS)?,
