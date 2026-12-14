@@ -291,6 +291,23 @@ pub struct GlobalArgs {
     )]
     pub preview_features: Vec<MaybePreviewFeature>,
 
+    /// Read the target's supported wheel variant properties from a TOML file.
+    ///
+    /// Each namespace is a table, e.g., `[x86_64]` with `level = ["v3", "v2"]`. List features
+    /// and values in preference order. The file replaces all providers. With an empty file,
+    /// only the null variant matches.
+    ///
+    /// Requires the `wheel-variants` preview feature.
+    #[arg(
+        global = true,
+        long,
+        env = EnvVars::UV_VARIANTS_TARGET,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        hide = true,
+    )]
+    pub variants_target: Option<PathBuf>,
+
     /// Avoid discovering a `pyproject.toml` or `uv.toml` file [env: UV_ISOLATED=]
     ///
     /// Normally, configuration files are discovered in the current directory,

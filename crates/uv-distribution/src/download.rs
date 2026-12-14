@@ -2,7 +2,9 @@ use std::path::Path;
 
 use uv_cache_info::CacheInfo;
 use uv_distribution_filename::{VariantLabel, WheelFilename};
-use uv_distribution_types::{BuildInfo, BuiltDist, CachedDist, Dist, Hashed, VariantsJsonContent};
+use uv_distribution_types::{
+    BuildInfo, BuiltDist, CachedDist, Dist, Hashed, SupportedVariantProperties, VariantsJsonContent,
+};
 use uv_metadata::{find_flat_dist_info, read_flat_wheel_metadata, read_wheel_variant};
 use uv_platform_tags::Platform;
 use uv_preview::PreviewFeature;
@@ -37,7 +39,8 @@ pub(crate) fn read_extracted_wheel_variant(
 pub fn check_wheel_variant_compatibility(
     filename: &WheelFilename,
     archive: &Path,
-    target: &Platform,
+    platform: &Platform,
+    variants_target: Option<&SupportedVariantProperties>,
 ) -> Result<(), Error> {
     let Some(label) = filename.variant() else {
         return Ok(());
@@ -47,7 +50,7 @@ pub fn check_wheel_variant_compatibility(
     }
 
     let metadata = read_extracted_wheel_variant(filename, archive, label)?;
-    let supported = supported_variant_properties(&metadata, target);
+    let supported = supported_variant_properties(&metadata, platform, variants_target);
     if let Some(properties) = metadata.unsupported_variant_properties(label, &supported) {
         return Err(Error::IncompatibleWheelVariant {
             label: label.clone(),

@@ -22,7 +22,8 @@ use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, HashOutput, MinimumLibcVersion,
-    NameRequirementSpecification, PackageConfigSettings, Requirement, RequiresPython, Verbatim,
+    NameRequirementSpecification, PackageConfigSettings, Requirement, RequiresPython,
+    SupportedVariantProperties, Verbatim,
 };
 use uv_fs::{CWD, Simplified};
 use uv_git::ResolvedRepositoryReference;
@@ -106,6 +107,7 @@ pub async fn pip_compile(
     cuda_driver_version: Option<Version>,
     amd_gpu_architecture: Option<AmdGpuArchitecture>,
     dependency_metadata: DependencyMetadata,
+    variants_target: Option<&SupportedVariantProperties>,
     keyring_provider: KeyringProviderType,
     client_builder: &BaseClientBuilder<'_>,
     config_settings: ConfigSettings,
@@ -508,6 +510,7 @@ pub async fn pip_compile(
         &cache,
         &build_constraints,
         &interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,

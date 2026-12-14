@@ -5,6 +5,7 @@ use uv_configuration::{
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations, PackageConfigSettings,
+    SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_pep440::Version;
@@ -126,6 +127,7 @@ pub struct InstallerSettingsRef<'a> {
     pub index_locations: &'a IndexLocations,
     pub index_strategy: IndexStrategy,
     pub keyring_provider: KeyringProviderType,
+    pub variants_target: Option<&'a SupportedVariantProperties>,
     pub dependency_metadata: &'a DependencyMetadata,
     pub config_setting: &'a ConfigSettings,
     pub config_settings_package: &'a PackageConfigSettings,
@@ -147,6 +149,7 @@ pub struct ResolverSettings {
     pub build_options: BuildOptions,
     pub config_setting: ConfigSettings,
     pub config_settings_package: PackageConfigSettings,
+    pub variants_target: Option<SupportedVariantProperties>,
     pub dependency_metadata: DependencyMetadata,
     pub exclude_newer: ExcludeNewer,
     pub fork_strategy: ForkStrategy,
@@ -220,6 +223,7 @@ impl TryFrom<ResolverInstallerOptions> for ResolverInstallerSettings {
                 ),
                 config_setting: value.config_settings.unwrap_or_default(),
                 config_settings_package: value.config_settings_package.unwrap_or_default(),
+                variants_target: value.variants_target,
                 dependency_metadata: DependencyMetadata::from_entries(
                     value.dependency_metadata.into_iter().flatten(),
                 ),
@@ -267,6 +271,7 @@ impl<'a> From<&'a ResolverInstallerSettings> for InstallerSettingsRef<'a> {
             index_locations: &settings.resolver.index_locations,
             index_strategy: settings.resolver.index_strategy,
             keyring_provider: settings.resolver.keyring_provider,
+            variants_target: settings.resolver.variants_target.as_ref(),
             dependency_metadata: &settings.resolver.dependency_metadata,
             config_setting: &settings.resolver.config_setting,
             config_settings_package: &settings.resolver.config_settings_package,

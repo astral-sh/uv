@@ -18,7 +18,8 @@ use uv_distribution::DistributionDatabase;
 use uv_distribution_types::{
     CachedDist, ConfigSettings, DependencyMetadata, Diagnostic, Dist, DistributionMetadata,
     ExtraBuildRequires, ExtraBuildVariables, IndexLocations, InstalledDist, InstalledMetadata,
-    InstalledVersion, LocalDist, Name, PackageConfigSettings, Resolution, VersionOrUrlRef,
+    InstalledVersion, LocalDist, Name, PackageConfigSettings, Resolution,
+    SupportedVariantProperties, VersionOrUrlRef,
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
 use uv_install_wheel::{FormatError, LinkMode, installed_dist_info_path, read_record_into_iter};
@@ -236,6 +237,7 @@ impl InstallationPlan {
         cache: &Cache,
         venv: &PythonEnvironment,
         tags: &Tags,
+        variants_target: Option<&SupportedVariantProperties>,
     ) -> Result<Self, Error> {
         let start = Instant::now();
         let plan = Planner::new(resolution)
@@ -253,6 +255,7 @@ impl InstallationPlan {
                 cache,
                 venv,
                 tags,
+                variants_target,
             )
             .map_err(Error::Plan)?;
 
@@ -354,6 +357,7 @@ pub async fn install(
         cache,
         venv,
         tags,
+        build_dispatch.variants_target(),
     )?;
 
     plan.execute(

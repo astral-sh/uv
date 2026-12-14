@@ -48,9 +48,6 @@ static LEVEL_PROPERTIES: LazyLock<[SupportedVariantFeature; 4]> = LazyLock::new(
 ///   support different x86-64 levels.
 /// - Emulating an x86-64 CPU in user mode on an x86-64 Linux host. `/proc/cpuinfo` reports the
 ///   host's CPU flags even when the emulated CPU exposes fewer features.
-/// - Building an environment on one machine and deploying it to another. This requires an override
-///   to specify the target machine. TODO(konsti): Add that override as part of the wheel variants
-///   stack.
 pub(super) struct X86_64VariantProvider;
 
 impl VendoredVariantProvider for X86_64VariantProvider {

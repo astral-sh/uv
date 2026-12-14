@@ -6509,6 +6509,7 @@ dependencies = [
  "bitflags",
  "fs-err",
  "http",
+ "indexmap",
  "indoc",
  "insta",
  "itertools 0.14.0",

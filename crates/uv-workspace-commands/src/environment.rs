@@ -68,6 +68,7 @@ pub(super) async fn collect_environment(
             index_strategy: settings.index_strategy,
             keyring_provider: settings.keyring_provider,
             dependency_metadata: &settings.dependency_metadata,
+            variants_target: settings.variants_target.as_ref(),
             config_setting: &settings.config_setting,
             config_settings_package: &settings.config_settings_package,
             build_isolation: &settings.build_isolation,
