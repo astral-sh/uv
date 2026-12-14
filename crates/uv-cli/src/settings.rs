@@ -22,10 +22,10 @@ use uv_configuration::{
     ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification,
     ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind,
     InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild,
-    NoSources, Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend,
-    ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
-    ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
-    VersionControlSystem,
+    NoSources, Override, PackageNameSpecifier, PackageOverride, PipCompileFormat, Prerelease,
+    ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
+    RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
+    TrustedPublishing, Upgrade, VersionControlSystem,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
@@ -4373,6 +4373,31 @@ fn resolve_pip_build_hash_checking(
     )
 }
 
+/// Translate the global and per-package environment settings to pip's build specifiers.
+fn pip_build_specifiers(
+    flag: EnvFlag,
+    packages: Option<Vec<PackageName>>,
+    reset: bool,
+) -> Vec<PackageNameSpecifier> {
+    // If the CLI resets this option, skip the environment value before it can clear
+    // the opposite policy. For example, `--no-binary :none:` must leave `no-build` intact.
+    if reset {
+        return Vec::new();
+    }
+    let mut specifiers = match flag.value {
+        Some(true) => vec![PackageNameSpecifier::All],
+        Some(false) => return vec![PackageNameSpecifier::None],
+        None => Vec::new(),
+    };
+    specifiers.extend(
+        packages
+            .unwrap_or_default()
+            .into_iter()
+            .map(PackageNameSpecifier::Package),
+    );
+    specifiers
+}
+
 /// Return the indexes from the effective filesystem configuration.
 fn configured_indexes(filesystem: Option<&FilesystemOptions>) -> &[Index] {
     filesystem
@@ -4529,7 +4554,7 @@ pub struct PipSettings {
 }
 
 impl PipSettings {
-    /// Resolve the [`PipSettings`] from the CLI and filesystem configuration.
+    /// Resolve the [`PipSettings`] from the CLI, environment, and filesystem configuration.
     fn combine(
         args: PipOptions,
         filesystem: Option<FilesystemOptions>,
@@ -4713,6 +4738,8 @@ impl PipSettings {
         let reinstall = reinstall.combine(top_level_reinstall);
         let reinstall_package = reinstall_package.combine(top_level_reinstall_package);
         let torch_backend = torch_backend.combine(top_level_torch_backend);
+        let args_no_binary = args.no_binary.unwrap_or_default();
+        let args_only_binary = args.only_binary.unwrap_or_default();
         let args_no_sources_package = args
             .no_sources_package
             .or(environment.no_sources_package.clone());
@@ -4911,11 +4938,22 @@ impl PipSettings {
                 reinstall_package.unwrap_or_default(),
             ))
             .unwrap_or_default(),
-            build_options: build_options.with_pip_overrides(
-                args.no_binary.unwrap_or_default(),
-                args.only_binary.unwrap_or_default(),
-                args.no_build,
-            ),
+            build_options: build_options
+                .with_pip_overrides(
+                    pip_build_specifiers(
+                        environment.no_binary,
+                        environment.no_binary_package,
+                        args_no_binary.contains(&PackageNameSpecifier::None),
+                    ),
+                    pip_build_specifiers(
+                        environment.no_build,
+                        environment.no_build_package,
+                        args.no_build == Some(false)
+                            || args_only_binary.contains(&PackageNameSpecifier::None),
+                    ),
+                    None,
+                )
+                .with_pip_overrides(args_no_binary, args_only_binary, args.no_build),
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),

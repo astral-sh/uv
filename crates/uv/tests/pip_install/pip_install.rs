@@ -4286,28 +4286,23 @@ fn install_no_binary_comma_separated() {
 }
 
 /// Disable binaries with an environment variable
-/// TODO(zanieb): This is not yet implemented
 #[test]
 fn install_no_binary_env() {
     let context = uv_test::test_context!("3.12");
 
-    let mut command = context.pip_install();
-    command.arg("anyio").env(EnvVars::UV_NO_BINARY, "1");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("ok")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::UV_NO_BINARY, "1"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     + anyio==4.3.0
-     + idna==3.6
-     + sniffio==1.3.1
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because all versions of ok have no source distribution and you require ok, we can conclude that your requirements are unsatisfiable.
 
-    context.assert_command("import anyio").success();
+    hint: A source distribution is required for `ok` because using pre-built wheels is disabled for all packages (i.e., with `--no-binary`)
+    ");
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("anyio")
@@ -4316,29 +4311,104 @@ fn install_no_binary_env() {
     ----- stderr -----
     error: Failed to parse environment variable `UV_NO_BINARY` with invalid value `anyio`: expected a boolish value
     ");
+}
 
-    let mut command = context.pip_install();
-    command
-        .arg("anyio")
-        .arg("--reinstall")
-        .arg("idna")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "idna");
-    uv_snapshot!(
-        command,
-        @"
+/// Only `tqdm` should skip its newer wheel. `ok` is available only as a wheel.
+#[test]
+fn install_no_binary_package_env() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["tqdm", "ok"])
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "tqdm"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
+    Resolved 2 packages in [TIME]
+    Would download 2 packages
+    Would install 2 packages
+     + ok==2.0.0
+     + tqdm==999.0.0
+    ");
+}
 
-    context.assert_command("import idna").success();
+/// Only the older release has a source distribution. An inherited source-only
+/// selection must not make it an exception to an explicit `--no-build`.
+#[test]
+fn install_no_build_overrides_no_binary_package_env() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm")
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("--no-build")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "tqdm"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Would download 1 package
+    Would install 1 package
+     + tqdm==1000.0.0
+    ");
+}
+
+/// Naming `anyio` on the CLI must not narrow the global restriction to just `anyio`.
+#[test]
+fn install_no_build_env() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==999.0.0")
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("--only-binary")
+        .arg("anyio")
+        .env(EnvVars::UV_NO_BUILD, "1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because tqdm==999.0.0 has no usable wheels and you require tqdm==999.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `tqdm` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
+/// A requirements file can make `tqdm` an exception to a global build ban, but the explicit
+/// wheel requirement in `UV_NO_BUILD_PACKAGE` still rules out the source distribution.
+#[test]
+fn install_no_build_package_env() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements = context.temp_dir.child("requirements.txt");
+    requirements.write_str(indoc! {r"
+        --no-binary tqdm
+        tqdm==999.0.0
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["-r", "requirements.txt"])
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::UV_NO_BUILD, "1")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "tqdm"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because tqdm==999.0.0 has no usable wheels and you require tqdm==999.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `tqdm` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    Ok(())
 }
 
 /// Overlapping usage of `--no-binary` and `--only-binary`

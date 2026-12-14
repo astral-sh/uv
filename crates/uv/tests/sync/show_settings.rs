@@ -5651,6 +5651,44 @@ fn build_isolation_override() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Package names accumulate across the CLI, environment, and both configuration tables.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_package_env() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let expected = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .arg("anyio")
+            .arg("--show-settings")
+            .args(["--no-binary", "anyio,trio,sniffio,idna"])
+            .args(["--only-binary", "black,click,packaging,pathspec"])
+    );
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(indoc::indoc! {r#"
+        no-binary-package = ["idna"]
+        no-build-package = ["pathspec"]
+
+        [pip]
+        no-binary = ["sniffio"]
+        only-binary = ["packaging"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .arg("anyio")
+        .arg("--show-settings")
+        .args(["--no-binary", "anyio"])
+        .args(["--only-binary", "black"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "trio")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "click"), @"");
+
+    Ok(())
+}
+
 /// A reset clears inherited restrictions but keeps packages named after it.
 #[test]
 #[cfg_attr(
@@ -5679,8 +5717,42 @@ fn pip_build_policy_reset() -> anyhow::Result<()> {
 
     diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
         .args(["anyio", "--show-settings"])
+        .args(["--no-binary", "anyio"])
+        .args(["--only-binary", "idna"])
+        .env(EnvVars::UV_NO_BINARY, "false")
+        .env(EnvVars::UV_NO_BUILD, "false"), @"");
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .args(["anyio", "--show-settings"])
         .args(["--no-binary", ":none:,anyio"])
-        .args(["--only-binary", ":none:,idna"]), @"");
+        .args(["--only-binary", ":none:,idna"])
+        .env(EnvVars::UV_NO_BINARY, "true")
+        .env(EnvVars::UV_NO_BUILD, "true"), @"");
+
+    Ok(())
+}
+
+/// Resetting `UV_NO_BINARY` must leave the configured ban on source builds in place.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_policy_reset_preserves_no_build() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-build = true")?;
+
+    let expected = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install()).args(["anyio", "--show-settings"])
+    );
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .args(["anyio", "--show-settings"])
+        .args(["--no-binary", ":none:"])
+        .env(EnvVars::UV_NO_BINARY, "true"), @"");
 
     Ok(())
 }
