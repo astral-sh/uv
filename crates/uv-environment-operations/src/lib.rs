@@ -1733,7 +1733,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        // Runtime pins and wheel tags can differ from the build requirements.
+        // Build constraints and runtime requirements can have different hash policies.
         &InMemoryIndex::default(),
         &resolve_dispatch,
         concurrency,

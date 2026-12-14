@@ -493,7 +493,7 @@ pub async fn pip_compile(
         LoweredExtraBuildDependencies::from_non_lowered(extra_build_dependencies.clone())
             .into_inner();
 
-    // Build and runtime requirements can differ in wheel tags, allowed yanks and hashes.
+    // Runtime requirements can need hashes that the build did not collect.
     let build_dispatch = BuildDispatch::new(
         &client,
         &cache,

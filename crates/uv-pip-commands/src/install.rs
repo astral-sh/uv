@@ -469,8 +469,8 @@ pub async fn pip_install(
         HashStrategy::default()
     };
 
-    // Share build requirements across resolution and installation, but keep their
-    // version maps and prepared wheels separate from the runtime requirements.
+    // Reuse build metadata and prepared wheels across resolution and installation.
+    // Runtime requirements can have different hashes.
     let state = SharedState::default();
     let build_state = state.fork();
 

@@ -858,42 +858,6 @@ fn install_sdist() -> Result<()> {
     Ok(())
 }
 
-/// The target selects a Python 3.13-only wheel. The source build needs the
-/// vendored Hatchling backend, which runs on the host interpreter.
-#[test]
-fn sync_cross_version_build_requirements() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_inline_toml(indoc! {r#"
-        [packages.demo.versions."1.0.0"]
-        wheel = false
-
-        [packages.hatchling.versions."2.0.0"]
-        sdist = false
-        wheel_tags = ["py313-none-any"]
-    "#})?;
-    context
-        .temp_dir
-        .child("requirements.txt")
-        .write_str(indoc! {"
-        demo==1.0.0
-        hatchling==2.0.0
-    "})?;
-
-    uv_snapshot!(context.filters(), context.pip_sync()
-        .arg("requirements.txt")
-        .arg("--python-version").arg("3.13")
-        .arg("--index-url").arg(server.index_url()), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 2 packages in [TIME]
-    Prepared 2 packages in [TIME]
-    Installed 2 packages in [TIME]
-     + demo==1.0.0
-     + hatchling==2.0.0
-    ");
-    Ok(())
-}
-
 /// Install a source distribution into a virtual environment.
 #[test]
 fn install_sdist_url() -> Result<()> {

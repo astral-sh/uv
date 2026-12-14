@@ -829,7 +829,7 @@ impl std::ops::Deref for PlatformState {
 }
 
 impl PlatformState {
-    /// Start a new platform-specific resolution with a different interpreter.
+    /// A different interpreter can produce different build metadata and wheels.
     #[must_use]
     pub fn fork_for_interpreter(&self) -> Self {
         Self(self.0.fork())
