@@ -14,8 +14,10 @@ use thiserror::Error;
 use url::Url;
 
 pub mod policy;
+mod source;
 
 use policy::{InternalSerializationPolicy, Raw, SerializationPolicy, Unserializable};
+pub use source::redact_source_urls;
 
 const SENSITIVE_QUERY_PARAMETERS: &[&str] = &[
     "sig",
@@ -187,21 +189,16 @@ impl QueryPairsMut<'_> {
 /// rather than credentials. This is important for handling nested URLs like proxy URLs:
 /// `git+https://proxy.com/https://github.com/user/repo.git@branch`.
 fn has_credential_like_pattern(s: &str) -> bool {
-    let mut remaining = s;
-    while let Some(colon_pos) = remaining.find(':') {
-        let after_colon = &remaining[colon_pos + 1..];
-        // If the colon is followed by "//", consider it a URL scheme.
-        if after_colon.starts_with("//") {
-            remaining = after_colon;
-            continue;
-        }
-        // Check if there's an @ after this colon.
-        if after_colon.contains('@') {
-            return true;
-        }
-        remaining = after_colon;
-    }
-    false
+    let Some((prefix, _)) = s.rsplit_once('@') else {
+        return false;
+    };
+    has_non_scheme_colon(prefix)
+}
+
+fn has_non_scheme_colon(prefix: &str) -> bool {
+    prefix
+        .match_indices(':')
+        .any(|(index, _)| !prefix[index + 1..].starts_with("//"))
 }
 
 impl SafeUrl {
@@ -242,7 +239,7 @@ impl SafeUrl {
         // file transport, such as `git+file://C:/Users/ferris/repo.git@v1.0`, which likewise carry
         // no network credentials but can pair a drive-letter `:` with an `@` revision.
         let scheme = url.scheme();
-        if scheme == "file" || scheme.ends_with("+file") {
+        if is_file_transport(scheme) {
             return Ok(());
         }
 
@@ -644,9 +641,21 @@ impl<'de, P: SerializationPolicy> Deserialize<'de> for SafeUrl<P> {
 }
 
 fn is_ssh_git_username(url: &Url) -> bool {
-    matches!(url.scheme(), "ssh" | "git+ssh" | "git+https")
-        && url.username() == "git"
-        && url.password().is_none()
+    url.password().is_none() && is_generic_git_username(url.scheme(), url.username())
+}
+
+fn is_generic_git_username(scheme: &str, username: &str) -> bool {
+    username == "git"
+        && ["ssh", "git+ssh", "git+https"]
+            .iter()
+            .any(|git_scheme| scheme.eq_ignore_ascii_case(git_scheme))
+}
+
+fn is_file_transport(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("file")
+        || scheme
+            .rsplit_once('+')
+            .is_some_and(|(_, transport)| transport.eq_ignore_ascii_case("file"))
 }
 
 /// Returns the URL's username and password with sensitive values redacted for display.

@@ -6,7 +6,7 @@ use tracing::debug;
 
 use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::Printer;
+use uv_command_support::{Printer, diagnostic_for_error};
 use uv_configuration::{
     Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall, Upgrade,
 };
@@ -16,6 +16,7 @@ use uv_distribution_types::{
     HashOutput, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
     UnresolvedRequirementSpecification,
 };
+use uv_errors::{ErrorOptions, Hints};
 use uv_git::ResolvedRepositoryReference;
 use uv_lock::{GroupMetadata, Lock, LockSatisfactionError, ResolverManifest};
 use uv_normalize::PackageName;
@@ -882,7 +883,9 @@ async fn do_lock(
                 warn_user_with_chain!(
                     anyhow::Error::from(err)
                         .context("Failed to validate existing lockfile")
-                        .as_ref()
+                        .as_ref(),
+                    Hints::none(),
+                    ErrorOptions::default().with_diagnostic(diagnostic_for_error),
                 );
                 None
             }

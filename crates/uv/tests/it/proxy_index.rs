@@ -627,11 +627,11 @@ fn proxy_index_url_target_rejects_credentials() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse: uv.toml
-      cause: TOML parse error at line 4, column 13
-               |
-             4 | proxy-for = "https://user@pypi.org/simple/"
-               |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-             `proxy-for` must be an index name or an absolute HTTP(S) URL without credentials, a query, or a fragment
+      cause: `proxy-for` must be an index name or an absolute HTTP(S) URL without credentials, a query, or a fragment
+       --> uv.toml:4:13
+        |
+      4 | proxy-for = "https://****@pypi.org/simple/"
+        |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     "#);
     Ok(())
 }
