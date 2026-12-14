@@ -13400,6 +13400,60 @@ fn unnamed_https_requirement() -> Result<()> {
     Ok(())
 }
 
+/// The backend adds an exact pin after its initial build requirements have
+/// been resolved. Only the second resolution may use the yanked wheel.
+#[test]
+fn backend_pins_yanked_build_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.shared.versions."1.0"]
+        sdist = false
+        [packages.shared.versions."2.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "demo"
+        version = "1.0"
+        dynamic = ["dependencies"]
+
+        [build-system]
+        requires = ["shared"]
+        backend-path = ["."]
+        build-backend = "backend"
+    "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        from importlib.metadata import version
+        from pathlib import Path
+
+        def get_requires_for_build_wheel(config_settings=None):
+            assert version("shared") == "1.0"
+            return ["shared==2.0"]
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            assert version("shared") == "2.0"
+            info = Path(metadata_directory) / "demo-1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text("Metadata-Version: 2.3\nName: demo\nVersion: 1.0\n")
+            return info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("pyproject.toml")
+        .arg("--no-header")
+        .arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Detect the package name from metadata sources from local directories.
 #[test]
 fn dynamic_dependencies() -> Result<()> {

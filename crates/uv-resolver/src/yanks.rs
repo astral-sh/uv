@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use uv_distribution_types::{RequirementSource, ResolutionRecorder};
+use uv_distribution_types::{Requirement, ResolutionRecorder};
 use uv_normalize::PackageName;
-use uv_pep440::Version;
+use uv_pep440::{Operator, Version};
 
 use crate::{DependencyMode, Manifest, ResolverEnvironment};
 
@@ -17,6 +17,15 @@ pub struct AllowedYanks {
 }
 
 impl AllowedYanks {
+    /// Return the version this requirement permits even if it is yanked.
+    pub fn pinned_version(requirement: &Requirement) -> Option<&Version> {
+        let [specifier] = requirement.source.version_specifiers()?.as_ref() else {
+            return None;
+        };
+        matches!(specifier.operator(), Operator::Equal | Operator::ExactEqual)
+            .then(|| specifier.version())
+    }
+
     pub fn from_manifest(
         manifest: &Manifest,
         env: &ResolverEnvironment,
@@ -26,20 +35,11 @@ impl AllowedYanks {
 
         // Allow yanks for any pinned input requirements.
         for requirement in manifest.candidate_selection_requirements(env, dependencies) {
-            let RequirementSource::Registry { specifier, .. } = &requirement.source else {
-                continue;
-            };
-            let [specifier] = specifier.as_ref() else {
-                continue;
-            };
-            if matches!(
-                specifier.operator(),
-                uv_pep440::Operator::Equal | uv_pep440::Operator::ExactEqual
-            ) {
+            if let Some(version) = Self::pinned_version(&requirement) {
                 allowed_yanks
                     .entry(requirement.name.clone())
                     .or_default()
-                    .insert(specifier.version().clone());
+                    .insert(version.clone());
             }
         }
 
