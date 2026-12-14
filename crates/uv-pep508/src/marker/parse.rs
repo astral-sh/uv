@@ -196,11 +196,11 @@ fn parse_marker_value<T: Pep508Url>(
 /// ```text
 /// marker_var:l marker_op:o marker_var:r
 /// ```
-pub(crate) fn parse_marker_key_op_value<T: Pep508Url>(
+pub(super) fn parse_marker_key_op_value<T: Pep508Url>(
     cursor: &mut Cursor,
     context: MarkerContext,
     reporter: &mut impl Reporter,
-) -> Result<Option<MarkerExpression>, Pep508Error<T>> {
+) -> Result<Option<MarkerTree>, Pep508Error<T>> {
     cursor.eat_whitespace();
     let start = cursor.pos();
     let l_value = parse_marker_value(cursor, context, reporter)?;
@@ -262,13 +262,8 @@ pub(crate) fn parse_marker_key_op_value<T: Pep508Url>(
                 return Ok(None);
             };
 
-            // Check for `in` and `not in` expressions
-            if let Some(expr) = parse_version_in_expr(key, operator, &value, reporter) {
-                return Ok(Some(expr));
-            }
-
-            // Otherwise, it's a normal version expression
-            parse_version_expr(key, operator, &value, reporter)
+            parse_version_in_expr(key, operator, &value, reporter)
+                .or_else(|| parse_version_expr(key, operator, &value, reporter))
         }
         // The only sound choice for this is `<env key> <op> <string>`
         MarkerValue::MarkerEnvString(key) => {
@@ -341,7 +336,9 @@ pub(crate) fn parse_marker_key_op_value<T: Pep508Url>(
             match r_value {
                 // The only sound choice for this is `<quoted PEP 440 version> <version op>` <version key>
                 MarkerValue::MarkerEnvVersion(key) => {
-                    parse_inverted_version_expr(&l_string, operator, key, reporter)
+                    return Ok(parse_inverted_version_expr(
+                        &l_string, operator, key, reporter,
+                    ));
                 }
                 // '...' == <env key>
                 MarkerValue::MarkerEnvString(key) => {
@@ -477,7 +474,7 @@ pub(crate) fn parse_marker_key_op_value<T: Pep508Url>(
         }
     };
 
-    Ok(expr)
+    Ok(expr.map(MarkerTree::expression))
 }
 
 /// Creates an instance of [`MarkerExpression::VersionIn`] with the given values.
@@ -596,7 +593,7 @@ fn parse_version_expr(
     Some(MarkerExpression::Version { key, specifier })
 }
 
-/// Creates an instance of [`MarkerExpression::Version`] from an inverted expression.
+/// Parses a version comparison with the version key on the right.
 ///
 /// Reports a warning on failure, and returns `None`.
 fn parse_inverted_version_expr(
@@ -604,11 +601,8 @@ fn parse_inverted_version_expr(
     marker_operator: MarkerOperator,
     key: MarkerValueVersion,
     reporter: &mut impl Reporter,
-) -> Option<MarkerExpression> {
-    // Invert the operator to normalize the expression order.
-    let marker_operator = marker_operator.invert();
-
-    // Not star allowed here, `'3.*' == python_version` is not a valid PEP 440 comparison.
+) -> Option<MarkerTree> {
+    // The left operand is a version, so it cannot contain a wildcard.
     let version = match value.parse::<Version>() {
         Ok(version) => version,
         Err(err) => {
@@ -624,6 +618,36 @@ fn parse_inverted_version_expr(
         }
     };
 
+    // In `'3.12.99' ~= python_full_version`, the interpreter supplies the specifier.
+    // All but its last release segment must match the candidate. The number of
+    // segments in `implementation_version` depends on the interpreter.
+    let prefix_len = match key {
+        MarkerValueVersion::PythonVersion => Some(1),
+        MarkerValueVersion::PythonFullVersion => Some(2),
+        MarkerValueVersion::ImplementationVersion => None,
+    };
+    if marker_operator == MarkerOperator::TildeEqual
+        && let Some(prefix_len) = prefix_len
+    {
+        // Python versions have no epoch, and compatible releases must share an epoch.
+        if version.epoch() != 0 {
+            return Some(MarkerTree::FALSE);
+        }
+
+        // For example, 3.12 <= python_full_version <= 3.12.99.
+        let prefix = Version::new(version.release().iter().take(prefix_len));
+        let lower = MarkerTree::expression(MarkerExpression::Version {
+            key,
+            specifier: VersionSpecifier::greater_than_equal_version(prefix),
+        });
+        let upper = MarkerTree::expression(MarkerExpression::Version {
+            key,
+            specifier: VersionSpecifier::less_than_equal_version(version.only_release()),
+        });
+        return Some(lower.and(upper));
+    }
+
+    let marker_operator = marker_operator.invert();
     let Some(operator) = marker_operator.to_pep440_operator() else {
         reporter.report(
             MarkerWarningKind::Pep440Error,
@@ -647,7 +671,10 @@ fn parse_inverted_version_expr(
         }
     };
 
-    Some(MarkerExpression::Version { key, specifier })
+    Some(MarkerTree::expression(MarkerExpression::Version {
+        key,
+        specifier,
+    }))
 }
 
 /// Creates an instance of [`MarkerExpression::Extra`] with the given values, falling back to
@@ -696,7 +723,7 @@ fn parse_marker_expr<T: Pep508Url>(
         cursor.next_expect_char(')', start_pos)?;
         Ok(marker)
     } else {
-        Ok(parse_marker_key_op_value(cursor, context, reporter)?.map(MarkerTree::expression))
+        parse_marker_key_op_value(cursor, context, reporter)
     }
 }
 

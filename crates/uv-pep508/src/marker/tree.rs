@@ -619,40 +619,6 @@ impl Display for ContainerOperator {
 }
 
 impl MarkerExpression {
-    /// Parse a [`MarkerExpression`] from a string with the given reporter.
-    #[cfg(test)]
-    fn parse_reporter(s: &str, reporter: &mut impl Reporter) -> Result<Option<Self>, Pep508Error> {
-        let mut chars = Cursor::new(s);
-        let expression = parse::parse_marker_key_op_value(
-            &mut chars,
-            parse::MarkerContext::Dependency,
-            reporter,
-        )?;
-        chars.eat_whitespace();
-        if let Some((pos, unexpected)) = chars.next() {
-            let input = chars.to_string();
-            return Err(Pep508Error {
-                message: Pep508ErrorSource::String(format!(
-                    "Unexpected character '{unexpected}', expected end of input"
-                )),
-                start: pos,
-                len: input.len() - pos,
-                input,
-            });
-        }
-
-        Ok(expression)
-    }
-
-    /// Parse a [`MarkerExpression`] from a string.
-    ///
-    /// Returns `None` if the expression consists entirely of meaningless expressions
-    /// that are ignored, such as `os_name ~= 'foo'`.
-    #[cfg(test)]
-    pub(crate) fn from_str(s: &str) -> Result<Option<Self>, Pep508Error> {
-        Self::parse_reporter(s, &mut TracingReporter)
-    }
-
     /// Return the kind of this marker expression.
     pub(crate) fn kind(&self) -> MarkerExpressionKind {
         match self {
@@ -787,6 +753,31 @@ impl FromStr for MarkerTree {
 }
 
 impl MarkerTree {
+    /// Parse a single comparison, returning `None` if it was ignored.
+    #[cfg(test)]
+    pub(super) fn parse_single(s: &str) -> Result<Option<Self>, Pep508Error> {
+        let mut chars = Cursor::new(s);
+        let marker = parse::parse_marker_key_op_value(
+            &mut chars,
+            parse::MarkerContext::Dependency,
+            &mut TracingReporter,
+        )?;
+        chars.eat_whitespace();
+        if let Some((pos, unexpected)) = chars.next() {
+            let input = chars.to_string();
+            return Err(Pep508Error {
+                message: Pep508ErrorSource::String(format!(
+                    "Unexpected character '{unexpected}', expected end of input"
+                )),
+                start: pos,
+                len: input.len() - pos,
+                input,
+            });
+        }
+
+        Ok(marker)
+    }
+
     /// Finish a diagram operation by choosing a single representation on valid platforms.
     fn from_operation(operation: impl FnOnce(&mut InternerGuard<'_>) -> NodeId) -> Self {
         let mut interner = INTERNER.lock();
@@ -3171,14 +3162,12 @@ mod test {
     #[test]
     fn test_marker_expression() {
         assert_eq!(
-            MarkerExpression::from_str(r#"os_name == "nt""#)
-                .unwrap()
-                .unwrap(),
-            MarkerExpression::String {
+            MarkerTree::parse_single(r#"os_name == "nt""#).expect("valid marker"),
+            Some(MarkerTree::expression(MarkerExpression::String {
                 key: MarkerValueString::OsName,
                 operator: MarkerOperator::Equal,
-                value: arcstr::literal!("nt")
-            }
+                value: arcstr::literal!("nt"),
+            }))
         );
     }
 
@@ -3198,7 +3187,7 @@ mod test {
 
     #[test]
     fn test_marker_expression_to_long() {
-        let err = MarkerExpression::from_str(r#"os_name == "nt" and python_version >= "3.8""#)
+        let err = MarkerTree::parse_single(r#"os_name == "nt" and python_version >= "3.8""#)
             .unwrap_err()
             .to_string();
         assert_snapshot!(
@@ -3213,7 +3202,7 @@ mod test {
 
     #[test]
     fn test_marker_expression_non_ascii_trailing() {
-        let err = MarkerExpression::from_str(r#"os_name == "nt" αx"#)
+        let err = MarkerTree::parse_single(r#"os_name == "nt" αx"#)
             .unwrap_err()
             .to_string();
         assert_snapshot!(
@@ -3702,6 +3691,21 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_inverted_tilde_equal_normalization() {
+        // A single release segment is valid on the candidate side of `~=`.
+        assert_eq!(m("'3' ~= python_version"), m("python_version == '3.0'"));
+        assert_eq!(
+            m("'3.12.99' ~= python_full_version"),
+            m("python_full_version >= '3.12' and python_full_version <= '3.12.99'")
+        );
+        assert_eq!(
+            m("'3.9' ~= python_version"),
+            m("python_full_version >= '3' and python_full_version < '3.10'")
+        );
+        assert!(m("'1!3.12.99' ~= python_full_version").is_false());
+    }
+
     /// This tests marker implication.
     ///
     /// Specifically, these test cases come from a [bug] where `foo` and `bar`
@@ -3785,7 +3789,7 @@ mod test {
         );
         assert_eq!(
             m("'3.6' ~= python_version").negate(),
-            m("python_version < '3.6' or python_version != '3.*'")
+            m("python_version > '3.6' or python_version != '3.*'")
         );
         assert_eq!(
             m("python_version ~= '3.6.2'").negate(),

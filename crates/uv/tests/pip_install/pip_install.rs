@@ -7141,6 +7141,29 @@ fn path_changes_with_same_name() -> Result<()> {
     Ok(())
 }
 
+/// In a reversed compatible release comparison, Python 3.12.15 supplies
+/// `~=3.12.15` for the full version and `~=3.12` for the short version.
+#[test]
+fn reversed_compatible_release_markers() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--python-version=3.12.15")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("ok==1.0.0 ; '3.9' ~= python_full_version")
+        .arg("ok==1.0.0 ; '3.9' ~= python_version")
+        .arg("ok==2.0.0 ; '3.12.99' ~= python_full_version"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+}
+
 /// Ignore a URL dependency with a non-matching marker.
 #[test]
 fn editable_url_with_marker() -> Result<()> {
