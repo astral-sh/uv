@@ -23,6 +23,25 @@ fn cert_is_limited_to_pip() {
 }
 
 #[test]
+fn python_fetch_is_rejected() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .arg("--python-fetch=never")
+        .arg("version"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--python-fetch' found
+
+      tip: a similar argument exists: '--python-preference'
+
+    Usage: uv --cache-dir [CACHE_DIR] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
 fn help() {
     let context = uv_test::test_context_with_versions!(&[]);
 
