@@ -152,7 +152,7 @@ impl<'a> RegistryWheelIndex<'a> {
                 let source_hashes = source.map_or(&[][..], |source| source.file.hashes.as_slice());
                 if source_hashes.is_empty()
                     && !wheel.file.hashes.is_empty()
-                    && expected.is_empty()
+                    && expected.requires_index_hashes(source_hashes)
                 {
                     return false;
                 }
