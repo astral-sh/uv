@@ -458,6 +458,7 @@ ignore-file-sizes = true
 uv still records the advertised sizes in `uv.lock`. Both `uv sync --locked` and `uv sync --frozen`
 respect the setting, so you can enable or disable size checks without updating the lockfile.
 
+When generating a `pylock.toml` file, uv omits sizes for indexes with `ignore-file-sizes = true`.
 The setting does not affect how uv checks sizes when installing from `pylock.toml`.
 
 ### Requiring a hash algorithm

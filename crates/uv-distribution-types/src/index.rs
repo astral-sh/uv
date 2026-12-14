@@ -274,7 +274,8 @@ pub struct Index {
     ///
     /// By default, uv checks the size of each wheel or source distribution when downloading
     /// it or reusing it from the cache. Set this to `true` to skip that check, including sizes
-    /// recorded in `uv.lock`. This leaves `uv.lock` and hash verification unchanged.
+    /// recorded in `uv.lock`. This leaves `uv.lock` unchanged and omits the sizes when
+    /// generating `pylock.toml`. Hash verification is unaffected.
     ///
     /// ```toml
     /// [[tool.uv.index]]
