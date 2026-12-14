@@ -25,11 +25,13 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
       pull-requests: read
     uses: $/.github/workflows/codex-diagnose-workflow-failure.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       run: ${{ inputs.run }}
       head_sha: ${{ inputs.head_sha }}

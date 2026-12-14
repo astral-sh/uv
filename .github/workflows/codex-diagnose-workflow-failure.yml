@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     inputs:
       run:
@@ -32,6 +34,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
       pull-requests: read
     outputs:
@@ -106,12 +109,15 @@ jobs:
       - name: "Diagnose workflow failure"
         id: diagnose
         if: steps.context.outputs.ready == 'true'
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           codex-home: "agents/codex"
           effort: high
           permission-profile: "workflow-failure"
