@@ -2129,7 +2129,6 @@ impl TestContext {
             EnvVars::NO_PROXY,
             EnvVars::SSL_CERT_DIR,
             EnvVars::SSL_CERT_FILE,
-            EnvVars::UV_NATIVE_TLS,
             EnvVars::UV_SYSTEM_CERTS,
         ];
 

@@ -206,19 +206,6 @@ pub struct GlobalArgs {
     )]
     pub color: Option<ColorChoice>,
 
-    /// (Deprecated: use `--system-certs` instead.) Whether to load TLS certificates from the
-    /// platform's native certificate store [env: UV_NATIVE_TLS=]
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this flag loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// This is equivalent to `--system-certs`.
-    #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_native_tls", "system_certs", "no_system_certs"], hide = true)]
-    pub native_tls: bool,
-
-    #[arg(global = true, long, overrides_with_all = ["native_tls", "system_certs", "no_system_certs"], hide = true)]
-    pub no_native_tls: bool,
-
     /// Whether to load TLS certificates from the platform's native certificate store [env: UV_SYSTEM_CERTS=]
     ///
     /// By default, uv uses bundled Mozilla root certificates, which improves portability and
@@ -227,10 +214,10 @@ pub struct GlobalArgs {
     /// However, in some cases, you may want to use the platform's native certificate store,
     /// especially if you're relying on a corporate trust root (e.g., for a mandatory proxy) that's
     /// included in your system's certificate store.
-    #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_system_certs", "native_tls", "no_native_tls"])]
+    #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with("no_system_certs"))]
     pub system_certs: bool,
 
-    #[arg(global = true, long, overrides_with_all = ["system_certs", "native_tls", "no_native_tls"], hide = true)]
+    #[arg(global = true, long, overrides_with("system_certs"), hide = true)]
     pub no_system_certs: bool,
 
     /// Disable network access [env: UV_OFFLINE=]
@@ -6293,8 +6280,6 @@ pub struct GenerateShellCompletionArgs {
     pub verbose: u8,
     #[arg(long, conflicts_with = "no_color", hide = true)]
     pub color: Option<ColorChoice>,
-    #[arg(long, hide = true)]
-    pub native_tls: bool,
     #[arg(long, hide = true)]
     pub offline: bool,
     #[arg(long, hide = true)]
