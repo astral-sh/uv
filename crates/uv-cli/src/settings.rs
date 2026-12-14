@@ -4746,27 +4746,16 @@ impl PipSettings {
         };
         let index_options = environment.pip_indexes(indexes)?;
 
-        let accepts_no_binary = args.no_binary.is_some();
-        let accepts_only_binary = args.only_binary.is_some();
         let cli_no_binary = args.no_binary.unwrap_or_default();
         let cli_only_binary = args.only_binary.unwrap_or_default();
-
-        let env_no_build = if accepts_only_binary {
-            pip_build_environment_default(
-                EnvVars::UV_NO_BUILD,
-                args.no_build.is_some() || overrides_pip_build_defaults(&cli_only_binary),
-            )?
-        } else {
-            None
-        };
-        let env_no_binary = if accepts_no_binary {
-            pip_build_environment_default(
-                EnvVars::UV_NO_BINARY,
-                overrides_pip_build_defaults(&cli_no_binary),
-            )?
-        } else {
-            None
-        };
+        let env_no_build = pip_build_environment_default(
+            EnvVars::UV_NO_BUILD,
+            args.no_build.is_some() || overrides_pip_build_defaults(&cli_only_binary),
+        )?;
+        let env_no_binary = pip_build_environment_default(
+            EnvVars::UV_NO_BINARY,
+            overrides_pip_build_defaults(&cli_no_binary),
+        )?;
 
         // Apply resets before merging layers. For example, `--only-binary :none:`
         // cancels a `[pip]` build ban before it can mask `no-binary-package`.
@@ -4809,12 +4798,8 @@ impl PipSettings {
             },
         );
 
-        let env_binary_packages = environment
-            .no_binary_package
-            .filter(|_| accepts_no_binary && !reset_binary);
-        let env_build_packages = environment
-            .no_build_package
-            .filter(|_| accepts_only_binary && !reset_build);
+        let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
+        let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
         let env = BuildOptions::new(
             NoBinary::from_pip_config(env_no_binary, env_binary_packages.unwrap_or_default()),
             NoBuild::from_pip_config(env_no_build, env_build_packages.unwrap_or_default()),

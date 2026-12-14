@@ -5182,19 +5182,6 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
 }
 
 #[test]
-fn pip_tree_ignores_build_environment() {
-    let context = uv_test::test_context!("3.12");
-
-    context
-        .pip_tree()
-        .arg("--show-settings")
-        .env(EnvVars::UV_NO_BINARY, "invalid")
-        .env(EnvVars::UV_NO_BUILD, "invalid")
-        .assert()
-        .success();
-}
-
-#[test]
 #[cfg_attr(
     windows,
     ignore = "Configuration tests are not yet supported on Windows"

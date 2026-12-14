@@ -245,11 +245,8 @@ impl TryFrom<PipBuildOptionsArgs> for PipOptions {
 
         Ok(Self {
             no_build: flag(no_build, build, "build")?,
-            // An empty list lets the environment supply defaults when the user omits the flags.
-            // Commands without build flags leave both fields unset, so e.g. `UV_NO_BUILD=invalid`
-            // doesn't prevent `uv pip tree` from reading installed package metadata.
-            no_binary: Some(no_binary),
-            only_binary: Some(only_binary),
+            no_binary,
+            only_binary,
             ..Self::default()
         })
     }
