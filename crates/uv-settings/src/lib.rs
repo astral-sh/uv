@@ -151,17 +151,29 @@ impl ParsedOptions {
 
 /// The [`Options`] as loaded from a configuration file on disk.
 #[derive(Debug, Clone)]
-pub struct FilesystemOptions(Options);
+pub struct FilesystemOptions {
+    options: Options,
+    /// Build restrictions in descending order of file priority.
+    pip_build: Vec<PipBuildConfig>,
+}
 
 impl FilesystemOptions {
     /// Convert the [`FilesystemOptions`] into [`Options`].
     pub fn into_options(self) -> Options {
-        self.0
+        self.options
+    }
+
+    /// Return the merged options and the build restrictions from each file.
+    pub fn into_pip_options(self) -> (Options, Vec<PipBuildConfig>) {
+        (self.options, self.pip_build)
     }
 
     /// Resolve the [`FilesystemOptions`] relative to the given root directory.
     pub fn relative_to(self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        Ok(Self(self.0.relative_to(root_dir)?))
+        Ok(Self {
+            options: self.options.relative_to(root_dir)?,
+            ..self
+        })
     }
 }
 
@@ -169,7 +181,7 @@ impl Deref for FilesystemOptions {
     type Target = Options;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.options
     }
 }
 
@@ -187,7 +199,7 @@ impl FilesystemOptions {
             Ok(parsed) => {
                 tracing::debug!("Found user configuration in: {}", file.display());
                 let options = validate_uv_toml(&file, parsed)?;
-                Ok(Some(Self(options.with_origin(Origin::User))))
+                Ok(Some(Self::from(options.with_origin(Origin::User))))
             }
             Err(Error::Io(err))
                 if matches!(
@@ -214,7 +226,7 @@ impl FilesystemOptions {
 
         tracing::debug!("Found system configuration in: {}", file.display());
         let options = validate_uv_toml(&file, read_file(&file)?)?;
-        Ok(Some(Self(options.with_origin(Origin::System))))
+        Ok(Some(Self::from(options.with_origin(Origin::System))))
     }
 
     /// Find the [`FilesystemOptions`] for the given path.
@@ -269,7 +281,7 @@ impl FilesystemOptions {
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
                 let options = validate_uv_toml(&path, parsed)?;
-                return Ok(Some(Self(options.with_origin(Origin::Project))));
+                return Ok(Some(Self::from(options.with_origin(Origin::Project))));
             }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -312,7 +324,7 @@ impl FilesystemOptions {
                 let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                return Ok(Some(Self(options)));
+                return Ok(Some(Self::from(options)));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -327,13 +339,19 @@ impl FilesystemOptions {
         tracing::debug!("Reading user configuration from: {}", path.display());
 
         let options = validate_uv_toml(path, read_file(path)?)?;
-        Ok(Self(options))
+        Ok(Self::from(options))
     }
 }
 
 impl From<Options> for FilesystemOptions {
     fn from(options: Options) -> Self {
-        Self(options)
+        let config = PipBuildConfig::from(&options);
+        let pip_build = if config == PipBuildConfig::default() {
+            Vec::new()
+        } else {
+            vec![config]
+        };
+        Self { options, pip_build }
     }
 }
 

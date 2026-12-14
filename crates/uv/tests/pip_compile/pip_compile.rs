@@ -7872,6 +7872,55 @@ fn emit_build_options_resets_across_includes() -> Result<()> {
     Ok(())
 }
 
+/// Within each section the project takes precedence over the user configuration.
+/// All `[pip]` settings precede the corresponding top-level settings.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn emit_build_options_from_configuration_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    let xdg = assert_fs::TempDir::new()?;
+    xdg.child("uv/uv.toml").write_str(indoc! {r#"
+        no-build-package = ["user"]
+
+        [pip]
+        only-binary = ["user-pip"]
+    "#})?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["project"]
+
+        [pip]
+        only-binary = ["project-pip"]
+    "#})?;
+    context.temp_dir.child("requirements.in").write_str("a")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options")
+        .env(EnvVars::XDG_CONFIG_HOME, xdg.path()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary project-pip
+    --only-binary user-pip
+    --only-binary project
+    --only-binary user
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {

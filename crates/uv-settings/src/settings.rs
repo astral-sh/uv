@@ -1468,6 +1468,35 @@ impl PythonInstallMirrors {
     }
 }
 
+/// The build restrictions that apply to `uv pip` from one configuration file.
+/// Keep `[pip]` and top-level settings separate because `[pip]` takes precedence
+/// even when the top-level setting comes from a higher-priority file.
+#[derive(Debug, Clone, Default, Eq, PartialEq, CombineOptions)]
+pub struct PipBuildConfig {
+    pub no_build: Option<bool>,
+    pub no_binary: Option<Vec<PackageNameSpecifier>>,
+    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    pub top_level_no_build: Option<bool>,
+    pub top_level_no_build_package: Option<Vec<PackageName>>,
+    pub top_level_no_binary: Option<bool>,
+    pub top_level_no_binary_package: Option<Vec<PackageName>>,
+}
+
+impl From<&Options> for PipBuildConfig {
+    fn from(options: &Options) -> Self {
+        let pip = options.pip.as_ref();
+        Self {
+            no_build: pip.and_then(|pip| pip.no_build),
+            no_binary: pip.and_then(|pip| pip.no_binary.clone()),
+            only_binary: pip.and_then(|pip| pip.only_binary.clone()),
+            top_level_no_build: options.top_level.no_build,
+            top_level_no_build_package: options.top_level.no_build_package.clone(),
+            top_level_no_binary: options.top_level.no_binary,
+            top_level_no_binary_package: options.top_level.no_binary_package.clone(),
+        }
+    }
+}
+
 /// Settings that are specific to the `uv pip` command-line interface.
 ///
 /// These values will be ignored when running commands outside the `uv pip` namespace (e.g.,
