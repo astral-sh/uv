@@ -290,9 +290,7 @@ Once locked, subsequent operations like `uv run --script`, `uv add --script`, `u
 and `uv tree --script` will reuse the locked dependencies, updating the lockfile if necessary.
 
 If no such lockfile is present, commands like `uv export --script` will still function as expected,
-but will not create a lockfile. However, `uv run --locked` (or `UV_LOCKED=1`) and `uv run --frozen`
-(or `UV_FROZEN=1`) will fail if the script's lockfile is missing. The former will also fail if the
-lockfile is out of date. The latter uses the lockfile as is, regardless of whether it's up to date.
+but will not create a lockfile.
 
 ## Improving reproducibility
 
