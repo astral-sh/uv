@@ -47,10 +47,10 @@ use uv_redacted::SafeUrl;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
-    PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
-    PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, TlsCaStore, resolve_build_hash_checking,
-    resolve_prerelease,
+    PipBuildConfig, PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption,
+    PublishOptions, PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions,
+    ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings, TlsCaStore,
+    resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -4542,14 +4542,15 @@ impl PipSettings {
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Result<Self> {
+        let (options, build_config) = filesystem
+            .map(FilesystemOptions::into_pip_options)
+            .unwrap_or_default();
         let Options {
             top_level,
             pip,
             install_mirrors: filesystem_install_mirrors,
             ..
-        } = filesystem
-            .map(FilesystemOptions::into_options)
-            .unwrap_or_default();
+        } = options;
 
         let PipOptions {
             python,
@@ -4566,9 +4567,9 @@ impl PipSettings {
             index_strategy,
             torch_backend,
             keyring_provider,
-            no_build,
-            no_binary,
-            only_binary,
+            no_build: _,
+            no_binary: _,
+            only_binary: _,
             no_build_isolation,
             require_build_hashes: _,
             no_build_isolation_package,
@@ -4648,10 +4649,10 @@ impl PipSettings {
             upgrade_package: top_level_upgrade_package,
             reinstall: top_level_reinstall,
             reinstall_package: top_level_reinstall_package,
-            no_build: top_level_no_build,
-            no_build_package: top_level_no_build_package,
-            no_binary: top_level_no_binary,
-            no_binary_package: top_level_no_binary_package,
+            no_build: _,
+            no_build_package: _,
+            no_binary: _,
+            no_binary_package: _,
             exclude_newer_package: top_level_exclude_newer_package,
             torch_backend: top_level_torch_backend,
             require_build_hashes: _,
@@ -4746,6 +4747,18 @@ impl PipSettings {
         let use_binary_config = !reset_binary && env_no_binary != Some(false);
         let use_build_config = !reset_build && env_no_build != Some(false);
 
+        let PipBuildConfig {
+            no_build,
+            no_binary,
+            only_binary,
+            top_level_no_build,
+            top_level_no_build_package,
+            top_level_no_binary,
+            top_level_no_binary_package,
+        } = build_config
+            .into_iter()
+            .reduce(Combine::combine)
+            .unwrap_or_default();
         let no_binary = no_binary.unwrap_or_default();
         let only_binary = only_binary.unwrap_or_default();
         let top_level = BuildOptions::new(
