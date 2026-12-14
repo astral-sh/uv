@@ -12,19 +12,20 @@ pub struct ExpectedHashes<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashCheck<'a> {
     Any(&'a [HashDigest]),
+    Locked(&'a [HashDigest]),
     All(&'a [HashDigest]),
 }
 
 impl HashCheck<'_> {
     fn digests(&self) -> &[HashDigest] {
         match self {
-            Self::Any(digests) | Self::All(digests) => digests,
+            Self::Any(digests) | Self::Locked(digests) | Self::All(digests) => digests,
         }
     }
 
     fn satisfied_by(&self, predicate: impl Fn(&HashDigest) -> bool) -> bool {
         match self {
-            Self::Any(digests) => digests.iter().any(predicate),
+            Self::Any(digests) | Self::Locked(digests) => digests.iter().any(predicate),
             Self::All(digests) => !digests.is_empty() && digests.iter().all(predicate),
         }
     }
@@ -42,6 +43,21 @@ impl<'a> ExpectedHashes<'a> {
         Self {
             checks: Arc::from([HashCheck::Any(digests)]),
         }
+    }
+
+    /// Match any locked registry artifact, subject to the selected file's index hashes.
+    pub fn locked(digests: &'a [HashDigest]) -> Self {
+        Self {
+            checks: Arc::from([HashCheck::Locked(digests)]),
+        }
+    }
+
+    /// Explicit user hashes override the index. A lockfile lists alternatives for a version,
+    /// so it only covers the index check when both specify the same single digest.
+    pub fn requires_index_hashes(&self, index_hashes: &[HashDigest]) -> bool {
+        self.is_empty() || self.checks.iter().any(|check| {
+            matches!(check, HashCheck::Locked(hashes) if hashes.len() != 1 || *hashes != index_hashes)
+        })
     }
 
     /// Match every digest. An empty list rejects the archive.

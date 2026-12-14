@@ -67,9 +67,12 @@ impl<'a> ArtifactHashPolicy<'a> {
             .and(self.required.clone())
     }
 
-    /// Index hashes are a fallback unless the caller or proxy supplies its own check.
+    /// Only explicit hashes can override the selected file's index hashes.
     fn index_fallback(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
-        if !self.cache.is_empty() || !self.required.is_empty() || index_hashes.is_empty() {
+        if !self.cache.is_empty()
+            || index_hashes.is_empty()
+            || !self.required.requires_index_hashes(index_hashes)
+        {
             ExpectedHashes::none()
         } else {
             ExpectedHashes::all(index_hashes)
@@ -113,6 +116,24 @@ mod tests {
         let cache =
             ArtifactHashPolicy::new(ExpectedHashes::none(), ExpectedHashes::any(&advertised));
         assert!(!cache.can_reuse(&cached_hashes, &cached_hashes));
+    }
+
+    #[test]
+    fn locked_registry_files_must_also_match_the_selected_file() {
+        let first = HashDigest::Sha256(Digest::from_bytes([0xaa; 32]));
+        let second = HashDigest::Sha256(Digest::from_bytes([0xbb; 32]));
+        let locked = [first, second];
+        let selected = &locked[1..];
+        let other = &locked[..1];
+        let policy = ArtifactHashPolicy::required(ExpectedHashes::locked(&locked));
+        assert!(policy.can_reuse(&selected, selected));
+        assert!(!policy.can_reuse(&other, selected));
+        assert!(policy.for_download(selected).matches(selected));
+        assert!(!policy.for_download(selected).matches(other));
+        assert!(policy.for_download(&[]).matches(other));
+
+        let explicit = ArtifactHashPolicy::required(ExpectedHashes::any(&locked));
+        assert!(explicit.for_download(selected).matches(other));
     }
 
     /// An index hash must not authorize an archive when the caller requires a hash but has none.
