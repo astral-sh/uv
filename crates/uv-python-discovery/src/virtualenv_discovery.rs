@@ -81,10 +81,10 @@ fn is_pixi_environment(path: &Path) -> bool {
     path.join("conda-meta").join("pixi").is_file()
 }
 
-/// Locate an active conda environment by inspecting environment variables.
+/// Locate the active Conda environment using `CONDA_PREFIX`.
 ///
-/// If `base` is true, the active environment must be the base environment or `None` is returned,
-/// and vice-versa.
+/// Returns `None` if `CONDA_PREFIX` is unset or empty, or if the active environment
+/// does not match the requested [`CondaEnvironmentKind`].
 pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<PathBuf> {
     let dir = env::var_os(EnvVars::CONDA_PREFIX).filter(|value| !value.is_empty())?;
     let path = PathBuf::from(dir);
