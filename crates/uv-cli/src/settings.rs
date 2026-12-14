@@ -49,7 +49,7 @@ use uv_settings::{
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
     ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
 };
-use uv_static::EnvVars;
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDependency};
@@ -1656,7 +1656,7 @@ impl PythonFindSettings {
             no_project,
             system,
             no_system,
-            script: _,
+            script,
             python_downloads_json_url,
         } = args;
 
@@ -1682,7 +1682,12 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
-            system: flag(system, no_system, "system")?.unwrap_or_default(),
+            // Script discovery uses the script's environment, not the interpreter search mode.
+            system: if script.is_some() {
+                false
+            } else {
+                resolve_system_python(system, no_system)?.unwrap_or_default()
+            },
             python_downloads_json_url,
         })
     }
@@ -3454,7 +3459,7 @@ impl PipCompileSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
                     no_deps: flag(no_deps, deps, "deps")?,
@@ -3585,7 +3590,7 @@ impl PipSyncSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3790,7 +3795,7 @@ impl PipInstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3856,7 +3861,7 @@ impl PipUninstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3911,7 +3916,7 @@ impl PipFreezeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -3967,7 +3972,7 @@ impl PipListSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4014,7 +4019,7 @@ impl PipShowSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4070,7 +4075,7 @@ impl PipTreeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
@@ -4106,7 +4111,7 @@ impl PipCheckSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     python_version,
                     python_platform,
                     ..PipOptions::default()
@@ -4336,6 +4341,26 @@ impl VenvSettings {
             )?,
         })
     }
+}
+
+/// Resolve the interpreter search mode from CLI flags and the environment.
+fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<bool>> {
+    if let Some(value) = flag(system, no_system, "system")? {
+        return Ok(Some(value));
+    }
+
+    // Ignore the old name when the new one is set so mixed uv versions can share both.
+    if let Some(value) = parse_boolish_environment_variable(EnvVars::UV_PIP_SYSTEM_PYTHON)? {
+        return Ok(Some(value));
+    }
+
+    let legacy = parse_boolish_environment_variable(EnvVars::UV_SYSTEM_PYTHON)?;
+    if legacy.is_some() {
+        warn_user_once!(
+            "The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead."
+        );
+    }
+    Ok(legacy)
 }
 
 /// Resolve the `uv pip` build-hash policy from CLI, environment, and configuration settings.
