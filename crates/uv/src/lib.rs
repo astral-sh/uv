@@ -254,49 +254,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }
     }
 
-    // The `--isolated` argument is deprecated on preview APIs, and warns on non-preview APIs.
-    let deprecated_isolated = if cli.top_level.global_args.isolated {
-        match &*cli.command {
-            // Supports `--isolated` as its own argument, so we can't warn either way.
-            Commands::Tool(ToolNamespace {
-                command: ToolCommand::Uvx(_) | ToolCommand::Run(_),
-            }) => false,
-
-            // Supports `--isolated` as its own argument, so we can't warn either way.
-            Commands::Project(command)
-                if matches!(**command, ProjectCommand::Run(_) | ProjectCommand::Check(_)) =>
-            {
-                false
-            }
-
-            // `--isolated` moved to `--no-workspace`.
-            Commands::Project(command) if matches!(**command, ProjectCommand::Init(_)) => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files or `--no-workspace` to prevent uv from adding the initialized project to the containing workspace."
-                );
-                false
-            }
-
-            // Preview APIs. Ignore `--isolated` and warn.
-            Commands::Project(_) | Commands::Tool(_) | Commands::Python(_) => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files."
-                );
-                false
-            }
-
-            // Non-preview APIs. Continue to support `--isolated`, but warn.
-            _ => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated. Instead, use `--no-config` to prevent uv from discovering configuration files."
-                );
-                true
-            }
-        }
-    } else {
-        false
-    };
-
     // Load configuration from the filesystem, prioritizing (in order):
     // 1. The configuration file specified on the command-line.
     // 2. The nearest configuration file (`uv.toml` or `pyproject.toml`) above the workspace root.
@@ -320,7 +277,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             );
         }
         Some(FilesystemOptions::from_file(config_file).map_err(map_settings_error)?)
-    } else if deprecated_isolated || !config_discovery.enabled() {
+    } else if !config_discovery.enabled() {
         None
     } else if matches!(&*cli.command, Commands::Tool(_) | Commands::Self_(_)) {
         // For commands that operate at the user-level, ignore local configuration.

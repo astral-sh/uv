@@ -320,15 +320,6 @@ pub struct GlobalArgs {
     )]
     pub variants_target: Option<PathBuf>,
 
-    /// Avoid discovering a `pyproject.toml` or `uv.toml` file [env: UV_ISOLATED=]
-    ///
-    /// Normally, configuration files are discovered in the current directory,
-    /// parent directories, or user configuration directories.
-    ///
-    /// This option is deprecated in favor of `--no-config`.
-    #[arg(global = true, long, hide = true, value_parser = clap::builder::BoolishValueParser::new())]
-    pub isolated: bool,
-
     /// Show the resolved settings for the current command.
     ///
     /// This option is used for debugging and development purposes.
@@ -625,7 +616,7 @@ pub struct VersionArgs {
     refresh: RefreshArgs,
 
     /// Update the version of a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     package: Option<PackageName>,
 
     /// The Python interpreter to use for resolving and syncing.
@@ -3971,7 +3962,7 @@ pub struct AddArgs {
     pub refresh: RefreshArgs,
 
     /// Add the dependency to a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     pub package: Option<PackageName>,
 
     /// Add the dependency to the specified Python script, rather than to a project.
@@ -4216,7 +4207,7 @@ pub struct RemoveArgs {
     pub refresh: RefreshArgs,
 
     /// Remove the dependencies from a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     pub package: Option<PackageName>,
 
     /// Remove the dependency from the specified Python script, rather than from a project.
