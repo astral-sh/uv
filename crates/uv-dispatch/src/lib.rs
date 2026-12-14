@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::future::{self, Future};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -392,17 +393,24 @@ impl BuildContext for BuildDispatch<'_> {
         }
         .map_err(uv_requirements::Error::from)?;
 
+        // A build hook or a transitive URL can supply additional hashes. Only reuse
+        // build metadata while the hash policy matches the one it was fetched with.
+        let local_index = LazyLock::new(InMemoryIndex::default);
+        let index_for = |hasher: &HashStrategy| {
+            if hasher == self.base_hasher {
+                self.shared_state.index()
+            } else {
+                &local_index
+            }
+        };
+
         // Discover transitive URLs before the resolver checks its URL allow-list.
-        // A URL dependency can supply additional hashes, so keep the metadata
-        // fetched during lookahead local to this resolution.
-        let local_index = InMemoryIndex::default();
         let modifiers = DependencyModifiers::default();
         let (lookaheads, hasher) = LookaheadResolver::new(
             requirements,
             self.constraints,
             &modifiers,
             &hasher,
-            &local_index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -410,14 +418,8 @@ impl BuildContext for BuildDispatch<'_> {
             )
             .with_build_stack(build_stack),
         )
-        .resolve(&resolver_env)
+        .resolve(&resolver_env, index_for)
         .await?;
-
-        let index = if lookaheads.is_empty() && &hasher == self.base_hasher {
-            self.shared_state.index()
-        } else {
-            &local_index
-        };
 
         let manifest = Manifest::simple(requirements.to_vec())
             .with_constraints(self.constraints.clone())
@@ -438,7 +440,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            index,
+            index_for(&hasher),
             &hasher,
             self,
             EmptyInstalledPackages,

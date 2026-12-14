@@ -38,8 +38,6 @@ pub struct LookaheadResolver<'a, Context: BuildContext> {
     modifiers: &'a DependencyModifiers,
     /// The required hashes for the project.
     hasher: &'a HashStrategy,
-    /// The in-memory index for resolving dependencies.
-    index: &'a InMemoryIndex,
     /// The database for fetching and building distributions.
     database: DistributionDatabase<'a, Context>,
 }
@@ -51,7 +49,6 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         constraints: &'a Constraints,
         modifiers: &'a DependencyModifiers,
         hasher: &'a HashStrategy,
-        index: &'a InMemoryIndex,
         database: DistributionDatabase<'a, Context>,
     ) -> Self {
         Self {
@@ -59,7 +56,6 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
             constraints,
             modifiers,
             hasher,
-            index,
             database,
         }
     }
@@ -75,6 +71,9 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
 
     /// Resolve the requirements from the provided source trees.
     ///
+    /// A direct URL can introduce new hashes for its dependencies. Select the
+    /// metadata index using the hash policy in effect for each lookup.
+    ///
     /// When the environment is not given, this treats all marker expressions
     /// that reference the environment as true. In other words, it does
     /// environment independent expression evaluation. (Which in turn devolves
@@ -82,6 +81,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
     pub async fn resolve(
         self,
         env: &ResolverEnvironment,
+        index_for: impl Fn(&HashStrategy) -> &'a InMemoryIndex,
     ) -> Result<(Vec<RequestedRequirements>, HashStrategy), Error> {
         let mut results = Vec::new();
         let mut futures = FuturesUnordered::new();
@@ -105,7 +105,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         while !queue.is_empty() || !futures.is_empty() {
             while let Some(requirement) = queue.pop_front() {
                 if seen.insert(requirement.clone()) {
-                    futures.push(self.lookahead(requirement, hasher.clone()));
+                    futures.push(self.lookahead(requirement, hasher.clone(), index_for(&hasher)));
                 }
             }
 
@@ -166,6 +166,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         &self,
         requirement: Requirement,
         hasher: HashStrategy,
+        index: &InMemoryIndex,
     ) -> Result<Option<RequestedRequirements>, Error> {
         trace!("Performing lookahead for {requirement}");
 
@@ -187,7 +188,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         // Fetch the metadata for the distribution.
         let metadata = {
             let id = dist.distribution_id();
-            if let Some(response) = self.index.distributions().register_or_wait(&id).await {
+            if let Some(response) = index.distributions().register_or_wait(&id).await {
                 let MetadataResponse::Found(archive) = &*response else {
                     panic!("Failed to find metadata for: {requirement}");
                 };
@@ -203,7 +204,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                 let metadata = archive.metadata.clone();
 
                 // Insert the metadata into the index.
-                self.index
+                index
                     .distributions()
                     .done(id, Arc::new(MetadataResponse::Found(archive)));
 

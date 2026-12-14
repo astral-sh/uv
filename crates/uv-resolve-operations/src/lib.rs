@@ -312,7 +312,6 @@ pub async fn resolve(
                 &constraints,
                 &modifiers,
                 &hasher,
-                index,
                 DistributionDatabase::new(
                     client,
                     build_dispatch,
@@ -321,7 +320,7 @@ pub async fn resolve(
                 .with_recorder(recorder.clone()),
             )
             .with_reporter(Arc::new(ResolverReporter::from(printer)))
-            .resolve(&resolver_env)
+            .resolve(&resolver_env, |_| index)
             .await?;
             hasher = updated_hasher;
             lookaheads
