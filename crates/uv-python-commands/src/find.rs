@@ -88,21 +88,25 @@ pub async fn find(
         cache,
     )?;
 
-    // Path requests bypass discovery filters. Only a path passed on the command line
-    // takes precedence over an explicit environment preference.
-    if let PythonRequestSource::DotPythonVersion(file) = project_python.source()
-        && python_request.is_explicit_system()
-    {
-        if environment_preference == EnvironmentPreference::OnlyVirtual
-            && !python.interpreter().is_virtualenv()
-        {
+    // Path requests bypass discovery filters, so check the interpreter itself for `--virtual`.
+    // For compatibility, `--system` allows an explicit path to a virtual environment.
+    if python_request.is_explicit_system() {
+        let is_virtual = python.interpreter().is_virtualenv();
+        if environment_preference == EnvironmentPreference::OnlyVirtual && !is_virtual {
+            if let PythonRequestSource::DotPythonVersion(file) = project_python.source() {
+                bail!(
+                    "The interpreter pinned by `{}` is not in a virtual environment",
+                    file.path().user_display()
+                );
+            }
             bail!(
-                "The interpreter pinned by `{}` is not in a virtual environment",
-                file.path().user_display()
+                "The interpreter at `{}` is not in a virtual environment",
+                python.interpreter().sys_executable().user_display()
             );
         }
         if environment_preference == EnvironmentPreference::OnlySystem
-            && python.interpreter().is_virtualenv()
+            && is_virtual
+            && let PythonRequestSource::DotPythonVersion(file) = project_python.source()
         {
             bail!(
                 "The interpreter pinned by `{}` is in a virtual environment",

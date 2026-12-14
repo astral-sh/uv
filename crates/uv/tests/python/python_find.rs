@@ -414,6 +414,27 @@ fn python_find_pin() {
 }
 
 #[test]
+fn python_find_virtual_explicit_path() {
+    let context = uv_test::test_context!("3.12");
+    let python = &context.python_versions[0].1;
+
+    // The requested interpreter must qualify even when a local `.venv` is available.
+    uv_snapshot!(context.filters(), context.python_find().arg("--virtual").arg(python), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter at `[PYTHON-3.12]` is not in a virtual environment
+    ");
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--virtual", "--show-version"])
+        .arg(context.interpreter()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+}
+
+#[test]
 fn python_find_virtual_pinned_path() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let python = &context.python_versions[0].1;
@@ -424,13 +445,6 @@ fn python_find_virtual_pinned_path() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: The interpreter pinned by `.python-version` is not in a virtual environment
-    ");
-
-    // An explicit interpreter path bypasses discovery.
-    uv_snapshot!(context.filters(), context.python_find().arg("--virtual").arg(python), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    [PYTHON-3.12]
     ");
 
     pin.write_str(".venv")?;

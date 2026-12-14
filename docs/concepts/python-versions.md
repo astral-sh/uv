@@ -299,8 +299,9 @@ Use `--no-virtual` (also available as `--system`) to skip virtual environments.
 $ uv python find --no-virtual
 ```
 
-If you pass a path to an interpreter or environment on the command line, uv uses that path directly.
-A path pinned in `.python-version` must match the requested environment type.
+With `--virtual`, a path passed on the command line must also point to a virtual environment or its
+interpreter. With `--no-virtual` or `--system`, an explicit path takes precedence. A path pinned in
+`.python-version` must match the requested environment type in either case.
 
 ## Discovery of Python versions
 

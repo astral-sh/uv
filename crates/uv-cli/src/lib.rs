@@ -6165,6 +6165,8 @@ pub struct PythonFindArgs {
 
     /// Only find Python interpreters in virtual environments.
     ///
+    /// This also applies to an interpreter or environment requested by path.
+    ///
     /// By default, uv falls back to installed Python interpreters if no virtual environment
     /// matches the request.
     #[arg(long, overrides_with = "system")]
