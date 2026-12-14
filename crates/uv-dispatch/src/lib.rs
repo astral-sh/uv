@@ -36,7 +36,7 @@ use uv_pypi_types::Conflicts;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_requirements::LookaheadResolver;
 use uv_resolver::{
-    AllowedYanks, ExcludeNewer, FlatIndex, Flexibility, InMemoryIndex, Manifest, OptionsBuilder,
+    ExcludeNewer, FlatIndex, Flexibility, InMemoryIndex, Manifest, OptionsBuilder,
     PythonRequirement, Resolver, ResolverEnvironment,
 };
 use uv_static::TarBackend;
@@ -191,7 +191,7 @@ impl<'a> BuildDispatch<'a> {
         index_locations: &'a IndexLocations,
         flat_index: &'a FlatIndex,
         dependency_metadata: &'a DependencyMetadata,
-        shared_state: &SharedState,
+        shared_state: SharedState,
         index_strategy: IndexStrategy,
         config_settings: &'a ConfigSettings,
         config_settings_package: &'a PackageConfigSettings,
@@ -215,9 +215,7 @@ impl<'a> BuildDispatch<'a> {
             interpreter,
             index_locations,
             flat_index,
-            // Build requirements run on the host, with their own wheel tags, allowed yanks
-            // and hashes. Isolate both the version maps and the prepared distributions.
-            shared_state: shared_state.fork(),
+            shared_state,
             dependency_metadata,
             index_strategy,
             config_settings,
@@ -400,13 +398,12 @@ impl BuildContext for BuildDispatch<'_> {
         // `uv_requirements::LookaheadResolver` and prevents a `DisallowedUrl` error when one
         // `build-system.requires` entry pulls in another URL dependency.
         let modifiers = DependencyModifiers::default();
-        let local_index = InMemoryIndex::default();
         let (lookaheads, hasher) = LookaheadResolver::new(
             requirements,
             self.constraints,
             &modifiers,
             &hasher,
-            &local_index,
+            &self.shared_state.index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -416,19 +413,6 @@ impl BuildContext for BuildDispatch<'_> {
         )
         .resolve(&resolver_env)
         .await?;
-
-        // An exact pin can allow a yanked release. A URL requirement or constraint
-        // can also introduce pins and hashes through its dependencies. Keep those
-        // resolutions local, including any metadata fetched during lookahead.
-        let index = if lookaheads.is_empty()
-            && requirements
-                .iter()
-                .all(|requirement| AllowedYanks::pinned_version(requirement).is_none())
-        {
-            self.shared_state.index()
-        } else {
-            &local_index
-        };
 
         let manifest = Manifest::simple(requirements.to_vec())
             .with_constraints(self.constraints.clone())
@@ -449,7 +433,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            index,
+            &self.shared_state.index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -560,14 +544,9 @@ impl BuildContext for BuildDispatch<'_> {
                 remote.iter().map(ToString::to_string).join(", ")
             );
 
-            // A backend can supply additional hashes. A hit in the shared download
-            // cache would skip verification against those hashes.
-            let in_flight = if hasher.verification() == self.base_hasher.verification() {
-                self.shared_state.in_flight()
-            } else {
-                &InFlight::default()
-            };
-            preparer.prepare(remote, in_flight, resolution).await?
+            preparer
+                .prepare(remote, &self.shared_state.in_flight, resolution)
+                .await?
         };
 
         // Remove any unnecessary packages.
@@ -782,7 +761,7 @@ impl SharedState {
     /// State that is universally applicable (like the Git resolver and index capabilities)
     /// are retained.
     #[must_use]
-    fn fork(&self) -> Self {
+    pub fn fork(&self) -> Self {
         Self {
             git: self.git.clone(),
             capabilities: self.capabilities.clone(),
@@ -850,8 +829,19 @@ impl std::ops::Deref for PlatformState {
 }
 
 impl PlatformState {
+    /// Start a new platform-specific resolution with a different interpreter.
+    #[must_use]
+    pub fn fork_for_interpreter(&self) -> Self {
+        Self(self.0.fork())
+    }
+
     /// Fork the [`PlatformState`] to create a [`UniversalState`].
     pub fn fork(&self) -> UniversalState {
         UniversalState(self.0.fork())
+    }
+
+    /// Create a [`SharedState`] from the [`PlatformState`].
+    pub fn into_inner(self) -> SharedState {
+        self.0
     }
 }

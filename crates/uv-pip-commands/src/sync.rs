@@ -342,16 +342,15 @@ pub async fn pip_sync(
     };
 
     let build_hasher = if let Some(build_hash_checking) = build_hash_checking {
-        HashStrategy::from_constraints(
-            &build_constraints,
-            Some(&interpreter.to_resolver_marker_environment()),
-            build_hash_checking,
-        )?
+        HashStrategy::from_constraints(&build_constraints, Some(&marker_env), build_hash_checking)?
     } else {
         HashStrategy::default()
     };
-    // Initialize any shared state.
+
+    // Share build requirements across resolution and installation, but keep their
+    // version maps and prepared wheels separate from the runtime requirements.
     let state = SharedState::default();
+    let build_state = state.fork();
 
     // Lower the extra build dependencies, if any.
     let extra_build_requires =
@@ -367,7 +366,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        &state,
+        build_state.clone(),
         index_strategy,
         config_settings,
         config_settings_package,
@@ -491,7 +490,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        &state,
+        build_state,
         index_strategy,
         config_settings,
         config_settings_package,

@@ -100,7 +100,7 @@ pub async fn install(
     let reporter = PythonDownloadReporter::single(printer);
 
     // Initialize any shared state.
-    let state = PlatformState::default();
+    let mut state = PlatformState::default();
 
     // Parse the input requirement.
     let request = ToolRequest::parse(&package, from.as_deref())?;
@@ -535,6 +535,13 @@ pub async fn install(
                 )
             })
     };
+
+    // Unnamed requirements were resolved with the initially selected interpreter.
+    if let Some(environment) = &existing_environment
+        && !environment.environment().uses(&interpreter)
+    {
+        state = state.fork_for_interpreter();
+    }
 
     let validation_interpreter = existing_environment
         .as_ref()
@@ -986,6 +993,7 @@ pub async fn install(
                             interpreter.sys_executable().display()
                         );
 
+                        state = state.fork_for_interpreter();
                         match resolve_environment(
                             spec.clone(),
                             resolution_scope,

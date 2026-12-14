@@ -493,7 +493,7 @@ pub async fn pip_compile(
         LoweredExtraBuildDependencies::from_non_lowered(extra_build_dependencies.clone())
             .into_inner();
 
-    // Create a build dispatch.
+    // Build and runtime requirements can differ in wheel tags, allowed yanks and hashes.
     let build_dispatch = BuildDispatch::new(
         &client,
         &cache,
@@ -502,7 +502,7 @@ pub async fn pip_compile(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        &state,
+        state.fork(),
         index_strategy,
         &config_settings,
         &config_settings_package,
