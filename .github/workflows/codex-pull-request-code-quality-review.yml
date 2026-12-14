@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     outputs:
       result:
@@ -25,6 +27,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
       pull-requests: read
     outputs:
@@ -33,10 +36,37 @@ jobs:
       - name: "Checkout caller repository"
         uses: astral-sh/github-actions/pull-request-review/checkout@1a088778ee5c2ece6b042d5e9144318b9713de46 # 2026.12.04.0
 
-      - uses: $/.github/actions/setup-uv-toolchain
+      # Setup runs outside the Codex sandbox with OIDC access. Use the default
+      # branch for scripts and dependencies even when reviewing a stacked PR.
+      - name: "Check out trusted review configuration"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${BASE_REF:?}" == "${DEFAULT_BRANCH:?}" ]]; then
+            git checkout --detach "${BASE_SHA:?}"
+          else
+            fetch_configuration() {
+              git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+                fetch --no-tags --no-recurse-submodules "$@"
+            }
+            # The review checkout can have the commit without its tree. Keep
+            # it out of the tracking refs until the snapshot is available.
+            fetch_configuration --refmap= --filter=tree:0 origin "refs/heads/$DEFAULT_BRANCH"
+            revision="$(git rev-parse FETCH_HEAD)"
+            tree="$(git log --no-walk --format=%T "$revision" --)"
+            fetch_configuration --no-filter origin "$tree"
+            git checkout --detach "$revision"
+          fi
+
+      # A local action would still resolve at the PR workflow revision.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: auto
-          save-cache: false
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
 
       - name: "Prepare review configuration"
         env:
@@ -82,13 +112,16 @@ jobs:
 
       - name: "Review pull request"
         id: review
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TMPDIR: ${{ runner.temp }}/codex-code-quality-review
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           codex-home: "${{ env.REVIEW_CONFIG }}/codex"
           model: gpt-6-astra
           effort: xhigh
@@ -103,6 +136,7 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
           if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
             echo "The review changed the checked-out revision." >&2
             exit 1
