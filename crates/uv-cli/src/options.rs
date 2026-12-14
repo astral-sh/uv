@@ -13,7 +13,9 @@ use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requir
 use uv_normalize::PackageName;
 use uv_python_types::SystemPythonRequest;
 use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_warnings::owo_colors::OwoColorize;
+use uv_warnings::warn_user_once;
 
 use crate::{
     BuildIsolationArgs, BuildOptionsArgs, CompileBytecodeArgs, ExcludeNewerArgs, FetchArgs,
@@ -69,7 +71,22 @@ pub(crate) struct SystemPythonArgs {
 
 impl SystemPythonArgs {
     pub(crate) fn resolve(self) -> anyhow::Result<Option<SystemPythonRequest>> {
-        Ok(flag(self.system, self.no_system, "system")?.map(SystemPythonRequest::from))
+        if let Some(value) = flag(self.system, self.no_system, "system")? {
+            return Ok(Some(value.into()));
+        }
+
+        // Ignore the old name when the new one is set so mixed uv versions can share both.
+        if let Some(value) = parse_boolish_environment_variable(EnvVars::UV_PIP_SYSTEM_PYTHON)? {
+            return Ok(Some(value.into()));
+        }
+
+        let legacy = parse_boolish_environment_variable(EnvVars::UV_SYSTEM_PYTHON)?;
+        if legacy.is_some() {
+            warn_user_once!(
+                "The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead."
+            );
+        }
+        Ok(legacy.map(SystemPythonRequest::from))
     }
 }
 

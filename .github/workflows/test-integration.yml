@@ -864,7 +864,7 @@ jobs:
           ./uv pip install anyio --system
 
       - name: Configure uv to use the system Python by default
-        run: echo "UV_SYSTEM_PYTHON=1" >> $GITHUB_ENV
+        run: echo "UV_PIP_SYSTEM_PYTHON=1" >> $GITHUB_ENV
 
       - name: "Install a package with system opt-in via the environment"
         run: |
