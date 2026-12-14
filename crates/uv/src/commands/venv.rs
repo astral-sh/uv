@@ -20,7 +20,7 @@ use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildRequires, IndexLocations, PackageConfigSettings,
     Requirement,
 };
-use uv_fs::{Simplified, read_venv_redirect};
+use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
 use uv_normalize::DefaultGroups;
 use uv_preview::Preview;
@@ -41,8 +41,8 @@ use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceEr
 
 use uv_environment_operations::{
     LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
-    centralized_environment_root, centralized_environments_enabled,
-    is_centralized_environment_path, lock_project_environment, update_project_environment_link,
+    centralized_environment_root, centralized_environments_enabled, lock_project_environment,
+    resolve_project_env, update_project_environment_link,
 };
 use uv_install_operations::Changelog;
 use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger};
@@ -209,6 +209,27 @@ pub(crate) async fn venv(
         warn_user!("{err}");
     }
 
+    // Lock the project environment before resolving its redirect.
+    let lock = if let Some((workspace, _)) = project_environment.as_ref() {
+        Some(lock_project_environment(ProjectEnvironmentTarget::from(*workspace)).await)
+    } else {
+        None
+    };
+
+    let root = if centralized_workspace.is_some() {
+        ProjectEnvironmentRoot::Directory(path)
+    } else if project_environment.is_some() || path.ends_with(".venv") {
+        // Let virtual environment creation report an invalid redirect as an existing file.
+        resolve_project_env(&path, cache).unwrap_or(ProjectEnvironmentRoot::Directory(path))
+    } else {
+        // `uv venv --clear <file>` must not clear a directory named in an unrelated file.
+        ProjectEnvironmentRoot::from_path(path, cache)
+    };
+    let (path, cache_reference) = match root {
+        ProjectEnvironmentRoot::Directory(path) => (path, false),
+        ProjectEnvironmentRoot::CacheReference { reference, .. } => (reference, true),
+    };
+
     let with_seed = match seed {
         Seed::Enabled => " with seed packages",
         Seed::Disabled => "",
@@ -230,36 +251,23 @@ pub(crate) async fn venv(
         )?;
     }
 
-    // Lock the project environment to avoid synchronization issues.
-    let _lock = if let Some((workspace, _)) = project_environment.as_ref() {
-        lock_project_environment(ProjectEnvironmentTarget::from(*workspace))
-            .await
-            .inspect_err(|err| {
-                warn!("Failed to acquire project environment lock: {err}");
-            })
-            .ok()
-    } else {
-        None
-    };
+    if let Some(Err(err)) = &lock {
+        warn!("Failed to acquire project environment lock: {err}");
+    }
 
-    let is_cache_reference = || match ProjectEnvironmentRoot::from_path(path.clone(), cache) {
-        ProjectEnvironmentRoot::CacheReference { .. } => true,
-        ProjectEnvironmentRoot::Directory(path) => read_venv_redirect(&path)
-            .is_ok_and(|target| is_centralized_environment_path(&target, cache)),
-    };
     let on_existing = match on_existing {
         OnExisting::Prompt | OnExisting::Remove(_) if centralized_workspace.is_some() => {
             // Centralized environments are managed by uv, so replace them without prompting.
             OnExisting::Remove(RemovalReason::ManagedEnvironment)
         }
-        OnExisting::Prompt | OnExisting::Remove(_) if is_cache_reference() => {
+        OnExisting::Prompt | OnExisting::Remove(_) if cache_reference => {
             // Remove `.venv` without following it into the cache.
             uv_fs::remove_virtualenv(&path).map_err(|err| VenvError::Creation(err.into()))?;
             on_existing
         }
         OnExisting::Allow
-            if fs_err::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
-                && is_cache_reference() =>
+            if cache_reference
+                && fs_err::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) =>
         {
             // Ignore uv-owned path files when creating a local environment.
             uv_fs::remove_virtualenv(&path).map_err(|err| VenvError::Creation(err.into()))?;

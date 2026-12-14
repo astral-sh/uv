@@ -364,7 +364,7 @@ fn is_path_lexically_within(path: &Path, base: &Path) -> bool {
 /// Return whether `path` looks like a path we wrote and references our environment cache.
 ///
 /// This isn't fully robust, and cannot be, as the path may not exist.
-pub fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
+fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
     let Ok(environments) = std::path::absolute(cache.bucket(CacheBucket::Environments)) else {
         return false;
     };

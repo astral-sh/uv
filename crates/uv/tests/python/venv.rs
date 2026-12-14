@@ -1547,6 +1547,88 @@ fn create_venv_python_patch() {
 }
 
 #[test]
+fn create_venv_redirect_file() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.venv().arg("external").assert().success();
+    let external = context.temp_dir.child("external");
+    let marker = external.child("marker");
+    marker.touch()?;
+    context.venv.write_str("external\n")?;
+
+    uv_snapshot!(context.filters(), context.venv(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
+    Creating virtual environment at: external
+    error: Failed to create virtual environment
+      cause: A virtual environment already exists at: external
+
+    hint: Use the `--clear` flag or set `UV_VENV_CLEAR=1` to replace the existing virtual environment
+    ");
+    assert!(marker.is_file());
+
+    context.venv().arg("--allow-existing").assert().success();
+    assert!(marker.is_file());
+
+    uv_snapshot!(context.filters(), context.venv()
+        .arg("--preview-features").arg("venv-redirect-files")
+        .arg("--clear"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: external
+    Activate with: source external/[BIN]/activate
+    ");
+    assert_eq!(context.read(".venv"), "external\n");
+    marker.assert(predicates::path::missing());
+    assert!(uv_fs::is_virtualenv_base(&external));
+    Ok(())
+}
+
+/// `uv venv --clear` should only follow a file named `redirect` if the project selects it
+/// via `UV_PROJECT_ENVIRONMENT`.
+#[test]
+fn create_venv_redirect_file_override() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+    "#})?;
+    context.venv().arg("envs/external").assert().success();
+    let marker = context.temp_dir.child("envs/external/marker");
+    marker.touch()?;
+    context
+        .temp_dir
+        .child("envs/redirect")
+        .write_str("external\n")?;
+
+    uv_snapshot!(context.filters(), context.venv().arg("envs/redirect").arg("--clear"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: envs/redirect
+    error: Failed to create virtual environment
+      cause: File exists at `envs/redirect`
+    ");
+    assert!(marker.is_file());
+
+    context
+        .venv()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "envs/redirect")
+        .arg("--clear")
+        .assert()
+        .success();
+    marker.assert(predicates::path::missing());
+    assert_eq!(context.read("envs/redirect"), "external\n");
+    Ok(())
+}
+
+#[test]
 fn file_exists() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
 
