@@ -30,7 +30,7 @@ use uv_normalize::{ExtraName, GroupName, PackageName, PipGroupName};
 use uv_pep508::{MarkerTree, Requirement, VerbatimUrl};
 use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
-use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion};
+use uv_python_types::{PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
 use uv_settings::PythonInstallMirrors;
 use uv_static::EnvVars;
@@ -174,10 +174,6 @@ pub struct GlobalArgs {
     #[arg(global = true, long, help_heading = "Python options")]
     pub no_python_downloads: bool,
 
-    /// Deprecated option for configuring automatic Python downloads.
-    #[arg(global = true, long, hide = true)]
-    pub python_fetch: Option<PythonDownloads>,
-
     /// Use quiet output.
     ///
     /// Repeating this option, e.g., `-qq`, will enable a silent mode in which
@@ -294,15 +290,6 @@ pub struct GlobalArgs {
         hide = true,
     )]
     pub variants_target: Option<PathBuf>,
-
-    /// Avoid discovering a `pyproject.toml` or `uv.toml` file [env: UV_ISOLATED=]
-    ///
-    /// Normally, configuration files are discovered in the current directory,
-    /// parent directories, or user configuration directories.
-    ///
-    /// This option is deprecated in favor of `--no-config`.
-    #[arg(global = true, long, hide = true, value_parser = clap::builder::BoolishValueParser::new())]
-    pub isolated: bool,
 
     /// Show the resolved settings for the current command.
     ///
@@ -600,7 +587,7 @@ pub struct VersionArgs {
     refresh: RefreshArgs,
 
     /// Update the version of a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     package: Option<PackageName>,
 
     /// The Python interpreter to use for resolving and syncing.
@@ -2991,12 +2978,6 @@ pub struct InitArgs {
     #[arg(long)]
     bare: bool,
 
-    /// Create a virtual project, rather than a package.
-    ///
-    /// This option is deprecated and will be removed in a future release.
-    #[arg(long, hide = true, conflicts_with = "package")]
-    r#virtual: bool,
-
     /// Set up the project to be built as a Python package.
     ///
     /// Defines a `[build-system]` for the project.
@@ -3990,7 +3971,7 @@ pub struct AddArgs {
     pub refresh: RefreshArgs,
 
     /// Add the dependency to a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     pub package: Option<PackageName>,
 
     /// Add the dependency to the specified Python script, rather than to a project.
@@ -4235,7 +4216,7 @@ pub struct RemoveArgs {
     pub refresh: RefreshArgs,
 
     /// Remove the dependencies from a specific package in the workspace.
-    #[arg(long, conflicts_with = "isolated", value_hint = ValueHint::Other)]
+    #[arg(long, value_hint = ValueHint::Other)]
     pub package: Option<PackageName>,
 
     /// Remove the dependency from the specified Python script, rather than from a project.

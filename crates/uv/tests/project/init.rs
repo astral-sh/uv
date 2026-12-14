@@ -1999,54 +1999,6 @@ fn init_normalized_names() {
 }
 
 #[test]
-fn init_isolated() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-
-    let pyproject_toml = context.temp_dir.child("pyproject.toml");
-    pyproject_toml.write_str(indoc! {
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        "#,
-    })?;
-
-    let child = context.temp_dir.join("foo");
-    fs_err::create_dir(&child)?;
-
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--isolated"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    warning: The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files or `--no-workspace` to prevent uv from adding the initialized project to the containing workspace.
-    Adding `foo` as member of workspace `[TEMP_DIR]/`
-    Initialized project `foo`
-    ");
-
-    let workspace = context.read("pyproject.toml");
-
-    insta::with_settings!({
-        filters => context.filters(),
-    }, {
-        assert_snapshot!(
-            workspace, @r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-
-        [tool.uv.workspace]
-        members = [
-            "foo",
-        ]
-        "#
-        );
-    });
-
-    Ok(())
-}
-
-#[test]
 fn init_no_workspace() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
@@ -2277,15 +2229,31 @@ fn init_explicit_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` to create a virtual project.
 #[test]
-fn init_virtual_project() -> Result<()> {
+fn init_virtual_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.init().arg("--virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--virtual' found
+
+      tip: to pass '--virtual' as a value, use '-- --virtual'
+
+    Usage: uv init --cache-dir [CACHE_DIR] [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn init_non_package_project() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let child = context.temp_dir.child("foo");
     child.create_dir_all()?;
 
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--virtual"), @"
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--no-package"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Initialized project `foo`
@@ -2387,9 +2355,8 @@ fn init_virtual_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` from within a workspace.
 #[test]
-fn init_nested_virtual_workspace() -> Result<()> {
+fn init_non_package_workspace_member() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -2400,7 +2367,7 @@ fn init_nested_virtual_workspace() -> Result<()> {
         ",
     })?;
 
-    uv_snapshot!(context.filters(), context.init().arg("--virtual").arg("foo"), @"
+    uv_snapshot!(context.filters(), context.init().arg("--no-package").arg("foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Adding `foo` as member of workspace `[TEMP_DIR]/`
