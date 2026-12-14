@@ -1,0 +1,118 @@
+# Keep Codex in a separate workflow so it cannot obtain the STS token used to publish reviews.
+on:
+  workflow_call:
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+    outputs:
+      result:
+        value: ${{ jobs.review.outputs.result }}
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  review:
+    name: "code quality review"
+    # N.B. despite setting this, Depot jobs allow cache writes directly through the API
+    cache-mode: read
+    runs-on: depot-ubuntu-24.04
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.review.outputs.final-message }}
+    steps:
+      - name: "Checkout caller repository"
+        uses: astral-sh/github-actions/pull-request-review/checkout@1a088778ee5c2ece6b042d5e9144318b9713de46 # 2026.12.04.0
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          enable-cache: auto
+          save-cache: false
+
+      - name: "Prepare review configuration"
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
+        run: |
+          export REVIEW_CONFIG="$RUNNER_TEMP/pull-request-code-quality-review"
+          mkdir -p "$REVIEW_CONFIG/codex" "$RUNNER_TEMP/codex-code-quality-review"
+          printf 'REVIEW_CONFIG=%s\n' "$REVIEW_CONFIG" >> "$GITHUB_ENV"
+          cp agents/codex/config.toml "$REVIEW_CONFIG/codex/"
+          printf '\n[features]\nnetwork_proxy = true\n' >> "$REVIEW_CONFIG/codex/config.toml"
+          cp agents/prompts/pull-request-code-quality-review.md "$REVIEW_CONFIG/prompt.md"
+          cp agents/schemas/pull-request-code-quality-review.json "$REVIEW_CONFIG/schema.json"
+          cp agents/scripts/collect-pull-request-review-context.sh "$REVIEW_CONFIG/"
+          cp AGENTS.md CONTRIBUTING.md STYLE.md "$REVIEW_CONFIG/"
+          git rev-parse HEAD > "$REVIEW_CONFIG/configuration-revision.txt"
+
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/pull-request-code-quality-review-tools"
+          uv sync --locked --only-dev
+          echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
+          git checkout --detach "$HEAD_SHA"
+
+      - name: "Collect pull request context"
+        run: bash "$REVIEW_CONFIG/collect-pull-request-review-context.sh"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+      # codex-action configures these only on GitHub-hosted runners.
+      - name: "Enable Linux user namespaces for bubblewrap"
+        run: |
+          current_userns="$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || true)"
+          if [ -n "$current_userns" ] && [ "$current_userns" != "1" ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+
+          current_apparmor="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
+          if [ -n "$current_apparmor" ] && [ "$current_apparmor" != "0" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: "Review pull request"
+        id: review
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TMPDIR: ${{ runner.temp }}/codex-code-quality-review
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: "0.169.0"
+          codex-home: "${{ env.REVIEW_CONFIG }}/codex"
+          model: gpt-6-astra
+          effort: xhigh
+          permission-profile: "pull-request-review"
+          safety-strategy: drop-sudo
+          allow-bot-users: "astral-automations-bot[bot],renovate[bot]"
+          prompt-file: "${{ env.REVIEW_CONFIG }}/prompt.md"
+          output-schema-file: "${{ env.REVIEW_CONFIG }}/schema.json"
+          output-file: "${{ runner.temp }}/pull-request-code-quality-review-result.json"
+
+      - name: "Check reviewed checkout"
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "The review changed the checked-out revision." >&2
+            exit 1
+          fi
+          git diff --no-ext-diff --no-textconv --exit-code HEAD --
+
+      - name: "Upload Codex thread"
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codex-thread-pull-request-code-quality-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REVIEW_CONFIG }}/codex/sessions
+          if-no-files-found: warn

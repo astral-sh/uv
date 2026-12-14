@@ -75,7 +75,9 @@ jobs:
         needs.plan.outputs.run-checks == 'true'
       }}
     uses: $/.github/workflows/pull-request-code-quality-review.yml
-    secrets: inherit
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     permissions:
       contents: read
       id-token: write
