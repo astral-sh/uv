@@ -5023,8 +5023,8 @@ fn system_certs_cli_overrides_env() {
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version())
-            .arg("--show-settings")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
             .env(EnvVars::UV_SYSTEM_CERTS, "0")
     );
 
@@ -5032,8 +5032,8 @@ fn system_certs_cli_overrides_env() {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            add_shared_args(context.version())
-                .arg("--show-settings")
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
                 .arg("--no-system-certs")
                 .env(EnvVars::UV_SYSTEM_CERTS, "1")
         )
@@ -5046,8 +5046,8 @@ fn native_tls_env_is_ignored() {
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version())
-            .arg("--show-settings")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
             .env_remove(EnvVars::UV_SYSTEM_CERTS)
             .env_remove("UV_NATIVE_TLS")
     );
@@ -5056,8 +5056,8 @@ fn native_tls_env_is_ignored() {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            add_shared_args(context.version())
-                .arg("--show-settings")
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
                 .env_remove(EnvVars::UV_SYSTEM_CERTS)
                 .env("UV_NATIVE_TLS", "1")
         )
@@ -5098,16 +5098,16 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version())
-            .arg("--show-settings")
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
             .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
 
     let config = context.temp_dir.child("uv.toml");
     config.write_str("system-certs = true\n")?;
 
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
         .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
          network_settings: NetworkSettings {
@@ -5126,8 +5126,8 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
         baseline,
         capture_uv_snapshot!(
             context.filters(),
-            add_shared_args(context.version())
-                .arg("--show-settings")
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
                 .env(EnvVars::UV_SYSTEM_CERTS, "0")
         )
     );
