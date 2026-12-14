@@ -364,7 +364,7 @@ fn is_path_lexically_within(path: &Path, base: &Path) -> bool {
 /// Return whether `path` looks like a path we wrote and references our environment cache.
 ///
 /// This isn't fully robust, and cannot be, as the path may not exist.
-fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
+pub fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
     let Ok(environments) = std::path::absolute(cache.bucket(CacheBucket::Environments)) else {
         return false;
     };
@@ -378,14 +378,6 @@ fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
         fs_err::canonicalize(&environments)
             .is_ok_and(|environments| is_path_lexically_within(&path, &environments))
     })
-}
-
-/// Return whether `path` appears to link into the current cache's environment bucket.
-fn is_centralized_environment_link(path: &Path, cache: &Cache) -> bool {
-    let Ok(target) = fs_err::read_link(path) else {
-        return false;
-    };
-    is_centralized_environment_path(&target, cache) || is_centralized_environment_path(path, cache)
 }
 
 /// The paths used to discover and, if needed, recreate a project environment.
@@ -416,7 +408,8 @@ impl ProjectEnvironmentRoot {
         }
     }
 
-    fn from_path(path: PathBuf, cache: &Cache) -> Self {
+    /// Recognize links into the environment cache without interpreting files as redirects.
+    pub fn from_path(path: PathBuf, cache: &Cache) -> Self {
         if let Ok(target) = fs_err::read_link(&path) {
             let target = path.parent().unwrap_or(Path::new("")).join(target);
             if is_centralized_environment_path(&target, cache) {
@@ -433,7 +426,14 @@ impl ProjectEnvironmentRoot {
     pub fn discovery_path(&self) -> Option<&Path> {
         match self {
             Self::Directory(path) => Some(path),
-            Self::CacheReference { target, .. } => target.as_deref(),
+            Self::CacheReference { reference, target } => {
+                // A command replacing the reference without using its target doesn't consume
+                // the redirect. Only warn when discovering a cached environment through a file.
+                if target.is_some() && reference.is_file() {
+                    warn_venv_redirect();
+                }
+                target.as_deref()
+            }
         }
     }
 }
@@ -469,26 +469,23 @@ pub fn resolve_project_env(
             "no `pyvenv.cfg` file was found".to_string(),
         ));
     }
-    if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
-        warn_user_once!(
-            "Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning."
-        );
-    }
     Ok(if cached {
         ProjectEnvironmentRoot::CacheReference {
             reference: path.to_path_buf(),
             target: Some(target),
         }
     } else {
+        warn_venv_redirect();
         ProjectEnvironmentRoot::Directory(target)
     })
 }
 
-/// Return whether `path` refers to an environment in the current cache's environment bucket.
-pub fn is_centralized_environment_reference(path: &Path, cache: &Cache) -> bool {
-    is_centralized_environment_link(path, cache)
-        || read_venv_redirect(path)
-            .is_ok_and(|target| is_centralized_environment_path(&target, cache))
+fn warn_venv_redirect() {
+    if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
+        warn_user_once!(
+            "Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning."
+        );
+    }
 }
 
 /// Return the centralized environment path for a project and interpreter.

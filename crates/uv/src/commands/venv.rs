@@ -20,7 +20,7 @@ use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildRequires, IndexLocations, PackageConfigSettings,
     Requirement,
 };
-use uv_fs::Simplified;
+use uv_fs::{Simplified, read_venv_redirect};
 use uv_install_wheel::LinkMode;
 use uv_normalize::DefaultGroups;
 use uv_preview::Preview;
@@ -40,9 +40,9 @@ use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_environment_operations::{
-    LinkErrorReporting, ProjectEnvironmentTarget, centralized_environment_root,
-    centralized_environments_enabled, is_centralized_environment_reference,
-    lock_project_environment, update_project_environment_link,
+    LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
+    centralized_environment_root, centralized_environments_enabled,
+    is_centralized_environment_path, lock_project_environment, update_project_environment_link,
 };
 use uv_install_operations::Changelog;
 use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger};
@@ -242,23 +242,25 @@ pub(crate) async fn venv(
         None
     };
 
+    let is_cache_reference = || match ProjectEnvironmentRoot::from_path(path.clone(), cache) {
+        ProjectEnvironmentRoot::CacheReference { .. } => true,
+        ProjectEnvironmentRoot::Directory(path) => read_venv_redirect(&path)
+            .is_ok_and(|target| is_centralized_environment_path(&target, cache)),
+    };
     let on_existing = match on_existing {
         OnExisting::Prompt | OnExisting::Remove(_) if centralized_workspace.is_some() => {
             // Centralized environments are managed by uv, so replace them without prompting.
             OnExisting::Remove(RemovalReason::ManagedEnvironment)
         }
-        OnExisting::Prompt | OnExisting::Remove(_)
-            if is_centralized_environment_reference(&path, cache) =>
-        {
+        OnExisting::Prompt | OnExisting::Remove(_) if is_cache_reference() => {
             // Remove `.venv` without following it into the cache.
             uv_fs::remove_virtualenv(&path).map_err(|err| VenvError::Creation(err.into()))?;
             on_existing
         }
         OnExisting::Allow
             if fs_err::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
-                && is_centralized_environment_reference(&path, cache) =>
+                && is_cache_reference() =>
         {
-            // TODO(tk): Revisit after PEP 832.
             // Ignore uv-owned path files when creating a local environment.
             uv_fs::remove_virtualenv(&path).map_err(|err| VenvError::Creation(err.into()))?;
             on_existing
