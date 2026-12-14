@@ -1,6 +1,6 @@
 use uv_static::EnvVars;
 
-use uv_test::uv_snapshot;
+use uv_test::{get_bin, uv_snapshot};
 
 #[test]
 fn cert_is_limited_to_pip() {
@@ -17,6 +17,22 @@ fn cert_is_limited_to_pip() {
       tip: a similar argument exists: '--script'
 
     Usage: uv sync --script <SCRIPT>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn native_tls_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .arg("--native-tls"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--native-tls' found
+
+    Usage: uv [OPTIONS] <COMMAND>
 
     For more information, try '--help'.
     ");

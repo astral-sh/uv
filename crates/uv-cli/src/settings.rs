@@ -293,7 +293,6 @@ pub struct NetworkSettings {
 }
 
 impl NetworkSettings {
-    #[allow(deprecated)]
     fn resolve(
         args: &GlobalArgs,
         workspace: Option<&FilesystemOptions>,
@@ -328,55 +327,11 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        if args.native_tls {
-            warn_user_once!(
-                "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--system-certs` instead."
-            );
-        }
-        if args.no_native_tls {
-            warn_user_once!(
-                "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead."
-            );
-        }
-        if environment.native_tls.value.is_some() && environment.system_certs.value.is_none() {
-            warn_user_once!(
-                "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
-            );
-        }
-        if let Some(workspace) = workspace
-            && workspace.globals.native_tls.is_some()
-            && workspace.globals.system_certs.is_none()
-        {
-            warn_user_once!(
-                "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
-            );
-        }
-
-        // Resolve whether to use system certificates.
-        //
-        // `--native-tls` is a legacy alias for `--system-certs` — it enables system certificates
-        // but does NOT change the TLS backend. Any explicit CLI setting should take precedence
-        // over environment variables and workspace configuration, regardless of which spelling is
-        // used.
-        let system_certs =
-            if let Some(value) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
-                value
-            } else if let Some(value) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
-                value
-            } else if let Some(value) = environment.system_certs.value {
-                value
-            } else if let Some(value) = environment.native_tls.value {
-                value
-            } else {
-                workspace
-                    .and_then(|workspace| {
-                        workspace
-                            .globals
-                            .system_certs
-                            .or(workspace.globals.native_tls)
-                    })
-                    .unwrap_or(false)
-            };
+        // Precedence: CLI > environment > configuration > default (false).
+        let system_certs = flag(args.system_certs, args.no_system_certs, "system-certs")?
+            .or(environment.system_certs.value)
+            .or_else(|| workspace.and_then(|workspace| workspace.globals.system_certs))
+            .unwrap_or(false);
 
         let allow_insecure_host = args
             .allow_insecure_host

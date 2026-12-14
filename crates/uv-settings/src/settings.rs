@@ -288,22 +288,6 @@ pub struct GlobalOptions {
         "#
     )]
     pub system_certs: Option<bool>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// (Deprecated: use `system-certs` instead.)
-    #[deprecated(note = "use `system-certs` instead")]
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            native-tls = true
-        "#
-    )]
-    pub native_tls: Option<bool>,
     /// Disable network access, relying only on locally cached data and locally available files.
     #[option(
         default = "false",
@@ -450,7 +434,6 @@ pub struct GlobalOptions {
 struct GlobalOptionsWire {
     required_version: Option<RequiredVersion>,
     system_certs: Option<bool>,
-    native_tls: Option<bool>,
     offline: Option<bool>,
     no_cache: Option<bool>,
     cache_dir: Option<PathBuf>,
@@ -472,12 +455,10 @@ struct GlobalOptionsWire {
 impl TryFrom<GlobalOptionsWire> for GlobalOptions {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: GlobalOptionsWire) -> Result<Self, Self::Error> {
         let GlobalOptionsWire {
             required_version,
             system_certs,
-            native_tls,
             offline,
             no_cache,
             cache_dir,
@@ -497,7 +478,6 @@ impl TryFrom<GlobalOptionsWire> for GlobalOptions {
         Ok(Self {
             required_version,
             system_certs,
-            native_tls,
             offline,
             no_cache,
             cache_dir,
@@ -2635,7 +2615,6 @@ struct OptionsWire {
     // globals: GlobalOptions
     required_version: Option<RequiredVersion>,
     system_certs: Option<bool>,
-    native_tls: Option<bool>,
     offline: Option<bool>,
     no_cache: Option<bool>,
     cache_dir: Option<PathBuf>,
@@ -2742,12 +2721,10 @@ struct OptionsWire {
 impl TryFrom<OptionsWire> for Options {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: OptionsWire) -> Result<Self, Self::Error> {
         let OptionsWire {
             required_version,
             system_certs,
-            native_tls,
             offline,
             no_cache,
             cache_dir,
@@ -2833,7 +2810,6 @@ impl TryFrom<OptionsWire> for Options {
             globals: GlobalOptions {
                 required_version,
                 system_certs,
-                native_tls,
                 offline,
                 no_cache,
                 cache_dir,
