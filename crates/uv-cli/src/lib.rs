@@ -63,16 +63,6 @@ fn extra_name_with_clap_error(arg: &str) -> Result<ExtraName> {
     })
 }
 
-/// Select the environment variable for `--system`. Both spellings use Clap's normal parsing.
-fn pip_system_python_env() -> &'static str {
-    if std::env::var_os(EnvVars::UV_PIP_SYSTEM_PYTHON).is_none()
-        && std::env::var_os(EnvVars::UV_SYSTEM_PYTHON).is_some()
-    {
-        return EnvVars::UV_SYSTEM_PYTHON;
-    }
-    EnvVars::UV_PIP_SYSTEM_PYTHON
-}
-
 // Configures Clap v3-style help menu colors
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
@@ -1536,18 +1526,13 @@ pub struct PipCompileArgs {
     )]
     pub python: Option<Maybe<String>>,
 
-    /// Install packages into the system Python environment.
+    /// Install packages into the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// By default, uv uses the virtual environment in the current working directory or any parent
     /// directory, falling back to searching for a Python executable in `PATH`. The `--system`
     /// option instructs uv to avoid using a virtual environment Python and restrict its search to
     /// the system path.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -1786,7 +1771,7 @@ pub struct PipSyncArgs {
     )]
     pub python: Option<Maybe<String>>,
 
-    /// Install packages into the system Python environment.
+    /// Install packages into the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// By default, uv installs into the virtual environment in the current working directory or any
     /// parent directory. The `--system` option instructs uv to instead use the first Python found
@@ -1794,12 +1779,7 @@ pub struct PipSyncArgs {
     ///
     /// WARNING: `--system` is intended for use in continuous integration (CI) environments and
     /// should be used with caution, as it can modify the system Python installation.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2047,7 +2027,7 @@ pub struct PipInstallArgs {
     )]
     pub python: Option<Maybe<String>>,
 
-    /// Install packages into the system Python environment.
+    /// Install packages into the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// By default, uv installs into the virtual environment in the current working directory or any
     /// parent directory. The `--system` option instructs uv to instead use the first Python found
@@ -2055,12 +2035,7 @@ pub struct PipInstallArgs {
     ///
     /// WARNING: `--system` is intended for use in continuous integration (CI) environments and
     /// should be used with caution, as it can modify the system Python installation.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2239,7 +2214,7 @@ pub struct PipUninstallArgs {
     #[arg(long, value_enum, env = EnvVars::UV_KEYRING_PROVIDER)]
     pub keyring_provider: Option<KeyringProviderType>,
 
-    /// Use the system Python to uninstall packages.
+    /// Use the system Python to uninstall packages [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// By default, uv uninstalls from the virtual environment in the current working directory or
     /// any parent directory. The `--system` option instructs uv to instead use the first Python
@@ -2247,12 +2222,7 @@ pub struct PipUninstallArgs {
     ///
     /// WARNING: `--system` is intended for use in continuous integration (CI) environments and
     /// should be used with caution, as it can modify the system Python installation.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2329,17 +2299,12 @@ pub struct PipFreezeArgs {
     #[arg(long("path"), value_parser = parse_file_path, value_hint = ValueHint::DirPath)]
     paths: Option<Vec<PathBuf>>,
 
-    /// List packages in the system Python environment.
+    /// List packages in the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// Disables discovery of virtual environments.
     ///
     /// See `uv help python` for details on Python discovery.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2412,17 +2377,12 @@ pub struct PipListArgs {
     )]
     pub python: Option<Maybe<String>>,
 
-    /// List packages in the system Python environment.
+    /// List packages in the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// Disables discovery of virtual environments.
     ///
     /// See `uv help python` for details on Python discovery.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2458,17 +2418,12 @@ pub struct PipCheckArgs {
     )]
     python: Option<Maybe<String>>,
 
-    /// Check packages in the system Python environment.
+    /// Check packages in the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// Disables discovery of virtual environments.
     ///
     /// See `uv help python` for details on Python discovery.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2536,17 +2491,12 @@ pub struct PipShowArgs {
     )]
     python: Option<Maybe<String>>,
 
-    /// Show a package in the system Python environment.
+    /// Show a package in the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// Disables discovery of virtual environments.
     ///
     /// See `uv help python` for details on Python discovery.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -2600,17 +2550,12 @@ pub struct PipTreeArgs {
     )]
     python: Option<Maybe<String>>,
 
-    /// List packages in the system Python environment.
+    /// List packages in the system Python environment [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// Disables discovery of virtual environments.
     ///
     /// See `uv help python` for details on Python discovery.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -6135,7 +6080,7 @@ pub struct PythonFindArgs {
     )]
     pub no_project: bool,
 
-    /// Only find system Python interpreters.
+    /// Only find system Python interpreters [env: UV_PIP_SYSTEM_PYTHON=]
     ///
     /// By default, uv will report the first Python interpreter it would use, including those in an
     /// active virtual environment or a virtual environment in the current working directory or any
@@ -6143,12 +6088,7 @@ pub struct PythonFindArgs {
     ///
     /// The `--system` option instructs uv to skip virtual environment Python interpreters and
     /// restrict its search to the system path.
-    #[arg(
-        long,
-        env = pip_system_python_env(),
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    #[arg(long, overrides_with("no_system"))]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]

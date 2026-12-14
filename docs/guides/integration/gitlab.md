@@ -71,7 +71,7 @@ variables:
 # [...]
 ```
 
-To opt out, unset `UV_PIP_SYSTEM_PYTHON` or set it to `0`.
+To opt out for a single invocation, pass `--no-system`.
 
 When persisting the cache, you may want to use `requirements.txt` or `pyproject.toml` as
 your cache key files instead of `uv.lock`.

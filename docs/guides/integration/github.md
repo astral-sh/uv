@@ -336,7 +336,7 @@ steps:
       UV_PIP_SYSTEM_PYTHON: 1
 ```
 
-To opt out, unset `UV_PIP_SYSTEM_PYTHON` or set it to `0`.
+To opt out for a single invocation, pass `--no-system`.
 
 ## Private repos
 

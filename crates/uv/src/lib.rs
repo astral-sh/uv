@@ -142,20 +142,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         uv_warnings::enable();
     }
 
-    if std::env::var_os(EnvVars::UV_SYSTEM_PYTHON).is_some()
-        && matches!(
-            &*cli.command,
-            Commands::Pip(_)
-                | Commands::Python(PythonNamespace {
-                    command: PythonCommand::Find(_),
-                })
-        )
-    {
-        uv_warnings::warn_user_once!(
-            "The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead."
-        );
-    }
-
     // Respect `UV_WORKING_DIRECTORY` for backwards compatibility.
     let directory =
         cli.top_level.global_args.directory.clone().or_else(|| {
