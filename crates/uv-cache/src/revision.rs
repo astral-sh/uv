@@ -12,15 +12,21 @@ use uv_pypi_types::{HashDigest, HashDigests};
 /// at a URL or a local file path may have multiple revisions, each representing a unique state of
 /// the distribution, despite the reported version number remaining the same.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Revision {
+pub struct Revision {
     id: RevisionId,
     hashes: HashDigests,
     size: Option<u64>,
 }
 
+impl Default for Revision {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Revision {
     /// Initialize a new [`Revision`] with a random UUID.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             id: RevisionId::new(),
             hashes: HashDigests::empty(),
@@ -29,35 +35,35 @@ impl Revision {
     }
 
     /// Return the unique ID of the manifest.
-    pub(crate) fn id(&self) -> &RevisionId {
+    pub fn id(&self) -> &RevisionId {
         &self.id
     }
 
     /// Return the computed hashes of the archive.
-    pub(crate) fn hashes(&self) -> &[HashDigest] {
+    pub fn hashes(&self) -> &[HashDigest] {
         self.hashes.as_slice()
     }
 
     /// Return the computed hashes of the archive.
-    pub(crate) fn into_hashes(self) -> HashDigests {
+    pub fn into_hashes(self) -> HashDigests {
         self.hashes
     }
 
     /// Return the size of the downloaded archive.
-    pub(crate) fn size(&self) -> Option<u64> {
+    pub fn size(&self) -> Option<u64> {
         self.size
     }
 
     /// Set the computed hashes of the archive.
     #[must_use]
-    pub(crate) fn with_hashes(mut self, hashes: HashDigests) -> Self {
+    pub fn with_hashes(mut self, hashes: HashDigests) -> Self {
         self.hashes = hashes;
         self
     }
 
     /// Set the size of the downloaded archive.
     #[must_use]
-    pub(crate) fn with_size(mut self, size: u64) -> Self {
+    pub fn with_size(mut self, size: u64) -> Self {
         self.size = Some(size);
         self
     }
@@ -73,7 +79,7 @@ impl Hashed for Revision {
 ///
 /// The identifier is serialized as a string in the source-distribution cache.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RevisionId(Id);
+pub struct RevisionId(Id);
 
 impl RevisionId {
     /// Generate a new unique identifier for a source distribution revision.
@@ -81,7 +87,7 @@ impl RevisionId {
         Self(Id::secure())
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }

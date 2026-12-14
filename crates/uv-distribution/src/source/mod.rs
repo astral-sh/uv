@@ -21,7 +21,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
 use uv_auth::CredentialsCache;
-use uv_cache::{Cache, CacheBucket, CacheEntry, CacheShard, Removal, WheelCache};
+use uv_cache::{Cache, CacheBucket, CacheEntry, CacheShard, Removal, Revision, WheelCache};
 use uv_cache_info::CacheInfo;
 use uv_client::{
     BaseClientBuilder, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -52,13 +52,11 @@ use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashe
 use crate::metadata::{ArchiveMetadata, GitWorkspaceMember, Metadata};
 use crate::source::built_wheel_metadata::{BuiltWheelFile, BuiltWheelMetadata};
 use crate::source::local_source::{LocalSourceArchive, LocalSourceTree};
-use crate::source::revision::Revision;
 use crate::source::validated_archive::{ArchiveValidation, ValidatedSourceArchive};
 use crate::{FirstPartyPackages, Reporter, RequiresDist};
 
 mod built_wheel_metadata;
 mod local_source;
-mod revision;
 mod validated_archive;
 
 /// Access distribution metadata without requiring a build interpreter.
@@ -970,6 +968,51 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<Revision, Error> {
+        let expected_size = match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
+                dist.size()
+            }
+            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
+            _ => None,
+        };
+        let can_reuse = |revision: &Revision| -> Result<bool, Error> {
+            if let (Some(expected), Some(actual)) = (expected_size, revision.size())
+                && expected != actual
+            {
+                return Err(Error::MismatchedSize {
+                    distribution: source.to_string(),
+                    expected,
+                    actual,
+                });
+            }
+
+            if !hashes.can_reuse(revision, source_index_hashes(source))
+                || !revision.has_output_hash(self.output_hash)
+                || (expected_size.is_some() && revision.size().is_none())
+            {
+                return Ok(false);
+            }
+            hashes.verify_required(source, revision.hashes())?;
+            Ok(true)
+        };
+
+        // Use one revision of a remote archive across resolutions with this client.
+        // Each build still checks its own settings and compatible wheel tags.
+        let canonical_index = match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) => Some(&dist.index),
+            _ => None,
+        };
+        let slot = client
+            .unmanaged
+            .source_revision(cache_shard.as_ref(), canonical_index, url, ext)
+            .await;
+        let mut cached = slot.lock().await;
+        if let Some(revision) = cached.as_ref()
+            && can_reuse(revision)?
+        {
+            return Ok(revision.clone());
+        }
+
         let cache_entry = cache_shard.entry(HTTP_REVISION);
 
         // Determine the cache control policy for the request.
@@ -1029,30 +1072,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 CachedClientError::Client(err) => Error::Client(err),
             })?;
 
-        let expected_size = match source {
-            BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
-                dist.size()
-            }
-            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
-            _ => None,
-        };
-        if let (Some(expected), Some(actual)) = (expected_size, revision.size())
-            && expected != actual
-        {
-            return Err(Error::MismatchedSize {
-                distribution: source.to_string(),
-                expected,
-                actual,
-            });
-        }
-
         // Refresh if the cached revision fails verification or lacks a required size.
-        if hashes.can_reuse(&revision, source_index_hashes(source))
-            && revision.has_output_hash(self.output_hash)
-            && (expected_size.is_none() || revision.size().is_some())
-        {
-            hashes.verify_required(source, revision.hashes())?;
-            Ok(revision)
+        let revision = if can_reuse(&revision)? {
+            revision
         } else {
             client
                 .managed(async |client| {
@@ -1070,8 +1092,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                             CachedClientError::Client(err) => Error::Client(err),
                         })
                 })
-                .await
-        }
+                .await?
+        };
+        *cached = Some(revision.clone());
+        Ok(revision)
     }
 
     /// Build a source distribution from a local archive (e.g., `.tar.gz` or `.zip`).

@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::future::{self, Future};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -30,7 +31,9 @@ use uv_distribution_types::{
     PackageConfigSettings, Requirement, Resolution, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
-use uv_installer::{InstallationStrategy, Installer, Plan, Planner, Preparer, SitePackages};
+use uv_installer::{
+    InFlight, InstallationStrategy, Installer, Plan, Planner, Preparer, SitePackages,
+};
 use uv_preview::Preview;
 use uv_pypi_types::Conflicts;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
@@ -42,7 +45,7 @@ use uv_resolver::{
 use uv_static::TarBackend;
 use uv_types::{
     AnyErrorBuild, BuildArena, BuildContext, BuildIsolation, BuildStack, EmptyInstalledPackages,
-    HashStrategy, HashVerification, InFlight, ResolvedRequirements, SourceTreeEditablePolicy,
+    HashStrategy, HashVerification, ResolvedRequirements, SourceTreeEditablePolicy,
 };
 use uv_workspace::WorkspaceCache;
 
@@ -161,7 +164,7 @@ pub struct BuildDispatch<'a> {
     shared_state: SharedState,
     /// Metadata and downloads for build requirements use the build hash policy.
     index: InMemoryIndex,
-    in_flight: InFlight,
+    in_flight: Arc<InFlight>,
     dependency_metadata: &'a DependencyMetadata,
     build_isolation: BuildIsolation<'a>,
     extra_build_requires: &'a ExtraBuildRequires,
@@ -220,7 +223,7 @@ impl<'a> BuildDispatch<'a> {
             flat_index,
             shared_state: shared_state.clone(),
             index: InMemoryIndex::default(),
-            in_flight: InFlight::default(),
+            in_flight: Arc::default(),
             dependency_metadata,
             index_strategy,
             config_settings,
@@ -262,7 +265,7 @@ impl<'a> BuildDispatch<'a> {
                 ..self.shared_state.clone()
             },
             index: InMemoryIndex::default(),
-            in_flight: InFlight::default(),
+            in_flight: Arc::default(),
             source_build_context: SourceBuildContext::new(
                 self.concurrency.builds_semaphore.clone(),
             ),
@@ -550,7 +553,8 @@ impl BuildContext for BuildDispatch<'_> {
             );
 
             preparer
-                .prepare(remote, &self.in_flight, resolution)
+                .with_in_flight(&self.in_flight)
+                .prepare(remote, resolution)
                 .await?
         };
 

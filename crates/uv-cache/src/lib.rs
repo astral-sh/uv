@@ -21,12 +21,14 @@ pub use crate::removal::{PhysicalBytes, Removal, RemovalAccounting};
 pub use crate::wheel::WheelCache;
 use crate::wheel::WheelCacheKind;
 pub use archive::{ArchiveFileId, ArchiveId};
+pub use revision::{Revision, RevisionId};
 pub use wheel_archive::Archive;
 
 mod archive;
 #[cfg(feature = "clap")]
 mod cli;
 mod removal;
+mod revision;
 mod wheel;
 mod wheel_archive;
 

@@ -12,7 +12,7 @@ pub use flat_index::{
 };
 pub use registry_client::{
     Connectivity, MetadataFormat, MetadataRangeRequest, RegistryClient, RegistryClientBuilder,
-    RegistryWheelEntry, SimpleDetailMetadata, SimpleDetailMetadatum, SimpleIndexMetadata,
+    RemoteWheelEntry, SimpleDetailMetadata, SimpleDetailMetadatum, SimpleIndexMetadata,
     VersionFiles,
 };
 pub(crate) use retry::UvRetryMiddleware;

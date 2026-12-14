@@ -1,20 +1,28 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use futures::{FutureExt, Stream, TryFutureExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, Stream, TryStreamExt, stream::FuturesUnordered};
+use rustc_hash::FxHashMap;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, instrument};
 
 use uv_cache::Cache;
 use uv_configuration::BuildOptions;
-use uv_distribution::{DistributionDatabase, LocalWheel};
+use uv_distribution::DistributionDatabase;
 use uv_distribution_types::{
-    BuildableSource, BuiltDist, CachedDist, DerivationChain, Dist, DistErrorKind, Hashed,
-    Identifier, Name, RemoteSource, Resolution,
+    BuildableSource, BuiltDist, CachedDist, DerivationChain, Dist, DistErrorKind, ExpectedHashes,
+    Hashed, Name, RemoteSource, Resolution,
 };
 use uv_normalize::PackageName;
 use uv_platform_tags::Tags;
 use uv_redacted::SafeUrl;
-use uv_types::{BuildContext, HashStrategy, InFlight};
+use uv_types::{BuildContext, HashStrategy};
+
+/// Prepared build requirements for a single build dispatch and its host interpreter.
+#[derive(Default)]
+pub struct InFlight {
+    wheels: Mutex<FxHashMap<Arc<Dist>, Arc<OnceCell<CachedDist>>>>,
+}
 
 /// Prepare distributions for installation.
 ///
@@ -25,6 +33,7 @@ pub struct Preparer<'a, Context: BuildContext> {
     hashes: &'a HashStrategy,
     build_options: &'a BuildOptions,
     database: DistributionDatabase<'a, Context>,
+    in_flight: Option<&'a InFlight>,
     reporter: Option<Arc<dyn Reporter>>,
 }
 
@@ -42,6 +51,7 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
             hashes,
             build_options,
             database,
+            in_flight: None,
             reporter: None,
         }
     }
@@ -50,6 +60,7 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
     #[must_use]
     pub fn with_reporter(self, reporter: Arc<dyn Reporter>) -> Self {
         Self {
+            in_flight: self.in_flight,
             tags: self.tags,
             cache: self.cache,
             hashes: self.hashes,
@@ -61,20 +72,23 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         }
     }
 
+    /// Coalesce preparations for build environments using the same interpreter and settings.
+    #[must_use]
+    pub fn with_in_flight(mut self, in_flight: &'a InFlight) -> Self {
+        self.in_flight = Some(in_flight);
+        self
+    }
+
     /// Fetch, build, and unzip the distributions in parallel.
     fn prepare_stream<'stream>(
         &'stream self,
         distributions: Vec<Arc<Dist>>,
-        in_flight: &'stream InFlight,
         resolution: &'stream Resolution,
     ) -> impl Stream<Item = Result<CachedDist, Error>> + 'stream {
         distributions
             .into_iter()
             .map(async |dist| {
-                let wheel = self
-                    .get_wheel((*dist).clone(), in_flight, resolution)
-                    .boxed_local()
-                    .await?;
+                let wheel = self.get_wheel(dist, resolution).boxed_local().await?;
                 if let Some(reporter) = self.reporter.as_ref() {
                     reporter.on_progress(&wheel);
                 }
@@ -88,7 +102,6 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
     pub async fn prepare(
         &self,
         mut distributions: Vec<Arc<Dist>>,
-        in_flight: &InFlight,
         resolution: &Resolution,
     ) -> Result<Vec<CachedDist>, Error> {
         // Sort the distributions by size.
@@ -96,7 +109,7 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
             .sort_unstable_by_key(|distribution| Reverse(distribution.size().unwrap_or(u64::MAX)));
 
         let wheels = self
-            .prepare_stream(distributions, in_flight, resolution)
+            .prepare_stream(distributions, resolution)
             .try_collect()
             .await?;
 
@@ -110,18 +123,17 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
     #[instrument(skip_all, fields(name = % dist, size = ? dist.size(), url = dist.file().map(| file | file.location.to_string()).unwrap_or_default()))]
     async fn get_wheel(
         &self,
-        dist: Dist,
-        in_flight: &InFlight,
+        dist: Arc<Dist>,
         resolution: &Resolution,
     ) -> Result<CachedDist, Error> {
         // Validate that the distribution is compatible with the build options.
-        match dist {
-            Dist::Built(ref dist) => {
+        match &*dist {
+            Dist::Built(dist) => {
                 if self.build_options.no_binary_package(dist.name()) {
                     return Err(Error::NoBinary(dist.name().clone()));
                 }
             }
-            Dist::Source(ref dist) => {
+            Dist::Source(dist) => {
                 if self.build_options.no_build_package(dist.name()) {
                     if dist.is_editable() || dist.is_first_party() {
                         debug!(
@@ -134,87 +146,54 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
             }
         }
 
-        // The distribution database coalesces registry wheel downloads and checks each
-        // caller's hashes and variant compatibility. Do not cache the result of those checks.
-        if matches!(dist, Dist::Built(BuiltDist::Registry(_))) {
-            return self.prepare_wheel(dist, resolution).await;
+        let expected = self.hashes.expected_for(dist.as_ref());
+
+        // The database shares remote wheel downloads and checks variant compatibility.
+        // Source archives are shared there too, before selecting a compatible built wheel.
+        // Explicit hash requirements can vary even between nested build environments.
+        if let Some(in_flight) = self.in_flight
+            && !matches!(
+                &*dist,
+                Dist::Built(BuiltDist::Registry(_) | BuiltDist::DirectUrl(_))
+            )
+            && expected.is_empty()
+        {
+            // Share only identical distributions. For example, two requirements for the same
+            // path may disagree on the package name or whether to build an editable wheel.
+            let entry = in_flight
+                .wheels
+                .lock()
+                .await
+                .entry(dist.clone())
+                .or_default()
+                .clone();
+            return entry
+                .get_or_try_init(|| self.prepare_wheel(&dist, expected, resolution))
+                .await
+                .cloned();
         }
 
-        let id = dist.distribution_id();
-        if let Some(result) = in_flight.downloads.register_or_wait(&id).await {
-            match result.as_ref() {
-                Ok(cached) => {
-                    // Validate that the wheel is compatible with the distribution.
-                    //
-                    // `get_or_build_wheel` is guaranteed to return a wheel that matches the
-                    // distribution. But there could be multiple requested distributions that share
-                    // a cache entry in `in_flight`, so we need to double-check here.
-                    //
-                    // For example, if two requirements are based on the same local path, but use
-                    // different names, then they'll share an `in_flight` entry, but one of the two
-                    // should be rejected (since at least one of the names will not match the
-                    // package name).
-                    if *dist.name() != cached.filename().name {
-                        let err = uv_distribution::Error::WheelMetadataNameMismatch {
-                            given: dist.name().clone(),
-                            metadata: cached.filename().name.clone(),
-                        };
-                        return Err(Error::from_dist(dist, err, resolution));
-                    }
-                    if let Some(version) = dist.version() {
-                        if *version != cached.filename().version
-                            && *version != cached.filename().version.clone().without_local()
-                        {
-                            let err = uv_distribution::Error::WheelMetadataVersionMismatch {
-                                given: version.clone(),
-                                metadata: cached.filename().version.clone(),
-                            };
-                            return Err(Error::from_dist(dist, err, resolution));
-                        }
-                    }
-                    Ok(cached.clone())
-                }
-                Err(err) => Err(Error::Thread(err.to_owned())),
-            }
-        } else {
-            let result = self.prepare_wheel(dist, resolution).await;
-            match result {
-                Ok(cached) => {
-                    in_flight.downloads.done(id, Ok(cached.clone()));
-                    Ok(cached)
-                }
-                Err(err) => {
-                    in_flight.downloads.done(id, Err(err.to_string()));
-                    Err(err)
-                }
-            }
-        }
+        self.prepare_wheel(&dist, expected, resolution).await
     }
 
     async fn prepare_wheel(
         &self,
-        dist: Dist,
+        dist: &Dist,
+        expected: ExpectedHashes<'_>,
         resolution: &Resolution,
     ) -> Result<CachedDist, Error> {
-        let expected = self.hashes.expected_for(&dist);
-
-        self.database
-            .get_or_build_wheel(&dist, self.tags, expected.clone())
+        let wheel = self
+            .database
+            .get_or_build_wheel(dist, self.tags, expected.clone())
             .boxed_local()
-            .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
             .await
-            .and_then(|wheel: LocalWheel| {
-                if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
-                    let err = uv_distribution::Error::hash_mismatch(
-                        dist.to_string(),
-                        digests,
-                        wheel.hashes(),
-                    );
-                    return Err(Error::from_dist(dist, err, resolution));
-                }
-                Ok(wheel)
-            })
-            .map(CachedDist::from)
+            .map_err(|err| Error::from_dist(dist.clone(), err, resolution))?;
+        if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
+            let err =
+                uv_distribution::Error::hash_mismatch(dist.to_string(), digests, wheel.hashes());
+            return Err(Error::from_dist(dist.clone(), err, resolution));
+        }
+        Ok(CachedDist::from(wheel))
     }
 }
 
@@ -233,8 +212,6 @@ pub enum Error {
     ),
     #[error("Cyclic build dependency detected for `{0}`")]
     CyclicBuildDependency(PackageName),
-    #[error("Unzip failed in another thread: {0}")]
-    Thread(String),
 }
 
 impl Error {
@@ -243,7 +220,6 @@ impl Error {
         match self {
             Self::NoBuild(_) | Self::NoBinary(_) | Self::CyclicBuildDependency(_) => true,
             Self::Dist(_, _, _, error) => error.is_user_failure(),
-            Self::Thread(_) => false,
         }
     }
 

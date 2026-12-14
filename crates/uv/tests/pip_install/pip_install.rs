@@ -18746,6 +18746,137 @@ async fn install_shared_build_requirement_requests() -> Result<()> {
     Ok(())
 }
 
+/// Resolving the dynamic version installs the URL wheel before the runtime install.
+/// Both consumers can reuse the wheel, but the runtime hash must still be checked.
+#[tokio::test]
+async fn install_shared_build_url_wheel_checks_runtime_hash() -> Result<()> {
+    let server = MockServer::start().await;
+    let context = uv_test::test_context!("3.12").with_filter((server.uri(), "http://[LOCALHOST]"));
+    let backend = PackseServer::empty();
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    let url = format!("{}/{filename}", server.uri());
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "demo"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["hatchling", "ok @ {url}"]
+        build-backend = "hatchling.build"
+
+        [tool.hatch.version]
+        path = "demo.py"
+    "#})?;
+    context
+        .temp_dir
+        .child("demo.py")
+        .write_str(r#"__version__ = "1.0""#)?;
+    context.temp_dir.child("requirements.txt").write_str(&format!(
+        "ok @ {url} --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+    ))?;
+
+    // Without range requests, uv streams the wheel once for metadata and once to extract it.
+    Mock::given(method("HEAD"))
+        .and(path(format!("/{filename}")))
+        .respond_with(ResponseTemplate::new(405))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{filename}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_bytes(wheel),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(".")
+        .arg("--index-url").arg(backend.index_url())
+        .arg("-r").arg("requirements.txt"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to download `ok @ http://[LOCALHOST]/ok-1.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ http://[LOCALHOST]/ok-1.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+    ");
+
+    Ok(())
+}
+
+/// Reading metadata and installing a shared build and runtime requirement should
+/// use a single source archive even when the HTTP cache cannot store it.
+#[tokio::test]
+async fn install_shared_build_source_requests() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let backend = PackseServer::empty();
+    context.temp_dir.child("demo.py").touch()?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "demo"
+        version = "1.0"
+        dependencies = ["shared"]
+
+        [build-system]
+        requires = ["hatchling", "shared"]
+        build-backend = "hatchling.build"
+    "#})?;
+
+    let index = MockServer::start().await;
+    let source = generate_source_archive(&"shared".parse()?, &"1.0".parse()?, "", None)?;
+    let hash = hex::encode(Sha256::digest(&source));
+    Mock::given(method("GET"))
+        .and(path("/shared/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"<a href="/shared-1.0.tar.gz#sha256={hash}">shared-1.0.tar.gz</a>"#),
+            "text/html",
+        ))
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared-1.0.tar.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_bytes(source),
+        )
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg(".")
+        .arg("--index").arg(index.uri())
+        .arg("--index-url").arg(backend.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + demo==1.0 (from file://[TEMP_DIR]/)
+     + shared==1.0
+    ");
+
+    Ok(())
+}
+
 /// The Python 3.13 target selects the stub Hatchling wheel. Building the sdist
 /// on Python 3.12 needs the vendored backend. Both should use a single listing.
 #[tokio::test]

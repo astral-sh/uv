@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -18,11 +18,13 @@ use tokio::sync::{Mutex, OnceCell, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
 
 use uv_auth::{CredentialsCache, Indexes};
-use uv_cache::{Archive, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{Archive, Cache, CacheBucket, CacheEntry, Revision, WheelCache};
 use uv_cache_key::cache_digest;
 use uv_configuration::IndexStrategy;
 use uv_configuration::KeyringProviderType;
-use uv_distribution_filename::{DistFilename, DistFilenameError, WheelFilename};
+use uv_distribution_filename::{
+    DistFilename, DistFilenameError, SourceDistExtension, WheelFilename,
+};
 use uv_distribution_types::{
     BuiltDist, DirectUrlBuiltDist, FileLocation, Index, IndexCapabilities, IndexEntryFilename,
     IndexFormat, IndexLocations, IndexMetadataRef, IndexStatusCodeDecision,
@@ -58,7 +60,7 @@ use crate::{
 mod registry_wheel_request;
 
 /// Cache parsed core metadata and variant requirements from the same wheel.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct CachedVariantWheelMetadata {
     core: ResolutionMetadata,
     variant: Box<VariantsJsonContent>,
@@ -264,6 +266,8 @@ impl<'a> RegistryClientBuilder<'a> {
             flat_indexes: Arc::default(),
             simple_metadata: Arc::new(simple_metadata),
             registry_wheels: Arc::default(),
+            direct_url_wheels: Arc::default(),
+            source_revisions: Arc::default(),
             parse_concurrency: Arc::new(Semaphore::new(
                 thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4)),
             )),
@@ -295,7 +299,11 @@ pub struct RegistryClient {
     /// Successful Simple API listings shared by resolvers using this client.
     simple_metadata: Arc<SimpleMetadataCache>,
     /// Cached and in-flight responses for individual remote registry wheels.
-    registry_wheels: Arc<Mutex<RegistryWheelCache>>,
+    registry_wheels: Arc<Mutex<RemoteWheelCache<RegistryBuiltWheel>>>,
+    /// Direct wheel URLs have no registry identity and may carry their own credentials.
+    direct_url_wheels: Arc<Mutex<RemoteWheelCache<DirectUrlBuiltDist>>>,
+    /// Downloaded source archives shared by metadata and wheel builds.
+    source_revisions: Arc<Mutex<SourceRevisionCache>>,
     /// Bound CPU work for large remote index responses independently of network requests.
     parse_concurrency: Arc<Semaphore>,
     /// Limit decoded input bytes held by offloaded parsers, independently of parsed output size.
@@ -1181,11 +1189,39 @@ impl RegistryClient {
     ///
     /// The key includes the index, location, filename, declared size and hashes of both
     /// the wheel and its metadata. It excludes the other candidates in the resolution.
-    pub async fn registry_wheel(&self, wheel: &RegistryBuiltWheel) -> Arc<RegistryWheelEntry> {
+    pub async fn registry_wheel(&self, wheel: &RegistryBuiltWheel) -> Arc<RemoteWheelEntry> {
         self.registry_wheels
             .lock()
             .await
             .entry_ref(wheel)
+            .or_default()
+            .clone()
+    }
+
+    /// Share an exact direct URL wheel, including its filename, URL and declared size.
+    pub async fn direct_url_wheel(&self, wheel: &DirectUrlBuiltDist) -> Arc<RemoteWheelEntry> {
+        self.direct_url_wheels
+            .lock()
+            .await
+            .entry_ref(wheel)
+            .or_default()
+            .clone()
+    }
+
+    /// Share a source archive within this client. The shard identifies where its
+    /// revision lives, while the index and URL identify the requested artifact.
+    /// Callers must check size and hash requirements on every use.
+    pub async fn source_revision(
+        &self,
+        shard: &Path,
+        index: Option<&IndexUrl>,
+        url: &SafeUrl,
+        extension: SourceDistExtension,
+    ) -> Arc<Mutex<Option<Revision>>> {
+        self.source_revisions
+            .lock()
+            .await
+            .entry((shard.to_owned(), index.cloned(), url.clone(), extension))
             .or_default()
             .clone()
     }
@@ -1231,9 +1267,21 @@ impl RegistryClient {
                     self.direct_url_variant_wheel_metadata(wheel, capabilities)
                         .await?
                         .core
+                        .clone()
                 } else {
-                    self.wheel_metadata_no_pep658(&wheel.filename, &wheel.url, None, capabilities)
+                    self.direct_url_wheel(wheel)
+                        .await
+                        .metadata
+                        .get_or_try_init(|| {
+                            self.wheel_metadata_no_pep658(
+                                &wheel.filename,
+                                &wheel.url,
+                                None,
+                                capabilities,
+                            )
+                        })
                         .await?
+                        .clone()
                 }
             }
             BuiltDist::Path(wheel) => {
@@ -1392,7 +1440,7 @@ impl RegistryClient {
         let metadata = self
             .direct_url_variant_wheel_metadata(wheel, capabilities)
             .await?;
-        Ok(*metadata.variant)
+        Ok((*metadata.variant).clone())
     }
 
     /// Read core metadata and variant requirements together from the same direct URL wheel.
@@ -1400,7 +1448,7 @@ impl RegistryClient {
         &self,
         wheel: &DirectUrlBuiltDist,
         capabilities: &IndexCapabilities,
-    ) -> Result<CachedVariantWheelMetadata, Error> {
+    ) -> Result<Arc<CachedVariantWheelMetadata>, Error> {
         // The caching situation between non-variant and variant wheels is a bit messy. For
         // non-variant wheels, we only need the core metadata, which we store in `<wheel>.msgpack`.
         // Direct URL variant wheels use one `<wheel>.variant.msgpack` entry for both `METADATA`
@@ -1414,15 +1462,23 @@ impl RegistryClient {
             WheelCache::Url(&wheel.url).wheel_dir(wheel.filename.name.as_ref()),
             format!("{}.variant.msgpack", wheel.filename.cache_key()),
         );
-        self.fetch_wheel_metadata(
-            &wheel.filename,
-            &wheel.url,
-            None,
-            entry,
-            capabilities,
-            CachedVariantWheelMetadata::new,
-        )
-        .await
+        self.direct_url_wheel(wheel)
+            .await
+            .variant_metadata
+            .get_or_try_init(|| async {
+                self.fetch_wheel_metadata(
+                    &wheel.filename,
+                    &wheel.url,
+                    None,
+                    entry,
+                    capabilities,
+                    CachedVariantWheelMetadata::new,
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await
+            .cloned()
     }
 
     /// Read wheel metadata using range requests or by streaming the wheel.
@@ -1649,13 +1705,19 @@ impl RegistryClient {
     }
 }
 
-type RegistryWheelCache =
-    hashbrown::HashMap<RegistryBuiltWheel, Arc<RegistryWheelEntry>, FxBuildHasher>;
+type SourceRevisionCache = FxHashMap<
+    (PathBuf, Option<IndexUrl>, SafeUrl, SourceDistExtension),
+    Arc<Mutex<Option<Revision>>>,
+>;
 
-/// Raw metadata and the downloaded archive of a remote registry wheel.
+type RemoteWheelCache<K> = hashbrown::HashMap<K, Arc<RemoteWheelEntry>, FxBuildHasher>;
+
+/// Raw metadata and the downloaded archive of a remote wheel.
 #[derive(Debug, Default)]
-pub struct RegistryWheelEntry {
+pub struct RemoteWheelEntry {
     metadata: OnceCell<ResolutionMetadata>,
+    /// Direct URL variant wheels supply core and variant metadata together.
+    variant_metadata: OnceCell<Arc<CachedVariantWheelMetadata>>,
     /// Callers must check the archive against their own hash policy before reuse.
     pub archive: Mutex<Option<Archive>>,
 }

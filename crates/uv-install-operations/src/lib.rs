@@ -30,7 +30,7 @@ use uv_platform_tags::Tags;
 use uv_preview::Preview;
 use uv_pypi_types::ResolverMarkerEnvironment;
 use uv_python_interpreter::PythonEnvironment;
-use uv_types::{BuildContext, HashStrategy, InFlight};
+use uv_types::{BuildContext, HashStrategy};
 use uv_warnings::warn_user;
 
 use crate::bytecode::{compile_bytecode, compile_bytecode_files};
@@ -451,8 +451,6 @@ impl InstallationPlan {
         let has_isolated_phase = !isolated_phase.is_empty();
         let has_shared_phase = !shared_phase.is_empty();
 
-        // A prepared wheel is specific to this installation's tags and hash policy.
-        let in_flight = InFlight::default();
         let mut installs = vec![];
         let mut uninstalls = vec![];
 
@@ -467,7 +465,6 @@ impl InstallationPlan {
                 hasher,
                 tags,
                 client,
-                &in_flight,
                 concurrency,
                 build_dispatch,
                 cache,
@@ -496,7 +493,6 @@ impl InstallationPlan {
                 hasher,
                 tags,
                 client,
-                &in_flight,
                 concurrency,
                 build_dispatch,
                 cache,
@@ -677,7 +673,6 @@ async fn execute_plan(
     hasher: &HashStrategy,
     tags: &Tags,
     client: &RegistryClient,
-    in_flight: &InFlight,
     concurrency: &Concurrency,
     build_dispatch: &BuildDispatch<'_>,
     cache: &Cache,
@@ -715,7 +710,7 @@ async fn execute_plan(
             PrepareReporter::from(printer).with_length(remote.len() as u64),
         ));
 
-        let wheels = preparer.prepare(remote, in_flight, resolution).await?;
+        let wheels = preparer.prepare(remote, resolution).await?;
 
         logger.on_prepare(
             wheels.len(),
