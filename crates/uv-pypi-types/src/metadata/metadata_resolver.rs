@@ -44,22 +44,8 @@ impl ResolutionMetadata {
     pub fn parse_metadata(content: &[u8]) -> Result<Self, MetadataError> {
         let headers = Headers::parse(content);
 
-        let name = PackageName::from_owned(
-            headers
-                .get_first_value("Name")?
-                .ok_or(MetadataError::FieldNotFound("Name"))?,
-        )?;
-        let version = Version::from_str(
-            &headers
-                .get_first_value("Version")?
-                .ok_or(MetadataError::FieldNotFound("Version"))?,
-        )
-        .map_err(MetadataError::Pep440VersionError)?;
-        let requires_dist = headers
-            .get_all_values("Requires-Dist")?
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
-            .collect::<Result<Box<_>, _>>()?;
+        let (name, version) = headers.name_and_version()?;
+        let requires_dist = headers.requires_dist()?;
         let requires_python = headers
             .get_first_value("Requires-Python")?
             .map(|requires_python| LenientVersionSpecifiers::from_str(&requires_python))
@@ -122,24 +108,10 @@ impl ResolutionMetadata {
         }
 
         // The `Name` and `Version` fields are required, and can't be dynamic.
-        let name = PackageName::from_owned(
-            headers
-                .get_first_value("Name")?
-                .ok_or(MetadataError::FieldNotFound("Name"))?,
-        )?;
-        let version = Version::from_str(
-            &headers
-                .get_first_value("Version")?
-                .ok_or(MetadataError::FieldNotFound("Version"))?,
-        )
-        .map_err(MetadataError::Pep440VersionError)?;
+        let (name, version) = headers.name_and_version()?;
 
         // The remaining fields are required to be present.
-        let requires_dist = headers
-            .get_all_values("Requires-Dist")?
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
-            .collect::<Result<Box<_>, _>>()?;
+        let requires_dist = headers.requires_dist()?;
         let requires_python = headers
             .get_first_value("Requires-Python")?
             .map(|requires_python| LenientVersionSpecifiers::from_str(&requires_python))

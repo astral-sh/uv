@@ -3357,6 +3357,71 @@ impl Lock {
             .is_some_and(|&index| self.package(index).id == package.id)
     }
 
+    /// The direct dependencies declared across the shared workspace environment, including
+    /// all groups and extras. A missing value indicates a declaration that has no resolved
+    /// edge for this interpreter.
+    pub fn workspace_dependencies(
+        &self,
+        markers: &MarkerEnvironment,
+    ) -> FxHashMap<PackageName, Option<FxHashSet<ExtraName>>> {
+        let modifiers = DependencyModifiers::new(
+            Overrides::from_entries(self.manifest.overrides.iter().cloned().collect())
+                .unwrap_or_default(),
+            Excludes::from_entries(self.manifest.excludes.iter().cloned()),
+        );
+        let mut roots: FxHashMap<_, Option<FxHashSet<_>>> = FxHashMap::default();
+        for package in self.workspace_packages() {
+            for dependency in package.all_dependencies() {
+                let extras = roots.entry(dependency.package_name().clone()).or_default();
+                if dependency.applies_to_environment(markers) {
+                    extras
+                        .get_or_insert_default()
+                        .extend(dependency.extra().iter().cloned());
+                }
+            }
+            // A resolved edge can omit a declared extra when it contributes no dependencies
+            // in the locked version. The extra can still matter for the installed version.
+            let production = (
+                DependencyContext::Production,
+                &package.metadata.requires_dist,
+            );
+            let groups = package
+                .dependency_groups()
+                .iter()
+                .map(|(name, declarations)| (DependencyContext::Group(name), declarations));
+            for (context, declarations) in std::iter::once(production).chain(groups) {
+                let scope = context.modifier_scope(package.name(), package.version());
+                for declaration in declarations {
+                    roots.entry(declaration.name.clone()).or_default();
+                }
+                for requirement in modifiers.apply(scope, declarations) {
+                    if !requirement.extras.is_empty()
+                        && let Some(Some(extras)) = roots.get_mut(&requirement.name)
+                        && requirement.marker.without_extras().evaluate(markers, &[])
+                    {
+                        extras.extend(requirement.extras.iter().cloned());
+                    }
+                }
+            }
+        }
+        // Non-project workspace roots declare their groups on the lock manifest.
+        for declaration in self
+            .requirements()
+            .iter()
+            .chain(self.dependency_groups().values().flatten())
+        {
+            let extras = roots.entry(declaration.name.clone()).or_default();
+            for requirement in modifiers.apply(DependencyModifierScope::Global, [declaration]) {
+                if requirement.marker.evaluate(markers, &[]) {
+                    extras
+                        .get_or_insert_default()
+                        .extend(requirement.extras.iter().cloned());
+                }
+            }
+        }
+        roots
+    }
+
     /// Return the workspace packages, including the implicit single-project root.
     fn workspace_packages(&self) -> impl Iterator<Item = &Package> {
         self.workspace_members
@@ -4475,8 +4540,7 @@ impl Lock {
 
             // Verify that the member is virtual (or not).
             let expected_virtual = !member.pyproject_toml().is_package(!is_required_member);
-            let actual_virtual =
-                source.map(|package| matches!(package.id.source, Source::Virtual(..)));
+            let actual_virtual = source.map(Package::is_virtual);
             if actual_virtual != Some(expected_virtual) {
                 return Ok(LockSatisfaction::Mismatch(if expected_virtual {
                     LockSatisfactionError::ExpectedVirtual(name.clone())
@@ -7927,6 +7991,19 @@ impl Package {
         self.metadata != PackageMetadata::default()
     }
 
+    /// Whether this package contributes dependencies without being installed itself.
+    pub fn is_virtual(&self) -> bool {
+        match self.id.source {
+            Source::Virtual(..) => true,
+            Source::Registry(..)
+            | Source::Git(..)
+            | Source::Direct(..)
+            | Source::Path(..)
+            | Source::Directory(..)
+            | Source::Editable(..) => false,
+        }
+    }
+
     /// Returns the extras the package provides, if any.
     pub fn provides_extras(&self) -> &[ExtraName] {
         &self.metadata.provides_extra
@@ -9786,6 +9863,11 @@ impl Dependency {
             simplified_marker,
             complexified_marker: UniversalMarker::from_combined(complexified_marker),
         }
+    }
+
+    /// Whether this edge can apply to the environment under any conflict selection.
+    pub fn applies_to_environment(&self, markers: &MarkerEnvironment) -> bool {
+        self.complexified_marker.pep508().evaluate(markers, &[])
     }
 
     /// Returns the package name of this dependency.

@@ -6783,6 +6783,7 @@ dependencies = [
  "uv-fs",
  "uv-install-wheel",
  "uv-installer",
+ "uv-lock",
  "uv-normalize",
  "uv-pep440",
  "uv-pep508",

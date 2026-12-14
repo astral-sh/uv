@@ -249,6 +249,10 @@ pub enum PreviewFeature {
     /// bounds added by `uv add`. Instead of the default lower bound, dependencies can be
     /// constrained to a major or minor version range, or pinned to an exact version.
     AddBounds,
+    /// `uv remove` uninstalls the removed dependencies and their transitive dependencies unless
+    /// another workspace requirement or installed package still needs them. It keeps unrelated
+    /// packages that are compatible with the updated resolution.
+    RemoveSubset,
     /// Workspace members can declare [conflicting
     /// dependencies](./resolution.md#conflicting-dependencies) at the package level, in addition to
     /// conflicts between extras or dependency groups. This allows members with incompatible

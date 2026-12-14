@@ -41,10 +41,12 @@ mod bytecode;
 pub mod editable;
 mod error;
 pub mod loggers;
+mod prune;
 pub mod report;
 mod reporters;
 
 pub use error::Error;
+pub use prune::RemovalPolicy;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum ChangeEventKind {
@@ -225,6 +227,7 @@ impl InstallationPlan {
         resolution: &Resolution,
         site_packages: SitePackages,
         installation: InstallationStrategy,
+        removals: RemovalPolicy<'_>,
         reinstall: &Reinstall,
         build_options: &BuildOptions,
         hasher: &HashStrategy,
@@ -238,22 +241,24 @@ impl InstallationPlan {
         tags: &Tags,
     ) -> Result<Self, Error> {
         let start = Instant::now();
-        let plan = Planner::new(resolution)
-            .build(
-                site_packages,
-                installation,
-                reinstall,
-                build_options,
-                hasher,
-                index_locations,
-                config_settings,
-                config_settings_package,
-                extra_build_requires,
-                extra_build_variables,
-                cache,
-                venv,
-                tags,
-            )
+        let plan = removals
+            .plan(site_packages, resolution, |site_packages| {
+                Planner::new(resolution).build(
+                    site_packages,
+                    installation,
+                    reinstall,
+                    build_options,
+                    hasher,
+                    index_locations,
+                    config_settings,
+                    config_settings_package,
+                    extra_build_requires,
+                    extra_build_variables,
+                    cache,
+                    venv,
+                    tags,
+                )
+            })
             .map_err(Error::Plan)?;
 
         Ok(Self {
@@ -263,43 +268,24 @@ impl InstallationPlan {
     }
 
     /// Returns `true` if executing the plan would not modify the environment.
-    pub fn is_noop(
-        &self,
-        modifications: Modifications,
-        compile: Option<BytecodeCompilation>,
-        dry_run: DryRun,
-    ) -> bool {
-        self.plan.cached.is_empty()
-            && self.plan.remote.is_empty()
-            && self.plan.reinstalls.is_empty()
-            && (self.plan.extraneous.is_empty()
-                || matches!(modifications, Modifications::Sufficient))
-            && (compile.is_none() || dry_run.enabled())
+    pub fn is_noop(&self, compile: Option<BytecodeCompilation>, dry_run: DryRun) -> bool {
+        self.plan.is_empty() && (compile.is_none() || dry_run.enabled())
     }
 
     /// Complete an installation that was determined to be a no-op.
     pub fn finish_noop(
         self,
         resolution: &Resolution,
-        modifications: Modifications,
         compile: Option<BytecodeCompilation>,
         logger: &dyn InstallLogger,
         dry_run: DryRun,
         printer: Printer,
     ) -> Result<Changelog, Error> {
-        debug_assert!(self.is_noop(modifications, compile, dry_run));
+        debug_assert!(self.is_noop(compile, dry_run));
 
         let (plan, start) = self.into_parts();
         if dry_run.enabled() {
-            report_dry_run(
-                dry_run,
-                resolution,
-                plan,
-                modifications,
-                start,
-                logger,
-                printer,
-            )
+            report_dry_run(dry_run, resolution, plan, start, logger, printer)
         } else {
             logger.on_check(resolution.len(), start, printer, dry_run)?;
             Ok(Changelog::default())
@@ -343,6 +329,7 @@ pub async fn install(
         resolution,
         site_packages,
         installation,
+        modifications.into(),
         reinstall,
         build_options,
         hasher,
@@ -358,7 +345,6 @@ pub async fn install(
 
     plan.execute(
         resolution,
-        modifications,
         build_options,
         link_mode,
         compile,
@@ -384,7 +370,6 @@ impl InstallationPlan {
     pub async fn execute(
         self,
         resolution: &Resolution,
-        modifications: Modifications,
         build_options: &BuildOptions,
         link_mode: LinkMode,
         compile: Option<BytecodeCompilation>,
@@ -405,15 +390,7 @@ impl InstallationPlan {
         let (plan, start) = self.into_parts();
 
         if dry_run.enabled() {
-            return report_dry_run(
-                dry_run,
-                resolution,
-                plan,
-                modifications,
-                start,
-                logger.as_ref(),
-                printer,
-            );
+            return report_dry_run(dry_run, resolution, plan, start, logger.as_ref(), printer);
         }
 
         let Plan {
@@ -422,12 +399,6 @@ impl InstallationPlan {
             reinstalls,
             extraneous,
         } = plan;
-
-        // If we're in `install` mode, ignore any extraneous distributions.
-        let extraneous = match modifications {
-            Modifications::Sufficient => vec![],
-            Modifications::Exact => extraneous,
-        };
 
         // Nothing to do.
         if remote.is_empty()
@@ -797,7 +768,6 @@ fn report_dry_run(
     dry_run: DryRun,
     resolution: &Resolution,
     plan: Plan,
-    modifications: Modifications,
     start: std::time::Instant,
     logger: &dyn InstallLogger,
     printer: Printer,
@@ -808,12 +778,6 @@ fn report_dry_run(
         reinstalls,
         extraneous,
     } = plan;
-
-    // If we're in `install` mode, ignore any extraneous distributions.
-    let extraneous = match modifications {
-        Modifications::Sufficient => vec![],
-        Modifications::Exact => extraneous,
-    };
 
     // Nothing to do.
     if remote.is_empty() && cached.is_empty() && reinstalls.is_empty() && extraneous.is_empty() {
