@@ -29,10 +29,10 @@ to try system certificates by default. Other platforms use bundled Mozilla roots
     When using system certificates, uv does not fall back to bundled roots. Minimal Linux
     containers may need to install `ca-certificates` before enabling the preview.
 
-To use system certificates explicitly, pass [`--system-certs`](../../reference/cli.md#uv), set
+To enable system certificates explicitly, use [`--system-certs`](../../reference/cli.md#uv), set
 [`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or set
-[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`. To use bundled
-Mozilla roots, pass `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
+[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`. To trust bundled
+Mozilla roots, use `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
 These settings take precedence over the platform and preview defaults.
 
 When using system certificates, uv relies on
@@ -51,7 +51,7 @@ delimiter (`:` on Unix, `;` on Windows).
 
 !!! note
 
-    For a single `uv pip` invocation, pass [`--cert`](../../reference/cli.md#uv-pip) with the path
+    For a single `uv pip` invocation, use [`--cert`](../../reference/cli.md#uv-pip) with the path
     to a PEM-encoded certificate bundle. The bundle replaces uv's default certificate source for
     that invocation.
 

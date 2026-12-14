@@ -208,11 +208,11 @@ pub struct GlobalArgs {
 
     /// Whether to load TLS certificates from the platform's native certificate store [env: UV_SYSTEM_CERTS=]
     ///
-    /// On macOS and Windows, uv uses the system's certificates by default. Pass
-    /// `--no-system-certs` to use bundled Mozilla roots instead.
+    /// On macOS and Windows, uv uses the system's certificates by default. Use
+    /// `--no-system-certs` to trust bundled Mozilla roots instead.
     ///
-    /// On Linux, uv uses bundled Mozilla root certificates by default. Pass `--system-certs` to
-    /// use the system's certificates for this invocation, or enable the `system-certs-default`
+    /// On Linux, uv uses bundled Mozilla root certificates by default. Use `--system-certs` to
+    /// trust system certificates for this invocation, or enable the `system-certs-default`
     /// preview feature to use them by default.
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with("no_system_certs"))]
     pub system_certs: bool,
