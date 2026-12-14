@@ -328,10 +328,7 @@ pub async fn run(
                 LockCheck::Disabled => frozen.map(MissingLockfileSource::Frozen),
             };
             if let Some(source) = source {
-                return Err(UvError::user(anyhow!(
-                    "Unable to find lockfile for Python script, but {source} was provided. To create a lockfile, run `{}`.",
-                    "uv lock --script".green(),
-                )).into());
+                return Err(UvError::from(LockError::MissingScriptLockfile(source)).into());
             }
 
             // Preserve constraints for `--with` even when the script omits `dependencies`.
