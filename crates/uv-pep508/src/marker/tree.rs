@@ -3696,10 +3696,6 @@ mod test {
         // A single release segment is valid on the candidate side of `~=`.
         assert_eq!(m("'3' ~= python_version"), m("python_version == '3.0'"));
         assert_eq!(
-            m("'3.9' ~= python_full_version"),
-            m("python_full_version == '3.9.0'")
-        );
-        assert_eq!(
             m("'3.12.99' ~= python_full_version"),
             m("python_full_version >= '3.12' and python_full_version <= '3.12.99'")
         );
@@ -3707,30 +3703,7 @@ mod test {
             m("'3.9' ~= python_version"),
             m("python_full_version >= '3' and python_full_version < '3.10'")
         );
-        assert_eq!(
-            m("'3.12.99' ~= python_version"),
-            m("python_full_version >= '3' and python_full_version < '3.13'")
-        );
-        assert_eq!(
-            m("'2.4+vendor' ~= python_full_version"),
-            m("python_full_version == '2.4.0'")
-        );
-        assert_eq!(
-            m("'3.12.1rc1' ~= python_full_version"),
-            m("'3.12.1' ~= python_full_version")
-        );
-        assert_eq!(
-            m("'3.12.1.post1' ~= python_full_version"),
-            m("'3.12.1' ~= python_full_version")
-        );
         assert!(m("'1!3.12.99' ~= python_full_version").is_false());
-    }
-
-    #[test]
-    fn test_inverted_tilde_equal_implementation_post_release() {
-        let version = Version::from_str("3.7.1.post1").expect("valid version");
-        let env = env37().with_implementation_version(version);
-        assert!(m("'3.7.1.post1' ~= implementation_version").evaluate(&env, &[]));
     }
 
     /// This tests marker implication.

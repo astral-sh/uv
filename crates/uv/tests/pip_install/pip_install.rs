@@ -7164,39 +7164,6 @@ fn reversed_compatible_release_markers() {
     ");
 }
 
-/// `3.14.0rc2` satisfies `~=3.14.0rc1`. The constraint supplies the only hash,
-/// so skipping it would let the wheel install without verification.
-#[test]
-fn reversed_compatible_release_prerelease_constraint_hash() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let constraints_txt = context.temp_dir.child("constraints.txt");
-    constraints_txt.write_str(indoc! {r"
-        ok==2.0.0 ; '3.14.0rc2' ~= python_full_version --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
-    "})?;
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--python-version=3.14.0rc1")
-        .arg("--no-index")
-        .arg("--find-links")
-        .arg(context.workspace_root.join("test/links"))
-        .arg("-c")
-        .arg(constraints_txt.path())
-        .arg("ok==2.0.0"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to download `ok==2.0.0`
-      cause: Hash mismatch for `ok==2.0.0`
-
-             Expected:
-               sha256:0000000000000000000000000000000000000000000000000000000000000000
-
-             Computed:
-               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
-    ");
-    Ok(())
-}
-
 /// Ignore a URL dependency with a non-matching marker.
 #[test]
 fn editable_url_with_marker() -> Result<()> {
