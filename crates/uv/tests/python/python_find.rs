@@ -854,19 +854,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     let redirect = context.temp_dir.child(".venv");
     redirect.write_str("external\r\n")?;
 
-    // A redirect is usable without enabling preview.
     uv_snapshot!(context.filters(), context.python_find(), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    [TEMP_DIR]/external/[BIN]/[PYTHON]
-
-    ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
-    ");
-
-    // Enabling the feature silences the warning.
-    uv_snapshot!(context.filters(), context.python_find()
-        .arg("--preview-features").arg("venv-redirect-files"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/external/[BIN]/[PYTHON]
@@ -884,7 +872,6 @@ fn python_find_venv_redirect_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_list().env_remove(EnvVars::VIRTUAL_ENV), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Using Python 3.12.[X] environment at: external
     ");
 
@@ -893,8 +880,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     child.create_dir_all()?;
     context.venv().arg("other").assert().success();
     child.child(".venv").write_str("../other\n")?;
-    uv_snapshot!(context.filters(), context.python_find()
-        .current_dir(&child).arg("--preview-features").arg("venv-redirect-files"), @"
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&child), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/other/[BIN]/[PYTHON]

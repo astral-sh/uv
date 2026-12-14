@@ -426,14 +426,7 @@ impl ProjectEnvironmentRoot {
     pub fn discovery_path(&self) -> Option<&Path> {
         match self {
             Self::Directory(path) => Some(path),
-            Self::CacheReference { reference, target } => {
-                // A command replacing the reference without using its target doesn't consume
-                // the redirect. Only warn when discovering a cached environment through a file.
-                if target.is_some() && reference.is_file() {
-                    warn_venv_redirect();
-                }
-                target.as_deref()
-            }
+            Self::CacheReference { target, .. } => target.as_deref(),
         }
     }
 }
@@ -475,17 +468,8 @@ pub fn resolve_project_env(
             target: Some(target),
         }
     } else {
-        warn_venv_redirect();
         ProjectEnvironmentRoot::Directory(target)
     })
-}
-
-fn warn_venv_redirect() {
-    if !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
-        warn_user_once!(
-            "Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning."
-        );
-    }
 }
 
 /// Return the centralized environment path for a project and interpreter.

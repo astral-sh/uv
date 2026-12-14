@@ -1559,7 +1559,6 @@ fn create_venv_redirect_file() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Creating virtual environment at: external
     error: Failed to create virtual environment
       cause: A virtual environment already exists at: external
@@ -1571,9 +1570,7 @@ fn create_venv_redirect_file() -> Result<()> {
     context.venv().arg("--allow-existing").assert().success();
     assert!(marker.is_file());
 
-    uv_snapshot!(context.filters(), context.venv()
-        .arg("--preview-features").arg("venv-redirect-files")
-        .arg("--clear"), @"
+    uv_snapshot!(context.filters(), context.venv().arg("--clear"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
