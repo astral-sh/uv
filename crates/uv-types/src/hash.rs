@@ -87,11 +87,10 @@ impl HashStrategy {
             HashVerification::Required(hashes) => (hashes, HashCheckingMode::Require),
         };
 
-        let mut constraints = constraints.clone();
-        let constraint_hashes = match &mut constraints.verification {
+        let mut constraint_hashes = match &constraints.verification {
             HashVerification::Unspecified => return Ok(self),
             HashVerification::IfPresent(hashes) | HashVerification::Required(hashes) => {
-                Arc::make_mut(hashes)
+                hashes.as_ref().clone()
             }
         };
         if mode.is_require() {
@@ -106,7 +105,7 @@ impl HashStrategy {
             if mode.is_require() {
                 digests.retain(satisfies_require_hashes);
             }
-            let digests = if let Some(constraint) = constraints.hashes_for_id(id) {
+            let digests = if let Some(constraint) = hashes_for_pin(&constraint_hashes, id) {
                 combine_constraint_hashes(id, digests, constraint, id, mode)?
             } else {
                 digests
@@ -187,23 +186,7 @@ impl HashStrategy {
     fn hashes_for_id(&self, id: &VersionId) -> Option<&[HashDigest]> {
         match &self.verification {
             HashVerification::Unspecified => None,
-            HashVerification::IfPresent(hashes) => hashes
-                .get(id)
-                .or_else(|| {
-                    // `==1.0.0` can also select `1.0.0+local`. If the local version has no hash
-                    // of its own, check it against the hash for `1.0.0`.
-                    if let VersionId::NameVersion(name, version) = id
-                        && version.is_local()
-                    {
-                        hashes.get(&VersionId::from_registry(
-                            name.clone(),
-                            version.clone().without_local(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .map(Vec::as_slice),
+            HashVerification::IfPresent(hashes) => hashes_for_pin(hashes, id),
             HashVerification::Required(hashes) => hashes.get(id).map(Vec::as_slice),
         }
     }
@@ -543,6 +526,28 @@ impl HashStrategy {
     }
 }
 
+/// A public pin like `==1.0` also constrains `1.0+local`. Apply it when merging
+/// constraints even if verification will later require an exact version match.
+fn hashes_for_pin<'a>(
+    hashes: &'a FxHashMap<VersionId, Vec<HashDigest>>,
+    id: &VersionId,
+) -> Option<&'a [HashDigest]> {
+    if let Some(digests) = hashes.get(id) {
+        return Some(digests);
+    }
+    if let VersionId::NameVersion(name, version) = id
+        && version.is_local()
+    {
+        return hashes
+            .get(&VersionId::from_registry(
+                name.clone(),
+                version.clone().without_local(),
+            ))
+            .map(Vec::as_slice);
+    }
+    None
+}
+
 fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
     match id {
         VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
@@ -718,7 +723,7 @@ mod tests {
     use uv_redacted::SafeUrl;
     use uv_redacted::policy::Raw;
 
-    use super::{HashStrategy, HashVerification};
+    use super::{HashStrategy, HashStrategyError, HashVerification};
 
     fn requirement(url: &str) -> Requirement {
         Requirement {
@@ -894,6 +899,38 @@ mod tests {
             );
             assert!(!strategy.allows_package(&name, &version));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn required_public_pin_constrains_local_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let name: PackageName = "backend".parse()?;
+        let local: Version = "1.0+vendor".parse()?;
+        let constraints = HashStrategy::require(Arc::new(FxHashMap::from_iter([(
+            VersionId::from_registry(name.clone(), "1.0".parse()?),
+            vec![HashDigest::from_str(
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )?],
+        )])));
+        let locked = HashStrategy::verify(Arc::new(FxHashMap::from_iter([(
+            VersionId::from_registry(name.clone(), local.clone()),
+            vec![HashDigest::from_str(
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )?],
+        )])));
+
+        assert!(!constraints.allows_package(&name, &local));
+        assert_eq!(
+            constraints.expected_for_package(&name, &local),
+            ExpectedHashes::any(&[])
+        );
+        assert!(matches!(
+            locked.with_constraint_hashes(&constraints),
+            Err(HashStrategyError::NoIntersection(
+                _,
+                HashCheckingMode::Require
+            ))
+        ));
         Ok(())
     }
 
