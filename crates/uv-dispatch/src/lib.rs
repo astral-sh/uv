@@ -254,10 +254,7 @@ impl<'a> BuildDispatch<'a> {
     #[must_use]
     pub fn fork(&self, hasher: &HashStrategy) -> Self {
         Self {
-            state: BuildState {
-                hasher: hasher.clone(),
-                ..BuildState::default()
-            },
+            state: BuildState::new(hasher, BuildArena::default()),
             source_build_context: SourceBuildContext::new(
                 self.concurrency.builds_semaphore.clone(),
             ),
@@ -752,12 +749,23 @@ impl BuildContext for BuildDispatch<'_> {
 }
 
 /// Metadata and wheels prepared for build requirements under one hash policy.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct BuildState {
     hasher: HashStrategy,
     index: InMemoryIndex,
     in_flight: InFlight,
     build_arena: BuildArena<SourceBuild>,
+}
+
+impl BuildState {
+    fn new(hasher: &HashStrategy, build_arena: BuildArena<SourceBuild>) -> Self {
+        Self {
+            hasher: hasher.clone(),
+            index: InMemoryIndex::default(),
+            in_flight: InFlight::default(),
+            build_arena,
+        }
+    }
 }
 
 /// Shared state used during resolution and installation.
@@ -778,21 +786,16 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Share build caches across resolution and installation under the same hash policy.
-    /// A dispatch with different hashes gets its own caches and build environments.
+    /// Share the first build policy's caches between resolution and installation.
+    /// A dispatch with a different policy gets its own build state.
     fn build_state(&self, hasher: &HashStrategy) -> BuildState {
-        let state = self.builds.get_or_init(|| BuildState {
-            hasher: hasher.clone(),
-            build_arena: self.build_arena.clone(),
-            ..BuildState::default()
-        });
+        let state = self
+            .builds
+            .get_or_init(|| BuildState::new(hasher, self.build_arena.clone()));
         if &state.hasher == hasher {
             state.clone()
         } else {
-            BuildState {
-                hasher: hasher.clone(),
-                ..BuildState::default()
-            }
+            BuildState::new(hasher, BuildArena::default())
         }
     }
 

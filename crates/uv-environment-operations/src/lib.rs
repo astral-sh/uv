@@ -37,8 +37,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1625,9 +1625,13 @@ pub async fn resolve_environment(
     // optional on the downstream APIs.
     let extras = ExtrasSpecification::default();
     let groups = BTreeMap::new();
-    let hasher = match resolution_scope {
-        EnvironmentResolution::Specific => HashStrategy::default(),
-        EnvironmentResolution::Universal => HashStrategy::collect(HashOutput::Direct),
+    let (hasher, index) = match resolution_scope {
+        EnvironmentResolution::Specific => (HashStrategy::default(), state.index()),
+        // Name discovery can cache metadata without the archive hashes needed by a tool lock.
+        EnvironmentResolution::Universal => (
+            HashStrategy::collect(HashOutput::Direct),
+            &InMemoryIndex::default(),
+        ),
     };
     let build_hasher = HashStrategy::from_constraints(
         &build_constraints,
@@ -1733,7 +1737,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        index,
         &resolve_dispatch,
         concurrency,
         options,
