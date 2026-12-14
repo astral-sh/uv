@@ -2920,18 +2920,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 build_kind,
             };
 
-            if let Some(builder) = self.build_context.build_arena().remove(&build_key) {
+            let cached = self.build_context.build_arena().remove(&build_key);
+            let builder = if let Some(builder) = cached.as_ref()
+                && builder.can_reuse(self.build_context.build_hasher())
+            {
                 debug!("Reusing existing build environment for: {source}");
-                let wheel = builder.wheel(temp_dir.path()).await.map_err(Error::Build)?;
-
-                // Store the build context.
-                self.build_context.build_arena().insert(build_key, builder);
-
-                wheel
+                builder.clone()
             } else {
                 debug!("Creating build environment for: {source}");
 
-                let builder = self
+                let mut builder = self
                     .build_context
                     .setup_build(
                         source_root,
@@ -2941,11 +2939,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         Some(&source.to_string()),
                         Some(source),
                         &no_sources,
-                        if source.is_editable() {
-                            BuildKind::Editable
-                        } else {
-                            BuildKind::Wheel
-                        },
+                        build_kind,
                         if uv_flags::contains(uv_flags::EnvironmentFlags::HIDE_BUILD_OUTPUT) {
                             BuildOutput::Quiet
                         } else {
@@ -2956,14 +2950,17 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await
                     .map_err(|err| Error::Build(err.into()))?;
 
-                // Build the wheel.
-                let wheel = builder.wheel(temp_dir.path()).await.map_err(Error::Build)?;
+                // Pass the original metadata directory to the new environment so
+                // the wheel matches the metadata used during resolution.
+                if let Some(previous) = cached {
+                    builder.reuse_metadata(&previous);
+                }
+                Arc::new(builder)
+            };
 
-                // Store the build context.
-                self.build_context.build_arena().insert(build_key, builder);
-
-                wheel
-            }
+            let wheel = builder.wheel(temp_dir.path()).await.map_err(Error::Build)?;
+            self.build_context.build_arena().insert(build_key, builder);
+            wheel
         };
 
         // Read the metadata from the wheel.
@@ -3086,10 +3083,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
             .map_err(|err| Error::Build(err.into()))?;
 
-        // Build the metadata.
-        let dist_info = builder.metadata().await.map_err(Error::Build)?;
+        let dist_info = builder
+            .metadata(self.build_context.cache())
+            .await
+            .map_err(Error::Build)?;
 
-        // Store the build context.
+        // Keep the directory alive while reading it, even if another build
+        // takes the builder from the arena.
+        let builder = Arc::new(builder);
         self.build_context.build_arena().insert(
             BuildKey {
                 base_python: base_python.into_boxed_path(),
@@ -3099,7 +3100,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 no_sources,
                 build_kind,
             },
-            builder,
+            builder.clone(),
         );
 
         // Return the `.dist-info` directory, if it exists.

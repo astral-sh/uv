@@ -44,7 +44,8 @@ use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_static::EnvVars;
 use uv_types::{
-    AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, ResolvedRequirements, SourceBuildTrait,
+    AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, HashStrategy, ResolvedRequirements,
+    SourceBuildTrait,
 };
 use uv_virtualenv::UpgradePolicy;
 use uv_warnings::warn_user_once;
@@ -238,6 +239,13 @@ impl SourceBuildContext {
     }
 }
 
+/// The metadata hook's output must outlive the build environment when the
+/// wheel is built with a different set of trusted hashes.
+struct PreparedMetadata {
+    path: PathBuf,
+    _root: TempDir,
+}
+
 /// Holds the state through a series of PEP 517 frontend to backend calls or a single `setup.py`
 /// invocation.
 ///
@@ -266,7 +274,9 @@ pub struct SourceBuild {
     /// > identical metadata. The directory passed in by the build frontend MUST be identical to the
     /// > directory created by `prepare_metadata_for_build_wheel`, including any unrecognized files
     /// > it created.
-    metadata_directory: Option<PathBuf>,
+    metadata_directory: Option<Arc<PreparedMetadata>>,
+    /// The hash policy used to create this build environment.
+    build_hasher: HashStrategy,
     /// The name of the package, if known.
     package_name: Option<PackageName>,
     /// The version of the package, if known.
@@ -535,6 +545,7 @@ impl SourceBuild {
             level,
             config_settings,
             metadata_directory: None,
+            build_hasher: build_context.build_hasher().clone(),
             package_name,
             package_version,
             version_id: version_id.map(ToString::to_string),
@@ -863,10 +874,13 @@ impl SourceBuild {
 
     /// Try calling `prepare_metadata_for_build_wheel` to get the metadata without executing the
     /// actual build.
-    async fn get_metadata_without_build(&mut self) -> Result<Option<PathBuf>, Error> {
+    async fn get_metadata_without_build(
+        &mut self,
+        cache: &Cache,
+    ) -> Result<Option<PathBuf>, Error> {
         // We've already called this method; return the existing result.
         if let Some(metadata_dir) = &self.metadata_directory {
-            return Ok(Some(metadata_dir.clone()));
+            return Ok(Some(metadata_dir.path.clone()));
         }
 
         // Lock the source tree, if necessary.
@@ -902,8 +916,7 @@ impl SourceBuild {
             }
         }
 
-        let metadata_directory = self.temp_dir.path().join("metadata_directory");
-        fs::create_dir(&metadata_directory)?;
+        let metadata_directory = cache.build_dir()?;
 
         // Write the hook output to a file so that we can read it back reliably.
         let outfile = self.temp_dir.path().join(format!(
@@ -931,7 +944,7 @@ impl SourceBuild {
             "#,
             self.pep517_backend.backend_import(),
             self.build_kind,
-            metadata_directory.escape_for_python(),
+            metadata_directory.path().escape_for_python(),
             self.config_settings.escape_for_python(),
             outfile.escape_for_python(),
         };
@@ -969,8 +982,12 @@ impl SourceBuild {
         if dirname.is_empty() {
             return Ok(None);
         }
-        self.metadata_directory = Some(metadata_directory.join(dirname));
-        Ok(self.metadata_directory.clone())
+        let path = metadata_directory.path().join(dirname);
+        self.metadata_directory = Some(Arc::new(PreparedMetadata {
+            path: path.clone(),
+            _root: metadata_directory,
+        }));
+        Ok(Some(path))
     }
 
     /// Build a distribution from an archive (`.zip` or `.tar.gz`) or source tree, and return the
@@ -1028,7 +1045,9 @@ impl SourceBuild {
                 let metadata_directory = self
                     .metadata_directory
                     .as_deref()
-                    .map_or("None".to_string(), |path| path.escape_for_python());
+                    .map_or("None".to_string(), |metadata| {
+                        metadata.path.escape_for_python()
+                    });
                 debug!(
                     r"Calling `{}.build_{}({}, {}, {})`",
                     self.pep517_backend.backend,
@@ -1104,8 +1123,17 @@ impl SourceBuild {
 }
 
 impl SourceBuildTrait for SourceBuild {
-    async fn metadata(&mut self) -> Result<Option<PathBuf>, AnyErrorBuild> {
-        Ok(self.get_metadata_without_build().await?)
+    async fn metadata(&mut self, cache: &Cache) -> Result<Option<PathBuf>, AnyErrorBuild> {
+        Ok(self.get_metadata_without_build(cache).await?)
+    }
+
+    fn can_reuse(&self, hasher: &HashStrategy) -> bool {
+        &self.build_hasher == hasher
+    }
+
+    fn reuse_metadata(&mut self, previous: &Self) {
+        self.metadata_directory
+            .clone_from(&previous.metadata_directory);
     }
 
     async fn wheel<'a>(&'a self, wheel_dir: &'a Path) -> Result<String, AnyErrorBuild> {

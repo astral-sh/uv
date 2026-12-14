@@ -316,6 +316,10 @@ impl BuildContext for BuildDispatch<'_> {
         &self.state.build_arena
     }
 
+    fn build_hasher(&self) -> &HashStrategy {
+        &self.state.hasher
+    }
+
     fn capabilities(&self) -> &IndexCapabilities {
         &self.capabilities
     }
@@ -768,7 +772,7 @@ impl<T: Clone> ByHashPolicy<T> {
         let value = init();
         entries.push_back((hasher.clone(), value.clone()));
         if entries.len() > Self::MAX_ADDITIONAL_POLICIES {
-            // Dropping a build arena can remove temporary environments from disk.
+            // Release the mutex before dropping the evicted caches.
             let evicted = entries.pop_front();
             drop(entries);
             drop(evicted);
@@ -818,8 +822,8 @@ pub struct SharedState {
     index: InMemoryIndex,
     /// Wheels prepared for the runtime environment.
     in_flight: InFlight,
-    /// Locking and installation can reuse a metadata build's environment if its hashes match.
-    build_arenas: Arc<ByHashPolicy<BuildArena<SourceBuild>>>,
+    /// Keep prepared PEP 517 metadata available across locking and installation.
+    build_arena: BuildArena<SourceBuild>,
     /// Build metadata and downloads are private to this resolution scope.
     builds: Arc<ByHashPolicy<Arc<BuildState>>>,
 }
@@ -827,8 +831,7 @@ pub struct SharedState {
 impl SharedState {
     fn build_state(&self, hasher: &HashStrategy) -> Arc<BuildState> {
         self.builds.get_or_init(hasher, || {
-            let arena = self.build_arenas.get_or_init(hasher, BuildArena::default);
-            Arc::new(BuildState::new(hasher, arena))
+            Arc::new(BuildState::new(hasher, self.build_arena.clone()))
         })
     }
 
@@ -841,7 +844,7 @@ impl SharedState {
         Self {
             git: self.git.clone(),
             capabilities: self.capabilities.clone(),
-            build_arenas: self.build_arenas.clone(),
+            build_arena: self.build_arena.clone(),
             ..Default::default()
         }
     }
