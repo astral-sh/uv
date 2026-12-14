@@ -223,27 +223,20 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         package_name: &'io PackageName,
         index: Option<&'io IndexMetadata>,
     ) -> PackageVersionsResult {
-        let entry = self.registry.entry(package_name, index);
-        let result = entry
-            .get_or_try_init(|| async {
-                self.fetcher
-                    .client()
-                    .manual(|client, semaphore| {
-                        client.simple_detail(
-                            package_name,
-                            index.map(IndexMetadataRef::from),
-                            self.capabilities,
-                            semaphore,
-                        )
-                    })
-                    .await
-                    .map(|listings| {
-                        listings
-                            .into_iter()
-                            .map(|(index, metadata)| (index.clone(), metadata))
-                            .collect()
-                    })
-            })
+        let result = self
+            .registry
+            .get_or_fetch(
+                package_name,
+                index,
+                self.fetcher.client().manual(|client, semaphore| {
+                    client.simple_detail(
+                        package_name,
+                        index.map(IndexMetadataRef::from),
+                        self.capabilities,
+                        semaphore,
+                    )
+                }),
+            )
             .await;
 
         // If a package is pinned to an explicit index, ignore any `--find-links` entries.
@@ -261,7 +254,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
             });
 
         match result {
-            Ok(results) => Ok(VersionsResponse::Found(
+            Ok(Some(results)) => Ok(VersionsResponse::Found(
                 results
                     .iter()
                     .map(|(index, metadata)| {
@@ -298,14 +291,14 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                     })
                     .collect(),
             )),
-            Err(err) => match err.kind() {
-                uv_client::ErrorKind::RemotePackageNotFound(_) => {
-                    if let Some(flat_index) = flat_distributions {
-                        Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
-                    } else {
-                        Ok(VersionsResponse::NotFound)
-                    }
+            Ok(None) => {
+                if let Some(flat_index) = flat_distributions {
+                    Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
+                } else {
+                    Ok(VersionsResponse::NotFound)
                 }
+            }
+            Err(err) => match err.kind() {
                 uv_client::ErrorKind::NoIndex(_) => {
                     if let Some(flat_index) = flat_distributions {
                         Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))

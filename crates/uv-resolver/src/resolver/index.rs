@@ -21,26 +21,50 @@ pub struct InMemoryIndex {
     metadata: Arc<DistributionIndex>,
 }
 
-type PackageListings = Vec<(IndexUrl, MetadataFormat)>;
+type PackageListings = Arc<[(IndexUrl, MetadataFormat)]>;
+type RegistryEntry = OnceCell<Option<PackageListings>>;
 
 /// Package listings before applying the resolver's selection policies.
 #[derive(Default)]
 pub(super) struct RegistryIndex {
-    listings: HashMap<(PackageName, Option<IndexMetadata>), Arc<OnceCell<PackageListings>>>,
+    listings: HashMap<(PackageName, Option<IndexMetadata>), Arc<RegistryEntry>>,
 }
 
 impl RegistryIndex {
-    /// Concurrent resolvers can wait for the same request. If the request fails or is
-    /// cancelled, the next caller can initialize the cell.
-    pub(super) fn entry(
+    /// Share successful listings across resolutions and misses across concurrent lookups.
+    pub(super) async fn get_or_fetch<'a>(
         &self,
         name: &PackageName,
         index: Option<&IndexMetadata>,
-    ) -> Arc<OnceCell<PackageListings>> {
-        self.listings
+        fetch: impl Future<Output = Result<Vec<(&'a IndexUrl, MetadataFormat)>, uv_client::Error>>,
+    ) -> Result<Option<PackageListings>, uv_client::Error> {
+        let entry = self
+            .listings
             .pin()
             .get_or_insert_with((name.clone(), index.cloned()), Arc::default)
-            .clone()
+            .clone();
+        entry
+            .get_or_try_init(|| async {
+                match fetch.await {
+                    Ok(listings) => Ok(Some(
+                        listings
+                            .into_iter()
+                            .map(|(url, metadata)| (url.clone(), metadata))
+                            .collect(),
+                    )),
+                    Err(err)
+                        if matches!(err.kind(), uv_client::ErrorKind::RemotePackageNotFound(_)) =>
+                    {
+                        // A miss can reflect missing credentials. Remove the cell before waking
+                        // its waiters so they share the miss, but a later lookup can retry.
+                        self.listings.pin().remove(&(name.clone(), index.cloned()));
+                        Ok(None)
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -108,5 +132,36 @@ impl ResolverIndex {
         &self,
     ) -> &FxOnceMap<RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>> {
         &self.metadata.variants_json
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uv_normalize::PackageName;
+
+    use super::RegistryIndex;
+
+    #[tokio::test]
+    async fn concurrent_registry_misses() -> Result<(), Box<dyn std::error::Error>> {
+        let registry = RegistryIndex::default();
+        let name = "demo".parse::<PackageName>()?;
+
+        // Hold the first request open until the second lookup is waiting on it.
+        let (first, second) = tokio::join!(
+            biased;
+            registry.get_or_fetch(&name, None, async {
+                tokio::task::yield_now().await;
+                Err(uv_client::ErrorKind::RemotePackageNotFound(name.clone()).into())
+            }),
+            registry.get_or_fetch(&name, None, async { Ok(Vec::new()) }),
+        );
+        assert!(first?.is_none());
+        assert!(second?.is_none());
+
+        let retry = registry
+            .get_or_fetch(&name, None, async { Ok(Vec::new()) })
+            .await?;
+        assert!(retry.is_some());
+        Ok(())
     }
 }
