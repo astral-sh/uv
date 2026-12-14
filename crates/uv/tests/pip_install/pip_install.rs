@@ -9559,6 +9559,40 @@ fn require_hashes_build_dependencies() -> Result<()> {
     Ok(())
 }
 
+/// The build backend runs on Python 3.12, so its hash applies even when
+/// installing for Python 3.13.
+#[test]
+fn build_constraint_hash_uses_host_markers() -> Result<()> {
+    let server = PackseServer::new("simple/single-package.toml");
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("build-constraints.txt").write_str(indoc! {r#"
+        hatchling==1.20.0 ; python_version == "3.12" --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("a==1.0.0")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-binary").arg("a")
+        .arg("--python-version").arg("3.13")
+        .arg("--build-constraint").arg("build-constraints.txt"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download and build `a==1.0.0`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to download `hatchling==1.20.0`
+      cause: Hash mismatch for `hatchling==1.20.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    ");
+
+    Ok(())
+}
+
 /// Resolving the project's dynamic version installs Hatchling in a build environment
 /// before the runtime install. The same wheel must satisfy each requirement's hash.
 #[test]
