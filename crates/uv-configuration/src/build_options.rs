@@ -141,32 +141,6 @@ impl NoBinary {
         }
     }
 
-    /// Extend a [`NoBinary`] value with another.
-    pub fn extend(&mut self, other: Self) {
-        match (&mut *self, other) {
-            // If either is `All`, the result is `All`.
-            (Self::All, _) | (_, Self::All) => *self = Self::All,
-            // If both are `None`, the result is `None`.
-            (Self::None, Self::None) => {
-                // Nothing to do.
-            }
-            // If one is `None`, the result is the other.
-            (Self::Packages(_), Self::None) => {
-                // Nothing to do.
-            }
-            (Self::None, Self::Packages(b)) => {
-                // Take ownership of `b`.
-                *self = Self::Packages(b);
-            }
-            // If both are `Packages`, the result is the union of the two.
-            (Self::Packages(a), Self::Packages(b)) => {
-                a.extend(b);
-            }
-        }
-    }
-}
-
-impl NoBinary {
     /// Returns `true` if all wheels are allowed.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
@@ -236,32 +210,6 @@ impl NoBuild {
         }
     }
 
-    /// Extend a [`NoBuild`] value with another.
-    pub fn extend(&mut self, other: Self) {
-        match (&mut *self, other) {
-            // If either is `All`, the result is `All`.
-            (Self::All, _) | (_, Self::All) => *self = Self::All,
-            // If both are `None`, the result is `None`.
-            (Self::None, Self::None) => {
-                // Nothing to do.
-            }
-            // If one is `None`, the result is the other.
-            (Self::Packages(_), Self::None) => {
-                // Nothing to do.
-            }
-            (Self::None, Self::Packages(b)) => {
-                // Take ownership of `b`.
-                *self = Self::Packages(b);
-            }
-            // If both are `Packages`, the result is the union of the two.
-            (Self::Packages(a), Self::Packages(b)) => {
-                a.extend(b);
-            }
-        }
-    }
-}
-
-impl NoBuild {
     /// Returns `true` if all builds are allowed.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
