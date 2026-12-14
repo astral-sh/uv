@@ -34,7 +34,6 @@ enum PrereleasePolicy {
 }
 
 impl PrereleaseStrategy {
-    #[allow(deprecated)]
     pub(crate) fn from_prerelease(
         prerelease: &Prerelease,
         manifest: &Manifest,
@@ -56,7 +55,6 @@ impl PrereleaseStrategy {
         }
     }
 
-    #[allow(deprecated)]
     fn policy(
         mode: PrereleaseMode,
         manifest: &Manifest,
@@ -66,9 +64,7 @@ impl PrereleaseStrategy {
         match mode {
             PrereleaseMode::Disallow => PrereleasePolicy::Disallow,
             PrereleaseMode::Allow => PrereleasePolicy::Allow,
-            PrereleaseMode::IfNecessary | PrereleaseMode::IfNecessaryOrExplicit => {
-                PrereleasePolicy::IfNecessary
-            }
+            PrereleaseMode::IfNecessary => PrereleasePolicy::IfNecessary,
             PrereleaseMode::Explicit => PrereleasePolicy::Explicit(Self::explicit_packages(
                 manifest.candidate_selection_requirements(env, dependencies),
             )),

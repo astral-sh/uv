@@ -2235,12 +2235,6 @@
           "description": "Prefer stable versions for first-party packages with explicit pre-release specifiers,\nfalling back to pre-release versions when necessary. Disallow pre-release versions for all\nother packages.",
           "type": "string",
           "const": "explicit"
-        },
-        {
-          "description": "Deprecated alias for `if-necessary`.",
-          "type": "string",
-          "const": "if-necessary-or-explicit",
-          "deprecated": true
         }
       ]
     },

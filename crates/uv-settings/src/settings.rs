@@ -1,6 +1,6 @@
 #[cfg(feature = "schemars")]
 use std::borrow::Cow;
-use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -2403,7 +2403,9 @@ pub struct ToolOptionsWire {
     index_strategy: Option<IndexStrategy>,
     keyring_provider: Option<KeyringProviderType>,
     resolution: Option<ResolutionMode>,
+    #[serde(default, deserialize_with = "deserialize_receipt_prerelease")]
     prerelease: Option<PrereleaseMode>,
+    #[serde(default, deserialize_with = "deserialize_receipt_prerelease_package")]
     prerelease_package: Option<PrereleasePackage>,
     fork_strategy: Option<ForkStrategy>,
     dependency_metadata: Option<Vec<StaticMetadata>>,
@@ -2426,6 +2428,40 @@ pub struct ToolOptionsWire {
     no_binary: Option<bool>,
     no_binary_package: Option<Vec<PackageName>>,
     torch_backend: Option<TorchMode>,
+}
+
+struct ReceiptPrereleaseMode(PrereleaseMode);
+
+impl<'de> Deserialize<'de> for ReceiptPrereleaseMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        // Older uv versions could record the retired spelling in installed-tool receipts.
+        // Read it as the current default without accepting it in user configuration.
+        if name == "if-necessary-or-explicit" {
+            return Ok(Self(PrereleaseMode::IfNecessary));
+        }
+        name.parse().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+fn deserialize_receipt_prerelease<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PrereleaseMode>, D::Error> {
+    Ok(Option::<ReceiptPrereleaseMode>::deserialize(deserializer)?.map(|mode| mode.0))
+}
+
+fn deserialize_receipt_prerelease_package<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PrereleasePackage>, D::Error> {
+    Ok(
+        Option::<BTreeMap<PackageName, ReceiptPrereleaseMode>>::deserialize(deserializer)?.map(
+            |modes| {
+                let mut policies = PrereleasePackage::default();
+                policies.extend(modes.into_iter().map(|(name, mode)| (name, mode.0)));
+                policies
+            },
+        ),
+    )
 }
 
 impl ToolOptions {

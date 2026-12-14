@@ -5917,69 +5917,38 @@ fn prerelease_package_ignored_in_pip_configuration() -> Result<()> {
     Ok(())
 }
 
-/// Report malformed package-specific pre-release policies at the CLI boundary.
 #[test]
-fn prerelease_package_invalid_mode() {
-    let context = uv_test::test_context!("3.12");
+fn removed_prerelease_package_mode() {
+    let context = uv_test::test_context_with_versions!(&[]);
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--prerelease-package")
-        .arg("a=invalid")
+        .arg("a=if-necessary-or-explicit")
         .arg("a"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: invalid value 'a=invalid' for '--prerelease-package <PRERELEASE_PACKAGE>': Invalid `prerelease-package` mode: expected one of `disallow`, `allow`, `if-necessary`, `explicit`, or `if-necessary-or-explicit`, found `invalid`
+    error: invalid value 'a=if-necessary-or-explicit' for '--prerelease-package <PRERELEASE_PACKAGE>': Invalid `prerelease-package` mode: expected one of `disallow`, `allow`, `if-necessary`, or `explicit`, found `if-necessary-or-explicit`
 
     For more information, try '--help'.
     ");
 }
 
-/// `--prerelease=if-necessary-or-explicit` should warn and behave like `if-necessary`.
 #[test]
-fn if_necessary_or_explicit_is_deprecated_alias() {
-    let context = uv_test::test_context!("3.12");
-    let server = PackseServer::new("prereleases/package-only-prereleases-in-range.toml");
+fn removed_prerelease_mode() {
+    let context = uv_test::test_context_with_versions!(&[]);
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--index-url")
-        .arg(server.index_url())
         .arg("--prerelease=if-necessary-or-explicit")
-        .arg("a>0.1.0"), @"
-    exit_code: 0 (success)
+        .arg("a"), @"
+    exit_code: 2 (failure)
     ----- stderr -----
-    warning: The `if-necessary-or-explicit` pre-release mode is deprecated and will be removed in a future release. Use `if-necessary` instead.
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + a==1.0.0a1
+    error: invalid value 'if-necessary-or-explicit' for '--prerelease <PRERELEASE>'
+      [possible values: disallow, allow, if-necessary, explicit]
+
+      tip: a similar value exists: 'if-necessary'
+
+    For more information, try '--help'.
     ");
-
-    context.assert_installed("a", "1.0.0a1");
-}
-
-/// Deprecated package-specific pre-release modes should warn and behave like `if-necessary`.
-#[test]
-fn prerelease_package_if_necessary_or_explicit_is_deprecated_alias() {
-    let context = uv_test::test_context!("3.12");
-    let server = PackseServer::new("prereleases/package-only-prereleases-in-range.toml");
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--index-url")
-        .arg(server.index_url())
-        .arg("--prerelease=disallow")
-        .arg("--prerelease-package")
-        .arg("a=if-necessary-or-explicit")
-        .arg("a>0.1.0"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    warning: The `if-necessary-or-explicit` pre-release mode is deprecated and will be removed in a future release. Use `if-necessary` instead.
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + a==1.0.0a1
-    ");
-
-    context.assert_installed("a", "1.0.0a1");
 }
 
 /// `--prerelease=disallow` should continue to reject explicitly requested transitive

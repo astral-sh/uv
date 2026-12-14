@@ -41,13 +41,8 @@ pub enum PrereleaseMode {
     /// falling back to pre-release versions when necessary. Disallow pre-release versions for all
     /// other packages.
     Explicit,
-
-    /// Deprecated alias for `if-necessary`.
-    #[deprecated(note = "use `if-necessary` instead")]
-    IfNecessaryOrExplicit,
 }
 
-#[allow(deprecated)]
 impl std::fmt::Display for PrereleaseMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -55,7 +50,6 @@ impl std::fmt::Display for PrereleaseMode {
             Self::Allow => write!(f, "allow"),
             Self::IfNecessary => write!(f, "if-necessary"),
             Self::Explicit => write!(f, "explicit"),
-            Self::IfNecessaryOrExplicit => write!(f, "if-necessary-or-explicit"),
         }
     }
 }
@@ -69,10 +63,8 @@ impl FromStr for PrereleaseMode {
             "allow" => Ok(Self::Allow),
             "if-necessary" => Ok(Self::IfNecessary),
             "explicit" => Ok(Self::Explicit),
-            #[allow(deprecated)]
-            "if-necessary-or-explicit" => Ok(Self::IfNecessaryOrExplicit),
             _ => Err(format!(
-                "expected one of `disallow`, `allow`, `if-necessary`, `explicit`, or `if-necessary-or-explicit`, found `{value}`"
+                "expected one of `disallow`, `allow`, `if-necessary`, or `explicit`, found `{value}`"
             )),
         }
     }

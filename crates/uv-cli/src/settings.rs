@@ -47,7 +47,7 @@ use uv_settings::{
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
     PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
+    ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking,
 };
 use uv_static::EnvVars;
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -4738,10 +4738,10 @@ impl PipSettings {
                 DependencyMode::Transitive
             },
             resolution: args.resolution.combine(resolution).unwrap_or_default(),
-            prerelease: resolve_prerelease(
-                args.prerelease.combine(prerelease).unwrap_or_default(),
-                prerelease_package,
-            ),
+            prerelease: Prerelease {
+                global: args.prerelease.combine(prerelease).unwrap_or_default(),
+                package: prerelease_package,
+            },
             fork_strategy: args
                 .fork_strategy
                 .combine(fork_strategy)

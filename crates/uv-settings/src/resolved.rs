@@ -1,7 +1,7 @@
 use uv_configuration::{
     BuildIsolation, BuildOptions, ExcludeNewer, ForkStrategy, HashCheckingMode, IndexStrategy,
-    KeyringProviderType, NoBinary, NoBuild, NoSources, Prerelease, PrereleaseMode,
-    PrereleasePackage, Reinstall, ResolutionMode, Upgrade,
+    KeyringProviderType, NoBinary, NoBuild, NoSources, Prerelease, Reinstall, ResolutionMode,
+    Upgrade,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations, PackageConfigSettings,
@@ -170,31 +170,6 @@ pub struct ResolverSettings {
     pub upgrade: Upgrade,
 }
 
-/// Normalize a deprecated prerelease mode and emit its warning.
-#[expect(deprecated)]
-fn warn_if_deprecated_prerelease_mode(prerelease: PrereleaseMode) -> PrereleaseMode {
-    if matches!(prerelease, PrereleaseMode::IfNecessaryOrExplicit) {
-        warn_user_once!(
-            "The `if-necessary-or-explicit` pre-release mode is deprecated and will be removed in a future release. Use `if-necessary` instead."
-        );
-        PrereleaseMode::IfNecessary
-    } else {
-        prerelease
-    }
-}
-
-/// Normalize the global and per-package prerelease modes, warning about deprecated values.
-pub fn resolve_prerelease(global: PrereleaseMode, mut package: PrereleasePackage) -> Prerelease {
-    for mode in package.values_mut() {
-        *mode = warn_if_deprecated_prerelease_mode(*mode);
-    }
-
-    Prerelease {
-        global: warn_if_deprecated_prerelease_mode(global),
-        package,
-    }
-}
-
 /// The resolved settings to use for an invocation of the uv CLI with both resolver and installer
 /// capabilities.
 ///
@@ -245,10 +220,10 @@ impl TryFrom<ResolverInstallerOptions> for ResolverInstallerSettings {
                 build_hash_checking: resolve_build_hash_checking(value.require_build_hashes),
                 extra_build_dependencies: value.extra_build_dependencies.unwrap_or_default(),
                 extra_build_variables: value.extra_build_variables.unwrap_or_default(),
-                prerelease: resolve_prerelease(
-                    value.prerelease.unwrap_or_default(),
-                    value.prerelease_package.unwrap_or_default(),
-                ),
+                prerelease: Prerelease {
+                    global: value.prerelease.unwrap_or_default(),
+                    package: value.prerelease_package.unwrap_or_default(),
+                },
                 resolution: value.resolution.unwrap_or_default(),
                 sources: NoSources::from_args(
                     value.no_sources,

@@ -2825,6 +2825,28 @@ fn unknown_pyproject_setting() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn removed_prerelease_mode_in_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str("prerelease = \"if-necessary-or-explicit\"\n")?;
+
+    uv_snapshot!(context.filters(), context.version()
+        .arg("--config-file")
+        .arg(config.path()), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 1, column 14
+               |
+             1 | prerelease = "if-necessary-or-explicit"
+               |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+             unknown variant `if-necessary-or-explicit`, expected one of `disallow`, `allow`, `if-necessary`, `explicit`
+    "#);
+
+    Ok(())
+}
+
 /// Distinguish a literal dotted key from the supported nested key of the same spelling.
 #[test]
 fn unknown_uv_toml_settings() -> anyhow::Result<()> {

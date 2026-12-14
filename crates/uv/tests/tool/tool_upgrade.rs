@@ -1688,6 +1688,50 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
     Ok(())
 }
 
+/// Older receipts can record the retired spelling for both global and package policies.
+#[test]
+fn tool_upgrade_migrates_retired_prerelease_mode() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt_file = context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml");
+    let mut receipt: toml_edit::DocumentMut = context.read(&receipt_file).parse()?;
+    receipt["tool"]["options"]["prerelease"] = toml_edit::value("if-necessary-or-explicit");
+    receipt["tool"]["options"]["prerelease-package"]["simple-launcher"] =
+        toml_edit::value("if-necessary-or-explicit");
+    receipt_file.write_str(&receipt.to_string())?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    let receipt: toml_edit::DocumentMut = context.read(&receipt_file).parse()?;
+    let options = &receipt["tool"]["options"];
+    assert_eq!(options["prerelease"].as_str(), Some("if-necessary"));
+    assert_eq!(
+        options["prerelease-package"]["simple-launcher"].as_str(),
+        Some("if-necessary")
+    );
+
+    Ok(())
+}
+
 #[test]
 fn tool_upgrade_writes_preview_lock() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
