@@ -3036,9 +3036,8 @@ fn check_isolated_no_project() -> Result<()> {
     uv_snapshot!(
         filters,
         context
-            .command()
+            .check()
             .arg("--isolated")
-            .arg("check")
             .arg("--no-project")
             .env(EnvVars::UV_EXCLUDE_NEWER, "2026-02-15T00:00:00Z")
             .env(EnvVars::VIRTUAL_ENV, context.venv.as_os_str()),
