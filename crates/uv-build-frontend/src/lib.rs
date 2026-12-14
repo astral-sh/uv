@@ -33,18 +33,20 @@ use uv_cache_key::cache_digest;
 use uv_configuration::{BuildKind, BuildOutput, NoSources};
 use uv_distribution::BuildRequires;
 use uv_distribution_types::{
-    ConfigSettings, ExtraBuildRequirement, ExtraBuildRequires, IndexLocations, Requirement,
+    CachedDist, ConfigSettings, Dist, ExtraBuildRequirement, ExtraBuildRequires, IndexLocations,
+    Name, Requirement, ResolvedDist,
 };
 use uv_fs::{LockedFile, LockedFileMode};
 use uv_fs::{PythonExt, Simplified};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_preview::PreviewFeature;
-use uv_pypi_types::VerbatimParsedUrl;
+use uv_pypi_types::{HashDigests, VerbatimParsedUrl};
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_static::EnvVars;
 use uv_types::{
-    AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, ResolvedRequirements, SourceBuildTrait,
+    AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, HashStrategy, ResolvedRequirements,
+    SourceBuildTrait,
 };
 use uv_virtualenv::UpgradePolicy;
 use uv_warnings::warn_user_once;
@@ -238,13 +240,53 @@ impl SourceBuildContext {
     }
 }
 
+/// Keep the metadata hook's output alive if new hashes require a fresh build environment.
+#[derive(Clone)]
+struct PreparedMetadata {
+    path: PathBuf,
+    // The backend may have written symlinks into its original environment.
+    _root: Arc<TempDir>,
+}
+
+/// The selected distribution identifies the archive to check. Its digests come
+/// from the installed artifact, since a resolution can list multiple files.
+struct BuildDependency {
+    /// If the installer returned a wheel we cannot identify, rebuild the environment.
+    dist: Option<Arc<Dist>>,
+    hashes: HashDigests,
+}
+
+impl BuildDependency {
+    fn installed(
+        requirements: &ResolvedRequirements,
+        wheels: Vec<CachedDist>,
+    ) -> impl Iterator<Item = Self> {
+        let distributions = requirements
+            .resolution()
+            .distributions()
+            .filter_map(|resolved| match resolved {
+                ResolvedDist::Installable { dist, .. } => Some((dist.name(), dist)),
+                ResolvedDist::Installed { .. } => None,
+            })
+            .collect::<FxHashMap<_, _>>();
+
+        wheels.into_iter().map(move |wheel| Self {
+            dist: distributions.get(wheel.name()).copied().cloned(),
+            hashes: match wheel {
+                CachedDist::Registry(dist) => dist.hashes,
+                CachedDist::Url(dist) => dist.hashes,
+            },
+        })
+    }
+}
+
 /// Holds the state through a series of PEP 517 frontend to backend calls or a single `setup.py`
 /// invocation.
 ///
 /// This keeps both the temp dir and the result of a potential `prepare_metadata_for_build_wheel`
 /// call which changes how we call `build_wheel`.
 pub struct SourceBuild {
-    temp_dir: TempDir,
+    temp_dir: Arc<TempDir>,
     source_tree: PathBuf,
     config_settings: ConfigSettings,
     /// If performing a PEP 517 build, the backend to use.
@@ -266,7 +308,9 @@ pub struct SourceBuild {
     /// > identical metadata. The directory passed in by the build frontend MUST be identical to the
     /// > directory created by `prepare_metadata_for_build_wheel`, including any unrecognized files
     /// > it created.
-    metadata_directory: Option<PathBuf>,
+    metadata_directory: Option<PreparedMetadata>,
+    /// Include both the initial requirements and anything requested by the backend hook.
+    build_dependencies: Vec<BuildDependency>,
     /// The name of the package, if known.
     package_name: Option<PackageName>,
     /// The version of the package, if known.
@@ -391,6 +435,7 @@ impl SourceBuild {
 
         // Set up the build environment. If build isolation is disabled, we assume the build
         // environment is already set up.
+        let mut build_dependencies = Vec::new();
         let resolved_requirements = if build_isolation.is_isolated(package_name.as_ref()) {
             debug!("Resolving build requirements");
 
@@ -409,10 +454,14 @@ impl SourceBuild {
             )
             .await?;
 
-            build_context
+            let installed = build_context
                 .install(&resolved_requirements, &venv, build_stack)
                 .await
                 .map_err(|err| Error::RequirementsInstall(dependency_sources, err.into()))?;
+            build_dependencies.extend(BuildDependency::installed(
+                &resolved_requirements,
+                installed,
+            ));
             Some(resolved_requirements)
         } else {
             debug!("Proceeding without build isolation");
@@ -511,7 +560,7 @@ impl SourceBuild {
                         )
                     })?;
 
-                build_context
+                let installed = build_context
                     .install(&resolution, &venv, build_stack)
                     .await
                     .map_err(|err| {
@@ -520,11 +569,12 @@ impl SourceBuild {
                             AnyErrorBuild::from(err),
                         )
                     })?;
+                build_dependencies.extend(BuildDependency::installed(&resolution, installed));
             }
         }
 
         Ok(Self {
-            temp_dir,
+            temp_dir: Arc::new(temp_dir),
             source_tree,
             pep517_backend,
             extra_build_dependencies,
@@ -535,6 +585,7 @@ impl SourceBuild {
             level,
             config_settings,
             metadata_directory: None,
+            build_dependencies,
             package_name,
             package_version,
             version_id: version_id.map(ToString::to_string),
@@ -866,7 +917,7 @@ impl SourceBuild {
     async fn get_metadata_without_build(&mut self) -> Result<Option<PathBuf>, Error> {
         // We've already called this method; return the existing result.
         if let Some(metadata_dir) = &self.metadata_directory {
-            return Ok(Some(metadata_dir.clone()));
+            return Ok(Some(metadata_dir.path.clone()));
         }
 
         // Lock the source tree, if necessary.
@@ -969,8 +1020,12 @@ impl SourceBuild {
         if dirname.is_empty() {
             return Ok(None);
         }
-        self.metadata_directory = Some(metadata_directory.join(dirname));
-        Ok(self.metadata_directory.clone())
+        let path = metadata_directory.join(dirname);
+        self.metadata_directory = Some(PreparedMetadata {
+            path: path.clone(),
+            _root: self.temp_dir.clone(),
+        });
+        Ok(Some(path))
     }
 
     /// Build a distribution from an archive (`.zip` or `.tar.gz`) or source tree, and return the
@@ -1027,8 +1082,10 @@ impl SourceBuild {
             BuildKind::Wheel | BuildKind::Editable => {
                 let metadata_directory = self
                     .metadata_directory
-                    .as_deref()
-                    .map_or("None".to_string(), |path| path.escape_for_python());
+                    .as_ref()
+                    .map_or("None".to_string(), |metadata| {
+                        metadata.path.escape_for_python()
+                    });
                 debug!(
                     r"Calling `{}.build_{}({}, {}, {})`",
                     self.pep517_backend.backend,
@@ -1106,6 +1163,30 @@ impl SourceBuild {
 impl SourceBuildTrait for SourceBuild {
     async fn metadata(&mut self) -> Result<Option<PathBuf>, AnyErrorBuild> {
         Ok(self.get_metadata_without_build().await?)
+    }
+
+    fn can_reuse(&self, hasher: &HashStrategy) -> bool {
+        // A URL in `build-system.requires` can supply its own trusted hash.
+        // Never use backend-generated requirements to authorize an environment.
+        let markers = self.venv.interpreter().to_resolver_marker_environment();
+        let requirements = self
+            .build_requirements()
+            .filter(|requirement| requirement.evaluate_markers(Some(markers.markers()), &[]));
+        let Ok(hasher) = hasher.clone().augment_with_requirements(requirements) else {
+            return false;
+        };
+        self.build_dependencies.iter().all(|dependency| {
+            dependency.dist.as_deref().is_some_and(|dist| {
+                hasher
+                    .expected_for(dist)
+                    .matches(dependency.hashes.as_slice())
+            })
+        })
+    }
+
+    fn reuse_metadata(&mut self, previous: &Self) {
+        self.metadata_directory
+            .clone_from(&previous.metadata_directory);
     }
 
     async fn wheel<'a>(&'a self, wheel_dir: &'a Path) -> Result<String, AnyErrorBuild> {

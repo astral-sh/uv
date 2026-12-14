@@ -112,6 +112,9 @@ pub trait BuildContext {
     /// Return a reference to the build arena.
     fn build_arena(&self) -> &BuildArena<Self::SourceDistBuilder>;
 
+    /// The hash policy used to install requirements in build environments.
+    fn build_hasher(&self) -> &HashStrategy;
+
     /// Return a reference to the discovered registry capabilities.
     fn capabilities(&self) -> &IndexCapabilities;
 
@@ -227,6 +230,12 @@ pub trait SourceBuildTrait {
     /// Returns the metadata directory if we're having a PEP 517 build and the
     /// `prepare_metadata_for_build_wheel` hook exists
     fn metadata(&mut self) -> impl Future<Output = Result<Option<PathBuf>, AnyErrorBuild>>;
+
+    /// Whether the installed build dependencies satisfy the requested hashes.
+    fn can_reuse(&self, hasher: &HashStrategy) -> bool;
+
+    /// Forward the metadata prepared for this source to a fresh build environment.
+    fn reuse_metadata(&mut self, previous: &Self);
 
     /// A wrapper for `uv_build_frontend::SourceBuild::build`.
     ///

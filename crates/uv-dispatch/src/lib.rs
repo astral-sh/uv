@@ -299,6 +299,10 @@ impl<'a> BuildDispatch<'a> {
 impl BuildContext for BuildDispatch<'_> {
     type SourceDistBuilder = SourceBuild;
 
+    fn build_hasher(&self) -> &HashStrategy {
+        self.base_hasher
+    }
+
     fn tar_backend(&self) -> TarBackend {
         self.tar_backend
     }
@@ -410,7 +414,7 @@ impl BuildContext for BuildDispatch<'_> {
             self.constraints,
             &modifiers,
             &hasher,
-            &self.shared_state.index,
+            &self.shared_state.build_index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -440,7 +444,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            &self.shared_state.index,
+            &self.shared_state.build_index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -755,8 +759,10 @@ pub struct SharedState {
     git: GitResolver,
     /// The discovered capabilities for each registry index.
     capabilities: IndexCapabilities,
-    /// The fetched package versions and metadata.
+    /// Metadata for runtime requirements.
     index: InMemoryIndex,
+    /// Build dependencies use the host interpreter and their own constraints.
+    build_index: InMemoryIndex,
     /// The downloaded distributions.
     in_flight: InFlight,
     /// Build directories for any PEP 517 builds executed during resolution or installation.

@@ -8195,6 +8195,70 @@ fn project_no_build() -> Result<()> {
     Ok(())
 }
 
+/// A change in hash policy between locking and installation must preserve prepared build metadata.
+#[test]
+fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    // The unselected extra adds a hash to the lockfile without affecting the child's build.
+    let (other, wheel) = WheelBuilder::new(&"other".parse()?, &"1.0".parse()?).build();
+    context.temp_dir.child(&other).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["child"]
+
+        [project.optional-dependencies]
+        extra = ["other"]
+
+        [tool.uv.sources]
+        child = {{ path = "child" }}
+        other = {{ path = "{other}" }}
+    "#})?;
+
+    let child = context.temp_dir.child("child");
+    child.child("pyproject.toml").write_str(indoc! {r#"
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"child".parse()?, &"1.0".parse()?).build();
+    child.child(&filename).write_binary(&wheel)?;
+    child.child("backend.py").write_str(&formatdoc! {r#"
+        import shutil
+        from pathlib import Path
+        from zipfile import ZipFile
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "child-1.0.dist-info"
+            with ZipFile("{filename}") as wheel:
+                wheel.extract("child-1.0.dist-info/METADATA", metadata_directory)
+            (info / "wheel-name").write_text("{filename}")
+            return info.name
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            filename = (Path(metadata_directory) / "wheel-name").read_text()
+            shutil.copy(filename, wheel_directory)
+            return filename
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + child==1.0 (from file://[TEMP_DIR]/child)
+    ");
+    Ok(())
+}
+
 /// Ensure that lock validation respects `--no-build` when the project itself won't be installed.
 #[test]
 fn no_install_project_no_build_locked_dynamic_metadata() -> Result<()> {
@@ -19869,6 +19933,58 @@ fn project_build_hashes_missing() -> Result<()> {
       cause: No solution found when resolving: `build-dependency==1.0.0`
       cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
     ");
+    Ok(())
+}
+
+/// A wheel locked for an unselected extra does not supply a required build hash.
+#[tokio::test]
+async fn project_build_hashes_unselected_extra() -> Result<()> {
+    let (context, hash) = build_hash_project()?;
+    let server = PackageServer::new(&"build-dependency".parse()?).await;
+    let filename = "build_dependency-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(format!("wheels/{filename}"));
+    server.serve(filename, &wheel, Some(&hash)).await;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["build-dependency==1.0.0"]
+
+        [build-system]
+        requires = ["build-dependency==1.0.0"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [[tool.uv.index]]
+        url = "{}"
+        default = true
+    "#, server.index_url()})?;
+    context.lock().assert().success();
+    assert!(context.read("uv.lock").contains(&hash));
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--no-editable")
+        .arg("--require-build-hashes")
+        .arg("--preview-features=build-dependency-hashes"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `build-dependency==1.0.0`
+      cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
+    ");
+    context
+        .temp_dir
+        .child("backend-executed")
+        .assert(predicate::path::missing());
     Ok(())
 }
 
