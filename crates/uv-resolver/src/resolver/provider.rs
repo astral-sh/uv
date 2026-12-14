@@ -19,6 +19,7 @@ use uv_types::{BuildContext, HashStrategy};
 
 use crate::ExcludeNewer;
 use crate::flat_index::{FlatDistributions, FlatIndex};
+use crate::resolver::index::{InMemoryIndex, RegistryIndex};
 use crate::version_map::VersionMap;
 use crate::yanks::AllowedYanks;
 
@@ -99,6 +100,7 @@ pub trait ResolverProvider {
 pub struct DefaultResolverProvider<'a, Context: BuildContext> {
     /// The [`DistributionDatabase`] used to build source distributions.
     fetcher: DistributionDatabase<'a, Context>,
+    registry: &'a RegistryIndex,
     /// These are the entries from `--find-links` that act as overrides for index responses.
     flat_index: &'a FlatIndex,
     tags: Option<Tags>,
@@ -117,6 +119,7 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
     /// Reads the flat index entries and builds the provider.
     pub fn new(
         fetcher: DistributionDatabase<'a, Context>,
+        index: &'a InMemoryIndex,
         flat_index: &'a FlatIndex,
         tags: Option<&'a Tags>,
         requires_python: &'a RequiresPython,
@@ -130,6 +133,7 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
     ) -> Self {
         Self {
             fetcher,
+            registry: &index.registry,
             flat_index,
             tags: tags.cloned(),
             requires_python: requires_python.clone(),
@@ -220,15 +224,19 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         index: Option<&'io IndexMetadata>,
     ) -> PackageVersionsResult {
         let result = self
-            .fetcher
-            .client()
-            .manual(|client, semaphore| {
-                client.simple_detail(
-                    package_name,
-                    index.map(IndexMetadataRef::from),
-                    self.capabilities,
-                    semaphore,
-                )
+            .registry
+            .get_or_fetch(package_name, index, async || {
+                self.fetcher
+                    .client()
+                    .manual(|client, semaphore| {
+                        client.simple_detail(
+                            package_name,
+                            index.map(IndexMetadataRef::from),
+                            self.capabilities,
+                            semaphore,
+                        )
+                    })
+                    .await
             })
             .await;
 
@@ -247,9 +255,9 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
             });
 
         match result {
-            Ok(results) => Ok(VersionsResponse::Found(
+            Ok(Some(results)) => Ok(VersionsResponse::Found(
                 results
-                    .into_iter()
+                    .iter()
                     .map(|(index, metadata)| {
                         let included_version_cutoff =
                             self.effective_exclude_newer(package_name, index);
@@ -260,7 +268,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
 
                         match metadata {
                             MetadataFormat::Simple(metadata) => VersionMap::from_simple_metadata(
-                                metadata,
+                                metadata.clone(),
                                 package_name,
                                 self.fetcher.client().index_locations().route_for(index),
                                 self.tags.clone(),
@@ -284,14 +292,14 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                     })
                     .collect(),
             )),
-            Err(err) => match err.kind() {
-                uv_client::ErrorKind::RemotePackageNotFound(_) => {
-                    if let Some(flat_index) = flat_distributions {
-                        Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
-                    } else {
-                        Ok(VersionsResponse::NotFound)
-                    }
+            Ok(None) => {
+                if let Some(flat_index) = flat_distributions {
+                    Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))
+                } else {
+                    Ok(VersionsResponse::NotFound)
                 }
+            }
+            Err(err) => match err.kind() {
                 uv_client::ErrorKind::NoIndex(_) => {
                     if let Some(flat_index) = flat_distributions {
                         Ok(VersionsResponse::Found(vec![VersionMap::from(flat_index)]))

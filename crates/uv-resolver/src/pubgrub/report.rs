@@ -32,9 +32,9 @@ use crate::prioritized_distribution::{IncompatibleDist, IncompatibleSource, Inco
 use crate::pubgrub::{PubGrubPackage, PubGrubPackageInner, PubGrubPython, Range};
 use crate::python_requirement::{PythonRequirement, PythonRequirementSource};
 use crate::resolver::{
-    MetadataUnavailable, UnavailablePackage, UnavailableReason, UnavailableVersion,
+    MetadataUnavailable, ResolverIndex, UnavailablePackage, UnavailableReason, UnavailableVersion,
 };
-use crate::{Flexibility, InMemoryIndex, Options, ResolverEnvironment, VersionsResponse};
+use crate::{Flexibility, Options, ResolverEnvironment, VersionsResponse};
 use uv_configuration::EffectiveExcludeNewerSource;
 
 type ReportDerived = Derived<PubGrubPackage, Range<Version>, UnavailableReason>;
@@ -735,7 +735,7 @@ impl PubGrubReportFormatter<'_> {
     pub(crate) fn generate_hints(
         &self,
         derivation_tree: &ErrorTree,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         selector: &CandidateSelector,
         index_locations: &IndexLocations,
         index_capabilities: &IndexCapabilities,
@@ -1064,7 +1064,7 @@ impl PubGrubReportFormatter<'_> {
     /// Report an index entry that was discarded because it named a different project.
     fn mismatched_wheel_hint(
         name: &PackageName,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         fork_indexes: &ForkIndexes,
     ) -> Option<PubGrubHint> {
         let response = if let Some(url) = fork_indexes.get(name).map(IndexMetadata::url) {
@@ -1096,7 +1096,7 @@ impl PubGrubReportFormatter<'_> {
         &self,
         name: &PackageName,
         set: &Range<Version>,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         fork_indexes: &ForkIndexes,
     ) -> Option<ExcludeNewerVersionDetail> {
         let version = self.available_versions.get(name).and_then(|versions| {
@@ -1149,7 +1149,7 @@ impl PubGrubReportFormatter<'_> {
         name: &PackageName,
         set: &Range<Version>,
         tag: IncompatibleTag,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         selector: &CandidateSelector,
         fork_indexes: &ForkIndexes,
         env: &ResolverEnvironment,

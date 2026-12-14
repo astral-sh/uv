@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::Bound;
 use std::ops::RangeBounds;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
 use pubgrub::Ranges;
@@ -48,7 +48,7 @@ impl VersionMap {
     /// PEP 592: <https://peps.python.org/pep-0592/#warehouse-pypi-implementation-notes>
     #[instrument(skip_all, fields(package_name))]
     pub(crate) fn from_simple_metadata(
-        simple_metadata: OwnedArchive<SimpleDetailMetadata>,
+        simple_metadata: Arc<OwnedArchive<SimpleDetailMetadata>>,
         package_name: &PackageName,
         index_route: IndexRoute,
         tags: Option<Tags>,
@@ -121,14 +121,14 @@ impl VersionMap {
 
     #[instrument(skip_all, fields(package_name))]
     pub(crate) fn from_flat_metadata(
-        flat_metadata: Vec<FlatIndexEntry>,
+        flat_metadata: &[FlatIndexEntry],
         tags: Option<&Tags>,
         hasher: &HashStrategy,
         build_options: &BuildOptions,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) -> Self {
         FlatDistributions::from_entries(
-            flat_metadata,
+            flat_metadata.iter().cloned(),
             tags,
             hasher,
             build_options,
@@ -514,7 +514,7 @@ struct VersionMapLazy {
     local: bool,
     /// The raw simple metadata from which `PrioritizedDist`s should
     /// be constructed.
-    simple_metadata: OwnedArchive<SimpleDetailMetadata>,
+    simple_metadata: Arc<OwnedArchive<SimpleDetailMetadata>>,
     /// When true, wheels aren't allowed.
     no_binary: bool,
     /// When true, source dists aren't allowed.
