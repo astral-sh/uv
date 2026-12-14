@@ -37,13 +37,13 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
-    ResolverEnvironment, ResolverOutput,
+    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
+    ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
 use uv_torch::TorchStrategy;
-use uv_types::{BuildIsolation, HashStrategy, InFlight, SourceTreeEditablePolicy};
+use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::{ProjectEnvironmentSelection, Workspace, WorkspaceCache};
 
@@ -1691,7 +1691,7 @@ pub async fn resolve_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -1733,8 +1733,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        // Build constraints and runtime requirements can have different hash policies.
-        &InMemoryIndex::default(),
+        state.index(),
         &resolve_dispatch,
         concurrency,
         options,
@@ -1834,7 +1833,7 @@ pub async fn sync_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone().into_inner(),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
@@ -1865,8 +1864,7 @@ pub async fn sync_environment(
         &hasher,
         tags,
         &client,
-        // Wheels prepared for a build may have been verified against different hashes.
-        &InFlight::default(),
+        state.in_flight(),
         concurrency,
         &build_dispatch,
         cache,
@@ -2086,7 +2084,7 @@ pub async fn update_environment(
         index_locations,
         &flat_index,
         dependency_metadata,
-        state.clone(),
+        state,
         *index_strategy,
         config_setting,
         config_settings_package,
@@ -2104,8 +2102,7 @@ pub async fn update_environment(
         preview,
     );
 
-    // Resolving unnamed requirements may already have populated the build caches.
-    let runtime_state = state.fork();
+    // Resolve the requirements.
     let (resolution, hasher) = match uv_resolve_operations::resolve(
         requirements,
         constraints,
@@ -2129,7 +2126,7 @@ pub async fn update_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        runtime_state.index(),
+        state.index(),
         &build_dispatch,
         concurrency,
         options,
@@ -2155,7 +2152,7 @@ pub async fn update_environment(
         &hasher,
         &tags,
         &client,
-        runtime_state.in_flight(),
+        state.in_flight(),
         concurrency,
         &build_dispatch,
         cache,

@@ -347,10 +347,8 @@ pub async fn pip_sync(
         HashStrategy::default()
     };
 
-    // Reuse build metadata and prepared wheels across resolution and installation.
-    // Runtime requirements can have different hashes.
+    // Initialize any shared state.
     let state = SharedState::default();
-    let build_state = state.fork();
 
     // Lower the extra build dependencies, if any.
     let extra_build_requires =
@@ -366,7 +364,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        build_state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -490,7 +488,7 @@ pub async fn pip_sync(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        build_state,
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,

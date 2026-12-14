@@ -469,10 +469,8 @@ pub async fn pip_install(
         HashStrategy::default()
     };
 
-    // Reuse build metadata and prepared wheels across resolution and installation.
-    // Runtime requirements can have different hashes.
+    // Initialize any shared state.
     let state = SharedState::default();
-    let build_state = state.fork();
 
     // Create a build dispatch.
     let build_dispatch = BuildDispatch::new(
@@ -483,7 +481,7 @@ pub async fn pip_install(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        build_state.clone(),
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,
@@ -617,7 +615,7 @@ pub async fn pip_install(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        build_state,
+        &state,
         index_strategy,
         config_settings,
         config_settings_package,

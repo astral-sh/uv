@@ -5,7 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::future::{self, Future};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -159,7 +159,9 @@ pub struct BuildDispatch<'a> {
     index_locations: &'a IndexLocations,
     index_strategy: IndexStrategy,
     flat_index: &'a FlatIndex,
-    shared_state: SharedState,
+    git: GitResolver,
+    capabilities: IndexCapabilities,
+    state: BuildState,
     dependency_metadata: &'a DependencyMetadata,
     build_isolation: BuildIsolation<'a>,
     extra_build_requires: &'a ExtraBuildRequires,
@@ -168,7 +170,6 @@ pub struct BuildDispatch<'a> {
     build_options: &'a BuildOptions,
     config_settings: &'a ConfigSettings,
     config_settings_package: &'a PackageConfigSettings,
-    base_hasher: &'a HashStrategy,
     build_hash_checking: HashCheckingMode,
     exclude_newer: ExcludeNewer,
     source_build_context: SourceBuildContext,
@@ -192,7 +193,7 @@ impl<'a> BuildDispatch<'a> {
         index_locations: &'a IndexLocations,
         flat_index: &'a FlatIndex,
         dependency_metadata: &'a DependencyMetadata,
-        shared_state: SharedState,
+        state: &SharedState,
         index_strategy: IndexStrategy,
         config_settings: &'a ConfigSettings,
         config_settings_package: &'a PackageConfigSettings,
@@ -201,7 +202,7 @@ impl<'a> BuildDispatch<'a> {
         extra_build_variables: &'a ExtraBuildVariables,
         link_mode: uv_install_wheel::LinkMode,
         build_options: &'a BuildOptions,
-        hasher: &'a HashStrategy,
+        hasher: &HashStrategy,
         exclude_newer: ExcludeNewer,
         sources: NoSources,
         source_tree_editable_policy: SourceTreeEditablePolicy,
@@ -216,7 +217,9 @@ impl<'a> BuildDispatch<'a> {
             interpreter,
             index_locations,
             flat_index,
-            shared_state,
+            git: state.git.clone(),
+            capabilities: state.capabilities.clone(),
+            state: state.build_state(hasher),
             dependency_metadata,
             index_strategy,
             config_settings,
@@ -226,7 +229,6 @@ impl<'a> BuildDispatch<'a> {
             extra_build_variables,
             link_mode,
             build_options,
-            base_hasher: hasher,
             build_hash_checking: match hasher.verification() {
                 HashVerification::Required(_) => HashCheckingMode::Require,
                 HashVerification::Unspecified | HashVerification::IfPresent(_) => {
@@ -250,12 +252,11 @@ impl<'a> BuildDispatch<'a> {
     /// In-memory resolution, download, and build caches are reset, since they may depend on the
     /// previous policy.
     #[must_use]
-    pub fn fork<'fork>(&'fork self, hasher: &'fork HashStrategy) -> BuildDispatch<'fork> {
-        BuildDispatch {
-            base_hasher: hasher,
-            shared_state: SharedState {
-                build_arena: BuildArena::default(),
-                ..self.shared_state.fork()
+    pub fn fork(&self, hasher: &HashStrategy) -> Self {
+        Self {
+            state: BuildState {
+                hasher: hasher.clone(),
+                ..BuildState::default()
             },
             source_build_context: SourceBuildContext::new(
                 self.concurrency.builds_semaphore.clone(),
@@ -310,15 +311,15 @@ impl BuildContext for BuildDispatch<'_> {
     }
 
     fn git(&self) -> &GitResolver {
-        &self.shared_state.git
+        &self.git
     }
 
     fn build_arena(&self) -> &BuildArena<SourceBuild> {
-        &self.shared_state.build_arena
+        &self.state.build_arena
     }
 
     fn capabilities(&self) -> &IndexCapabilities {
-        &self.shared_state.capabilities
+        &self.capabilities
     }
 
     fn dependency_metadata(&self) -> &DependencyMetadata {
@@ -387,7 +388,7 @@ impl BuildContext for BuildDispatch<'_> {
                 .clone()
                 .augment_with_metadata_requirements(active_requirements),
             previous_hasher => previous_hasher
-                .unwrap_or(self.base_hasher)
+                .unwrap_or(&self.state.hasher)
                 .clone()
                 .augment_with_requirements(active_requirements),
         }
@@ -397,8 +398,8 @@ impl BuildContext for BuildDispatch<'_> {
         // build metadata while the hash policy matches the one it was fetched with.
         let local_index = LazyLock::new(InMemoryIndex::default);
         let index_for = |hasher: &HashStrategy| {
-            if hasher == self.base_hasher {
-                self.shared_state.index()
+            if hasher == &self.state.hasher {
+                &self.state.index
             } else {
                 &local_index
             }
@@ -553,8 +554,8 @@ impl BuildContext for BuildDispatch<'_> {
 
             // A backend can supply additional hashes. A hit in the shared download
             // cache would skip verification against those hashes.
-            let in_flight = if hasher.verification() == self.base_hasher.verification() {
-                self.shared_state.in_flight()
+            let in_flight = if hasher.verification() == self.state.hasher.verification() {
+                &self.state.in_flight
             } else {
                 &InFlight::default()
             };
@@ -750,30 +751,57 @@ impl BuildContext for BuildDispatch<'_> {
     }
 }
 
+/// Metadata and wheels prepared for build requirements under one hash policy.
+#[derive(Default, Clone)]
+struct BuildState {
+    hasher: HashStrategy,
+    index: InMemoryIndex,
+    in_flight: InFlight,
+    build_arena: BuildArena<SourceBuild>,
+}
+
 /// Shared state used during resolution and installation.
-///
-/// All elements are `Arc`s, so we can clone freely.
 #[derive(Default, Clone)]
 pub struct SharedState {
     /// The resolved Git references.
     git: GitResolver,
     /// The discovered capabilities for each registry index.
     capabilities: IndexCapabilities,
-    /// The fetched package versions and metadata.
+    /// Metadata for the runtime requirements.
     index: InMemoryIndex,
-    /// The downloaded distributions.
+    /// Wheels prepared for the runtime environment.
     in_flight: InFlight,
-    /// Build directories for any PEP 517 builds executed during resolution or installation.
+    /// Build environments created while resolving metadata can be reused to build wheels.
     build_arena: BuildArena<SourceBuild>,
+    /// Build dependencies can have different constraints and hashes than runtime requirements.
+    builds: Arc<OnceLock<BuildState>>,
 }
 
 impl SharedState {
+    /// Share build caches across resolution and installation under the same hash policy.
+    /// A dispatch with different hashes gets its own caches and build environments.
+    fn build_state(&self, hasher: &HashStrategy) -> BuildState {
+        let state = self.builds.get_or_init(|| BuildState {
+            hasher: hasher.clone(),
+            build_arena: self.build_arena.clone(),
+            ..BuildState::default()
+        });
+        if &state.hasher == hasher {
+            state.clone()
+        } else {
+            BuildState {
+                hasher: hasher.clone(),
+                ..BuildState::default()
+            }
+        }
+    }
+
     /// Fork the [`SharedState`], creating a new in-memory index and in-flight cache.
     ///
     /// State that is universally applicable (like the Git resolver and index capabilities)
     /// are retained.
     #[must_use]
-    pub fn fork(&self) -> Self {
+    fn fork(&self) -> Self {
         Self {
             git: self.git.clone(),
             capabilities: self.capabilities.clone(),
@@ -850,10 +878,5 @@ impl PlatformState {
     /// Fork the [`PlatformState`] to create a [`UniversalState`].
     pub fn fork(&self) -> UniversalState {
         UniversalState(self.0.fork())
-    }
-
-    /// Create a [`SharedState`] from the [`PlatformState`].
-    pub fn into_inner(self) -> SharedState {
-        self.0
     }
 }

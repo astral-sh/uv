@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use owo_colors::OwoColorize;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tracing::{debug, warn};
 
 use uv_cache::Cache;
@@ -425,7 +425,18 @@ pub async fn add(
 
         // Resolve any unnamed requirements.
         if !unnamed.is_empty() {
-            let hasher = HashStrategy::default();
+            // Inferring a name can build the source before the lock check. Verify both
+            // the source and its build requirements against the existing lockfile.
+            let lock_target = LockTarget::from(&target);
+            let hasher = if let LockCheck::Enabled(source) = lock_check {
+                let lock = lock_target
+                    .read_frozen(source.into())
+                    .await
+                    .map_err(UvError::from)?;
+                lock.hash_strategy(lock_target.install_path(), &FxHashSet::default())?
+            } else {
+                HashStrategy::default()
+            };
 
             // Initialize the registry client.
             let client = RegistryClientBuilder::new(client_builder.clone(), cache.clone())
@@ -435,7 +446,7 @@ pub async fn add(
                 .platform(python_target.interpreter().platform())
                 .build()?;
 
-            let build_constraints = LockTarget::from(&target)
+            let build_constraints = lock_target
                 .lower_build_constraints(
                     &settings.resolver.index_locations,
                     &settings.resolver.sources,
@@ -449,6 +460,8 @@ pub async fn add(
                 Some(&python_target.interpreter().to_resolver_marker_environment()),
                 settings.resolver.build_hash_checking,
             )?;
+            let build_hasher = hasher.clone().with_constraint_hashes(&build_hasher)?;
+
             // Determine whether to enable build isolation.
             let environment;
             let build_isolation = match &settings.resolver.build_isolation {
@@ -498,7 +511,7 @@ pub async fn add(
                 &settings.resolver.index_locations,
                 &flat_index,
                 &settings.resolver.dependency_metadata,
-                state.clone().into_inner(),
+                &state,
                 settings.resolver.index_strategy,
                 &settings.resolver.config_setting,
                 &settings.resolver.config_settings_package,

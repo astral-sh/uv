@@ -7,7 +7,7 @@ use uv_configuration::{
     Concurrency, DependencyGroupsWithDefaults, DryRun, EditableMode,
     ExtrasSpecificationWithDefaults, HashCheckingMode, InstallOptions, Modifications, TargetTriple,
 };
-use uv_dispatch::{BuildDispatch, PlatformState, SharedState};
+use uv_dispatch::{BuildDispatch, PlatformState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{Dist, Resolution, ResolvedDist, SourceDist};
 use uv_install_operations::editable::apply_editable_mode;
@@ -310,8 +310,7 @@ pub async fn sync_from_lock(
         index_locations,
         &flat_index,
         dependency_metadata,
-        // Build constraints can require different hashes from the locked install.
-        SharedState::fork(state),
+        state,
         index_strategy,
         config_setting,
         config_settings_package,
