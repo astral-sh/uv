@@ -1686,7 +1686,7 @@ impl PythonFindSettings {
             system: if script.is_some() {
                 false
             } else {
-                resolve_system_python(flag(system, no_system, "system")?)?.unwrap_or_default()
+                resolve_system_python(system, no_system)?.unwrap_or_default()
             },
             python_downloads_json_url,
         })
@@ -3459,7 +3459,7 @@ impl PipCompileSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
                     no_deps: flag(no_deps, deps, "deps")?,
@@ -3590,7 +3590,7 @@ impl PipSyncSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3795,7 +3795,7 @@ impl PipInstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3861,7 +3861,7 @@ impl PipUninstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3916,7 +3916,7 @@ impl PipFreezeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -3972,7 +3972,7 @@ impl PipListSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4019,7 +4019,7 @@ impl PipShowSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4075,7 +4075,7 @@ impl PipTreeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
@@ -4111,7 +4111,7 @@ impl PipCheckSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: resolve_system_python(system, no_system)?,
                     python_version,
                     python_platform,
                     ..PipOptions::default()
@@ -4344,9 +4344,9 @@ impl VenvSettings {
 }
 
 /// Resolve the interpreter search mode from CLI flags and the environment.
-fn resolve_system_python(cli: Option<bool>) -> Result<Option<bool>> {
-    if cli.is_some() {
-        return Ok(cli);
+fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<bool>> {
+    if let Some(value) = flag(system, no_system, "system")? {
+        return Ok(Some(value));
     }
 
     // Ignore the old name when the new one is set so mixed uv versions can share both.
@@ -4859,9 +4859,7 @@ impl PipSettings {
                 args.verify_hashes.combine(verify_hashes),
             ),
             python: args.python.combine(python),
-            system: resolve_system_python(args.system)?
-                .combine(system)
-                .unwrap_or_default(),
+            system: args.system.combine(system).unwrap_or_default(),
             break_system_packages: args
                 .break_system_packages
                 .combine(break_system_packages)
