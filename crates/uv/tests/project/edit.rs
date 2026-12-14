@@ -22,7 +22,7 @@ use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 use test_case::test_case;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{basic_auth, method, path},
 };
 
 #[cfg(feature = "test-git")]
@@ -14833,6 +14833,68 @@ async fn add_bounds_reuses_registry_listing() -> Result<()> {
         default = true
         "#);
     });
+    Ok(())
+}
+
+/// The workspace root's index credentials take precedence over a member's for
+/// the same URL. Both lock passes must use the root account to read `--find-links`.
+#[tokio::test]
+async fn add_bounds_preserves_index_credentials() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let index = MockServer::start().await;
+    let address = index.address();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "app"
+        version = "1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [[tool.uv.index]]
+        url = "http://root:password@{address}/simple"
+        default = true
+    "#})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0"
+        requires-python = ">=3.12"
+
+        [[tool.uv.index]]
+        url = "http://member:password@{address}/simple"
+    "#})?;
+
+    let files = PackseServer::new("simple/single-package.toml");
+    let url = files.file_url("a-1.0.0-py3-none-any.whl");
+    Mock::given(method("GET"))
+        .and(path("/simple/links"))
+        .and(basic_auth("root", "password"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_raw(format!(r#"<a href="{url}">a</a>"#), "text/html"),
+        )
+        .expect(2)
+        .mount(&index)
+        .await;
+
+    uv_snapshot!(context.filters(), context.add()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--no-sync")
+        .arg("--find-links").arg(format!("{}/simple/links", index.uri()))
+        .arg("a"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
     Ok(())
 }
 

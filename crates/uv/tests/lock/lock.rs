@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{basic_auth, method, path},
 };
 
 #[cfg(feature = "test-universal")]
@@ -15968,6 +15968,110 @@ async fn lock_redact_url_sources() -> Result<()> {
      + iniconfig==2.0.0 (from http://public:****@[LOCALHOST]/basic-auth/files/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl)
     ");
 
+    Ok(())
+}
+
+/// Building `demo` queries the private index anonymously. Lowering its runtime
+/// requirement on `internal` then supplies named-index credentials. Neither the
+/// 404 for `hidden` nor the successful listing for `forwarded` should survive.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_index_credentials_after_build() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let public = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.hidden.versions."1.0"]
+        [packages.hidden.versions."99.0"]
+    "#})?;
+    let private = MockServer::start().await;
+    // Wiremock uses the first matching listing and returns 404 when none match.
+    for (name, version) in [
+        ("hidden", "2.0"),
+        ("internal", "2.0"),
+        ("forwarded", "2.0"),
+        ("forwarded", "1.0"),
+    ] {
+        let (filename, wheel) = WheelBuilder::new(&name.parse()?, &version.parse()?).build();
+        let hash = hex::encode(Sha256::digest(&wheel));
+        let mut listing = Mock::given(method("GET")).and(path(format!("/{name}/")));
+        if version == "2.0" {
+            listing = listing.and(basic_auth("user", "password"));
+        }
+        listing
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "no-store")
+                    .set_body_raw(
+                        format!(r#"<a href="/{filename}#sha256={hash}">{filename}</a>"#),
+                        "text/html",
+                    ),
+            )
+            .mount(&private)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+            .mount(&private)
+            .await;
+    }
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo"]
+
+        [tool.uv.sources]
+        demo = { path = "demo" }
+    "#})?;
+    let demo = context.temp_dir.child("demo");
+    demo.child("demo.py").write_str(r#"__version__ = "1.0""#)?;
+    demo.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "demo"
+        dynamic = ["version"]
+        dependencies = ["hidden", "forwarded", "internal"]
+
+        [build-system]
+        requires = ["hatchling", "hidden==1.0", "forwarded==1.0"]
+        build-backend = "hatchling.build"
+
+        [tool.hatch.version]
+        path = "demo.py"
+
+        [tool.uv.sources]
+        internal = {{ index = "private" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+    "#, private.uri()})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env(EnvVars::index_username("PRIVATE"), "user")
+        .env(EnvVars::index_password("PRIVATE"), "password")
+        .arg("--index").arg(private.uri())
+        .arg("--default-index").arg(public.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock").parse::<toml_edit::DocumentMut>()?;
+    let Some(packages) = lock["package"].as_array_of_tables() else {
+        anyhow::bail!("lockfile did not contain a package array");
+    };
+    for name in ["hidden", "forwarded"] {
+        let package = packages
+            .iter()
+            .find(|package| package["name"].as_str() == Some(name))
+            .ok_or_else(|| anyhow!("lockfile did not contain {name}"))?;
+        assert_eq!(package["version"].as_str(), Some("2.0"), "{name}");
+    }
     Ok(())
 }
 

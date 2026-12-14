@@ -14,7 +14,7 @@ use reqwest::{Proxy, Response};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, OnceCell, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
 
 use uv_auth::{CredentialsCache, Indexes};
@@ -254,7 +254,11 @@ impl<'a> RegistryClientBuilder<'a> {
         // Wrap in the cache middleware.
         let client = CachedClient::new(client);
 
-        let simple_metadata = SimpleMetadataCache::new(&self.index_locations, self.index_strategy);
+        let responses = RegistryResponses::new(
+            client.uncached().credentials_cache().generation(),
+            &self.index_locations,
+            self.index_strategy,
+        );
         Ok(RegistryClient {
             indexes: self.index_locations,
             index_strategy: self.index_strategy,
@@ -263,11 +267,7 @@ impl<'a> RegistryClientBuilder<'a> {
             connectivity,
             client,
             read_timeout,
-            flat_indexes: Arc::default(),
-            simple_metadata: Arc::new(simple_metadata),
-            registry_wheels: Arc::default(),
-            direct_url_wheels: Arc::default(),
-            source_revisions: Arc::default(),
+            responses: Arc::new(Mutex::new(responses)),
             parse_concurrency: Arc::new(Semaphore::new(
                 thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4)),
             )),
@@ -294,16 +294,8 @@ pub struct RegistryClient {
     connectivity: Connectivity,
     /// Client HTTP read timeout.
     read_timeout: Duration,
-    /// The flat index entries for each `--find-links`-style index URL, with one slot per index.
-    flat_indexes: Arc<Mutex<FlatIndexCache>>,
-    /// Successful Simple API listings shared by resolvers using this client.
-    simple_metadata: Arc<SimpleMetadataCache>,
-    /// Cached and in-flight responses for individual remote registry wheels.
-    registry_wheels: Arc<Mutex<RemoteWheelCache<RegistryBuiltWheel>>>,
-    /// Direct wheel URLs have no registry identity and may carry their own credentials.
-    direct_url_wheels: Arc<Mutex<RemoteWheelCache<DirectUrlBuiltDist>>>,
-    /// Downloaded source archives shared by metadata and wheel builds.
-    source_revisions: Arc<Mutex<SourceRevisionCache>>,
+    /// Responses shared by resolvers using the same credentials.
+    responses: Arc<Mutex<RegistryResponses>>,
     /// Bound CPU work for large remote index responses independently of network requests.
     parse_concurrency: Arc<Semaphore>,
     /// Limit decoded input bytes held by offloaded parsers, independently of parsed output size.
@@ -376,6 +368,18 @@ impl RegistryClient {
         self.client.uncached().credentials_cache()
     }
 
+    /// Nested projects and the authentication middleware can supply credentials after
+    /// the client is built. Replace all slots together so a pending request can only
+    /// populate the cache for the credentials it started with.
+    async fn responses(&self) -> MutexGuard<'_, RegistryResponses> {
+        let mut responses = self.responses.lock().await;
+        let generation = self.credentials_cache().generation();
+        if responses.credentials_generation != generation {
+            *responses = RegistryResponses::new(generation, &self.indexes, self.index_strategy);
+        }
+        responses
+    }
+
     /// Return the appropriate index URLs for the given [`PackageName`].
     fn index_urls_for(
         &self,
@@ -442,12 +446,13 @@ impl RegistryClient {
         capabilities: &IndexCapabilities,
         download_concurrency: &Semaphore,
     ) -> Result<Vec<(&'index IndexUrl, MetadataFormat)>, Error> {
+        let metadata = self.responses().await.simple_metadata.clone();
         self.simple_detail_inner(
             package_name,
             index,
             capabilities,
             download_concurrency,
-            Some(&self.simple_metadata),
+            Some(&metadata),
         )
         .await
     }
@@ -650,10 +655,11 @@ impl RegistryClient {
     ) -> Result<Arc<FlatIndexPackage>, Error> {
         // Each flat index gets its own slot, so lookups for the same index share a fetch while
         // unrelated indexes can proceed concurrently.
-        let flat_index_slot = {
-            let mut cache = self.flat_indexes.lock().await;
-            cache.get_or_insert(index.clone())
-        };
+        let flat_index_slot = self
+            .responses()
+            .await
+            .flat_indexes
+            .get_or_insert(index.clone());
         let mut flat_index = flat_index_slot.lock().await;
 
         if let Some(entries) = flat_index.as_ref() {
@@ -1190,9 +1196,9 @@ impl RegistryClient {
     /// The key includes the index, location, filename, declared size and hashes of both
     /// the wheel and its metadata. It excludes the other candidates in the resolution.
     pub async fn registry_wheel(&self, wheel: &RegistryBuiltWheel) -> Arc<RemoteWheelEntry> {
-        self.registry_wheels
-            .lock()
+        self.responses()
             .await
+            .registry_wheels
             .entry_ref(wheel)
             .or_default()
             .clone()
@@ -1200,9 +1206,9 @@ impl RegistryClient {
 
     /// Share an exact direct URL wheel, including its filename, URL and declared size.
     pub async fn direct_url_wheel(&self, wheel: &DirectUrlBuiltDist) -> Arc<RemoteWheelEntry> {
-        self.direct_url_wheels
-            .lock()
+        self.responses()
             .await
+            .direct_url_wheels
             .entry_ref(wheel)
             .or_default()
             .clone()
@@ -1218,9 +1224,9 @@ impl RegistryClient {
         url: &SafeUrl,
         extension: SourceDistExtension,
     ) -> Arc<Mutex<Option<Revision>>> {
-        self.source_revisions
-            .lock()
+        self.responses()
             .await
+            .source_revisions
             .entry((shard.to_owned(), index.cloned(), url.clone(), extension))
             .or_default()
             .clone()
@@ -1701,6 +1707,38 @@ impl RegistryClient {
             )
         } else {
             std::io::Error::other(err)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RegistryResponses {
+    credentials_generation: usize,
+    /// The flat index entries for each `--find-links`-style index URL, with one slot per index.
+    flat_indexes: FlatIndexCache,
+    /// Successful Simple API listings shared by resolvers using this client.
+    simple_metadata: Arc<SimpleMetadataCache>,
+    /// Cached and in-flight responses for individual remote registry wheels.
+    registry_wheels: RemoteWheelCache<RegistryBuiltWheel>,
+    /// Direct wheel URLs have no registry identity and may carry their own credentials.
+    direct_url_wheels: RemoteWheelCache<DirectUrlBuiltDist>,
+    /// Downloaded source archives shared by metadata and wheel builds.
+    source_revisions: SourceRevisionCache,
+}
+
+impl RegistryResponses {
+    fn new(
+        credentials_generation: usize,
+        indexes: &IndexLocations,
+        strategy: IndexStrategy,
+    ) -> Self {
+        Self {
+            credentials_generation,
+            flat_indexes: FlatIndexCache::default(),
+            simple_metadata: Arc::new(SimpleMetadataCache::new(indexes, strategy)),
+            registry_wheels: RemoteWheelCache::default(),
+            direct_url_wheels: RemoteWheelCache::default(),
+            source_revisions: SourceRevisionCache::default(),
         }
     }
 }

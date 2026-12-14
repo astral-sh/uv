@@ -2,6 +2,7 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::{FxHashMap, FxHasher};
 use tracing::trace;
@@ -33,6 +34,7 @@ impl Display for FetchUrl {
 
 #[derive(Debug)] // All internal types are redacted.
 pub struct CredentialsCache {
+    generation: AtomicUsize,
     /// A cache per realm and username
     realms: RwLock<FxHashMap<(Realm, Username), Arc<Authentication>>>,
     /// A cache tracking the result of realm or index URL fetches from external services
@@ -51,10 +53,17 @@ impl CredentialsCache {
     /// Create a new cache.
     pub fn new() -> Self {
         Self {
+            generation: AtomicUsize::new(0),
             fetches: FxOnceMap::default(),
             realms: RwLock::new(FxHashMap::default()),
             urls: RwLock::new(UrlTrie::new()),
         }
+    }
+
+    /// The generation changes when a URL or realm lookup can return different credentials.
+    /// Only compare generations of the same cache.
+    pub fn generation(&self) -> usize {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Populate the global authentication store with credentials on a URL, if there are any.
@@ -73,9 +82,7 @@ impl CredentialsCache {
         }
     }
 
-    /// Populate the global authentication store with credentials on a URL, if there are any.
-    ///
-    /// Returns `true` if the store was updated.
+    /// Store credentials for a URL and its realm.
     pub fn store_credentials(&self, url: &SafeUrl, credentials: Credentials) {
         trace!("Caching credentials for `{url}`");
         self.insert(url, Arc::new(Authentication::from(credentials)));
@@ -148,48 +155,63 @@ impl CredentialsCache {
             return;
         }
 
+        let mut realms = self.realms.write().unwrap();
+        let mut urls = self.urls.write().unwrap();
+        let mut changed = false;
+
         // Insert an entry for requests including the username
         let username = credentials.to_username();
         if username.is_some() {
             let realm = (Realm::from(url), username);
-            self.insert_realm(realm, &credentials);
+            changed |= Self::insert_realm(&mut realms, realm, &credentials);
         }
 
         // Insert an entry for requests with no username
-        self.insert_realm((Realm::from(url), Username::none()), &credentials);
+        changed |= Self::insert_realm(
+            &mut realms,
+            (Realm::from(url), Username::none()),
+            &credentials,
+        );
 
-        // Insert an entry for the URL
-        let mut urls = self.urls.write().unwrap();
+        // Record the exact path even if it currently inherits the same credentials.
+        // The parent prefix can be overwritten independently.
+        changed |= !Self::same_credentials(urls.get(url), &credentials);
         urls.insert(url, credentials);
+        if changed {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// Private interface to update a realm cache entry.
-    ///
-    /// Returns replaced credentials, if any.
+    /// Return whether the credentials for this realm and username changed.
     fn insert_realm(
-        &self,
+        realms: &mut FxHashMap<(Realm, Username), Arc<Authentication>>,
         key: (Realm, Username),
         credentials: &Arc<Authentication>,
-    ) -> Option<Arc<Authentication>> {
-        // Do not cache empty credentials
-        if credentials.is_empty() {
-            return None;
+    ) -> bool {
+        // A username alone must not replace credentials with a password.
+        if !credentials.is_authenticated()
+            && realms
+                .get(&key)
+                .is_some_and(|existing| existing.password().is_some())
+        {
+            return false;
         }
+        let previous = realms.insert(key, credentials.clone());
+        !Self::same_credentials(previous.as_ref(), credentials)
+    }
 
-        let mut realms = self.realms.write().unwrap();
-
-        // Always replace existing entries if we have a password or token
-        if credentials.is_authenticated() {
-            return realms.insert(key, credentials.clone());
-        }
-
-        // If we only have a username, add a new entry or replace an existing entry if it doesn't have a password
-        let existing = realms.get(&key);
-        if existing.is_none_or(|credentials| credentials.password().is_none()) {
-            return realms.insert(key, credentials.clone());
-        }
-
-        None
+    /// Signers for the same cloud provider compare equal even for different accounts.
+    /// Only reuse their responses when the signer itself is unchanged.
+    fn same_credentials(
+        previous: Option<&Arc<Authentication>>,
+        credentials: &Arc<Authentication>,
+    ) -> bool {
+        previous.is_some_and(|previous| match credentials.as_ref() {
+            Authentication::Credentials(_) => previous == credentials,
+            Authentication::AwsSigner(_)
+            | Authentication::GcsSigner(_)
+            | Authentication::AzureSigner(_) => Arc::ptr_eq(previous, credentials),
+        })
     }
 }
 
@@ -399,6 +421,36 @@ mod tests {
         assert_eq!(trie.get(&url), None);
         assert_eq!(trie.get(&base_url), Some(&credentials));
 
+        Ok(())
+    }
+
+    #[test]
+    fn credentials_generation() -> Result<(), SafeUrlError> {
+        let cache = CredentialsCache::new();
+        let index = SafeUrl::parse("https://example.com/simple")?;
+        let package = SafeUrl::parse("https://example.com/simple/demo/")?;
+        let credentials = Credentials::basic(Some("user".into()), Some("password".into()));
+        let anonymous = cache.generation();
+        cache.store_credentials(&index, credentials.clone());
+        let authenticated = cache.generation();
+        assert_ne!(anonymous, authenticated);
+
+        // Replaying the same configuration or caching a successful request is a no-op.
+        cache.store_credentials(&index, credentials.clone());
+        cache.store_credentials(&package, credentials.clone());
+        assert_eq!(authenticated, cache.generation());
+
+        cache.store_credentials(
+            &index,
+            Credentials::basic(Some("user".into()), Some("new".into())),
+        );
+        let changed_password = cache.generation();
+        assert_ne!(authenticated, changed_password);
+
+        // The exact package URL still has the old password. Storing it again
+        // changes the fallback for other URLs in the same realm.
+        cache.store_credentials(&package, credentials);
+        assert_ne!(changed_password, cache.generation());
         Ok(())
     }
 

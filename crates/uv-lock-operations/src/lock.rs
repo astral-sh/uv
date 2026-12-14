@@ -5,7 +5,6 @@ use std::sync::Arc;
 use rustc_hash::FxHashSet;
 use tracing::debug;
 
-use uv_auth::Credentials;
 use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClient, RegistryClientBuilder};
 use uv_command_support::Printer;
@@ -15,7 +14,7 @@ use uv_configuration::{
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
-    HashOutput, IndexUrl, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
+    HashOutput, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
     UnresolvedRequirementSpecification,
 };
 use uv_git::ResolvedRepositoryReference;
@@ -148,7 +147,7 @@ enum SessionClient {
     Uninitialized,
     Ready {
         lock_path: PathBuf,
-        credentials: Vec<(IndexUrl, Credentials)>,
+        credentials_generation: usize,
         client: Box<RegistryClient>,
     },
 }
@@ -746,12 +745,8 @@ async fn do_lock(
     // Initialize the client.
     let client_builder = client_builder.clone().keyring(*keyring_provider);
 
-    let mut project_credentials = Vec::new();
     for index in target.indexes() {
         if let Some(credentials) = index.credentials()? {
-            if session_client.is_some() {
-                project_credentials.push((index.url.clone(), credentials.clone()));
-            }
             if let Some(root_url) = index.root_url() {
                 client_builder.store_credentials(&root_url, credentials.clone());
             }
@@ -759,15 +754,15 @@ async fn do_lock(
         }
     }
 
-    // The session fixes the client configuration. Index credentials can also come from
-    // the project being edited, so check them again before reusing registry responses.
+    // Loading workspace indexes can overwrite higher-priority credentials at the same URL.
+    // If that happened, rebuild the client to reapply the configured indexes in order.
     let client = if let Some(SessionClient::Ready {
         lock_path,
-        credentials,
+        credentials_generation,
         client,
     }) = session_client.as_deref()
         && *lock_path == target.lock_path()
-        && *credentials == project_credentials
+        && *credentials_generation == client_builder.credentials_cache().generation()
     {
         client.as_ref().clone()
     } else {
@@ -780,7 +775,7 @@ async fn do_lock(
         if let Some(slot) = session_client {
             *slot = SessionClient::Ready {
                 lock_path: target.lock_path(),
-                credentials: project_credentials,
+                credentials_generation: client.credentials_cache().generation(),
                 client: Box::new(client.clone()),
             };
         }
