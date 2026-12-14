@@ -200,6 +200,10 @@ mod tests {
         to resolve imports and can synchronize that environment before checking; enabling this
         feature silences the preview warning.
 
+        ### `config` {#config}
+
+        The `uv config` command inspects discovered configuration files and resolved settings.
+
         ### `content-addressed-cache` {#content-addressed-cache}
 
         uv identifies cached wheel archives by a digest of their contents. Matching archive contents

@@ -11,8 +11,8 @@ use uv_command_support::{ExitStatus, Printer};
 use uv_fs::Simplified;
 use uv_preview::{Preview, PreviewFeature};
 use uv_settings::{
-    ConfigEntry, ConfigSource, discover_config_files, is_known_config_key, load_config_layers,
-    lookup_config_entry, resolve_config_entries, user_config_uv_dir,
+    ConfigEntry, ConfigSource, discover_config_files, is_known_config_key, load_config_entries,
+    lookup_config_entry, user_config_uv_dir,
 };
 use uv_warnings::warn_user;
 
@@ -91,13 +91,12 @@ pub(crate) fn config_list(
     preview: Preview,
 ) -> Result<ExitStatus> {
     warn_if_not_preview(preview);
-    let layers = load_config_layers(discovery_root, config_file, config_discovery)?;
-    let entries = resolve_config_entries(&layers);
+    let entries = load_config_entries(discovery_root, config_file, config_discovery)?;
 
     match output_format {
         ConfigOutputFormat::Text => {
             for entry in &entries {
-                let formatted = format_toml_value(&entry.value)?;
+                let formatted = format_toml_value(&entry.value);
                 if show_origin {
                     let origin = format_sources(&entry.sources);
                     writeln!(
@@ -164,8 +163,7 @@ pub(crate) fn config_get(
         bail!("Unknown configuration key `{key}`");
     }
 
-    let layers = load_config_layers(discovery_root, config_file, config_discovery)?;
-    let entries = resolve_config_entries(&layers);
+    let entries = load_config_entries(discovery_root, config_file, config_discovery)?;
 
     let Some(entry) = lookup_config_entry(&entries, key) else {
         return Ok(ExitStatus::Failure);
@@ -183,7 +181,7 @@ fn print_single_entry(
 ) -> Result<()> {
     match output_format {
         ConfigOutputFormat::Text => {
-            let formatted = format_toml_scalar_or_value(&entry.value)?;
+            let formatted = format_toml_scalar_or_value(&entry.value);
             if show_origin {
                 let origin = format_sources(&entry.sources);
                 writeln!(printer.stdout(), "{}\t{formatted}", origin.dimmed())?;
@@ -223,17 +221,17 @@ fn format_sources(sources: &[ConfigSource]) -> String {
         .join(", ")
 }
 
-fn format_toml_value(value: &toml::Value) -> Result<String> {
-    Ok(value.to_string())
+fn format_toml_value(value: &toml::Value) -> String {
+    value.to_string()
 }
 
-fn format_toml_scalar_or_value(value: &toml::Value) -> Result<String> {
+fn format_toml_scalar_or_value(value: &toml::Value) -> String {
     match value {
-        toml::Value::String(s) => Ok(s.clone()),
-        toml::Value::Integer(i) => Ok(i.to_string()),
-        toml::Value::Float(f) => Ok(f.to_string()),
-        toml::Value::Boolean(b) => Ok(b.to_string()),
-        toml::Value::Datetime(dt) => Ok(dt.to_string()),
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => f.to_string(),
+        toml::Value::Boolean(b) => b.to_string(),
+        toml::Value::Datetime(dt) => dt.to_string(),
         _ => format_toml_value(value),
     }
 }

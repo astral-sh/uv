@@ -4084,6 +4084,7 @@ fn preview_features() {
     +            NativeAuth,
     +            S3Endpoint,
     +            CacheSize,
+    +            Config,
     +            CachePhysicalSpace,
     +            InitProjectFlag,
     +            WorkspaceMetadata,

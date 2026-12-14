@@ -61,10 +61,10 @@ pub struct ConfigSource {
 
 /// A loaded and validated configuration layer.
 #[derive(Debug, Clone)]
-pub struct ConfigLayer {
-    pub origin: ConfigOrigin,
-    pub path: PathBuf,
-    pub table: toml::map::Map<String, toml::Value>,
+struct ConfigLayer {
+    origin: ConfigOrigin,
+    path: PathBuf,
+    table: toml::map::Map<String, toml::Value>,
 }
 
 /// A resolved configuration key-value pair with its contributing sources.
@@ -130,8 +130,18 @@ pub fn discover_config_files(
     Ok(locations)
 }
 
+/// Load and validate all existing configuration layers, then resolve merged entries.
+pub fn load_config_entries(
+    discovery_root: &Path,
+    config_file: Option<&Path>,
+    config_discovery: bool,
+) -> Result<Vec<ConfigEntry>, Error> {
+    let layers = load_config_layers(discovery_root, config_file, config_discovery)?;
+    Ok(resolve_config_entries(&layers))
+}
+
 /// Load and validate all existing configuration layers in precedence order.
-pub fn load_config_layers(
+fn load_config_layers(
     discovery_root: &Path,
     config_file: Option<&Path>,
     config_discovery: bool,
@@ -172,7 +182,7 @@ pub fn load_config_layers(
 }
 
 /// Resolve and merge configuration entries across layers using uv's precedence rules.
-pub fn resolve_config_entries(layers: &[ConfigLayer]) -> Vec<ConfigEntry> {
+fn resolve_config_entries(layers: &[ConfigLayer]) -> Vec<ConfigEntry> {
     let mut entries: BTreeMap<String, ConfigEntry> = BTreeMap::new();
 
     for layer in layers {

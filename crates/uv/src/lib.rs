@@ -337,7 +337,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     )
     .await
     {
-        config_discovery_root = workspace.install_path().to_path_buf();
+        config_discovery_root.clone_from(workspace.install_path());
         let project =
             FilesystemOptions::find(workspace.install_path()).map_err(map_settings_error)?;
         let system = FilesystemOptions::system().map_err(map_settings_error)?;
