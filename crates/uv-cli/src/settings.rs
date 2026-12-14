@@ -500,7 +500,6 @@ impl InitSettings {
         let InitArgs {
             path,
             name,
-            r#virtual,
             package,
             no_package,
             bare,
@@ -530,22 +529,11 @@ impl InitSettings {
         // `--script` instead of conflicting with them like `--build-backend` does.
         let build_backend = match build_backend {
             Some(build_backend) => Some(build_backend),
-            None if script || no_package || r#virtual => None,
+            None if script || no_package => None,
             None => environment.init_build_backend,
         };
 
-        if r#virtual && lib {
-            bail!("`--virtual` and `--lib` are mutually exclusive");
-        }
-        if r#virtual && build_backend.is_some() {
-            bail!("`--virtual` and `--build-backend` are mutually exclusive");
-        }
-
-        let package = flag(
-            package || build_backend.is_some(),
-            no_package || r#virtual,
-            "virtual",
-        )?;
+        let package = flag(package || build_backend.is_some(), no_package, "package")?;
 
         let kind = if script {
             InitKind::Script
