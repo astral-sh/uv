@@ -154,6 +154,8 @@ fn help() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -234,6 +236,8 @@ fn help_flag() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -314,6 +318,8 @@ fn help_short_flag() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -374,6 +380,8 @@ fn help_flag_workspace() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -522,11 +530,22 @@ fn help_subcommand() {
               UV_SYSTEM_CERTS=]
 
               On macOS and Windows, uv uses the system's certificates by default. Use
-              `--no-system-certs` to trust bundled Mozilla roots instead.
+              `--no-system-certs` to disable them or `--bundled-certs` to also trust bundled roots.
 
               On Linux, uv uses bundled Mozilla root certificates by default. Use `--system-certs` to
               trust system certificates for this invocation, or enable the `system-certs-default`
               preview feature to use them by default.
+
+          --bundled-certs
+              Trust bundled Mozilla root certificates.
+
+              On Linux, uv uses bundled roots by default unless you enable system certificates. On macOS
+              and Windows, uv uses only the system's certificates by default.
+
+              Use this option with `--system-certs` to trust both sources or with `--no-system-certs` to
+              trust only bundled roots. Use `--no-bundled-certs` to exclude bundled roots.
+
+              [env: UV_BUNDLED_CERTS=]
 
           --offline
               Disable network access.
@@ -823,11 +842,22 @@ fn help_subsubcommand() {
               UV_SYSTEM_CERTS=]
 
               On macOS and Windows, uv uses the system's certificates by default. Use
-              `--no-system-certs` to trust bundled Mozilla roots instead.
+              `--no-system-certs` to disable them or `--bundled-certs` to also trust bundled roots.
 
               On Linux, uv uses bundled Mozilla root certificates by default. Use `--system-certs` to
               trust system certificates for this invocation, or enable the `system-certs-default`
               preview feature to use them by default.
+
+          --bundled-certs
+              Trust bundled Mozilla root certificates.
+
+              On Linux, uv uses bundled roots by default unless you enable system certificates. On macOS
+              and Windows, uv uses only the system's certificates by default.
+
+              Use this option with `--system-certs` to trust both sources or with `--no-system-certs` to
+              trust only bundled roots. Use `--no-bundled-certs` to exclude bundled roots.
+
+              [env: UV_BUNDLED_CERTS=]
 
           --offline
               Disable network access.
@@ -945,6 +975,8 @@ fn help_flag_subcommand() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1030,6 +1062,8 @@ fn help_flag_subsubcommand() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1189,6 +1223,8 @@ fn help_with_global_option() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1305,6 +1341,8 @@ fn help_with_no_pager() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

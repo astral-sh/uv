@@ -21,6 +21,7 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
         .env(EnvVars::UV_SYSTEM_CERTS, "0")
+        .env_remove(EnvVars::UV_BUNDLED_CERTS)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -51,6 +52,7 @@ fn show_settings_returns_before_running_commands() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -188,6 +190,7 @@ fn pip_compile_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -403,6 +406,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -598,6 +602,7 @@ fn pip_install_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -794,6 +799,7 @@ fn lock_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -926,6 +932,7 @@ fn version_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -1073,6 +1080,7 @@ fn tool_install_baseline() {
             connectivity: Online,
             offline: Disabled,
             system_certs: false,
+            bundled_certs: true,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -5133,7 +5141,9 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
              connectivity: Online,
              offline: Disabled,
     -        system_certs: false,
+    -        bundled_certs: true,
     +        system_certs: true,
+    +        bundled_certs: false,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5233,6 +5243,74 @@ fn system_certs_default_preview_feature() -> anyhow::Result<()> {
         @""
     );
     Ok(())
+}
+
+/// Bundled roots can be enabled or disabled independently of system roots.
+#[test]
+fn bundled_certs() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--no-system-certs")
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
+
+    let combined = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--system-certs")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env(EnvVars::UV_BUNDLED_CERTS, "1"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        system_certs: false,
+    +        system_certs: true,
+             bundled_certs: true,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+    ...
+    ");
+
+    let disabled = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--no-system-certs")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env(EnvVars::UV_BUNDLED_CERTS, "0"), @"
+    ...
+             connectivity: Online,
+             offline: Disabled,
+             system_certs: false,
+    -        bundled_certs: true,
+    +        bundled_certs: false,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(
+        context.filters(),
+        &combined,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--system-certs", "--bundled-certs"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .env(EnvVars::UV_BUNDLED_CERTS, "0"),
+        @""
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &disabled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--no-system-certs", "--no-bundled-certs"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .env(EnvVars::UV_BUNDLED_CERTS, "1"),
+        @""
+    );
 }
 
 /// Track the interactions between `upgrade` and `upgrade-package` across the `uv pip` CLI and a

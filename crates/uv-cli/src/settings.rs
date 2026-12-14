@@ -287,6 +287,7 @@ pub struct NetworkSettings {
     pub connectivity: Connectivity,
     offline: Flag,
     pub system_certs: bool,
+    pub bundled_certs: bool,
     pub custom_certificates: Option<Certificates>,
     pub http_proxy: Option<ProxyUrl>,
     pub https_proxy: Option<ProxyUrl>,
@@ -343,6 +344,10 @@ impl NetworkSettings {
                         && preview.is_enabled(PreviewFeature::SystemCertsDefault))
             });
 
+        let bundled_certs = flag(args.bundled_certs, args.no_bundled_certs, "bundled-certs")?
+            .or(environment.bundled_certs.value)
+            .unwrap_or(!system_certs);
+
         let allow_insecure_host = args
             .allow_insecure_host
             .as_ref()
@@ -373,6 +378,7 @@ impl NetworkSettings {
             connectivity,
             offline,
             system_certs,
+            bundled_certs,
             custom_certificates,
             http_proxy,
             https_proxy,

@@ -114,6 +114,8 @@ fn upgrade_help() {
           --system-certs
               Whether to load TLS certificates from the platform's native certificate store [env:
               UV_SYSTEM_CERTS=]
+          --bundled-certs
+              Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

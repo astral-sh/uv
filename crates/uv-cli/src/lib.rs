@@ -209,7 +209,7 @@ pub struct GlobalArgs {
     /// Whether to load TLS certificates from the platform's native certificate store [env: UV_SYSTEM_CERTS=]
     ///
     /// On macOS and Windows, uv uses the system's certificates by default. Use
-    /// `--no-system-certs` to trust bundled Mozilla roots instead.
+    /// `--no-system-certs` to disable them or `--bundled-certs` to also trust bundled roots.
     ///
     /// On Linux, uv uses bundled Mozilla root certificates by default. Use `--system-certs` to
     /// trust system certificates for this invocation, or enable the `system-certs-default`
@@ -219,6 +219,20 @@ pub struct GlobalArgs {
 
     #[arg(global = true, long, overrides_with("system_certs"), hide = true)]
     pub no_system_certs: bool,
+
+    /// Trust bundled Mozilla root certificates [env: UV_BUNDLED_CERTS=]
+    ///
+    /// On Linux, uv uses bundled roots by default unless you enable system certificates. On macOS
+    /// and Windows, uv uses only the system's certificates by default.
+    ///
+    /// Use this option with `--system-certs` to trust both sources or with `--no-system-certs` to
+    /// trust only bundled roots. Use `--no-bundled-certs` to exclude bundled roots.
+    #[arg(global = true, long, overrides_with("no_bundled_certs"))]
+    pub bundled_certs: bool,
+
+    /// Exclude bundled Mozilla root certificates.
+    #[arg(global = true, long, overrides_with("bundled_certs"), hide = !cfg!(target_os = "linux"))]
+    pub no_bundled_certs: bool,
 
     /// Disable network access [env: UV_OFFLINE=]
     ///
@@ -7572,6 +7586,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{AuthCommand, Cli, Commands};
+
+    #[test]
+    fn no_bundled_certs_visible_on_linux() {
+        let help = Cli::command().render_help().to_string();
+        let visible = help.contains("--no-bundled-certs");
+        assert_eq!(visible, cfg!(target_os = "linux"));
+    }
 
     #[test_case("login")]
     #[test_case("logout")]

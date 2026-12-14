@@ -31,14 +31,37 @@ to try system certificates by default. Other platforms use bundled Mozilla roots
 
 To enable system certificates explicitly, use [`--system-certs`](../../reference/cli.md#uv), set
 [`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or set
-[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`. To trust bundled
-Mozilla roots, use `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
+[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`. To disable system
+certificates, use `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
 These settings take precedence over the platform and preview defaults.
 
 When using system certificates, uv relies on
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
 Windows, it delegates certificate verification to the operating system. On Linux, it loads the
 system roots and verifies certificates with `webpki`.
+
+## Bundled certificates
+
+uv bundles Mozilla's root certificates so it can verify HTTPS connections without a system CA
+store. On Linux, uv uses the bundle by default. If you enable
+[system certificates](#system-certificates), uv uses the system store instead.
+
+To include bundled roots on other systems, use [`--bundled-certs`](../../reference/cli.md#uv) or set
+[`UV_BUNDLED_CERTS=1`](../../reference/environment.md#uv_bundled_certs). For example, use
+`--system-certs --bundled-certs` to trust both a corporate CA in the system store and the
+public roots in the Mozilla bundle.
+
+!!! warning
+
+    If your organization has removed a root from the system store, enabling bundled roots can
+    cause uv to trust it again.
+
+To exclude bundled roots, use `--no-bundled-certs` or set `UV_BUNDLED_CERTS=0`. This leaves the
+system certificate setting unchanged. If you disable both sources, uv's built-in HTTP client
+trusts no roots by default. [Custom certificates](#custom-certificates) override both sources.
+
+Git uses its own CA configuration for HTTPS fetches. Cloud credential providers may use a
+separate HTTP client with its own trusted roots to request tokens.
 
 ## Custom certificates
 

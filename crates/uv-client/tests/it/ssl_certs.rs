@@ -352,6 +352,7 @@ impl TestClient {
     fn ssl_vars(&self) -> Vec<(&'static str, Option<&str>)> {
         let mut vars: Vec<(&'static str, Option<&str>)> = vec![
             (EnvVars::UV_SYSTEM_CERTS, None),
+            (EnvVars::UV_BUNDLED_CERTS, None),
             (EnvVars::SSL_CERT_FILE, None),
             (EnvVars::SSL_CERT_DIR, None),
             (EnvVars::SSL_CLIENT_CERT, None),
@@ -1024,5 +1025,58 @@ async fn test_system_certs_with_ssl_cert_dir_replaces_system_roots() -> Result<(
         .ssl_cert_dir(dir.path())
         .expect_https_connect_fails_for_host("pypi.org")
         .await;
+    Ok(())
+}
+
+/// Point Linux's platform verifier at a private CA. Constructing the client directly
+/// bypasses uv's custom certificate override, so only the bundled roots can verify PyPI.
+#[cfg(all(target_os = "linux", feature = "test-pypi"))]
+#[tokio::test]
+async fn test_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let settings = client().ssl_cert_file(&cert.trust_path);
+    async_with_vars(settings.ssl_vars(), async {
+        let builder = BaseClientBuilder::default().with_system_certs(true);
+        let pypi = SafeUrl::from_str("https://pypi.org/")?;
+        let system = builder.build()?;
+        assert_fatal_reqwest_error(&system.for_host(&pypi).get(pypi.clone()).send().await);
+
+        let client = builder.with_bundled_certs(true).build()?;
+        let (server_task, addr) = start_https_user_agent_server(&cert.server).await?;
+        let url = SafeUrl::from_str(&format!("https://{addr}"))?;
+        client.for_host(&url).get(url.clone()).send().await?;
+        server_task.await??;
+
+        client.for_host(&pypi).get(pypi.clone()).send().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Disabling both sources leaves certificate verification enabled without trusted roots.
+#[cfg(feature = "test-pypi")]
+#[tokio::test]
+async fn test_no_default_certs() -> Result<()> {
+    let client = BaseClientBuilder::default()
+        .with_system_certs(false)
+        .with_bundled_certs(false)
+        .build()?;
+    let url = SafeUrl::from_str("https://pypi.org/")?;
+    assert_fatal_reqwest_error(&client.for_host(&url).get(url.clone()).send().await);
+    Ok(())
+}
+
+/// A custom CA replaces both sources even when they are explicitly enabled.
+#[cfg(feature = "test-pypi")]
+#[tokio::test]
+async fn test_custom_certs_replace_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let client = BaseClientBuilder::default()
+        .with_system_certs(true)
+        .with_bundled_certs(true)
+        .custom_certificates(Certificates::from_file(&cert.trust_path)?)
+        .build()?;
+    let url = SafeUrl::from_str("https://pypi.org/")?;
+    assert_fatal_reqwest_error(&client.for_host(&url).get(url.clone()).send().await);
     Ok(())
 }
