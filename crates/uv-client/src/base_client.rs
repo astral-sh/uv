@@ -585,6 +585,8 @@ impl<'a> BaseClientBuilder<'a> {
             .map(Certificates::to_reqwest_certs);
         let certificate_source = if custom_certs.is_some() {
             CertificateSource::Custom
+        } else if self.is_offline() {
+            CertificateSource::Empty
         } else if self.system_certs {
             CertificateSource::System
         } else {
@@ -654,6 +656,10 @@ impl<'a> BaseClientBuilder<'a> {
         // source, even when no valid certificates can be loaded from their configured paths.
         let client_builder = if let Some(custom_certs) = custom_certs {
             client_builder.tls_certs_only(custom_certs)
+        } else if self.is_offline() {
+            // Offline commands still build clients for cache reads, even on systems
+            // without a CA store. They need no trusted roots.
+            client_builder.tls_certs_only([])
         } else if self.system_certs {
             client_builder
         } else {
@@ -800,6 +806,8 @@ pub(crate) enum CertificateSource {
     System,
     /// The bundled `WebPKI` certificate roots.
     WebPki,
+    /// No trusted roots.
+    Empty,
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.

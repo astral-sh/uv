@@ -35,9 +35,10 @@ To use system certificates explicitly, pass [`--system-certs`](../../reference/c
 Mozilla roots, pass `--no-system-certs`, set `UV_SYSTEM_CERTS=false`, or set `system-certs = false`.
 These settings take precedence over the platform and preview defaults.
 
-When using system certificates, certificate verification is performed by
-[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier), which delegates to
-the operating system's certificate verifier.
+When using system certificates, uv relies on
+[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
+Windows, it delegates certificate verification to the operating system. On Linux, it loads the
+system roots and verifies certificates with `webpki`.
 
 ## Custom certificates
 
