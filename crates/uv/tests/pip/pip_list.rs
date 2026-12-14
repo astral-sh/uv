@@ -49,6 +49,36 @@ fn list_empty_json() {
     );
 }
 
+/// Both variable names can be set for mixed uv versions, and an explicit environment false
+/// overrides the configured system setting.
+#[test]
+fn list_system_python_env() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("[pip]\nsystem = true\n")?;
+
+    let dist_info = ChildPath::new(context.site_packages()).child("example-1.0.0.dist-info");
+    dist_info.create_dir_all()?;
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: example
+        Version: 1.0.0
+    "})?;
+
+    uv_snapshot!(context.pip_list()
+        .arg("--format=freeze")
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1")
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "0"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    example==1.0.0
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn list_editable_non_file_url() -> Result<()> {
     let context = uv_test::test_context!("3.12");
