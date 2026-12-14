@@ -57,21 +57,21 @@ cache documentation](../../concepts/cache.md#caching-in-continuous-integration) 
 
 If using the `uv pip` interface instead of the uv project interface, uv requires a virtual
 environment by default. To allow installing packages into the system environment, use the `--system`
-flag on all uv invocations or set the `UV_SYSTEM_PYTHON` variable.
+flag when invoking `uv pip` or set the `UV_PIP_SYSTEM_PYTHON` variable.
 
-The `UV_SYSTEM_PYTHON` variable can be defined at different scopes. You can read more about
+The `UV_PIP_SYSTEM_PYTHON` variable can be defined at different scopes. You can read more about
 how [variables and their precedence works in GitLab here](https://docs.gitlab.com/ee/ci/variables/).
 
 Opt-in for the entire workflow by defining it at the top level:
 
 ```yaml title=".gitlab-ci.yml"
 variables:
-  UV_SYSTEM_PYTHON: 1
+  UV_PIP_SYSTEM_PYTHON: 1
 
 # [...]
 ```
 
-To opt-out again, the `--no-system` flag can be used in any uv invocation.
+To opt out, unset `UV_PIP_SYSTEM_PYTHON` or set it to `0`.
 
 When persisting the cache, you may want to use `requirements.txt` or `pyproject.toml` as
 your cache key files instead of `uv.lock`.

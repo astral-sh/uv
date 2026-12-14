@@ -737,16 +737,36 @@ fn python_find_venv() {
     [PYTHON-3.11]
     ");
 
-    // Or, `UV_SYSTEM_PYTHON` is set
-    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [PYTHON-3.11]
     ");
 
+    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+
+    ----- stderr -----
+    warning: The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead.
+    ");
+
+    // The legacy value is not parsed when the new variable is set.
+    uv_snapshot!(context.filters(), context.python_find()
+        .env(EnvVars::UV_SYSTEM_PYTHON, "invalid")
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+
+    ----- stderr -----
+    warning: The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead.
+    ");
+
     // Unless, `--no-system` is included
     // TODO(zanieb): Report this as a bug upstream — this should be allowed.
-    uv_snapshot!(context.filters(), context.python_find().arg("--no-system").env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    uv_snapshot!(context.filters(), context.python_find().arg("--no-system").env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: the argument '--no-system' cannot be used with '--system'

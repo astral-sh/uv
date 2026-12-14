@@ -63,6 +63,16 @@ fn extra_name_with_clap_error(arg: &str) -> Result<ExtraName> {
     })
 }
 
+/// Select the environment variable for `--system`. Both spellings use Clap's normal parsing.
+fn pip_system_python_env() -> &'static str {
+    if std::env::var_os(EnvVars::UV_PIP_SYSTEM_PYTHON).is_none()
+        && std::env::var_os(EnvVars::UV_SYSTEM_PYTHON).is_some()
+    {
+        return EnvVars::UV_SYSTEM_PYTHON;
+    }
+    EnvVars::UV_PIP_SYSTEM_PYTHON
+}
+
 // Configures Clap v3-style help menu colors
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
@@ -1534,7 +1544,7 @@ pub struct PipCompileArgs {
     /// the system path.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -1786,7 +1796,7 @@ pub struct PipSyncArgs {
     /// should be used with caution, as it can modify the system Python installation.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2047,7 +2057,7 @@ pub struct PipInstallArgs {
     /// should be used with caution, as it can modify the system Python installation.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2239,7 +2249,7 @@ pub struct PipUninstallArgs {
     /// should be used with caution, as it can modify the system Python installation.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2326,7 +2336,7 @@ pub struct PipFreezeArgs {
     /// See `uv help python` for details on Python discovery.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2409,7 +2419,7 @@ pub struct PipListArgs {
     /// See `uv help python` for details on Python discovery.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2455,7 +2465,7 @@ pub struct PipCheckArgs {
     /// See `uv help python` for details on Python discovery.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2533,7 +2543,7 @@ pub struct PipShowArgs {
     /// See `uv help python` for details on Python discovery.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -2597,7 +2607,7 @@ pub struct PipTreeArgs {
     /// See `uv help python` for details on Python discovery.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
@@ -6135,7 +6145,7 @@ pub struct PythonFindArgs {
     /// restrict its search to the system path.
     #[arg(
         long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
+        env = pip_system_python_env(),
         value_parser = clap::builder::BoolishValueParser::new(),
         overrides_with("no_system")
     )]
