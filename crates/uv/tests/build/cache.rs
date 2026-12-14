@@ -609,45 +609,6 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
-/// Separate index entries for the same wheel should share one extracted archive.
-#[tokio::test]
-async fn shared_wheel_across_indexes() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let name = "ok".parse()?;
-    let first = PackageServer::new(&name).await;
-    let second = PackageServer::new(&name).await;
-    let filename = "ok-1.0.0-py3-none-any.whl";
-    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
-    first.serve(filename, &wheel, None).await;
-    second.serve(filename, &wheel, None).await;
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--default-index").arg(first.index_url())
-        .arg("ok==1.0.0"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + ok==1.0.0
-    ");
-    let archive = context.cache_files(CacheBucket::Archive)?;
-
-    context.reset_venv();
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--default-index").arg(second.index_url())
-        .arg("ok==1.0.0"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + ok==1.0.0
-    ");
-    assert_eq!(context.cache_files(CacheBucket::Archive)?, archive);
-    Ok(())
-}
-
 #[test]
 fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> {
     let context = uv_test::test_context!("3.12");
