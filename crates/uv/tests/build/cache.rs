@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use uv_cache::CacheBucket;
 #[cfg(unix)]
 use uv_fs::create_symlink;
+use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::WheelBuilder;
@@ -608,12 +609,53 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
+/// Separate index entries for the same wheel should share one extracted archive.
+#[tokio::test]
+async fn shared_wheel_across_indexes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "ok".parse()?;
+    let first = PackageServer::new(&name).await;
+    let second = PackageServer::new(&name).await;
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    first.serve(filename, &wheel, None).await;
+    second.serve(filename, &wheel, None).await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--default-index").arg(first.index_url())
+        .arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    let archive = context.cache_files(CacheBucket::Archive)?;
+
+    context.reset_venv();
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--default-index").arg(second.index_url())
+        .arg("ok==1.0.0"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
+    assert_eq!(context.cache_files(CacheBucket::Archive)?, archive);
+    Ok(())
+}
+
 #[test]
-fn binary_payloads_stay_in_archive_without_preview_local() -> Result<()> {
+fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = binary_payload_wheel(&context)?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
+        .arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -637,7 +679,7 @@ fn binary_payloads_stay_in_archive_without_preview_local() -> Result<()> {
 }
 
 #[tokio::test]
-async fn binary_payloads_stay_in_archive_without_preview_streaming() -> Result<()> {
+async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> Result<()> {
     let server = PackageServer::new(&"binary-payload".parse()?).await;
     let filename = "binary_payload-0.1.0-py3-none-any.whl";
     let context = uv_test::test_context!("3.12");
@@ -646,7 +688,9 @@ async fn binary_payloads_stay_in_archive_without_preview_streaming() -> Result<(
         .serve(filename, &context.read_bytes(&wheel), None)
         .await;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(filename)), @"
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
+        .arg(server.file_url(filename)), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -673,7 +717,7 @@ async fn binary_payloads_stay_in_archive_without_preview_streaming() -> Result<(
 fn all_files_except_record_use_archive_file_store_local_serial() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");
     let wheel = binary_payload_wheel(&context)?;
-    uv_snapshot!(context.filters(), context.pip_install().args(["--preview-features", "content-addressed-cache"]).arg(&wheel), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -719,7 +763,7 @@ fn all_files_except_record_use_archive_file_store_local_serial() -> Result<()> {
 fn all_files_except_record_use_archive_file_store_local_concurrent() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("4");
     let wheel = binary_payload_wheel(&context)?;
-    uv_snapshot!(context.filters(), context.pip_install().args(["--preview-features", "content-addressed-cache"]).arg(&wheel), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -770,7 +814,7 @@ async fn all_files_except_record_use_archive_file_store_streaming_serial() -> Re
     server
         .serve(filename, &context.read_bytes(&wheel), None)
         .await;
-    uv_snapshot!(context.filters(), context.pip_install().args(["--preview-features", "content-addressed-cache"]).arg(server.file_url(filename)), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(filename)), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -821,7 +865,7 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     server
         .serve(filename, &context.read_bytes(&wheel), None)
         .await;
-    uv_snapshot!(context.filters(), context.pip_install().args(["--preview-features", "content-addressed-cache"]).arg(server.file_url(filename)), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(filename)), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -873,7 +917,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .args(["--preview-features", "content-addressed-cache", "--link-mode", "copy"])
+        .args(["--link-mode", "copy"])
         .arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -907,7 +951,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     fs_err::remove_file(object)?;
     let target = context.temp_dir.child("retained-target");
     uv_snapshot!(context.filters(), context.pip_install()
-        .args(["--preview-features", "content-addressed-cache", "--link-mode", "copy"])
+        .args(["--link-mode", "copy"])
         .arg("--target")
         .arg(target.path())
         .arg(&wheel), @"
@@ -967,8 +1011,6 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--preview-features")
-        .arg("content-addressed-cache")
         .arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -986,8 +1028,6 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
 
     let target = context.temp_dir.child("fallback-target");
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("--preview-features")
-        .arg("content-addressed-cache")
         .arg("--target")
         .arg(target.path())
         .arg(&wheel), @"

@@ -200,12 +200,6 @@ mod tests {
         to resolve imports and can synchronize that environment before checking; enabling this
         feature silences the preview warning.
 
-        ### `content-addressed-cache` {#content-addressed-cache}
-
-        uv identifies cached wheel archives by a digest of their contents. Matching archive contents
-        can share a cache entry, reducing duplication when the same wheel contents are encountered
-        more than once.
-
         ### `detect-module-conflicts` {#detect-module-conflicts}
 
         uv warns when multiple packages install conflicting Python modules into the same

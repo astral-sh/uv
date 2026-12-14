@@ -428,10 +428,6 @@ pub enum PreviewFeature {
     /// allowed by the selected binary and build policies. For example, when source builds are
     /// disabled, hashes for source distributions are omitted.
     ArtifactHashFiltering,
-    /// uv identifies cached wheel archives by a digest of their contents. Matching archive contents
-    /// can share a cache entry, reducing duplication when the same wheel contents are encountered
-    /// more than once.
-    ContentAddressedCache,
     /// uv omits `exclude-newer-package` entries from the lockfile when the corresponding packages
     /// are absent from the resolved dependencies. This keeps cutoffs for unrelated packages out of
     /// `uv.lock`.
