@@ -397,22 +397,6 @@ fn resolve_tls_ca_stores(
     workspace: Option<&FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> anyhow::Result<TlsCaStores> {
-    if args.native_tls {
-        warn_user_once!(
-            "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store system` instead."
-        );
-    }
-    if args.no_native_tls {
-        warn_user_once!(
-            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store bundled` instead."
-        );
-    }
-    if let Some(native_tls) = environment.native_tls {
-        let store = if native_tls { "system" } else { "bundled" };
-        warn_user_once!(
-            "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE={store}` instead."
-        );
-    }
     let configured = workspace.and_then(|workspace| workspace.globals.tls.resolve());
 
     // Global flags can appear on either side of a subcommand. Clap only checks
@@ -421,8 +405,6 @@ fn resolve_tls_ca_stores(
         for (enabled, name) in [
             (args.system_certs, "system-certs"),
             (args.no_system_certs, "no-system-certs"),
-            (args.native_tls, "native-tls"),
-            (args.no_native_tls, "no-native-tls"),
         ] {
             if enabled {
                 check_conflicts(Flag::from_cli("tls-ca-store"), Flag::from_cli(name))?;
@@ -432,9 +414,6 @@ fn resolve_tls_ca_stores(
     }
 
     if let Some(system) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
-        return Ok(TlsCaStores::from_system_certs(system));
-    }
-    if let Some(system) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
         return Ok(TlsCaStores::from_system_certs(system));
     }
     Ok(environment
@@ -4228,8 +4207,6 @@ impl VenvSettings {
     ) -> anyhow::Result<Self> {
         let VenvArgs {
             python,
-            system,
-            no_system,
             seed,
             allow_existing,
             clear,
@@ -4256,19 +4233,6 @@ impl VenvSettings {
             refresh,
             compat_args: _,
         } = args;
-
-        let system = SystemPythonArgs { system, no_system }.resolve()?;
-        if let Some(system) = system {
-            if system.is_enabled() {
-                warn_user_once!(
-                    "The `--system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--no-managed-python`?"
-                );
-            } else {
-                warn_user_once!(
-                    "The `--no-system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--managed-python`?"
-                );
-            }
-        }
 
         // Resolve flags from CLI and environment variables.
         let seed = seed || environment.venv_seed.value == Some(true);
@@ -4305,7 +4269,6 @@ impl VenvSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system,
                     index_strategy,
                     keyring_provider,
                     exclude_newer,
