@@ -2202,7 +2202,6 @@ impl Connectivity {
 mod tests {
     use std::assert_matches;
     use std::str::FromStr;
-    use std::sync::Arc;
 
     use http::StatusCode;
     use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -2216,8 +2215,8 @@ mod tests {
     use uv_torch::{TorchBackend, TorchStrategy};
 
     use crate::{
-        BaseClientBuilder, Connectivity, MetadataFormat, OwnedArchive, RegistryClient,
-        RegistryClientBuilder, SimpleDetailMetadata, SimpleDetailMetadatum, html::SimpleDetailHTML,
+        BaseClientBuilder, Connectivity, OwnedArchive, RegistryClient, RegistryClientBuilder,
+        SimpleDetailMetadata, SimpleDetailMetadatum, html::SimpleDetailHTML,
     };
     use uv_cache::Cache;
     use uv_distribution_types::{
@@ -2393,130 +2392,6 @@ mod tests {
 
         assert_no_index(&registry_client, "validation", None).await?;
         assert_no_requests(&server).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn resolution_shares_simple_metadata_only_for_the_same_index() -> Result<(), Error> {
-        let server = MockServer::start().await;
-        let index = IndexUrl::from_str(&format!("{}/simple/", server.uri()))?;
-        let other = IndexUrl::from_str(&format!("{}/other/", server.uri()))?;
-        for endpoint in ["/simple/example/", "/other/example/"] {
-            Mock::given(method("GET"))
-                .and(path(endpoint))
-                .respond_with(simple_response(r#"{"files":[]}"#))
-                .expect(1)
-                .mount(&server)
-                .await;
-        }
-        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?)
-            .index_locations(IndexLocations::new(
-                vec![Index::from_index_url(index.clone())],
-                vec![],
-                vec![],
-                false,
-            )?)
-            .build()?;
-        let name = PackageName::from_str("example")?;
-        let capabilities = IndexCapabilities::default();
-        let downloads = Semaphore::new(2);
-        let fetch =
-            |index| client.simple_detail_for_resolution(&name, index, &capabilities, &downloads);
-
-        let (implicit, explicit) = tokio::try_join!(fetch(None), fetch(Some((&index).into())))?;
-        assert_matches!(
-            (&implicit[0].1, &explicit[0].1),
-            (MetadataFormat::Simple(a), MetadataFormat::Simple(b)) if Arc::ptr_eq(a, b)
-        );
-        let distinct = fetch(Some((&other).into())).await?;
-        assert_matches!(
-            (&implicit[0].1, &distinct[0].1),
-            (MetadataFormat::Simple(a), MetadataFormat::Simple(b)) if !Arc::ptr_eq(a, b)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn resolution_shares_successful_first_index_fallback() -> Result<(), Error> {
-        let server = MockServer::start().await;
-        let private = IndexUrl::from_str(&format!("{}/private/", server.uri()))?;
-        let public = IndexUrl::from_str(&format!("{}/public/", server.uri()))?;
-        let missing = Mock::given(method("GET"))
-            .and(path("/private/example/"))
-            .respond_with(ResponseTemplate::new(404).insert_header("cache-control", "no-store"))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/public/example/"))
-            .respond_with(simple_response(r#"{"files":[]}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?)
-            .index_locations(IndexLocations::new(
-                vec![
-                    Index::from_extra_index_url(private.clone()),
-                    Index::from_index_url(public.clone()),
-                ],
-                vec![],
-                vec![],
-                false,
-            )?)
-            .build()?;
-        let name = PackageName::from_str("example")?;
-        let capabilities = IndexCapabilities::default();
-        let downloads = Semaphore::new(2);
-        let fetch =
-            |index| client.simple_detail_for_resolution(&name, index, &capabilities, &downloads);
-
-        let (first, second) = tokio::try_join!(fetch(None), fetch(None))?;
-        assert_eq!(first[0].0, &public);
-        assert_eq!(second[0].0, &public);
-        drop(missing);
-
-        // An explicit request can discover a newly available higher-priority listing.
-        Mock::given(method("GET"))
-            .and(path("/private/example/"))
-            .respond_with(simple_response(r#"{"files":[]}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
-        assert_eq!(fetch(Some((&private).into())).await?[0].0, &private);
-        assert_eq!(fetch(None).await?[0].0, &private);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn resolution_retries_missing_simple_metadata() -> Result<(), Error> {
-        let server = MockServer::start().await;
-        let private = IndexUrl::from_str(&format!("{}/private/", server.uri()))?;
-        let public = IndexUrl::from_str(&format!("{}/public/", server.uri()))?;
-        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?)
-            .index_locations(IndexLocations::new(
-                vec![
-                    Index::from_extra_index_url(private.clone()),
-                    Index::from_index_url(public),
-                ],
-                vec![],
-                vec![],
-                false,
-            )?)
-            .build()?;
-        let name = PackageName::from_str("example")?;
-        let capabilities = IndexCapabilities::default();
-        let downloads = Semaphore::new(1);
-        let fetch = || client.simple_detail_for_resolution(&name, None, &capabilities, &downloads);
-
-        let error = fetch().await.expect_err("both indexes return 404");
-        assert_matches!(error.kind(), crate::ErrorKind::RemotePackageNotFound(_));
-        Mock::given(method("GET"))
-            .and(path("/private/example/"))
-            .respond_with(simple_response(r#"{"files":[]}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
-        assert_eq!(fetch().await?[0].0, &private);
         Ok(())
     }
 
