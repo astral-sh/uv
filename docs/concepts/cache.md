@@ -21,6 +21,11 @@ The specifics of uv's caching semantics vary based on the nature of the dependen
   name (e.g., rebuilding a wheel into a `--find-links` directory) will not be picked up until the
   cache is refreshed.
 
+uv identifies extracted wheels by a hash of their contents. For example, if you download the same
+wheel from two different indexes, uv caches the HTTP responses separately but stores a single copy
+of the extracted wheel. On file systems that support hardlinks, uv can also share identical files
+across different wheels.
+
 If you're running into caching issues, uv includes a few escape hatches:
 
 - To clear the cache entirely, run `uv cache clean`. To clear the cache for a specific package, run
