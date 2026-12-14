@@ -4133,7 +4133,6 @@ fn preview_features() {
     +            RejectDynamicVersionExact,
     +            IndexByName,
     +            ArtifactHashFiltering,
-    +            ContentAddressedCache,
     +            MissingExcludeNewerPackageLock,
     +            ResolutionInputs,
     +            BatchExport,

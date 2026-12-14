@@ -17713,19 +17713,6 @@ fn reject_invalid_streaming_zip() {
     Resolved 1 package in [TIME]
     error: Failed to download `cbwheelstreamtest==0.0.1`
       cause: Failed to extract archive: cbwheelstreamtest-0.0.1-py2.py3-none-any.whl
-      cause: ZIP file contains multiple entries with different contents for: cbwheelstreamtest/__init__.py
-    "
-    );
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("cbwheelstreamtest==0.0.1")
-        .arg("--preview-features")
-        .arg("content-addressed-cache"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to download `cbwheelstreamtest==0.0.1`
-      cause: Failed to extract archive: cbwheelstreamtest-0.0.1-py2.py3-none-any.whl
       cause: ZIP file contains multiple entries for the same output path: cbwheelstreamtest/__init__.py
     "
     );
@@ -19576,8 +19563,6 @@ fn handle_record_mismatches() -> Result<()> {
         .arg("--find-links")
         .arg(context.temp_dir.as_ref())
         .arg("--offline")
-        .arg("--preview-features")
-        .arg("content-addressed-cache")
         .args(["--link-mode", "hardlink"])
         .arg("foo"), @"
     exit_code: 0 (success)

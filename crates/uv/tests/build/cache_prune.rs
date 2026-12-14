@@ -232,7 +232,9 @@ fn prune_cached_env() {
 /// `cache prune` should remove any stale symlink from the cache.
 #[test]
 fn prune_stale_symlink() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_file_counts()
+        .with_filtered_sizes_and_units();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("anyio")?;
@@ -267,7 +269,7 @@ fn prune_stale_symlink() -> Result<()> {
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
     DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
-    Removed 44 files ([SIZE])
+    Removed [N] files ([SIZE])
     ");
 
     Ok(())
@@ -431,12 +433,8 @@ fn prune_stale_revision() -> Result<()> {
         "#,
     )?;
 
-    context
-        .temp_dir
-        .child("src")
-        .child("project")
-        .child("__init__.py")
-        .touch()?;
+    let source = context.temp_dir.child("src/project/__init__.py");
+    source.touch()?;
     context.temp_dir.child("README").touch()?;
 
     // Install the same package twice, with `--reinstall`.
@@ -451,6 +449,9 @@ fn prune_stale_revision() -> Result<()> {
     Installed 1 package in [TIME]
      + project==0.1.0 (from file://[TEMP_DIR]/)
     ");
+
+    // Change the wheel contents so the new revision gets a distinct archive.
+    source.write_str("x = 1\n")?;
 
     uv_snapshot!(context.filters(), context
         .pip_install()
@@ -506,7 +507,7 @@ fn prune_stale_revision() -> Result<()> {
 
 /// Content-addressed cache entries should remain reachable across equivalent stale revisions.
 #[test]
-fn prune_stale_revision_content_addressed_cache() -> Result<()> {
+fn prune_stale_revision_shared_archive() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_filtered_file_counts()
         .with_filtered_sizes_and_units()
@@ -542,7 +543,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
     // Install the same package twice, with `--reinstall`.
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg(".")
         .arg("--reinstall"), @"
     exit_code: 0 (success)
@@ -555,7 +555,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg(".")
         .arg("--reinstall"), @"
     exit_code: 0 (success)
@@ -593,7 +592,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg("."), @"
     exit_code: 0 (success)
     ----- stderr -----
