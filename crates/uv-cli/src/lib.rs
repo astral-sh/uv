@@ -30,7 +30,7 @@ use uv_normalize::{ExtraName, GroupName, PackageName, PipGroupName};
 use uv_pep508::{MarkerTree, Requirement, VerbatimUrl};
 use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
-use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion};
+use uv_python_types::{PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
 use uv_settings::PythonInstallMirrors;
 use uv_static::EnvVars;
@@ -173,10 +173,6 @@ pub struct GlobalArgs {
     /// Disable automatic downloads of Python. [env: "UV_PYTHON_DOWNLOADS=never"]
     #[arg(global = true, long, help_heading = "Python options")]
     pub no_python_downloads: bool,
-
-    /// Deprecated option for configuring automatic Python downloads.
-    #[arg(global = true, long, hide = true)]
-    pub python_fetch: Option<PythonDownloads>,
 
     /// Use quiet output.
     ///
@@ -2994,12 +2990,6 @@ pub struct InitArgs {
     /// When combined with `--script`, the script will only contain the inline metadata header.
     #[arg(long)]
     bare: bool,
-
-    /// Create a virtual project, rather than a package.
-    ///
-    /// This option is deprecated and will be removed in a future release.
-    #[arg(long, hide = true, conflicts_with = "package")]
-    r#virtual: bool,
 
     /// Set up the project to be built as a Python package.
     ///
