@@ -512,10 +512,10 @@ The `--system` flag can be used to install in the system environment:
 RUN uv pip install --system ruff
 ```
 
-To use the system Python environment by default, set the `UV_SYSTEM_PYTHON` variable:
+To use the system Python environment by default, set the `UV_PIP_SYSTEM_PYTHON` variable:
 
 ```dockerfile title="Dockerfile"
-ENV UV_SYSTEM_PYTHON=1
+ENV UV_PIP_SYSTEM_PYTHON=1
 ```
 
 Alternatively, a virtual environment can be created and activated:

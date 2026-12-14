@@ -76,6 +76,23 @@ fn create_venv() {
 }
 
 #[test]
+fn create_venv_ignores_system_python_env() {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+
+    uv_snapshot!(context.filters(), context.venv()
+        .arg("--python")
+        .arg("3.12")
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "invalid")
+        .env(EnvVars::UV_SYSTEM_PYTHON, "invalid"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: .venv
+    Activate with: source .venv/[BIN]/activate
+    ");
+}
+
+#[test]
 #[cfg(unix)]
 fn create_venv_ksh() {
     let context = uv_test::test_context_with_versions!(&["3.12"]);

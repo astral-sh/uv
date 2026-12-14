@@ -737,23 +737,36 @@ fn python_find_venv() {
     [PYTHON-3.11]
     ");
 
-    // Or, `UV_SYSTEM_PYTHON` is set
-    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [PYTHON-3.11]
     ");
 
-    // Unless, `--no-system` is included
-    // TODO(zanieb): Report this as a bug upstream — this should be allowed.
-    uv_snapshot!(context.filters(), context.python_find().arg("--no-system").env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+
     ----- stderr -----
-    error: the argument '--no-system' cannot be used with '--system'
+    warning: The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead.
+    ");
 
-    Usage: uv python find --cache-dir [CACHE_DIR] [REQUEST]
+    // The legacy value is not parsed when the new variable is set.
+    uv_snapshot!(context.filters(), context.python_find()
+        .env(EnvVars::UV_SYSTEM_PYTHON, "invalid")
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+    ");
 
-    For more information, try '--help'.
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--no-system", "--show-version"])
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
     ");
 
     // We should find virtual environments from a child directory
@@ -1194,7 +1207,8 @@ fn python_find_script() {
     Checked in [TIME]
     ");
 
-    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
+    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py")
+        .env(EnvVars::UV_PIP_SYSTEM_PYTHON, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [CACHE_DIR]/environments-[VERSION]/foo-[HASH]/[BIN]/[PYTHON]
