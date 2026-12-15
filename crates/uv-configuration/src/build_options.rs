@@ -88,10 +88,10 @@ pub struct PipBuildOptions {
 impl PipBuildOptions {
     /// Resolve the settings from highest to lowest priority, then apply the file's rules.
     pub fn resolve(mut self, no_binary: NoBinary, no_build: NoBuild) -> BuildOptions {
-        // A named CLI rule overrides the opposite restriction for that package.
-        // Collect the remaining wheel requirements across all settings because a
-        // top-level build ban for a package can conflict with a wheel ban in `[pip]`.
-        let mut wheel_only = FxHashSet::default();
+        // A named CLI rule overrides the opposite restriction in the environment or config.
+        // Collect wheel requirements from all other sources, including requirements files,
+        // so a global build ban can't hide a conflicting wheel ban for the same package.
+        let mut wheel_only = FxHashSet::from_iter(no_build.packages.iter().cloned());
         let mut builds_disabled = self.cli.no_build.all || no_build.all;
         for layer in iter::once(&mut self.environment)
             .chain(&mut self.pip)
