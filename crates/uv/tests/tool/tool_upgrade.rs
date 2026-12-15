@@ -1068,6 +1068,51 @@ fn tool_upgrade_settings() {
     ");
 }
 
+/// The saved `--binary` clears the CLI wheel restriction, so the inherited build ban still applies.
+#[test]
+fn tool_upgrade_no_build_package_with_saved_binary() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--binary", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.python-dotenv.versions."1.0.0"]
+        entry_points = ["dotenv"]
+        requires = ["a"]
+        sdist = false
+
+        [packages.a.versions."1.0.0"]
+        wheel = false
+    "#})?;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .args(["--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn tool_upgrade_no_binary_package_env_var() {
     let context = uv_test::test_context!("3.12")

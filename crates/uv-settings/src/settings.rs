@@ -35,7 +35,9 @@ use uv_workspace::pyproject::{
 };
 
 use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
-use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore};
+use crate::{
+    Combine, EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore,
+};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -712,6 +714,22 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
+/// Package restrictions from the environment, before applying any CLI overrides.
+#[derive(Debug, Clone)]
+pub struct BuildPackageOptions {
+    no_binary_package: Option<Vec<PackageName>>,
+    no_build_package: Option<Vec<PackageName>>,
+}
+
+impl EnvironmentOptions {
+    pub fn build_packages(&self) -> BuildPackageOptions {
+        BuildPackageOptions {
+            no_binary_package: self.no_binary_package.clone(),
+            no_build_package: self.no_build_package.clone(),
+        }
+    }
+}
+
 /// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
@@ -746,6 +764,35 @@ pub struct ResolverInstallerOptions {
 }
 
 impl ResolverInstallerOptions {
+    /// Combine CLI options with the environment and configuration, including any tool receipt.
+    #[must_use]
+    pub fn combine_with_build_packages(
+        mut self,
+        mut environment: BuildPackageOptions,
+        configured: Self,
+    ) -> Self {
+        // A named CLI rule overrides the opposite environment rule unless an explicit
+        // `false` clears the list. Resolve conflicts before a global ban drops redundant
+        // names, or the inherited rule can turn one of those names into an exception.
+        if self.no_build.or(configured.no_build) != Some(false)
+            && let (Some(packages), Some(no_build)) =
+                (&mut environment.no_binary_package, &self.no_build_package)
+        {
+            packages.retain(|name| !no_build.contains(name));
+        }
+        if self.no_binary.or(configured.no_binary) != Some(false)
+            && let (Some(packages), Some(no_binary)) =
+                (&mut environment.no_build_package, &self.no_binary_package)
+        {
+            packages.retain(|name| !no_binary.contains(name));
+        }
+        self.no_binary_package = self
+            .no_binary_package
+            .combine(environment.no_binary_package);
+        self.no_build_package = self.no_build_package.combine(environment.no_build_package);
+        self.combine(configured)
+    }
+
     /// Resolve the [`ResolverInstallerOptions`] relative to the given root directory.
     pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
         self.indexes = self.indexes.relative_to(root_dir)?;
