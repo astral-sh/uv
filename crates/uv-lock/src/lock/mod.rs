@@ -2225,7 +2225,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         dependencies: &[Dependency],
         context: DependencyContext<'_>,
         activation: UniversalMarker,
-        conflicts: ConflictMarker,
     ) -> BTreeMap<(PackageId, BTreeSet<ExtraName>), DependencyMarkers> {
         let mut comparable: BTreeMap<_, DependencyMarkers> = BTreeMap::new();
         for dependency in dependencies {
@@ -2289,9 +2288,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             marker.and(UniversalMarker::from_combined(
                 self.lock.requires_python.to_marker_tree(),
             ));
-            if !conflicts.is_true() {
-                marker.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
-            }
             if matches!(context, DependencyContext::Extra(_))
                 && (self
                     .lock
@@ -2367,14 +2363,12 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         &self,
         generated: &[Dependency],
         actual: &[Dependency],
-        parent_marker: UniversalMarker,
+        activation: UniversalMarker,
         context: DependencyContext<'_>,
     ) -> bool {
         if generated.is_empty() && actual.is_empty() {
             return true;
         }
-
-        let activation = self.context_activation_marker(context, parent_marker);
 
         let conflicts = ConflictMarker::from_relevant_conflicts(
             &self.lock.conflicts,
@@ -2385,10 +2379,17 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                     .map(|dependency| dependency.complexified_marker),
             ),
         );
+        // Exclude invalid selections before normalization assumes an extra is active.
+        // Otherwise, assuming `a` turns `a and b` into `b` even when `a` and `b` conflict.
+        let mut restricted_activation = activation;
+        if !conflicts.is_true() {
+            restricted_activation.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
+        }
+
         let generated_comparable =
-            self.normalize_dependency_edges(generated, context, activation, conflicts);
+            self.normalize_dependency_edges(generated, context, restricted_activation);
         let actual_comparable =
-            self.normalize_dependency_edges(actual, context, activation, conflicts);
+            self.normalize_dependency_edges(actual, context, restricted_activation);
         if generated_comparable.len() != actual_comparable.len() {
             return false;
         }
@@ -4191,7 +4192,7 @@ impl Lock {
                 missing_metadata,
             );
             if let LockSatisfaction::Mismatch(mismatch) =
-                self.satisfied_no_metadata(package, activated_extras, missing_metadata, &expected)?
+                self.satisfied_no_metadata(activated_extras, missing_metadata, &expected)?
             {
                 return Ok(LockSatisfaction::Mismatch(mismatch));
             }
@@ -4211,11 +4212,11 @@ impl Lock {
 
     fn satisfied_no_metadata(
         &self,
-        package: &Package,
         activated_extras: &mut FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>>,
         missing_metadata: bool,
         expected: &ExpectedPackageDependencies<'_>,
     ) -> Result<LockSatisfaction, LockError> {
+        let package = expected.package;
         if missing_metadata && self.is_workspace_package(package) {
             let expected_extras = expected.provides_extra.iter().collect::<BTreeSet<_>>();
             if !expected_extras
@@ -4308,7 +4309,8 @@ impl Lock {
                 continue;
             }
             let actual = context.dependencies(package);
-            if !complete || !expected.dependencies_match(&generated, actual, parent_marker, context)
+            if !complete
+                || !expected.dependencies_match(&generated, actual, activation_marker, context)
             {
                 return Ok(LockSatisfaction::Mismatch(
                     LockSatisfactionError::MismatchedPackageDependencies(
