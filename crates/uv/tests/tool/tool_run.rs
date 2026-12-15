@@ -1045,6 +1045,57 @@ fn tool_run_reuses_inactive_package_restrictions() {
     ");
 }
 
+/// Only the receipt names `a` as wheel-only. The upgrade makes it an
+/// exception to `--no-build`. Older versions of `uvx` still expect both lists.
+#[test]
+fn tool_run_reuses_receipt_override() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", "--no-build-package", "a"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher", "--no-binary-package", "a"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert!(receipt["tool"].get("build-overrides").is_none());
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build"])
+        .args(["--no-binary-package", "a", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    // The earlier command changed the receipt alone. A new environment
+    // restriction on `a` must still apply on a later upgrade.
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .assert()
+        .success();
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["a"]"#);
+
+    Ok(())
+}
+
 /// A no-op upgrade must not duplicate a restriction in the receipt when the environment
 /// repeats it. The order of the flags passed to `uvx` doesn't affect package selection.
 #[test]
