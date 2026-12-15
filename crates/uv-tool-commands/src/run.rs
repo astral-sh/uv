@@ -1118,7 +1118,10 @@ async fn get_or_create_environment(
                     .flatten()
                     .is_some_and(|receipt| {
                         ToolOptions::from_options(options, &settings.resolver.index_locations)
-                            .matches_for_reuse(receipt.options())
+                            .matches_for_reuse(
+                                receipt.options(),
+                                &receipt.build_defaults().rules.overrides,
+                            )
                     })
                 {
                     let ResolverInstallerSettings {

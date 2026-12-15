@@ -1,6 +1,5 @@
 //! Resolve command settings from CLI arguments, environment variables, and configuration files.
 
-use std::collections::BTreeSet;
 use std::env::{VarError, current_dir};
 use std::ffi::OsString;
 use std::fmt;
@@ -50,8 +49,8 @@ use uv_settings::{
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
     PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, TlsCaStore, resolve_build_hash_checking,
-    resolve_prerelease,
+    ResolverInstallerSettings, ResolverSettings, TlsCaStore, ToolBuildRules,
+    resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -1040,7 +1039,7 @@ pub struct ToolInstallSettings {
     pub refresh: Refresh,
     pub options: ResolverInstallerOptions,
     pub settings: ResolverInstallerSettings,
-    pub build_overrides: BTreeSet<PackageName>,
+    pub build_rules: ToolBuildRules,
     pub force: bool,
     pub editable: bool,
     pub install_mirrors: PythonInstallMirrors,
@@ -1099,10 +1098,10 @@ impl ToolInstallSettings {
             .or_else(|| environment.no_binary_package.clone())
             .combine(configured.and_then(|options| options.no_binary_package.clone()));
         let defaults = configured_resolver_installer_options(filesystem, &environment);
-        let build_overrides = args.build_overrides(&defaults);
+        let build_rules = args.build_rules(&defaults);
         let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
-        options.retain_receipt_lists(no_build_package, no_binary_package, &build_overrides);
+        options.retain_receipt_lists(no_build_package, no_binary_package, &build_rules.overrides);
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1142,7 +1141,7 @@ impl ToolInstallSettings {
             refresh: Refresh::try_from(refresh)?,
             options,
             settings,
-            build_overrides,
+            build_rules,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
@@ -1229,7 +1228,7 @@ impl ToolUpgradeSettings {
             python: python.and_then(Maybe::into_option),
             python_platform,
             args,
-            filesystem: configured_resolver_installer_options(filesystem, environment),
+            filesystem: filesystem_resolver_installer_options(filesystem, environment),
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -4462,20 +4461,20 @@ fn configured_resolver_installer_options(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
+    filesystem_resolver_installer_options(filesystem, environment)
+        .with_build_environment(environment)
+}
+
+fn filesystem_resolver_installer_options(
+    filesystem: Option<FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> ResolverInstallerOptions {
     let options = filesystem
         .map(FilesystemOptions::into_options)
         .map(|options| ResolverInstallerOptions::from(options.top_level))
         .unwrap_or_default();
     ResolverInstallerOptions {
         indexes: environment.indexes.clone().combine(options.indexes),
-        no_build_package: environment
-            .no_build_package
-            .clone()
-            .combine(options.no_build_package),
-        no_binary_package: environment
-            .no_binary_package
-            .clone()
-            .combine(options.no_binary_package),
         ..options
     }
 }

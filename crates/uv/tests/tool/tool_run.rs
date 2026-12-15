@@ -909,6 +909,24 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
         .assert()
         .success();
 
+    // Receipts written before named overrides have only the original package lists.
+    let mut receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let tool = receipt["tool"]
+        .as_table_mut()
+        .context("missing tool table")?;
+    tool.remove("build-overrides");
+    tool.remove("explicit-no-build-package");
+    context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml")
+        .write_str(&toml::to_string(&receipt)?)?;
+    context
+        .tool_upgrade()
+        .args(["--no-config", "--offline", "simple-launcher"])
+        .assert()
+        .success();
+
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
@@ -927,13 +945,41 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     Ok(())
 }
 
+/// Naming a package in both lists closes an exception to the global build ban.
+/// A run with that restriction must resolve the tool again.
+#[test]
+fn tool_run_changed_build_exception() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", "--no-binary-package", "dep"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build"])
+        .args(["--no-binary-package", "dep", "--no-build-package", "dep"])
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
+}
+
 /// Older receipts can include empty lists or multiple entries for the same package.
 #[test]
 fn tool_run_reuses_legacy_package_lists() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-build-package = []
-        no-binary-package = ["a"]
+        no-binary-package = ["y", "z", "a"]
     "#})?;
     let wheel = context
         .workspace_root
@@ -941,8 +987,15 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
     context
         .tool_install()
         .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "z")
         .args(["--offline", "--no-binary-package", "a"])
         .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--no-config", "--offline", "simple-launcher"])
         .assert()
         .success();
 
@@ -950,11 +1003,11 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
     assert_snapshot!(options["no-build-package"].to_string(), @"[]");
-    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a", "a"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a", "y", "z", "a"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "simple_launcher"])
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "z y a"), @"
     exit_code: 0 (success)
     ----- stdout -----
     Hi from the simple launcher!

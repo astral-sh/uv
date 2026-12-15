@@ -10488,6 +10488,23 @@ fn no_build_error() -> Result<()> {
     error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as both `--no-binary` and `--no-build`
     ");
 
+    // The file reset cannot remove an environment restriction on `a`. Both
+    // environment lists name it, so neither format is allowed.
+    context
+        .temp_dir
+        .child("reset.toml")
+        .write_str("no-build = false")?;
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-build"])
+        .args(["--no-build-package", "other", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_CONFIG_FILE, "reset.toml")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as both `--no-binary` and `--no-build`
+    ");
+
     // Only `b` is exempt from the build ban. The CLI explicitly forbids building `a`.
     uv_snapshot!(context.filters(), context.sync()
         .args(["--frozen", "--no-build"])

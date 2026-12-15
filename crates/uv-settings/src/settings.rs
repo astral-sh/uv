@@ -9,10 +9,10 @@ use uv_cache_info::CacheKey;
 use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
-    CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
-    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
-    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
-    Upgrade, serialize_exclude_newer_package_with_spans,
+    BuildOptions, CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy,
+    IndexStrategy, KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage,
+    ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost,
+    TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -757,30 +757,79 @@ fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<Pac
     Some(packages)
 }
 
+fn same_package_names(left: Option<&[PackageName]>, right: Option<&[PackageName]>) -> bool {
+    left.unwrap_or_default().iter().collect::<BTreeSet<_>>()
+        == right.unwrap_or_default().iter().collect::<BTreeSet<_>>()
+}
+
+/// Named CLI restrictions saved for future tool upgrades. A configuration reset
+/// can clear inherited names. Only a rule that displaced an opposing restriction
+/// should override that restriction again on the next upgrade.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolBuildRules {
+    pub no_build_package: BTreeSet<PackageName>,
+    pub no_binary_package: BTreeSet<PackageName>,
+    pub overrides: BTreeSet<PackageName>,
+}
+
 impl ResolverInstallerOptions {
-    /// Record where the CLI overrides a configured restriction for future tool upgrades.
-    /// Replacing a rule in the receipt alone doesn't override a new restriction
-    /// from the environment or configuration.
-    pub fn build_overrides(&self, defaults: &Self) -> BTreeSet<PackageName> {
-        let mut overrides = BTreeSet::new();
+    /// Apply file resets before adding package restrictions from the environment.
+    #[must_use]
+    pub fn with_build_environment(mut self, environment: &EnvironmentOptions) -> Self {
+        if let Some(names) = &environment.no_build_package {
+            if self.no_build == Some(false) {
+                self.no_build = None;
+                self.no_build_package = None;
+            }
+            self.no_build_package = Some(names.clone()).combine(self.no_build_package);
+        }
+        if let Some(names) = &environment.no_binary_package {
+            if self.no_binary == Some(false) {
+                self.no_binary = None;
+                self.no_binary_package = None;
+            }
+            self.no_binary_package = Some(names.clone()).combine(self.no_binary_package);
+        }
+        self
+    }
+
+    /// Record the CLI rules separately from restrictions inherited from the
+    /// environment or a configuration file.
+    pub fn build_rules(&self, defaults: &Self) -> ToolBuildRules {
+        let mut rules = ToolBuildRules::default();
         if self.no_build != Some(false)
-            && defaults.no_binary != Some(false)
-            && let (Some(cli), Some(configured)) =
-                (&self.no_build_package, &defaults.no_binary_package)
+            && let Some(packages) = &self.no_build_package
         {
-            overrides.extend(cli.iter().filter(|name| configured.contains(name)).cloned());
+            rules.no_build_package.extend(packages.iter().cloned());
         }
         if self.no_binary != Some(false)
-            && defaults.no_build != Some(false)
-            && let (Some(cli), Some(configured)) =
-                (&self.no_binary_package, &defaults.no_build_package)
+            && let Some(packages) = &self.no_binary_package
         {
-            overrides.extend(cli.iter().filter(|name| configured.contains(name)).cloned());
+            rules.no_binary_package.extend(packages.iter().cloned());
         }
-        if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package) {
-            overrides.retain(|name| !build.contains(name) || !binary.contains(name));
+
+        // When both CLI lists name a package, both restrictions apply.
+        for name in rules.no_build_package.difference(&rules.no_binary_package) {
+            if defaults.no_binary != Some(false)
+                && defaults
+                    .no_binary_package
+                    .as_ref()
+                    .is_some_and(|names| names.contains(name))
+            {
+                rules.overrides.insert(name.clone());
+            }
         }
-        overrides
+        for name in rules.no_binary_package.difference(&rules.no_build_package) {
+            if defaults.no_build != Some(false)
+                && defaults
+                    .no_build_package
+                    .as_ref()
+                    .is_some_and(|names| names.contains(name))
+            {
+                rules.overrides.insert(name.clone());
+            }
+        }
+        rules
     }
 
     /// Keep the exact input lists for older versions of `uvx` when they describe the
@@ -800,10 +849,20 @@ impl ResolverInstallerOptions {
         };
         receipt.apply_receipt_overrides(overrides);
 
-        if self.no_build == Some(false) || self.no_build_package == receipt.no_build_package {
+        if self.no_build == Some(false)
+            || same_package_names(
+                self.no_build_package.as_deref(),
+                receipt.no_build_package.as_deref(),
+            )
+        {
             self.no_build_package = no_build_package;
         }
-        if self.no_binary == Some(false) || self.no_binary_package == receipt.no_binary_package {
+        if self.no_binary == Some(false)
+            || same_package_names(
+                self.no_binary_package.as_deref(),
+                receipt.no_binary_package.as_deref(),
+            )
+        {
             self.no_binary_package = no_binary_package;
         }
     }
@@ -2630,32 +2689,56 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
+fn sorted_package_names(packages: Option<Vec<PackageName>>) -> Vec<PackageName> {
+    let mut packages = packages.unwrap_or_default();
+    packages.sort_unstable();
+    packages.dedup();
+    packages
+}
+
 impl ToolOptions {
-    /// Check if `uvx` can reuse the installed tool. Older receipts can contain duplicate
-    /// names, empty lists, or package lists ignored by a global flag.
-    pub fn matches_for_reuse(self, receipt: &Self) -> bool {
-        &self == receipt || self.normalized_for_reuse() == receipt.clone().normalized_for_reuse()
+    /// Before receipts recorded overrides, a global ban ignored its own package
+    /// list. A name in both lists was an exception to that ban.
+    pub fn legacy_build_overrides(&self) -> BTreeSet<PackageName> {
+        if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package)
+            && matches!(
+                (self.no_build, self.no_binary),
+                (Some(true), None) | (None, Some(true))
+            )
+        {
+            return build
+                .iter()
+                .filter(|name| binary.contains(name))
+                .cloned()
+                .collect();
+        }
+        BTreeSet::new()
     }
 
-    fn normalized_for_reuse(mut self) -> Self {
-        for (global, packages) in [
-            (&mut self.no_build, &mut self.no_build_package),
-            (&mut self.no_binary, &mut self.no_binary_package),
-        ] {
-            // Older receipts keep names even when a global flag made the list
-            // inactive. A reset with no active names is equivalent to no restriction.
-            if global.is_some() {
-                *packages = None;
-                *global = global.filter(|enabled| *enabled);
-            } else if let Some(names) = packages {
-                names.sort_unstable();
-                names.dedup();
-                if names.is_empty() {
-                    *packages = None;
-                }
-            }
-        }
-        self
+    /// Compare the restrictions that would apply to the tool. A name under a global
+    /// ban can still matter when the opposite list also names that package.
+    pub fn matches_for_reuse(self, receipt: &Self, overrides: &BTreeSet<PackageName>) -> bool {
+        (&self == receipt && overrides.is_empty())
+            || self.normalized_for_reuse(&BTreeSet::new())
+                == receipt.clone().normalized_for_reuse(overrides)
+    }
+
+    fn normalized_for_reuse(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
+        let mut options = ResolverInstallerOptions {
+            no_build: self.no_build.take(),
+            no_build_package: self.no_build_package.take(),
+            no_binary: self.no_binary.take(),
+            no_binary_package: self.no_binary_package.take(),
+            ..ResolverInstallerOptions::default()
+        };
+        options.apply_receipt_overrides(overrides);
+        let build_options = BuildOptions::from_args(
+            options.no_binary,
+            sorted_package_names(options.no_binary_package),
+            options.no_build,
+            sorted_package_names(options.no_build_package),
+        );
+        (self, build_options)
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
@@ -2847,9 +2930,9 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             upgrade: None,
             reinstall: None,
             no_build: value.no_build,
-            no_build_package: value.no_build_package.filter(|names| !names.is_empty()),
+            no_build_package: value.no_build_package,
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package.filter(|names| !names.is_empty()),
+            no_binary_package: value.no_binary_package,
             torch_backend: value.torch_backend,
         }
     }

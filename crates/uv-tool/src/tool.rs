@@ -12,7 +12,7 @@ use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::PythonRequest;
-use uv_settings::{ToolOptions, ToolOptionsWire};
+use uv_settings::{ToolBuildRules, ToolOptions, ToolOptionsWire};
 
 /// A tool entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -40,15 +40,13 @@ pub struct Tool {
     build_defaults: ToolBuildDefaults,
 }
 
-/// Defaults cleared by the user when installing or upgrading a tool. Store these
-/// separately from the effective [`ToolOptions`] used by `uvx` to match a tool.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(default, rename_all = "kebab-case")]
+/// The resets and named CLI rules that apply to future upgrades. Only the
+/// effective restrictions in [`ToolOptions`] matter when `uvx` matches a tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolBuildDefaults {
     pub reset_no_build: bool,
     pub reset_no_binary: bool,
-    /// Packages for which an explicit CLI rule displaced an opposing restriction.
-    pub build_overrides: BTreeSet<PackageName>,
+    pub rules: ToolBuildRules,
 }
 
 impl ToolBuildDefaults {
@@ -95,8 +93,15 @@ struct ToolWire {
     entrypoints: Vec<ToolEntrypoint>,
     #[serde(default)]
     options: ToolOptionsWire,
-    #[serde(flatten)]
-    build_defaults: ToolBuildDefaults,
+    #[serde(default)]
+    reset_no_build: bool,
+    #[serde(default)]
+    reset_no_binary: bool,
+    #[serde(default)]
+    explicit_no_build_package: BTreeSet<PackageName>,
+    #[serde(default)]
+    explicit_no_binary_package: BTreeSet<PackageName>,
+    build_overrides: Option<BTreeSet<PackageName>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -125,7 +130,11 @@ impl From<Tool> for ToolWire {
             python: tool.python,
             entrypoints: tool.entrypoints,
             options: tool.build_defaults.receipt_options(tool.options),
-            build_defaults: tool.build_defaults,
+            reset_no_build: tool.build_defaults.reset_no_build,
+            reset_no_binary: tool.build_defaults.reset_no_binary,
+            explicit_no_build_package: tool.build_defaults.rules.no_build_package,
+            explicit_no_binary_package: tool.build_defaults.rules.no_binary_package,
+            build_overrides: Some(tool.build_defaults.rules.overrides),
         }
     }
 }
@@ -134,6 +143,20 @@ impl TryFrom<ToolWire> for Tool {
     type Error = serde::de::value::Error;
 
     fn try_from(tool: ToolWire) -> Result<Self, Self::Error> {
+        let mut build_defaults = ToolBuildDefaults {
+            reset_no_build: tool.reset_no_build,
+            reset_no_binary: tool.reset_no_binary,
+            rules: ToolBuildRules {
+                no_build_package: tool.explicit_no_build_package,
+                no_binary_package: tool.explicit_no_binary_package,
+                ..ToolBuildRules::default()
+            },
+        };
+        let options = build_defaults.effective_options(tool.options);
+        build_defaults.rules.overrides = tool
+            .build_overrides
+            .unwrap_or_else(|| options.legacy_build_overrides());
+
         Ok(Self {
             requirements: tool
                 .requirements
@@ -149,8 +172,8 @@ impl TryFrom<ToolWire> for Tool {
             build_constraints: tool.build_constraint_dependencies,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.build_defaults.effective_options(tool.options),
-            build_defaults: tool.build_defaults,
+            options,
+            build_defaults,
         })
     }
 }
@@ -396,16 +419,28 @@ impl Tool {
         if self.build_defaults.reset_no_binary {
             table.insert("reset-no-binary", value(true));
         }
-        if !self.build_defaults.build_overrides.is_empty() {
-            table.insert(
+        let rules = &self.build_defaults.rules;
+        // An empty `build-overrides` distinguishes an explicit conflict from an
+        // older receipt where a global ban ignored its own list of names.
+        for (key, names, required) in [
+            ("explicit-no-build-package", &rules.no_build_package, false),
+            (
+                "explicit-no-binary-package",
+                &rules.no_binary_package,
+                false,
+            ),
+            (
                 "build-overrides",
-                value(Array::from_iter(
-                    self.build_defaults
-                        .build_overrides
-                        .iter()
-                        .map(PackageName::as_str),
-                )),
-            );
+                &rules.overrides,
+                !self.options.legacy_build_overrides().is_empty(),
+            ),
+        ] {
+            if required || !names.is_empty() {
+                table.insert(
+                    key,
+                    value(Array::from_iter(names.iter().map(PackageName::as_str))),
+                );
+            }
         }
 
         if self.options != ToolOptions::default()
