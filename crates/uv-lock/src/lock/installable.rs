@@ -257,6 +257,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         let mut dependencies_for_conflict_validation = vec![];
 
         let root = petgraph.add_node(Node::Root);
+        let mut direct = FxHashSet::default();
 
         match selection_context {
             DependencySelectionContext::None => {}
@@ -333,6 +334,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
             // Add an edge from the root.
             petgraph.add_edge(root, index, Edge::Prod);
+            direct.insert(index);
 
             // Push the package onto the queue.
             initialized_roots.push((dist, package_index, index, root_kind));
@@ -502,6 +504,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
                 // Add the edge.
                 petgraph.add_edge(root, index, Edge::Prod);
+                direct.insert(index);
 
                 // Push its dependencies on the queue.
                 add_reachability(
@@ -588,6 +591,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
                 // Add the edge.
                 petgraph.add_edge(root, index, Edge::Dev(group.clone()));
+                direct.insert(index);
 
                 // Persist any self-extras activated by this group dependency. Mirrors the
                 // handling in the package-level `dependency_groups` loop above; without this,
@@ -862,7 +866,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
             }
         }
 
-        Ok(Resolution::new(petgraph))
+        Ok(Resolution::new(petgraph, direct))
     }
 }
 
