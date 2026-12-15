@@ -1068,9 +1068,9 @@ fn tool_upgrade_settings() {
     ");
 }
 
-/// The saved `--binary` clears the CLI wheel restriction, so the inherited build ban still applies.
+/// A package named on the upgrade command line overrides both the receipt and the environment.
 #[test]
-fn tool_upgrade_no_build_package_with_saved_binary() -> Result<()> {
+fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
     let index = old_tool_index();
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
@@ -1078,7 +1078,9 @@ fn tool_upgrade_no_build_package_with_saved_binary() -> Result<()> {
     let bin_dir = context.temp_dir.child("bin");
     context
         .tool_install()
-        .args(["python-dotenv", "--binary", "--index-url"])
+        .args(["python-dotenv", "--binary"])
+        .args(["--no-build-package", "a", "--no-build-package", "b"])
+        .arg("--index-url")
         .arg(index.index_url())
         .env(EnvVars::PATH, bin_dir.as_os_str())
         .assert()
@@ -1100,15 +1102,21 @@ fn tool_upgrade_no_build_package_with_saved_binary() -> Result<()> {
         .args(["--no-binary-package", "a"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 0 (success)
     ----- stderr -----
-    error: Failed to upgrade python-dotenv
-      cause: No solution found when resolving dependencies
-      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
-             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
-
-    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    Updated python-dotenv v0.10.2.post2 -> v1.0.0
+     + a==1.0.0
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.0
+    Installed 1 executable: dotenv
     ");
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert!(options.get("no-binary").is_none());
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
 
     Ok(())
 }

@@ -637,10 +637,16 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
-/// Repeating a CLI restriction in the environment must still match the installed tool's receipt.
+/// Repeating CLI or config restrictions in the environment still matches the tool's receipt.
 #[test]
-fn tool_run_reuses_matching_package_restrictions() {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["d"]
+        no-binary-package = ["e"]
+    "#})?;
     let wheel = context
         .workspace_root
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
@@ -656,8 +662,40 @@ fn tool_run_reuses_matching_package_restrictions() {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b e")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
+/// Global flags make the package lists inactive. Extra environment names shouldn't force
+/// `uvx` to look up the installed tool on an index.
+#[test]
+fn tool_run_reuses_inactive_package_restrictions() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build", "--no-build-package", "a"])
+        .args(["--binary", "--no-binary-package", "b"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build", "--no-build-package", "a"])
+        .args(["--binary", "--no-binary-package", "b"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "d")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "e")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
