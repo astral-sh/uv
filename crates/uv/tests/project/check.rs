@@ -2069,15 +2069,15 @@ fn check_uses_ty_version_from_forked_lock() -> Result<()> {
     Ok(())
 }
 
+/// A workspace member used as a tool is a direct requirement of its isolated environment.
+/// Its own dependencies are transitive there.
 #[test]
-#[cfg(feature = "test-pypi")]
 fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
+    let server = PackseServer::new("simple/single-package.toml");
     let context = uv_test::test_context!("3.12");
 
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(indoc! {r#"
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
@@ -2093,14 +2093,14 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
         [tool.uv.workspace]
         members = ["ty"]
     "#})?;
+
     let ty = context.temp_dir.child("ty");
-    ty.create_dir_all()?;
     ty.child("pyproject.toml").write_str(indoc! {r#"
         [project]
         name = "ty"
         version = "1.2.3"
         requires-python = ">=3.12"
-        dependencies = []
+        dependencies = ["a==1.0.0"]
 
         [project.scripts]
         ty = "ty:main"
@@ -2109,22 +2109,30 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
     "#})?;
-    let ty_package = ty.child("src").child("ty");
-    ty_package.create_dir_all()?;
-    ty_package.child("__init__.py").write_str(indoc! {r#"
+
+    ty.child("src/ty/__init__.py").write_str(indoc! {r#"
         import sys
+        from importlib.metadata import distribution
 
         def main():
             if "--version" in sys.argv:
                 print("ty 1.2.3")
             else:
+                assert distribution("ty").read_text("REQUESTED") is not None
+                assert distribution("a").read_text("REQUESTED") is None
                 print("All checks passed!")
     "#})?;
+
     context.temp_dir.child("main.py").write_str("x = 1")?;
 
     uv_snapshot!(
         context.filters(),
-        context.check().arg("--no-sync").arg("--show-version"),
+        context
+            .check()
+            .arg("--no-sync")
+            .arg("--show-version")
+            .arg("--index")
+            .arg(server.index_url()),
         @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -2132,7 +2140,7 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
 
     ----- stderr -----
     warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
-    Installed 1 package in [TIME]
+    Installed 2 packages in [TIME]
     Using ty 1.2.3
     "
     );
