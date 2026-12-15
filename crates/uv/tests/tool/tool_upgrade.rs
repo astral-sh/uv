@@ -1368,6 +1368,42 @@ fn tool_upgrade_restores_build_conflict() -> Result<()> {
     Ok(())
 }
 
+/// An older updater sees the wheel ban only in `no-binary-package`. After
+/// `--binary` clears it, older versions of `uvx` still compare the exact list.
+#[test]
+fn tool_upgrade_keeps_wheel_ban_under_no_build() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build"])
+        .args(["--no-build-package", "a", "--no-binary-package", "a"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["a"]"#);
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "--binary", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary"].to_string(), @"false");
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    Ok(())
+}
+
 /// With `--no-binary`, older upgraders consult only `no-build-package` to
 /// decide whether they can build `a`. Newer upgraders must reject both formats.
 #[test]

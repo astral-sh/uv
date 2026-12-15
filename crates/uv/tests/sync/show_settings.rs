@@ -1273,6 +1273,7 @@ fn tool_install_baseline() {
             reset_no_build: false,
             reset_no_binary: false,
             build_restrictions: None,
+            wheel_restrictions: None,
             rules: ToolBuildRules {
                 no_build_package: {},
                 no_binary_package: {},

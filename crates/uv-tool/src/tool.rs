@@ -115,6 +115,7 @@ impl TryFrom<ToolWire> for Tool {
             reset_no_build: tool.reset_no_build,
             reset_no_binary: tool.reset_no_binary,
             build_restrictions: None,
+            wheel_restrictions: None,
             rules: ToolBuildRules {
                 no_build_package: tool.explicit_no_build_package,
                 no_binary_package: tool.explicit_no_binary_package,

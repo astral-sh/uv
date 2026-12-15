@@ -386,7 +386,7 @@ async fn upgrade_tool(
         args.no_binary_package
             .clone()
             .or_else(|| environment_options.no_binary_package.clone()),
-        receipt.no_binary_package.clone(),
+        saved.wheel_restrictions.clone(),
         filesystem.no_binary_package.clone(),
     );
     receipt.apply_receipt_overrides(&saved.rules.overrides);
@@ -489,6 +489,7 @@ async fn upgrade_tool(
         reset_no_build: reset_no_build && options.no_build.is_none(),
         reset_no_binary: reset_no_binary && options.no_binary.is_none(),
         build_restrictions: no_build_package.clone(),
+        wheel_restrictions: no_binary_package.clone(),
         rules,
     };
     let settings = ResolverInstallerSettings::try_from(options.clone())?;

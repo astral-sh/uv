@@ -1106,13 +1106,14 @@ impl ToolInstallSettings {
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         options.retain_receipt_lists(
             no_build_package.clone(),
-            no_binary_package,
+            no_binary_package.clone(),
             &rules.overrides,
         );
         let build_defaults = ToolBuildDefaults {
             reset_no_build: reset_no_build && options.no_build.is_none(),
             reset_no_binary: reset_no_binary && options.no_binary.is_none(),
             build_restrictions: no_build_package,
+            wheel_restrictions: no_binary_package,
             rules,
         };
         if torch_backend.is_some() {
