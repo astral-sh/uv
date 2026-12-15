@@ -2701,14 +2701,33 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
+/// Package rules that older upgraders cannot reconstruct from `[tool.options]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ToolBuildMetadata {
+    pub build_conflicts: BTreeSet<PackageName>,
+    pub additional_build_restrictions: BTreeSet<PackageName>,
+    pub additional_wheel_restrictions: BTreeSet<PackageName>,
+}
+
+fn additional_packages(
+    packages: Option<&[PackageName]>,
+    original: Option<&[PackageName]>,
+) -> BTreeSet<PackageName> {
+    let original = original.unwrap_or_default();
+    packages
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| !original.contains(name))
+        .cloned()
+        .collect()
+}
+
 impl ToolBuildDefaults {
     /// Older upgraders treat the opposite list as exceptions to a global ban.
     /// They cannot reject both formats for one package. Keep the exceptions
     /// they recognize, without adding any from a merged environment list.
-    pub fn receipt_options(
-        &self,
-        options: ToolOptions,
-    ) -> (ToolOptionsWire, BTreeSet<PackageName>) {
+    pub fn receipt_options(&self, options: ToolOptions) -> (ToolOptionsWire, ToolBuildMetadata) {
         let mut conflicts = options.legacy_build_overrides();
         conflicts.retain(|name| !self.rules.overrides.contains(name));
         let mut options = ToolOptionsWire::from(options);
@@ -2734,7 +2753,22 @@ impl ToolBuildDefaults {
         if self.reset_no_binary {
             options.no_binary = Some(false);
         }
-        (options, conflicts)
+
+        // Older upgraders need the merged restrictions in `[tool.options]`.
+        // Remember which names came only from merging the environment so
+        // a later global ban cannot turn them into legacy exceptions.
+        let metadata = ToolBuildMetadata {
+            build_conflicts: conflicts,
+            additional_build_restrictions: additional_packages(
+                options.no_build_package.as_deref(),
+                self.build_restrictions.as_deref(),
+            ),
+            additional_wheel_restrictions: additional_packages(
+                options.no_binary_package.as_deref(),
+                self.wheel_restrictions.as_deref(),
+            ),
+        };
+        (options, metadata)
     }
 
     /// Resets recorded on `[tool]` apply to inherited settings. The tool's own
@@ -2742,9 +2776,10 @@ impl ToolBuildDefaults {
     pub fn effective_options(
         &mut self,
         mut wire: ToolOptionsWire,
-        conflicts: &BTreeSet<PackageName>,
+        metadata: &ToolBuildMetadata,
         overrides: Option<BTreeSet<PackageName>>,
     ) -> ToolOptions {
+        let conflicts = &metadata.build_conflicts;
         if self.reset_no_build {
             wire.no_build = None;
         }
@@ -2760,6 +2795,14 @@ impl ToolBuildDefaults {
             self.rules.overrides = overrides;
         } else if conflicts.is_empty() {
             self.rules.overrides = options.legacy_build_overrides();
+        }
+        // Filter only the lists used for compatibility. The resolver still
+        // enforces every restriction from the receipt.
+        if let Some(names) = &mut self.build_restrictions {
+            names.retain(|name| !metadata.additional_build_restrictions.contains(name));
+        }
+        if let Some(names) = &mut self.wheel_restrictions {
+            names.retain(|name| !metadata.additional_wheel_restrictions.contains(name));
         }
         if !conflicts.is_empty() {
             for packages in [

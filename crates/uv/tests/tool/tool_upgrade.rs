@@ -1323,6 +1323,42 @@ fn tool_upgrade_keeps_environment_restriction() -> Result<()> {
     Ok(())
 }
 
+/// An environment-only wheel ban is visible to older upgraders. When a later
+/// upgrade adds a conflicting build ban, only the original CLI exception can
+/// grant permission to build from source.
+#[test]
+fn tool_upgrade_keeps_original_build_exceptions() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "dep")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-binary-package"].to_string(), @r#"["approved", "dep"]"#);
+    assert_snapshot!(receipt["tool"]["additional-wheel-restrictions"].to_string(), @r#"["dep"]"#);
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "--no-build", "simple-launcher"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "dep")
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-binary-package"].to_string(), @r#"["approved"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["dep"]"#);
+    Ok(())
+}
+
 /// Older updaters treat `no-binary-package` as permission to build from source
 /// under `--no-build`. The receipt must keep the conflict separately and restore
 /// it when a new release introduces a wheel-only dependency.

@@ -12,7 +12,9 @@ use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::PythonRequest;
-use uv_settings::{ToolBuildDefaults, ToolBuildRules, ToolOptions, ToolOptionsWire};
+use uv_settings::{
+    ToolBuildDefaults, ToolBuildMetadata, ToolBuildRules, ToolOptions, ToolOptionsWire,
+};
 
 /// A tool entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -66,8 +68,8 @@ struct ToolWire {
     #[serde(default)]
     explicit_no_binary_package: BTreeSet<PackageName>,
     build_overrides: Option<BTreeSet<PackageName>>,
-    #[serde(default)]
-    build_conflicts: BTreeSet<PackageName>,
+    #[serde(flatten)]
+    build_metadata: ToolBuildMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -83,7 +85,7 @@ enum RequirementWire {
 
 impl From<Tool> for ToolWire {
     fn from(tool: Tool) -> Self {
-        let (options, build_conflicts) = tool.build_defaults.receipt_options(tool.options);
+        let (options, build_metadata) = tool.build_defaults.receipt_options(tool.options);
         Self {
             requirements: tool
                 .requirements
@@ -97,7 +99,7 @@ impl From<Tool> for ToolWire {
             python: tool.python,
             entrypoints: tool.entrypoints,
             options,
-            build_conflicts,
+            build_metadata,
             reset_no_build: tool.build_defaults.reset_no_build,
             reset_no_binary: tool.build_defaults.reset_no_binary,
             explicit_no_build_package: tool.build_defaults.rules.no_build_package,
@@ -124,7 +126,7 @@ impl TryFrom<ToolWire> for Tool {
         };
         let options = build_defaults.effective_options(
             tool.options,
-            &tool.build_conflicts,
+            &tool.build_metadata,
             tool.build_overrides,
         );
 
@@ -390,13 +392,21 @@ impl Tool {
         if self.build_defaults.reset_no_binary {
             table.insert("reset-no-binary", value(true));
         }
-        let (options, conflicts) = self.build_defaults.receipt_options(self.options.clone());
+        let (options, metadata) = self.build_defaults.receipt_options(self.options.clone());
         let rules = &self.build_defaults.rules;
         for (key, names) in [
             ("explicit-no-build-package", &rules.no_build_package),
             ("explicit-no-binary-package", &rules.no_binary_package),
             ("build-overrides", &rules.overrides),
-            ("build-conflicts", &conflicts),
+            ("build-conflicts", &metadata.build_conflicts),
+            (
+                "additional-build-restrictions",
+                &metadata.additional_build_restrictions,
+            ),
+            (
+                "additional-wheel-restrictions",
+                &metadata.additional_wheel_restrictions,
+            ),
         ] {
             if !names.is_empty() {
                 table.insert(
