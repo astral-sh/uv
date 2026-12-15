@@ -12,7 +12,7 @@ pub use environment::{
 };
 pub use interpreter::{
     BrokenLink, Error as InterpreterError, ExternallyManaged, Interpreter, InterpreterInfoError,
-    StatusCodeError, UnexpectedResponseError, canonicalize_executable,
+    StatusCodeError, UnexpectedResponseError, canonicalize_executable, validate_python_path,
 };
 pub use pointer_size::PointerSize;
 pub use requested::RequestedInterpreter;

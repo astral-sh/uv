@@ -129,6 +129,15 @@ impl ProjectEnvironmentSelection {
         matches!(self, Self::Default)
     }
 
+    /// The environment variable that selected this path, if any.
+    pub fn env_var(&self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Override(_) => Some(EnvVars::UV_PROJECT_ENVIRONMENT),
+            Self::Active(_) => Some(EnvVars::VIRTUAL_ENV),
+        }
+    }
+
     /// Returns the explicitly selected environment path, if any.
     pub fn explicit_path(&self) -> Option<&Path> {
         match self {

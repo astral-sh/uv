@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env::consts::ARCH;
 use std::fmt::{Display, Formatter};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::OnceLock;
 use std::{env, io};
@@ -895,6 +895,47 @@ impl Interpreter {
     }
 }
 
+/// Check that the filesystem and Python agree on an environment or interpreter path.
+pub fn validate_python_path(path: &Path, variable: Option<&'static str>) -> Result<(), Error> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+
+    // CPython collapses `..` before looking for `pyvenv.cfg`, while Unix follows symlinks first.
+    // Compare only through the last `..` so the environment need not exist and we never follow
+    // the final `bin/python` symlink to the base interpreter.
+    let Some(prefix) = path.ancestors().find(|prefix| prefix.ends_with("..")) else {
+        return Ok(());
+    };
+    let mut resolved = PathBuf::new();
+    let mut normalized = PathBuf::new();
+    for component in std::path::absolute(prefix)?.components() {
+        if component == Component::ParentDir {
+            // A directory before `..` may itself need to be created. Only a symlink can
+            // change which directory we reach when we go up a level.
+            if resolved.is_symlink() {
+                resolved = fs::canonicalize(&resolved)?;
+            }
+            resolved.pop();
+            normalized.pop();
+        } else {
+            resolved.push(component);
+            normalized.push(component);
+        }
+    }
+    if uv_fs::is_same_file_allow_missing(&resolved, &normalized) == Some(true) {
+        return Ok(());
+    }
+
+    let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
+    Err(Error::AmbiguousPath {
+        path: path.to_path_buf(),
+        resolved: resolved.join(suffix),
+        normalized: normalized.join(suffix),
+        variable,
+    })
+}
+
 /// Calls `fs_err::canonicalize` on Unix. On Windows, avoids attempting to resolve symlinks
 /// but will resolve junctions if they are part of a trampoline target.
 pub fn canonicalize_executable(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
@@ -1010,6 +1051,16 @@ impl Display for StatusCodeError {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error(
+        "The path `{}` is ambiguous: the filesystem resolves it to `{}`, but Python normalizes it to `{}`",
+        path.user_display(), resolved.user_display(), normalized.user_display()
+    )]
+    AmbiguousPath {
+        path: PathBuf,
+        resolved: PathBuf,
+        normalized: PathBuf,
+        variable: Option<&'static str>,
+    },
     #[error("Failed to detect CPU capabilities")]
     CpuDetection(#[source] CpuDetectionError),
     #[error("Failed to query Python interpreter")]
@@ -1054,6 +1105,40 @@ pub enum Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::AmbiguousPath {
+                resolved,
+                normalized,
+                variable,
+                ..
+            } => {
+                // Look for `pyvenv.cfg` without running either interpreter. An existing
+                // environment can guide the hint, but doesn't establish the user's intent.
+                let has_venv = |path: &Path| {
+                    uv_fs::is_virtualenv_base(path)
+                        || (path.is_file() && uv_fs::is_virtualenv_executable(path))
+                };
+                let action = match variable {
+                    Some(variable) => format!("Set `{variable}` to"),
+                    None => "Use".to_string(),
+                };
+                let environments = (has_venv(resolved), has_venv(normalized));
+                let resolved = resolved.display();
+                let normalized = normalized.display();
+                Hints::from(match environments {
+                    (true, true) => format!(
+                        "Both paths refer to virtual environments. {action} `{resolved}` or `{normalized}`"
+                    ),
+                    (true, false) => {
+                        format!("{action} `{resolved}` to target the existing virtual environment")
+                    }
+                    (false, true) => {
+                        format!(
+                            "{action} `{normalized}` to target the existing virtual environment"
+                        )
+                    }
+                    (false, false) => format!("{action} `{resolved}` to use the filesystem path"),
+                })
+            }
             Self::BrokenLink(err) => err.hints(),
             _ => uv_errors::Hints::none(),
         }
@@ -1487,6 +1572,7 @@ impl InterpreterInfo {
         };
 
         let canonical = canonicalize_executable(&absolute).map_err(handle_io_error)?;
+        validate_python_path(&absolute, None)?;
         let cache_entry = Self::cache_entry(&absolute, &canonical, cache);
         if let Some(info) = Self::read_cached(cache, &cache_entry, executable) {
             return Ok(info);

@@ -1050,6 +1050,27 @@ fn python_find_unsupported_version() {
     ");
 }
 
+/// Both environments use the same base executable, so comparing the executables misses the mismatch.
+#[test]
+#[cfg(unix)]
+fn python_find_ambiguous_environment_path() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/.venv").assert().success();
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .arg("link/../.venv/bin/python"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect Python interpreter from provided path at `link/../.venv/bin/python`
+      cause: The path `link/../.venv/bin/python` is ambiguous: the filesystem resolves it to `other/.venv/bin/python`, but Python normalizes it to `.venv/bin/python`
+
+    hint: Both paths refer to virtual environments. Use `[TEMP_DIR]/other/.venv/bin/python` or `[VENV]/bin/python`
+    ");
+    Ok(())
+}
+
 #[test]
 fn python_find_venv_invalid() {
     let context = uv_test::test_context!("3.12")

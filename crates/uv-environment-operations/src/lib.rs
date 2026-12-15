@@ -28,7 +28,9 @@ use uv_normalize::PackageName;
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentCache, PythonInstallation};
-use uv_python_interpreter::{BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment};
+use uv_python_interpreter::{
+    BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment, validate_python_path,
+};
 use uv_python_managed::UpgradePolicy;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
@@ -406,6 +408,7 @@ impl ProjectEnvironmentRoot {
         let path = selection
             .explicit_path()
             .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
+        validate_python_path(&path, selection.env_var())?;
         match selection {
             ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
                 resolve_project_env(&path, cache)
@@ -454,6 +457,7 @@ pub fn resolve_project_env(
             return Err(err.into());
         }
     };
+    validate_python_path(&target, None)?;
     let cached = is_centralized_environment_path(&target, cache);
     if !uv_fs::is_virtualenv_base(&target) {
         if cached {
@@ -1277,6 +1281,7 @@ impl ScriptEnvironment {
                 let upgrade_policy = UpgradePolicy::from_request(requested.request());
                 let interpreter = requested.into_interpreter();
                 let root = ScriptInterpreter::root(script, active, cache);
+                validate_python_path(&root, None)?;
 
                 // The derived cache entry is owned by uv and can be repaired, but an active
                 // destination may contain user data.

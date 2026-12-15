@@ -827,7 +827,8 @@ impl Error {
             // When querying the Python interpreter fails, we will only raise errors that demonstrate that something is broken
             // If the Python interpreter returned a bad response, we'll continue searching for one that works
             Self::Query(err, _, source) => match &**err {
-                InterpreterError::Encode(_)
+                InterpreterError::AmbiguousPath { .. }
+                | InterpreterError::Encode(_)
                 | InterpreterError::Io(_)
                 | InterpreterError::CpuDetection(_)
                 | InterpreterError::SpawnFailed { .. } => true,

@@ -16,6 +16,8 @@ use uv_cache::CacheBucket;
 use uv_fs::Simplified;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+#[cfg(unix)]
+use uv_test::assert_path_missing;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 
@@ -9331,6 +9333,88 @@ fn sync_custom_environment_path() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
+    Ok(())
+}
+
+/// A new environment has no `pyvenv.cfg` yet, so check the parent before creating it.
+#[test]
+#[cfg(unix)]
+fn sync_ambiguous_environment_path() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The path `link/../env` is ambiguous: the filesystem resolves it to `other/env`, but Python normalizes it to `env`
+
+    hint: Set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` to use the filesystem path
+    ");
+
+    assert_path_missing(context.temp_dir.child("other/env"));
+    assert_path_missing(context.temp_dir.child("env"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_ambiguous_environment_path_with_existing_venv() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--active")
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The path `link/../.venv` is ambiguous: the filesystem resolves it to `other/.venv`, but Python normalizes it to `.venv`
+
+    hint: Set `VIRTUAL_ENV` to `[VENV]/` to target the existing virtual environment
+    ");
+
+    assert_path_missing(context.temp_dir.child("other/.venv"));
+    Ok(())
+}
+
+/// Both paths reach the same parent even though one component is a symlink and another
+/// needs to be created.
+#[test]
+#[cfg(unix)]
+fn sync_unambiguous_environment_path() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("child").create_dir_all()?;
+    uv_fs::create_symlink("child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../missing/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: link/../missing/../env
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert!(uv_fs::is_virtualenv_base(context.temp_dir.child("env")));
     Ok(())
 }
 
