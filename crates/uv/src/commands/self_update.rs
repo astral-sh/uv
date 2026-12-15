@@ -500,6 +500,76 @@ fn installer_download_github_token<'a>(
     }
 }
 
+/// Windows-only backup of the running executable during a standalone installer run.
+///
+/// On Windows, the running executable image cannot be overwritten or deleted, but it can be
+/// copied and renamed. Staging moves the running image to `<exe>.previous.exe` and immediately
+/// places an unreferenced copy back at `<exe>` so the installer can overwrite `<exe>` while a
+/// working executable remains on disk if the update is interrupted (e.g., via Ctrl+C).
+#[cfg(any(windows, test))]
+struct WindowsExecutableBackup {
+    previous_path: PathBuf,
+    original_path: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsExecutableBackup {
+    /// Stage the executable before launching the installer.
+    fn stage(original_path: &Path) -> std::io::Result<Self> {
+        let parent = original_path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Executable path has no parent directory: {}",
+                    original_path.display()
+                ),
+            )
+        })?;
+
+        let mut previous_path = original_path.as_os_str().to_os_string();
+        previous_path.push(".previous.exe");
+        let previous_path = PathBuf::from(previous_path);
+
+        let mut source = fs_err::File::open(original_path)?;
+        let mut temp_file = tempfile::Builder::new()
+            .prefix(".uv-self-update-")
+            .suffix(".exe")
+            .tempfile_in(parent)?;
+        std::io::copy(&mut source, temp_file.as_file_mut())?;
+        temp_file.as_file().sync_all()?;
+        drop(source);
+
+        // Close the file handle before renaming so Windows does not reject the rename.
+        let temp_path = temp_file.into_temp_path();
+
+        if let Err(err) = fs_err::rename(original_path, &previous_path) {
+            let _ = temp_path.close();
+            return Err(err);
+        }
+
+        if let Err(err) = fs_err::rename(&temp_path, original_path) {
+            let _ = fs_err::rename(&previous_path, original_path);
+            let _ = temp_path.close();
+            return Err(err);
+        }
+
+        Ok(Self {
+            previous_path,
+            original_path: original_path.to_path_buf(),
+        })
+    }
+
+    /// Return the path where the running executable was moved.
+    fn previous_path(&self) -> &Path {
+        &self.previous_path
+    }
+
+    /// Restore the original executable after a failed installer run.
+    fn restore(self) -> std::io::Result<()> {
+        fs_err::rename(&self.previous_path, &self.original_path)
+    }
+}
+
 /// Execute the standalone installer while preserving the existing install location and PATH
 /// behavior.
 ///
@@ -522,15 +592,10 @@ async fn execute_official_installer(
         Command::new(installer_path)
     };
 
-    let to_restore = if cfg!(windows) {
+    #[cfg(windows)]
+    let to_restore = {
         let old_path = std::env::current_exe().map_err(AxoupdateError::from)?;
-        let mut previous_path = old_path.as_os_str().to_os_string();
-        previous_path.push(".previous.exe");
-        let previous_path = PathBuf::from(previous_path);
-        fs_err::rename(&old_path, &previous_path).map_err(AxoupdateError::from)?;
-        Some((previous_path, old_path))
-    } else {
-        None
+        WindowsExecutableBackup::stage(&old_path).map_err(AxoupdateError::from)?
     };
 
     command.env_remove(EnvVars::PS_MODULE_PATH);
@@ -547,14 +612,14 @@ async fn execute_official_installer(
     }
 
     let result = command.output().await;
-    let failed = !result.as_ref().is_ok_and(|output| output.status.success());
 
-    if let Some((previous_path, old_path)) = to_restore.as_ref() {
+    #[cfg(windows)]
+    {
+        let failed = !result.as_ref().is_ok_and(|output| output.status.success());
         if failed {
-            fs_err::rename(previous_path, old_path).map_err(AxoupdateError::from)?;
+            to_restore.restore().map_err(AxoupdateError::from)?;
         } else {
-            #[cfg(windows)]
-            self_replace::self_delete_at(previous_path)
+            self_replace::self_delete_at(to_restore.previous_path())
                 .map_err(|_| AxoupdateError::CleanupFailed {})?;
         }
     }
@@ -1315,5 +1380,102 @@ mod tests {
             fs_err::read_to_string(&output_path).unwrap(),
             "UV_NO_MODIFY_PATH=\n"
         );
+    }
+
+    #[test]
+    fn test_windows_executable_backup_keeps_original_in_place_during_staging() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_path = temp_dir.path().join("uv.exe");
+        fs_err::write(&original_path, b"original-uv-binary").unwrap();
+
+        let backup = WindowsExecutableBackup::stage(&original_path).unwrap();
+
+        // The executable must stay on disk throughout the installer run so abrupt termination
+        // (such as Ctrl+C) never leaves the user without `uv.exe`.
+        assert!(original_path.exists());
+        assert_eq!(fs_err::read(&original_path).unwrap(), b"original-uv-binary");
+        assert_eq!(
+            backup.previous_path(),
+            temp_dir.path().join("uv.exe.previous.exe")
+        );
+        assert_eq!(
+            fs_err::read(backup.previous_path()).unwrap(),
+            b"original-uv-binary"
+        );
+
+        let entries: Vec<_> = fs_err::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn test_windows_executable_backup_overwrite_and_restore_on_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_path = temp_dir.path().join("uv.exe");
+        fs_err::write(&original_path, b"original-uv-binary").unwrap();
+
+        let backup = WindowsExecutableBackup::stage(&original_path).unwrap();
+        let previous_path = backup.previous_path().to_path_buf();
+
+        fs_err::write(&original_path, b"partial-new-binary").unwrap();
+        backup.restore().unwrap();
+
+        assert_eq!(fs_err::read(&original_path).unwrap(), b"original-uv-binary");
+        assert!(!previous_path.exists());
+    }
+
+    #[test]
+    fn test_windows_executable_backup_missing_original_fails_cleanly() {
+        let temp_dir = TempDir::new().unwrap();
+        let missing_path = temp_dir.path().join("uv.exe");
+
+        let result = WindowsExecutableBackup::stage(&missing_path);
+        assert!(result.is_err());
+        assert_eq!(fs_err::read_dir(temp_dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_executable_backup_live_running_executable() {
+        use std::process::{Command as StdCommand, Stdio};
+
+        let temp_dir = TempDir::new().unwrap();
+        let exe_path = temp_dir.path().join("uv.exe");
+        let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let source_exe = system_root.join("System32").join("find.exe");
+        let original_bytes = fs_err::read(&source_exe).unwrap();
+        fs_err::write(&exe_path, &original_bytes).unwrap();
+
+        let mut child = StdCommand::new(&exe_path)
+            .arg("uv-self-update-test")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let backup = WindowsExecutableBackup::stage(&exe_path).unwrap();
+            let previous_path = backup.previous_path().to_path_buf();
+
+            assert_eq!(fs_err::read(&exe_path).unwrap(), original_bytes);
+            assert_eq!(fs_err::read(&previous_path).unwrap(), original_bytes);
+
+            // Because `exe_path` now holds an unreferenced copy rather than the running image,
+            // an installer can overwrite it while the child process is still running.
+            fs_err::write(&exe_path, b"new-uv-binary").unwrap();
+            backup.restore().unwrap();
+
+            assert_eq!(fs_err::read(&exe_path).unwrap(), original_bytes);
+            assert!(!previous_path.exists());
+        }));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
