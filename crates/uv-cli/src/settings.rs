@@ -43,8 +43,8 @@ use uv_python_types::{
 };
 use uv_redacted::SafeUrl;
 use uv_settings::{
-    Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
-    IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
+    BuildPackageOptions, Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag,
+    FrozenSource, IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
     PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
     ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
@@ -1148,6 +1148,7 @@ pub struct ToolUpgradeSettings {
     pub python_platform: Option<TargetTriple>,
     pub install_mirrors: PythonInstallMirrors,
     pub args: ResolverInstallerOptions,
+    pub build_packages: BuildPackageOptions,
     pub filesystem: ResolverInstallerOptions,
 }
 impl ToolUpgradeSettings {
@@ -1205,20 +1206,23 @@ impl ToolUpgradeSettings {
             sources,
         };
 
-        let args =
-            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?;
+        // Upgrade merges each saved receipt between the CLI and filesystem options.
+        let args = apply_resolver_installer_env_defaults(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            environment,
+        );
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
-        let filesystem = configured_resolver_installer_options(filesystem, environment);
 
         Ok(Self {
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
-            // Upgrade merges each saved receipt between the CLI and filesystem options.
-            args: apply_resolver_installer_env_defaults(args, &filesystem, environment),
-            filesystem,
+            args,
+            // A saved receipt can clear a CLI rule, so resolve conflicts per tool.
+            build_packages: environment.build_packages(),
+            filesystem: configured_resolver_installer_options(filesystem, environment),
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -4451,8 +4455,8 @@ fn combine_resolver_installer_options(
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     let configured = configured_resolver_installer_options(filesystem, environment);
-    let args = apply_resolver_installer_env_defaults(args, &configured, environment);
-    args.combine(configured)
+    let args = apply_resolver_installer_env_defaults(args, environment);
+    args.combine_with_build_packages(environment.build_packages(), configured)
 }
 
 fn configured_resolver_installer_options(
@@ -4471,7 +4475,6 @@ fn configured_resolver_installer_options(
 
 fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
-    configured: &ResolverInstallerOptions,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     options.variants_target = options
@@ -4480,26 +4483,6 @@ fn apply_resolver_installer_env_defaults(
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
-
-    // A named CLI rule overrides the opposite environment rule unless an explicit
-    // `false` clears the list. Resolve conflicts before a global ban drops redundant
-    // names, or the inherited rule can turn one of those names into an exception.
-    let mut no_binary_package = environment.no_binary_package.clone();
-    let mut no_build_package = environment.no_build_package.clone();
-    if options.no_build.or(configured.no_build) != Some(false)
-        && let (Some(packages), Some(no_build)) =
-            (&mut no_binary_package, &options.no_build_package)
-    {
-        packages.retain(|name| !no_build.contains(name));
-    }
-    if options.no_binary.or(configured.no_binary) != Some(false)
-        && let (Some(packages), Some(no_binary)) =
-            (&mut no_build_package, &options.no_binary_package)
-    {
-        packages.retain(|name| !no_binary.contains(name));
-    }
-    options.no_binary_package = options.no_binary_package.combine(no_binary_package);
-    options.no_build_package = options.no_build_package.combine(no_build_package);
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());
