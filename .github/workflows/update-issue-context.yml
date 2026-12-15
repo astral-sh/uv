@@ -17,10 +17,12 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     uses: $/.github/workflows/codex-update-issue-context.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
 
   persist:
     needs: update

@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     outputs:
       changed:
@@ -27,6 +29,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     outputs:
       changed: ${{ steps.changes.outputs.changed }}
@@ -243,14 +246,17 @@ jobs:
 
       - name: "Update issue context"
         if: steps.find-thread.outputs.found == 'true'
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Keep Git metadata and runner command files outside the sandbox's writable directory.
           TMPDIR: ${{ runner.temp }}/codex-scratch
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           codex-home: "agents/codex"
           model: gpt-6.2-sol
           effort: high
@@ -266,6 +272,7 @@ jobs:
         id: changes
         if: steps.find-thread.outputs.found == 'true'
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
           # Move the file out of the sandbox so it can't be replaced after the check.
           readme="$RUNNER_TEMP/updated-README.md"
           mv -T "$RUNNER_TEMP/codex-scratch/README.md" "$readme"
