@@ -9334,7 +9334,6 @@ fn install_without_record() -> Result<()> {
     wheel.write_binary(&block_on(writer.close())?)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
-        .args(["--preview-features", "content-addressed-cache"])
         .arg(wheel.path())
         .env(EnvVars::UV_NO_INSTALLER_METADATA, "1"), @"
     exit_code: 0 (success)
