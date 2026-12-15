@@ -309,6 +309,8 @@ fn pip_compile_baseline() {
                     all: false,
                     packages: [],
                 },
+                binary_exceptions: [],
+                build_exceptions: [],
             },
             allow_empty_requirements: false,
             strict: false,
@@ -723,6 +725,8 @@ fn pip_install_baseline() {
                     all: false,
                     packages: [],
                 },
+                binary_exceptions: [],
+                build_exceptions: [],
             },
             allow_empty_requirements: false,
             strict: false,
@@ -868,6 +872,8 @@ fn lock_baseline() {
                     all: false,
                     packages: [],
                 },
+                binary_exceptions: [],
+                build_exceptions: [],
             },
             config_setting: ConfigSettings(
                 {},
@@ -1013,6 +1019,8 @@ fn version_baseline() {
                         all: false,
                         packages: [],
                     },
+                    binary_exceptions: [],
+                    build_exceptions: [],
                 },
                 config_setting: ConfigSettings(
                     {},
@@ -1186,8 +1194,10 @@ fn tool_install_baseline() {
             reinstall: None,
             no_build: None,
             no_build_package: None,
+            build_package: None,
             no_binary: None,
             no_binary_package: None,
+            binary_package: None,
         },
         settings: ResolverInstallerSettings {
             resolver: ResolverSettings {
@@ -1200,6 +1210,8 @@ fn tool_install_baseline() {
                         all: false,
                         packages: [],
                     },
+                    binary_exceptions: [],
+                    build_exceptions: [],
                 },
                 config_setting: ConfigSettings(
                     {},
@@ -2196,8 +2208,8 @@ fn resolve_pip_no_build_across_files() -> anyhow::Result<()> {
     +                    ),
     +                ],
                  },
-             },
-             allow_empty_requirements: false,
+                 binary_exceptions: [],
+                 build_exceptions: [],
     ...
     "#);
 
@@ -5320,6 +5332,33 @@ fn sync_build_packages_combine_cli_and_environment() {
         .args(["--no-build-package", "c"])
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "a b c")
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a c d"), @"");
+}
+
+/// An exception lifts only the matching restriction, leaving the other format available
+/// unless it is independently restricted.
+#[test]
+fn sync_build_package_exceptions() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "a", "--no-build-package", "b"])
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+        no-build-package = ["c"]
+        no-binary-package = ["d"]
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--build-package", "a c", "--binary-package", "b d"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a b")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a b"), @"");
+    Ok(())
 }
 
 /// An explicit `--binary` clears the CLI package list, while a lower-priority setting cannot.
