@@ -781,7 +781,7 @@ pub struct ToolBuildRules {
 impl ResolverInstallerOptions {
     /// Apply file resets before adding package restrictions from the environment.
     #[must_use]
-    pub fn with_build_environment(mut self, environment: &PackageEnvironment) -> Self {
+    pub fn with_package_environment(mut self, environment: &PackageEnvironment) -> Self {
         if let Some(names) = &environment.no_build_package {
             if self.no_build == Some(false) {
                 self.no_build = None;
@@ -796,6 +796,10 @@ impl ResolverInstallerOptions {
             }
             self.no_binary_package = Some(names.clone()).combine(self.no_binary_package);
         }
+        self.no_sources_package = environment
+            .no_sources_package
+            .clone()
+            .combine(self.no_sources_package);
         self
     }
 
@@ -2642,6 +2646,7 @@ pub struct ToolOptionsWire {
 pub struct ToolReceiptLists {
     build_restrictions: Option<Vec<PackageName>>,
     wheel_restrictions: Option<Vec<PackageName>>,
+    source_exclusions: Option<Vec<PackageName>>,
 }
 
 impl ToolReceiptLists {
@@ -2679,6 +2684,13 @@ impl ToolReceiptLists {
                         || environment.no_binary_package.is_none()
                 }),
             ),
+            source_exclusions: receipt_package_list(
+                args.no_sources_package
+                    .clone()
+                    .or_else(|| environment.no_sources_package.clone()),
+                saved.and_then(|lists| lists.source_exclusions.clone()),
+                defaults.no_sources_package.clone(),
+            ),
         }
     }
 
@@ -2706,6 +2718,15 @@ impl ToolReceiptLists {
             self.wheel_restrictions
                 .clone_from(&options.no_binary_package);
         }
+        if options.no_sources.is_none()
+            && !same_package_names(
+                options.no_sources_package.as_deref(),
+                effective.source_exclusions.as_deref(),
+            )
+        {
+            self.source_exclusions
+                .clone_from(&options.no_sources_package);
+        }
         self
     }
 
@@ -2731,6 +2752,7 @@ impl ToolReceiptLists {
             normalize_package_names(self.build_restrictions.filter(|_| no_build != Some(false)));
         self.wheel_restrictions =
             normalize_package_names(self.wheel_restrictions.filter(|_| no_binary != Some(false)));
+        self.source_exclusions = normalize_package_names(self.source_exclusions);
         self
     }
 }
@@ -2905,6 +2927,7 @@ impl ToolBuildDefaults {
         self.receipt_lists = ToolReceiptLists {
             build_restrictions: options.no_build_package.take(),
             wheel_restrictions: options.no_binary_package.take(),
+            source_exclusions: options.no_sources_package.take(),
         };
         let mut lists = self.receipt_lists.clone();
         // Filter only the lists used for compatibility. The resolver still
@@ -2928,6 +2951,7 @@ impl ToolBuildDefaults {
         let effective = lists.into_effective(options.no_build, options.no_binary, conflicts);
         options.no_build_package = effective.build_restrictions;
         options.no_binary_package = effective.wheel_restrictions;
+        options.no_sources_package = effective.source_exclusions;
         options
     }
 }
@@ -3115,7 +3139,7 @@ impl ToolOptionsWire {
             link_mode: value.link_mode,
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
-            no_sources_package: value.no_sources_package,
+            no_sources_package: lists.source_exclusions,
             no_build: value.no_build,
             no_build_package: lists.build_restrictions,
             no_binary: value.no_binary,

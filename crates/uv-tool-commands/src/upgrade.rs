@@ -391,7 +391,7 @@ async fn upgrade_tool(
     {
         names.retain(|name| saved.rules.no_binary_package.contains(name));
     }
-    let mut defaults = defaults.with_build_environment(environment_options);
+    let mut defaults = defaults.with_package_environment(environment_options);
 
     // A package list from the environment supersedes a file reset. Only save
     // resets that still apply when the tool's own named rules are added.

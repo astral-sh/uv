@@ -1088,7 +1088,7 @@ impl ToolInstallSettings {
         let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
         let receipt_lists =
             ToolReceiptLists::from_inputs(&args, &environment.packages, None, &defaults);
-        let defaults = defaults.with_build_environment(&environment.packages);
+        let defaults = defaults.with_package_environment(&environment.packages);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
         let rules = args.build_rules(&defaults);
@@ -4451,7 +4451,7 @@ fn combine_resolver_installer_options(
 ) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
     let defaults = resolver_installer_build_defaults(&args, filesystem, environment);
-    args.combine_with_defaults(defaults.with_build_environment(&environment.packages))
+    args.combine_with_defaults(defaults.with_package_environment(&environment.packages))
 }
 
 /// A global CLI flag can supersede a file reset. Resolve it before adding
@@ -4472,7 +4472,7 @@ fn configured_resolver_installer_options(
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     filesystem_resolver_installer_options(filesystem, environment)
-        .with_build_environment(&environment.packages)
+        .with_package_environment(&environment.packages)
 }
 
 fn filesystem_resolver_installer_options(
@@ -4485,10 +4485,6 @@ fn filesystem_resolver_installer_options(
         .unwrap_or_default();
     ResolverInstallerOptions {
         indexes: environment.indexes.clone().combine(options.indexes),
-        no_sources_package: environment
-            .no_sources_package
-            .clone()
-            .combine(options.no_sources_package),
         ..options
     }
 }
@@ -4989,7 +4985,7 @@ impl PipSettings {
                 args.no_sources.combine(no_sources),
                 normalize_package_names(
                     args.no_sources_package
-                        .combine(environment.no_sources_package)
+                        .combine(environment.packages.no_sources_package)
                         .combine(no_sources_package),
                 )
                 .unwrap_or_default(),

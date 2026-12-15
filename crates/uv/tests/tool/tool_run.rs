@@ -1144,7 +1144,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
 /// Global flags make the package lists inactive. Extra environment names shouldn't force
 /// `uvx` to look up the installed tool on an index.
 #[test]
-fn tool_run_reuses_inactive_package_restrictions() {
+fn tool_run_reuses_inactive_package_restrictions() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let wheel = context
         .workspace_root
@@ -1154,10 +1154,20 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .arg("--offline")
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
-        .args(["--no-sources", "--no-sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher", "--no-sources"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c")
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-sources-package"].to_string(), @r#"["c"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
@@ -1172,6 +1182,8 @@ fn tool_run_reuses_inactive_package_restrictions() {
     ----- stdout -----
     Hi from the simple launcher!
     ");
+
+    Ok(())
 }
 
 /// Only the receipt names `a` as wheel-only. The upgrade makes it an
@@ -1236,7 +1248,12 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     context
         .tool_install()
         .arg("--offline")
-        .args(["--no-build-package", "simple-launcher", "--no-binary-package", "d"])
+        .args([
+            "--no-build-package",
+            "simple-launcher",
+            "--no-binary-package",
+            "d",
+        ])
         .args(["--no-sources-package", "f"])
         .arg(wheel)
         .assert()
@@ -1286,6 +1303,7 @@ fn tool_run_reuses_upgraded_package_lists() -> Result<()> {
         .tool_install()
         .args(["--offline", "--no-build-package", "a"])
         .args(["--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "e"])
         .arg(wheel)
         .assert()
         .success();
@@ -1293,6 +1311,7 @@ fn tool_run_reuses_upgraded_package_lists() -> Result<()> {
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-build-package = ["c"]
         no-binary-package = ["d"]
+        no-sources-package = ["f"]
     "#})?;
     context
         .tool_upgrade()
@@ -1300,6 +1319,7 @@ fn tool_run_reuses_upgraded_package_lists() -> Result<()> {
         .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "x")
         .args(["--binary", "--no-binary-package", "y"])
+        .args(["--no-sources-package", "z"])
         .assert()
         .success();
 
@@ -1308,12 +1328,14 @@ fn tool_run_reuses_upgraded_package_lists() -> Result<()> {
     let options = &receipt["tool"]["options"];
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["x", "a", "c"]"#);
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["y", "b", "d"]"#);
+    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["z", "e", "f"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
         .args(["--no-build-package", "x", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "y", "--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "z", "--no-sources-package", "e"])
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1723,6 +1745,7 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-build-package = []
         no-binary-package = ["y", "z", "a"]
+        no-sources-package = ["b", "c", "a"]
     "#})?;
     let wheel = context
         .workspace_root
@@ -1731,7 +1754,9 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
         .tool_install()
         .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "z")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c")
         .args(["--offline", "--no-binary-package", "a"])
+        .args(["--no-sources-package", "a"])
         .arg(wheel)
         .assert()
         .success();
@@ -1747,10 +1772,12 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
     let options = &receipt["tool"]["options"];
     assert_snapshot!(options["no-build-package"].to_string(), @"[]");
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a", "y", "z", "a"]"#);
+    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["a", "b", "c", "a"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "simple_launcher"])
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "z y a"), @"
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "z y a")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c b a"), @"
     exit_code: 0 (success)
     ----- stdout -----
     Hi from the simple launcher!
