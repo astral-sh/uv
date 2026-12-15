@@ -364,6 +364,15 @@ impl InstalledDist {
         }
     }
 
+    /// uv records `uv_build.json` for source builds. With
+    /// `--no-installer-metadata`, both that file and `INSTALLER` are absent,
+    /// so a missing build record alone cannot identify a prebuilt wheel.
+    pub fn is_prebuilt_wheel(&self) -> bool {
+        self.build_info().is_none()
+            && fs::read_to_string(self.install_path().join("INSTALLER"))
+                .is_ok_and(|installer| installer.trim() == "uv")
+    }
+
     /// Read the `direct_url.json` file from a `.dist-info` directory.
     fn read_direct_url(path: &Path) -> Result<Option<(DirectUrl, SafeUrl)>, InstalledDistError> {
         let path = path.join("direct_url.json");

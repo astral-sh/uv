@@ -686,7 +686,13 @@ fn tool_run_from_install_constraints() {
 /// restriction on it can change whether the tool can be built at all.
 #[test]
 fn tool_run_checks_build_dependencies() -> Result<()> {
-    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let context = uv_test::test_context!("3.13")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "b");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["c", "b"]
+    "#})?;
     let project = context.temp_dir.child("tool");
     project.child("pyproject.toml").write_str(indoc! {r#"
         [project]
@@ -718,11 +724,23 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
     context
         .tool_install()
         .args(["--offline", "./tool"])
+        .args(["--no-build-package", "a"])
         .assert()
         .success();
 
+    // The receipt lists the configured names in file order. The environment
+    // puts `b` first at resolution time, but the restrictions are identical.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build-package", "a"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--from", "./tool"])
+        .args(["--no-build-package", "a"])
         .args(["--no-binary-package", "basic-package"])
         .arg("simple_launcher"), @r"
     exit_code: 2 (failure)
@@ -734,6 +752,33 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
     ");
 
     Ok(())
+}
+
+/// Without installer metadata, even a prebuilt wheel is indistinguishable
+/// from a tool with dependencies that were only installed during a build.
+#[test]
+fn tool_run_without_installer_metadata() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-installer-metadata"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-binary-package", "basic-package"])
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
 }
 
 /// Repeating CLI or config restrictions in the environment still matches the tool's receipt.

@@ -2800,20 +2800,33 @@ impl ToolOptions {
         }
         let (options, build) = self.split_package_options(&BTreeSet::new());
         let (saved, saved_build) = receipt.clone().split_package_options(overrides);
-        options == saved
-            && installed.all(|dist| {
-                // Isolated build dependencies are absent from the installed
-                // environment, so a source build needs the full set of rules.
-                if dist.build_info().is_some() {
-                    return build == saved_build;
-                }
-                let name = dist.name();
-                build.no_build_package(name) == saved_build.no_build_package(name)
-                    && build.no_binary_package(name) == saved_build.no_binary_package(name)
-            })
+        if options != saved {
+            return false;
+        }
+        if build == saved_build {
+            return true;
+        }
+
+        // A source build may depend on packages that are only present in an
+        // isolated build environment. Ignore unrelated names only for wheels.
+        installed.all(|dist| {
+            let name = dist.name();
+            build.no_build_package(name) == saved_build.no_build_package(name)
+                && build.no_binary_package(name) == saved_build.no_binary_package(name)
+                && dist.is_prebuilt_wheel()
+        })
     }
 
     fn split_package_options(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
+        // Only the comparison is order-independent. Older versions of `uvx`
+        // compare the lists in the receipt in their original order.
+        for names in [&mut self.no_binary_package, &mut self.no_build_package]
+            .into_iter()
+            .flatten()
+        {
+            names.sort_unstable();
+            names.dedup();
+        }
         let mut options = ResolverInstallerOptions {
             no_build: self.no_build.take(),
             no_build_package: self.no_build_package.take(),
