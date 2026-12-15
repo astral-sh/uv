@@ -892,8 +892,9 @@ impl EnvVars {
     /// Requires a PEM-encoded certificate file (e.g., `certs.pem`, `ca-bundle.crt`). DER-encoded
     /// files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this file will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_DIR` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.1.14")]
     pub const SSL_CERT_FILE: &'static str = "SSL_CERT_FILE";
 
@@ -910,8 +911,9 @@ impl EnvVars {
     ///
     /// Only PEM-encoded files are supported, i.e., DER-encoded files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this directory will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_FILE` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.9.10")]
     pub const SSL_CERT_DIR: &'static str = "SSL_CERT_DIR";
 

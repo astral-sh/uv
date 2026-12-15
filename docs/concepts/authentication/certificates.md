@@ -53,13 +53,12 @@ dangling symlinks.
 
 DER-encoded files are not supported.
 
-When set to non-empty values, these environment variables **override** the default certificate
-source entirely — only the provided certificates will be trusted. If a configured file or directory
-does not exist or contains no valid certificates, no default certificates will be trusted.
+`SSL_CERT_FILE` can point to a single certificate or a bundle. `SSL_CERT_DIR` can list multiple
+directories. If you set both variables, uv combines the valid certificates from the file and all
+listed directories.
 
-`SSL_CERT_FILE` can point to a single certificate or a bundle containing multiple certificates.
-`SSL_CERT_DIR` can include multiple directory entries; uv will load all valid certificates from each
-directory.
+A non-empty value for either variable **overrides** the default certificate source. If a path
+is missing or contains no valid certificates, uv does not fall back to the default roots.
 
 If client certificate authentication (mTLS) is desired, set the
 [`SSL_CLIENT_CERT`](../../reference/environment.md#ssl_client_cert) environment variable to the path
