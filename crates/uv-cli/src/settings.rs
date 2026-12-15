@@ -4754,8 +4754,8 @@ impl PipSettings {
         let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
         let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
         let env = BuildOptions::new(
-            NoBinary::from_pip_config(env_no_binary, env_binary_packages.unwrap_or_default()),
-            NoBuild::from_pip_config(env_no_build, env_build_packages.unwrap_or_default()),
+            NoBinary::from_args(env_no_binary, env_binary_packages.unwrap_or_default()),
+            NoBuild::from_args(env_no_build, env_build_packages.unwrap_or_default()),
         );
         let cli = BuildOptions::new(
             NoBinary::from_pip_args(cli_no_binary),
@@ -4800,11 +4800,11 @@ impl PipSettings {
             no_binary = no_binary.or(file.top_level_no_binary);
             no_build = no_build.or(file.top_level_no_build);
             top_level.push(BuildOptions::new(
-                NoBinary::from_pip_config(
+                NoBinary::from_args(
                     no_binary,
                     file.top_level_no_binary_package.unwrap_or_default(),
                 ),
-                NoBuild::from_pip_config(
+                NoBuild::from_args(
                     no_build,
                     file.top_level_no_build_package.unwrap_or_default(),
                 ),

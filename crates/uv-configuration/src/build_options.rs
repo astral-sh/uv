@@ -34,6 +34,31 @@ impl BuildOptions {
         }
     }
 
+    /// Resolve the build options for commands outside the pip interface.
+    /// A global ban makes its own package list redundant, except where both
+    /// lists name a package. Dropping that name would turn the opposing ban
+    /// into an exception and allow a format the user explicitly disabled.
+    pub fn from_args(
+        no_binary: Option<bool>,
+        no_binary_package: Vec<PackageName>,
+        no_build: Option<bool>,
+        no_build_package: Vec<PackageName>,
+    ) -> Self {
+        let mut no_binary = NoBinary::from_args(no_binary, no_binary_package);
+        let mut no_build = NoBuild::from_args(no_build, no_build_package);
+        if no_binary.all {
+            no_binary
+                .packages
+                .retain(|name| no_build.packages.contains(name));
+        }
+        if no_build.all {
+            no_build
+                .packages
+                .retain(|name| no_binary.packages.contains(name));
+        }
+        Self::new(no_binary, no_build)
+    }
+
     #[must_use]
     fn combine(self, no_binary: NoBinary, no_build: NoBuild) -> Self {
         Self {
@@ -160,27 +185,8 @@ pub struct NoBinary {
 }
 
 impl NoBinary {
-    fn all() -> Self {
-        Self {
-            all: true,
-            packages: Vec::new(),
-        }
-    }
-
-    pub fn from_args(no_binary: Option<bool>, no_binary_package: Vec<PackageName>) -> Self {
-        match no_binary {
-            Some(true) => Self::all(),
-            Some(false) => Self::default(),
-            None => Self {
-                all: false,
-                packages: no_binary_package,
-            },
-        }
-    }
-
-    /// Pip can combine a global default with a named restriction from the same input.
-    /// An explicit `false` clears both.
-    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+    /// An explicit `false` clears both the default and any package restrictions.
+    pub fn from_args(all: Option<bool>, packages: Vec<PackageName>) -> Self {
         match all {
             Some(false) => Self::default(),
             all => Self {
@@ -224,20 +230,8 @@ impl NoBuild {
         }
     }
 
-    pub fn from_args(no_build: Option<bool>, no_build_package: Vec<PackageName>) -> Self {
-        match no_build {
-            Some(true) => Self::all(),
-            Some(false) => Self::default(),
-            None => Self {
-                all: false,
-                packages: no_build_package,
-            },
-        }
-    }
-
-    /// Pip can combine a global default with a named restriction from the same input.
-    /// An explicit `false` clears both.
-    pub fn from_pip_config(all: Option<bool>, packages: Vec<PackageName>) -> Self {
+    /// An explicit `false` clears both the default and any package restrictions.
+    pub fn from_args(all: Option<bool>, packages: Vec<PackageName>) -> Self {
         match all {
             Some(false) => Self::default(),
             all => Self {
@@ -324,8 +318,8 @@ mod tests {
         let both = PackageName::from_str("both")?;
         let other = PackageName::from_str("other")?;
         let options = BuildOptions::new(
-            NoBinary::from_pip_config(Some(true), vec![source.clone(), both.clone()]),
-            NoBuild::from_pip_config(Some(true), vec![wheel.clone(), both.clone()]),
+            NoBinary::from_args(Some(true), vec![source.clone(), both.clone()]),
+            NoBuild::from_args(Some(true), vec![wheel.clone(), both.clone()]),
         );
 
         // Each named rule overrides the opposite default.
@@ -349,12 +343,12 @@ mod tests {
         let inherited = PackageName::from_str("inherited")?;
         let explicit = PackageName::from_str("explicit")?;
         let cli = BuildOptions::new(
-            NoBinary::all(),
-            NoBuild::from_pip_config(None, vec![explicit.clone()]),
+            NoBinary::from_args(Some(true), Vec::new()),
+            NoBuild::from_args(None, vec![explicit.clone()]),
         );
         let environment = BuildOptions::new(
             NoBinary::default(),
-            NoBuild::from_pip_config(Some(true), vec![inherited.clone(), explicit.clone()]),
+            NoBuild::from_args(Some(true), vec![inherited.clone(), explicit.clone()]),
         );
         let settings = PipBuildOptions {
             cli,
@@ -362,7 +356,7 @@ mod tests {
             ..PipBuildOptions::default()
         };
         let options = settings.resolve(
-            NoBinary::from_pip_config(None, vec![inherited.clone()]),
+            NoBinary::from_args(None, vec![inherited.clone()]),
             NoBuild::default(),
         );
         assert!(options.no_build_package(&explicit));

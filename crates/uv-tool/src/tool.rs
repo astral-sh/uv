@@ -51,6 +51,33 @@ pub struct ToolBuildDefaults {
     pub build_overrides: BTreeSet<PackageName>,
 }
 
+impl ToolBuildDefaults {
+    /// Older updaters only see `[tool.options]`. Write the resets there too so
+    /// they can't re-enable configured exceptions when rewriting the receipt.
+    fn receipt_options(&self, options: ToolOptions) -> ToolOptionsWire {
+        let mut options = ToolOptionsWire::from(options);
+        if self.reset_no_build {
+            options.no_build = Some(false);
+        }
+        if self.reset_no_binary {
+            options.no_binary = Some(false);
+        }
+        options
+    }
+
+    /// A reset marked on `[tool]` applies only to inherited settings. Keep the
+    /// package rules in this receipt active for upgrades and `uvx` reuse.
+    fn effective_options(&self, mut options: ToolOptionsWire) -> ToolOptions {
+        if self.reset_no_build {
+            options.no_build = None;
+        }
+        if self.reset_no_binary {
+            options.no_binary = None;
+        }
+        options.into()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct ToolWire {
@@ -97,7 +124,7 @@ impl From<Tool> for ToolWire {
             build_constraint_dependencies: tool.build_constraints,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.options.into(),
+            options: tool.build_defaults.receipt_options(tool.options),
             build_defaults: tool.build_defaults,
         }
     }
@@ -122,7 +149,7 @@ impl TryFrom<ToolWire> for Tool {
             build_constraints: tool.build_constraint_dependencies,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.options.into(),
+            options: tool.build_defaults.effective_options(tool.options),
             build_defaults: tool.build_defaults,
         })
     }
@@ -381,9 +408,12 @@ impl Tool {
             );
         }
 
-        if self.options != ToolOptions::default() {
+        if self.options != ToolOptions::default()
+            || self.build_defaults.reset_no_build
+            || self.build_defaults.reset_no_binary
+        {
             let serialized = serde::Serialize::serialize(
-                &ToolOptionsWire::from(self.options.clone()),
+                &self.build_defaults.receipt_options(self.options.clone()),
                 toml_edit::ser::ValueSerializer::new(),
             )?;
             let Value::InlineTable(serialized) = serialized else {

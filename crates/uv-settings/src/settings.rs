@@ -9,10 +9,10 @@ use uv_cache_info::CacheKey;
 use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
-    CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
-    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
-    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
-    Upgrade, serialize_exclude_newer_package_with_spans,
+    BuildOptions, CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy,
+    IndexStrategy, KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage,
+    ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost,
+    TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -748,13 +748,20 @@ pub struct ResolverInstallerOptions {
     pub no_binary_package: Option<Vec<PackageName>>,
 }
 
-/// Sort and deduplicate package restrictions so repeated upgrades don't append
-/// copies of the same names to the tool receipt.
+/// Keep the first occurrence of each package. Older versions of `uvx` compare
+/// the order of the package names in the receipt with the command line.
 fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
     let mut packages = packages.filter(|names| !names.is_empty())?;
+    let mut seen = BTreeSet::new();
+    packages.retain(|name| seen.insert(name.clone()));
+    Some(packages)
+}
+
+fn sorted_package_names(packages: Option<Vec<PackageName>>) -> Vec<PackageName> {
+    let mut packages = packages.unwrap_or_default();
     packages.sort_unstable();
     packages.dedup();
-    Some(packages)
+    packages
 }
 
 impl ResolverInstallerOptions {
@@ -2570,9 +2577,9 @@ pub struct ToolOptionsWire {
     compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
-    no_build: Option<bool>,
+    pub no_build: Option<bool>,
     no_build_package: Option<Vec<PackageName>>,
-    no_binary: Option<bool>,
+    pub no_binary: Option<bool>,
     no_binary_package: Option<Vec<PackageName>>,
     torch_backend: Option<TorchMode>,
 }
@@ -2584,12 +2591,14 @@ impl ToolOptions {
         &self == receipt || self.normalized_for_reuse() == receipt.clone().normalized_for_reuse()
     }
 
-    fn normalized_for_reuse(mut self) -> Self {
-        self.no_build_package =
-            normalize_package_names(self.no_build_package.filter(|_| self.no_build.is_none()));
-        self.no_binary_package =
-            normalize_package_names(self.no_binary_package.filter(|_| self.no_binary.is_none()));
-        self
+    fn normalized_for_reuse(mut self) -> (Self, BuildOptions) {
+        let build_options = BuildOptions::from_args(
+            self.no_binary.take(),
+            sorted_package_names(self.no_binary_package.take()),
+            self.no_build.take(),
+            sorted_package_names(self.no_build_package.take()),
+        );
+        (self, build_options)
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.

@@ -767,7 +767,7 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     context
         .tool_upgrade()
         .args(["--offline", "simple-launcher"])
-        .args(["--no-build-package", "a", "--no-binary-package", "c"])
+        .args(["--no-build-package", "z", "--no-binary-package", "y"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "b")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "d")
         .assert()
@@ -776,18 +776,57 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert_snapshot!(options["no-build-package"].to_string(), @r#"["a", "b"]"#);
-    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["c", "d"]"#);
+    // Older versions of `uvx` compare the lists in input order.
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["z", "b"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["y", "d"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
-        .args(["--no-build-package", "b", "--no-build-package", "a"])
-        .args(["--no-binary-package", "d", "--no-binary-package", "c"])
+        .args(["--no-build-package", "b", "--no-build-package", "z"])
+        .args(["--no-binary-package", "d", "--no-binary-package", "y"])
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
     Hi from the simple launcher!
     ");
+    Ok(())
+}
+
+/// A configured reset and an absent build ban both permit builds when no named
+/// restrictions remain. `uvx` should reuse the installed tool in either case.
+#[test]
+fn tool_run_reuses_equivalent_build_defaults() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-build = false")?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build-package", "dep"])
+        .arg(wheel)
+        .assert()
+        .success();
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher", "--no-binary-package", "dep"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-binary-package", "dep"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "dep")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
     Ok(())
 }
 
@@ -839,8 +878,11 @@ fn tool_run_reuses_package_overrides_after_upgrade() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert!(options.get("no-build").is_none());
-    assert!(options.get("no-binary").is_none());
+    // Older updaters must still see the resets in `[tool.options]`.
+    assert_eq!(options["no-build"].as_bool(), Some(false));
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
+    assert_eq!(receipt["tool"]["reset-no-build"].as_bool(), Some(true));
+    assert_eq!(receipt["tool"]["reset-no-binary"].as_bool(), Some(true));
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["dep"]"#);
 

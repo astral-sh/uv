@@ -1106,7 +1106,8 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert!(options.get("no-binary").is_none());
+    assert_eq!(receipt["tool"]["reset-no-binary"].as_bool(), Some(true));
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
 
@@ -1190,6 +1191,45 @@ fn tool_upgrade_respects_new_build_restriction() -> Result<()> {
              And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
 
     hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
+/// Adding a global build ban must not turn an inherited wheel ban into an
+/// exception for a package whose source builds the user explicitly disabled.
+#[test]
+fn tool_upgrade_respects_saved_build_restriction() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
     ");
 
     Ok(())
