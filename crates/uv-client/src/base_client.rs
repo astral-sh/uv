@@ -110,7 +110,7 @@ pub struct BaseClientBuilder<'a> {
     keyring: KeyringProviderType,
     preview: Preview,
     allow_insecure_host: Vec<TrustedHost>,
-    system_certs: bool,
+    tls_ca_stores: TlsCaStores,
     custom_certificates: Option<Certificates>,
     retries: u32,
     connectivity: Connectivity,
@@ -223,7 +223,7 @@ impl Default for BaseClientBuilder<'_> {
             keyring: KeyringProviderType::default(),
             preview: Preview::default(),
             allow_insecure_host: vec![],
-            system_certs: false,
+            tls_ca_stores: TlsCaStores::WebPki,
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
@@ -255,7 +255,7 @@ impl Default for BaseClientBuilder<'_> {
 impl<'a> BaseClientBuilder<'a> {
     pub fn new(
         connectivity: Connectivity,
-        system_certs: bool,
+        tls_ca_stores: TlsCaStores,
         allow_insecure_host: Vec<TrustedHost>,
         preview: Preview,
         read_timeout: Duration,
@@ -265,7 +265,7 @@ impl<'a> BaseClientBuilder<'a> {
         Self {
             preview,
             allow_insecure_host,
-            system_certs,
+            tls_ca_stores,
             retries,
             connectivity,
             read_timeout,
@@ -340,8 +340,8 @@ impl<'a> BaseClientBuilder<'a> {
     }
 
     #[must_use]
-    pub fn with_system_certs(mut self, system_certs: bool) -> Self {
-        self.system_certs = system_certs;
+    pub fn with_tls_ca_stores(mut self, stores: TlsCaStores) -> Self {
+        self.tls_ca_stores = stores;
         self
     }
 
@@ -585,10 +585,8 @@ impl<'a> BaseClientBuilder<'a> {
             .map(Certificates::to_reqwest_certs);
         let certificate_source = if custom_certs.is_some() {
             CertificateSource::Custom
-        } else if self.system_certs {
-            CertificateSource::System
         } else {
-            CertificateSource::WebPki
+            CertificateSource::Stores(self.tls_ca_stores)
         };
 
         // Create a secure client that validates certificates.
@@ -652,13 +650,18 @@ impl<'a> BaseClientBuilder<'a> {
         //
         // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
         // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder = if let Some(custom_certs) = custom_certs {
-            client_builder.tls_certs_only(custom_certs)
-        } else if self.system_certs {
-            client_builder
-        } else {
-            client_builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs())
-        };
+        let client_builder =
+            if let Some(custom_certs) = custom_certs {
+                client_builder.tls_certs_only(custom_certs)
+            } else {
+                match self.tls_ca_stores {
+                    TlsCaStores::System => client_builder,
+                    TlsCaStores::WebPki => client_builder
+                        .tls_certs_only(Certificates::webpki_roots().to_reqwest_certs()),
+                    TlsCaStores::SystemAndWebPki => client_builder
+                        .tls_certs_merge(Certificates::webpki_roots().to_reqwest_certs()),
+                }
+            };
 
         // Configure mTLS.
         let client_builder = if let Some(ssl_client_cert) = env::var_os(EnvVars::SSL_CLIENT_CERT) {
@@ -793,13 +796,29 @@ pub struct BaseClient {
     cache_read_runtime: Arc<CacheReadRuntime>,
 }
 
+/// The CA stores to trust when no custom certificates are configured.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TlsCaStores {
+    System,
+    WebPki,
+    SystemAndWebPki,
+}
+
+impl TlsCaStores {
+    /// The `system-certs` setting selects exactly one store.
+    pub const fn from_system_certs(system_certs: bool) -> Self {
+        if system_certs {
+            Self::System
+        } else {
+            Self::WebPki
+        }
+    }
+}
+
 /// The certificate roots used by a [`BaseClient`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CertificateSource {
-    /// The system certificate roots.
-    System,
-    /// The bundled `WebPKI` certificate roots.
-    WebPki,
+    Stores(TlsCaStores),
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.

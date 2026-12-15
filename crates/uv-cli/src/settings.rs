@@ -15,7 +15,7 @@ use rustc_hash::FxHashSet;
 use uv_audit::{VulnerabilityID, VulnerabilityServiceFormat};
 use uv_auth::Service;
 use uv_cache::{CacheArgs, Refresh};
-use uv_client::{Certificates, Connectivity, MetadataRangeRequest};
+use uv_client::{Certificates, Connectivity, MetadataRangeRequest, TlsCaStores};
 use uv_configuration::{
     ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BuildIsolation, BuildOptions,
     Concurrency, DependencyGroups, DependencyMode, DevMode, DryRun, EditableMode, EnvFile,
@@ -47,7 +47,8 @@ use uv_settings::{
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
     PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
+    ResolverInstallerSettings, ResolverSettings, TlsCaStore, resolve_build_hash_checking,
+    resolve_prerelease,
 };
 use uv_static::EnvVars;
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -280,7 +281,7 @@ pub fn resolve_preview(
 pub struct NetworkSettings {
     pub connectivity: Connectivity,
     offline: Flag,
-    pub system_certs: bool,
+    pub tls_ca_stores: TlsCaStores,
     pub custom_certificates: Option<Certificates>,
     pub http_proxy: Option<ProxyUrl>,
     pub https_proxy: Option<ProxyUrl>,
@@ -293,7 +294,6 @@ pub struct NetworkSettings {
 }
 
 impl NetworkSettings {
-    #[allow(deprecated)]
     fn resolve(
         args: &GlobalArgs,
         workspace: Option<&FilesystemOptions>,
@@ -328,55 +328,7 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        if args.native_tls {
-            warn_user_once!(
-                "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--system-certs` instead."
-            );
-        }
-        if args.no_native_tls {
-            warn_user_once!(
-                "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead."
-            );
-        }
-        if environment.native_tls.value.is_some() && environment.system_certs.value.is_none() {
-            warn_user_once!(
-                "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
-            );
-        }
-        if let Some(workspace) = workspace
-            && workspace.globals.native_tls.is_some()
-            && workspace.globals.system_certs.is_none()
-        {
-            warn_user_once!(
-                "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
-            );
-        }
-
-        // Resolve whether to use system certificates.
-        //
-        // `--native-tls` is a legacy alias for `--system-certs` — it enables system certificates
-        // but does NOT change the TLS backend. Any explicit CLI setting should take precedence
-        // over environment variables and workspace configuration, regardless of which spelling is
-        // used.
-        let system_certs =
-            if let Some(value) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
-                value
-            } else if let Some(value) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
-                value
-            } else if let Some(value) = environment.system_certs.value {
-                value
-            } else if let Some(value) = environment.native_tls.value {
-                value
-            } else {
-                workspace
-                    .and_then(|workspace| {
-                        workspace
-                            .globals
-                            .system_certs
-                            .or(workspace.globals.native_tls)
-                    })
-                    .unwrap_or(false)
-            };
+        let tls_ca_stores = resolve_tls_ca_stores(args, workspace, environment)?;
 
         let allow_insecure_host = args
             .allow_insecure_host
@@ -407,7 +359,7 @@ impl NetworkSettings {
         Ok(Self {
             connectivity,
             offline,
-            system_certs,
+            tls_ca_stores,
             custom_certificates,
             http_proxy,
             https_proxy,
@@ -436,6 +388,77 @@ impl NetworkSettings {
         }
         Ok(())
     }
+}
+
+#[expect(deprecated)]
+fn resolve_tls_ca_stores(
+    args: &GlobalArgs,
+    workspace: Option<&FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> anyhow::Result<TlsCaStores> {
+    if args.native_tls {
+        warn_user_once!(
+            "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--system-certs` instead."
+        );
+    }
+    if args.no_native_tls {
+        warn_user_once!(
+            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead."
+        );
+    }
+    if environment.native_tls.is_some() {
+        warn_user_once!(
+            "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
+        );
+    }
+    if let Some(workspace) = workspace
+        && workspace.globals.native_tls.is_some()
+        && workspace.globals.system_certs.is_none()
+    {
+        warn_user_once!(
+            "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
+        );
+    }
+
+    // Global flags can appear on either side of a subcommand. Clap only checks
+    // conflicts between arguments at the same level.
+    if let Some(stores) = &args.tls_ca_store {
+        for (enabled, name) in [
+            (args.system_certs, "system-certs"),
+            (args.no_system_certs, "no-system-certs"),
+            (args.native_tls, "native-tls"),
+            (args.no_native_tls, "no-native-tls"),
+        ] {
+            if enabled {
+                check_conflicts(Flag::from_cli("tls-ca-store"), Flag::from_cli(name))?;
+            }
+        }
+        return Ok(TlsCaStore::resolve(stores));
+    }
+
+    if let Some(system) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
+        return Ok(TlsCaStores::from_system_certs(system));
+    }
+    if let Some(system) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
+        return Ok(TlsCaStores::from_system_certs(system));
+    }
+    if let Some(stores) = environment.tls_ca_stores()? {
+        return Ok(stores);
+    }
+
+    let system = environment
+        .system_certs
+        .or(environment.native_tls)
+        .or_else(|| {
+            workspace.and_then(|workspace| {
+                workspace
+                    .globals
+                    .system_certs
+                    .or(workspace.globals.native_tls)
+            })
+        })
+        .unwrap_or(false);
+    Ok(TlsCaStores::from_system_certs(system))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.

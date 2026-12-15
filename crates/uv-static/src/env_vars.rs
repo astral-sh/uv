@@ -164,6 +164,18 @@ impl EnvVars {
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
 
+    /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
+    /// system store or `webpki` to use the bundled Mozilla roots. Both `mozilla` and `bundled`
+    /// are aliases for `webpki`.
+    ///
+    /// To trust both stores, set `UV_TLS_CA_STORE=system,webpki`. Use this combination with
+    /// caution, as it can restore trust in roots removed from the system store.
+    ///
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA bundles override the
+    /// selected stores.
+    #[attr_added_in("next release")]
+    pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
+
     /// Equivalent to the `--index-strategy` command-line argument.
     ///
     /// For example, if set to `unsafe-best-match`, uv will consider versions of a given package

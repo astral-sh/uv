@@ -10,7 +10,7 @@ use reqwest::Response;
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::base_client::CertificateSource;
+use crate::base_client::{CertificateSource, TlsCaStores};
 use crate::middleware::OfflineError;
 use crate::{FlatIndexError, html};
 use uv_cache::Error as CacheError;
@@ -452,8 +452,9 @@ impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         if self.suggests_system_certs() {
             Hints::from(format!(
-                "Consider enabling use of system TLS certificates with the `{}` command-line flag",
-                "--system-certs".green()
+                "To use the system CA store, replace any `--no-system-certs` or `--tls-ca-store` \
+                 flags with `{}`.",
+                "--tls-ca-store system".green()
             ))
         } else {
             Hints::none()
@@ -681,7 +682,7 @@ impl WrappedReqwestError {
         matches!(
             self.context.as_deref(),
             Some(WrappedReqwestErrorContext::TlsCertificateSource(
-                CertificateSource::WebPki
+                CertificateSource::Stores(TlsCaStores::WebPki)
             ))
         )
     }

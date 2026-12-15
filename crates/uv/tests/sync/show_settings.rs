@@ -20,6 +20,9 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env_remove(EnvVars::UV_NATIVE_TLS)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -49,7 +52,7 @@ fn show_settings_returns_before_running_commands() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -186,7 +189,7 @@ fn pip_compile_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -401,7 +404,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -596,7 +599,7 @@ fn pip_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -792,7 +795,7 @@ fn lock_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -924,7 +927,7 @@ fn version_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -1071,7 +1074,7 @@ fn tool_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
+            tls_ca_stores: WebPki,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -5107,8 +5110,8 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
          network_settings: NetworkSettings {
              connectivity: Online,
              offline: Disabled,
-    -        system_certs: false,
-    +        system_certs: true,
+    -        tls_ca_stores: WebPki,
+    +        tls_ca_stores: System,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5149,6 +5152,91 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[test]
+fn tls_ca_store() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command()).args(["cache", "dir", "--show-settings"])
+    );
+
+    let both = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system,webpki"]), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        tls_ca_stores: WebPki,
+    +        tls_ca_stores: SystemAndWebPki,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &both, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env(EnvVars::UV_TLS_CA_STORE, "bundled,system")
+        .env(EnvVars::UV_SYSTEM_CERTS, "1"), @"");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "mozilla"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system"), @"");
+}
+
+#[test]
+fn tls_ca_store_cli_overrides_environment() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let system = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--system-certs")
+    );
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system,webpki"), @"");
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--system-certs")
+        .env(EnvVars::UV_TLS_CA_STORE, "webpki"), @"");
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::UV_TLS_CA_STORE, "unknown"), @"");
+}
+
+#[test]
+fn tls_ca_store_conflicts_with_system_certs_across_subcommands() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), add_shared_args(context.command())
+        .args(["--no-system-certs", "cache", "dir", "--tls-ca-store", "system"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: the argument `--tls-ca-store` cannot be used with `--no-system-certs`
+    ");
+}
+
+#[test]
+fn tls_ca_store_invalid_env_store() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .args(["cache", "dir"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system,unknown"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_TLS_CA_STORE` with invalid value `system,unknown`: unknown CA store `unknown`, expected `system` or `webpki` (aliases `mozilla` and `bundled`)
+    ");
 }
 
 /// Track the interactions between `upgrade` and `upgrade-package` across the `uv pip` CLI and a
