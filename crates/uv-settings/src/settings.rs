@@ -747,14 +747,13 @@ pub struct ResolverInstallerOptions {
     pub no_binary_package: Option<Vec<PackageName>>,
 }
 
-/// A named CLI restriction overrides the opposite restriction for that package.
-fn without_packages(
-    packages: Option<Vec<PackageName>>,
-    overrides: &[PackageName],
-) -> Option<Vec<PackageName>> {
-    let mut packages = packages?;
-    packages.retain(|name| !overrides.contains(name));
-    (!packages.is_empty()).then_some(packages)
+/// Sort and deduplicate package restrictions so repeated upgrades don't append
+/// copies of the same names to the tool receipt.
+fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
+    let mut packages = packages.filter(|names| !names.is_empty())?;
+    packages.sort_unstable();
+    packages.dedup();
+    Some(packages)
 }
 
 impl ResolverInstallerOptions {
@@ -770,7 +769,9 @@ impl ResolverInstallerOptions {
                 defaults.no_build = None;
                 defaults.no_build_package = None;
             }
-            defaults.no_binary_package = without_packages(defaults.no_binary_package, names);
+            if let Some(packages) = &mut defaults.no_binary_package {
+                packages.retain(|name| !names.contains(name));
+            }
         }
         if self.no_binary != Some(false)
             && let Some(names) = &self.no_binary_package
@@ -779,9 +780,14 @@ impl ResolverInstallerOptions {
                 defaults.no_binary = None;
                 defaults.no_binary_package = None;
             }
-            defaults.no_build_package = without_packages(defaults.no_build_package, names);
+            if let Some(packages) = &mut defaults.no_build_package {
+                packages.retain(|name| !names.contains(name));
+            }
         }
-        self.combine(defaults)
+        let mut options = self.combine(defaults);
+        options.no_build_package = normalize_package_names(options.no_build_package);
+        options.no_binary_package = normalize_package_names(options.no_binary_package);
+        options
     }
 
     /// Resolve the [`ResolverInstallerOptions`] relative to the given root directory.
@@ -2549,6 +2555,30 @@ pub struct ToolOptionsWire {
 }
 
 impl ToolOptions {
+    /// Check if `uvx` can reuse the installed tool. Older receipts can contain duplicate
+    /// names, empty lists, or package lists ignored by a global flag.
+    pub fn matches_for_reuse(self, receipt: &Self) -> bool {
+        &self == receipt || self.normalized_for_reuse() == receipt.clone().normalized_for_reuse()
+    }
+
+    fn normalized_for_reuse(mut self) -> Self {
+        self.no_build_package =
+            normalize_package_names(self.no_build_package.filter(|_| self.no_build.is_none()));
+        self.no_binary_package =
+            normalize_package_names(self.no_binary_package.filter(|_| self.no_binary.is_none()));
+        self
+    }
+
+    /// A named CLI rule overrides a saved `--build` or `--binary` for this upgrade.
+    /// Keep the saved reset for subsequent upgrades so it still suppresses unrelated
+    /// package rules from configuration. An explicit global flag replaces the reset.
+    #[must_use]
+    pub fn with_build_defaults_from(mut self, receipt: &Self) -> Self {
+        self.no_build = self.no_build.or(receipt.no_build);
+        self.no_binary = self.no_binary.or(receipt.no_binary);
+        self
+    }
+
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
     pub fn from_options(value: ResolverInstallerOptions, locations: &IndexLocations) -> Self {
         Self {

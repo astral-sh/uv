@@ -1196,22 +1196,21 @@ impl ToolUpgradeSettings {
             sources,
         };
 
-        let args =
-            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?;
+        // Keep named CLI restrictions separate until each tool's receipt is available.
+        let args = apply_resolver_installer_env_defaults(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            environment,
+        );
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
-
-        // Keep the CLI separate so each tool's receipt can supply its own defaults.
-        let (args, filesystem) =
-            apply_resolver_installer_env_defaults(args, filesystem, environment);
 
         Ok(Self {
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
             args,
-            filesystem,
+            filesystem: configured_resolver_installer_options(filesystem, environment),
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -4433,30 +4432,11 @@ fn combine_resolver_installer_options(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
-    let (args, configured) = apply_resolver_installer_env_defaults(args, filesystem, environment);
-    args.combine_with_defaults(configured)
-}
-
-/// Collect the package names to append to a CLI list, if any.
-///
-/// `uvx` compares these lists verbatim with the installed tool's receipt. With no CLI list,
-/// receipts include both the environment and configuration. With a CLI list, only add
-/// environment entries that change which packages are restricted.
-fn package_defaults(
-    global: Option<bool>,
-    cli: Option<&[PackageName]>,
-    mut environment: Option<Vec<PackageName>>,
-    configured: Option<Vec<PackageName>>,
-) -> Option<Vec<PackageName>> {
-    if let (Some(cli), Some(environment)) = (cli, &mut environment) {
-        // Either value of the global flag makes the package list inactive.
-        if global.is_some() {
-            return configured;
-        }
-        let configured = configured.as_deref().unwrap_or_default();
-        environment.retain(|name| !cli.contains(name) && !configured.contains(name));
-    }
-    environment.combine(configured)
+    let args = apply_resolver_installer_env_defaults(args, environment);
+    args.combine_with_defaults(configured_resolver_installer_options(
+        filesystem,
+        environment,
+    ))
 }
 
 fn configured_resolver_installer_options(
@@ -4469,16 +4449,22 @@ fn configured_resolver_installer_options(
         .unwrap_or_default();
     ResolverInstallerOptions {
         indexes: environment.indexes.clone().combine(options.indexes),
+        no_build_package: environment
+            .no_build_package
+            .clone()
+            .combine(options.no_build_package),
+        no_binary_package: environment
+            .no_binary_package
+            .clone()
+            .combine(options.no_binary_package),
         ..options
     }
 }
 
 fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
-    filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
-) -> (ResolverInstallerOptions, ResolverInstallerOptions) {
-    let mut configured = configured_resolver_installer_options(filesystem, environment);
+) -> ResolverInstallerOptions {
     options.variants_target = options
         .variants_target
         .or_else(|| environment.variants_target.clone());
@@ -4488,20 +4474,7 @@ fn apply_resolver_installer_env_defaults(
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());
-
-    configured.no_binary_package = package_defaults(
-        options.no_binary.or(configured.no_binary),
-        options.no_binary_package.as_deref(),
-        environment.no_binary_package.clone(),
-        configured.no_binary_package,
-    );
-    configured.no_build_package = package_defaults(
-        options.no_build.or(configured.no_build),
-        options.no_build_package.as_deref(),
-        environment.no_build_package.clone(),
-        configured.no_build_package,
-    );
-    (options, configured)
+    options
 }
 
 /// The resolved settings to use for an invocation of the `pip` CLI.
