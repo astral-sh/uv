@@ -4690,6 +4690,20 @@ impl PipSettings {
             .unwrap_or_default();
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
+        let build_options = BuildOptions::new(
+            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(NoBinary::from_args(
+                top_level_no_binary,
+                top_level_no_binary_package.unwrap_or_default(),
+            )),
+            NoBuild::from_pip_args(
+                only_binary.unwrap_or_default(),
+                no_build.unwrap_or_default(),
+            )
+            .combine(NoBuild::from_args(
+                top_level_no_build,
+                top_level_no_build_package.unwrap_or_default(),
+            )),
+        );
         let no_sources = no_sources.combine(top_level_no_sources);
         let no_sources_package = no_sources_package.combine(top_level_no_sources_package);
         let upgrade = upgrade.combine(top_level_upgrade);
@@ -4895,20 +4909,10 @@ impl PipSettings {
                 reinstall_package.unwrap_or_default(),
             ))
             .unwrap_or_default(),
-            build_options: BuildOptions::new(
-                NoBinary::from_pip_args(args.no_binary.combine(no_binary).unwrap_or_default())
-                    .combine(NoBinary::from_args(
-                        top_level_no_binary,
-                        top_level_no_binary_package.unwrap_or_default(),
-                    )),
-                NoBuild::from_pip_args(
-                    args.only_binary.combine(only_binary).unwrap_or_default(),
-                    args.no_build.combine(no_build).unwrap_or_default(),
-                )
-                .combine(NoBuild::from_args(
-                    top_level_no_build,
-                    top_level_no_build_package.unwrap_or_default(),
-                )),
+            build_options: build_options.with_pip_overrides(
+                args.no_binary.unwrap_or_default(),
+                args.only_binary.unwrap_or_default(),
+                args.no_build,
             ),
             install_mirrors: environment
                 .install_mirrors

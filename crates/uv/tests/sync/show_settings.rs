@@ -5621,6 +5621,40 @@ fn build_isolation_override() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A reset clears inherited restrictions but keeps packages named after it.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_policy_reset() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let expected = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .args(["anyio", "--show-settings"])
+            .args(["--no-binary", "anyio"])
+            .args(["--only-binary", "idna"])
+    );
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(indoc::indoc! {r#"
+        no-binary = true
+        no-build = true
+
+        [pip]
+        no-binary = [":all:"]
+        only-binary = [":all:"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .args(["anyio", "--show-settings"])
+        .args(["--no-binary", ":none:,anyio"])
+        .args(["--only-binary", ":none:,idna"]), @"");
+
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     windows,

@@ -28,6 +28,31 @@ impl BuildOptions {
         }
     }
 
+    /// Apply a higher-priority set of pip build options to the current defaults.
+    #[must_use]
+    pub fn with_pip_overrides(
+        mut self,
+        no_binary: Vec<PackageNameSpecifier>,
+        only_binary: Vec<PackageNameSpecifier>,
+        no_build: Option<bool>,
+    ) -> Self {
+        // Check for resets before parsing, since `:none:,foo` and `foo` produce the same list.
+        let reset_binary = resets_build_policy(&no_binary);
+        let reset_build = no_build.is_some() || resets_build_policy(&only_binary);
+        let overrides = Self::new(
+            NoBinary::from_pip_args(no_binary),
+            NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default()),
+        );
+
+        if reset_binary {
+            self.no_binary = NoBinary::None;
+        }
+        if reset_build {
+            self.no_build = NoBuild::None;
+        }
+        overrides.combine(self.no_binary, self.no_build)
+    }
+
     #[must_use]
     pub fn combine(self, no_binary: NoBinary, no_build: NoBuild) -> Self {
         Self {
@@ -80,6 +105,14 @@ impl BuildOptions {
     pub fn no_binary(&self) -> &NoBinary {
         &self.no_binary
     }
+}
+
+/// Whether the pip specifiers replace the inherited package selection.
+fn resets_build_policy(specifiers: &[PackageNameSpecifier]) -> bool {
+    specifiers.iter().any(|specifier| match specifier {
+        PackageNameSpecifier::None | PackageNameSpecifier::All => true,
+        PackageNameSpecifier::Package(_) => false,
+    })
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
