@@ -1315,6 +1315,55 @@ fn sync_relocatable_editable() -> Result<()> {
     Ok(())
 }
 
+/// The fixture index omits sizes. A later lockfile can require a size even for a wheel
+/// that was downloaded without one.
+#[test]
+fn sync_locked_registry_wheel_size() -> Result<()> {
+    let server = PackseServer::new("simple/single-package.toml");
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["a==1.0.0"]
+    "#})?;
+    context
+        .sync()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .assert()
+        .success();
+    context.reset_venv();
+
+    let lock = context
+        .read("uv.lock")
+        .replace(".whl\", hash", ".whl\", size = 123, hash");
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+    uv_snapshot!(context.filters(), context.sync().arg("--locked")
+        .arg("--index-url").arg(server.index_url()).arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to download `a==1.0.0`
+      cause: Size mismatch for `a==1.0.0`: expected 123 bytes, but downloaded 921 bytes
+
+    hint: `a` (v1.0.0) was included because `project` (v0.1.0) depends on `a`
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen")
+        .arg("--index-url").arg(server.index_url()).arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `a==1.0.0`
+      cause: Size mismatch for `a==1.0.0`: expected 123 bytes, but downloaded 921 bytes
+
+    hint: `a` (v1.0.0) was included because `project` (v0.1.0) depends on `a`
+    ");
+    Ok(())
+}
+
 /// Ensure that `uv sync` reuses remote wheels cached by `uv pip install`.
 #[test]
 fn sync_reuses_pip_install_wheel_cache() -> Result<()> {

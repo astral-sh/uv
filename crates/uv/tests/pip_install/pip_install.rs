@@ -9257,9 +9257,9 @@ async fn find_links_uppercase_html() -> Result<()> {
     Ok(())
 }
 
-/// Treat an incorrect wheel size from the Simple API as advisory.
+/// The index supplies the correct hash and separate metadata, but the wheel has the wrong size.
 #[tokio::test]
-async fn registry_wheel_size_is_advisory() -> Result<()> {
+async fn registry_wheel_size_mismatch() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = PackageServer::new(&"tqdm".parse()?).await;
     let wheel_filename = "tqdm-1000.0.0-py3-none-any.whl";
@@ -9268,11 +9268,13 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
         .join("test/links")
         .join(wheel_filename);
 
+    let wheel = context.read_bytes(wheel_path);
+    let hash = hex::encode(Sha256::digest(&wheel));
     server
         .serve_with(
             wheel_filename,
-            &context.read_bytes(wheel_path),
-            None,
+            &wheel,
+            Some(&hash),
             json!({ "size": 1, "core-metadata": true }),
         )
         .await;
@@ -9291,14 +9293,15 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
         .arg("tqdm==1000.0.0")
         .arg("--index-url")
         .arg(server.index_url()), @"
-    exit_code: 0 (success)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + tqdm==1000.0.0
-    "
-    );
+    error: Failed to download `tqdm==1000.0.0`
+      cause: Size mismatch for `tqdm==1000.0.0`: expected 1 bytes, but downloaded 1017 bytes
+    ");
+    context
+        .cache_bucket(CacheBucket::Archive)
+        .assert(predicate::path::missing());
 
     Ok(())
 }

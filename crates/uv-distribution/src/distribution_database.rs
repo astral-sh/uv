@@ -28,8 +28,8 @@ use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     ArchiveHashOptions, BuildInfo, BuildableSource, BuiltDist, CanonicalFileLocation, Dist,
     DistRef, ExpectedHashes, GitPathBuiltDist, HashOutput, Hashed, IndexLocations, IndexUrl,
-    InstalledDist, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
-    parse_url_hashes,
+    InstalledDist, Name, RemoteSource, ResolutionRecorder, SourceDist, SourceUrl,
+    VariantsJsonContent, parse_url_hashes,
 };
 use uv_extract::dirhash::{DirectoryDigest, HashedFile};
 use uv_extract::hash::Hasher;
@@ -353,7 +353,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     &wheel.file.location,
                     self.client.index_locations(),
                 )?;
-                let size = wheel.file.size;
                 // Create a cache entry for the wheel.
                 let wheel_entry = self.build_context.cache().entry(
                     CacheBucket::Wheels,
@@ -390,7 +389,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         request.url.clone(),
                         Some(request.index),
                         &wheel.filename,
-                        size,
                         &wheel_entry,
                         dist,
                         hashes.clone(),
@@ -430,7 +428,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                                 request.url,
                                 Some(request.index),
                                 &wheel.filename,
-                                size,
                                 &wheel_entry,
                                 dist,
                                 hashes,
@@ -469,7 +466,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         wheel.url.raw().clone(),
                         None,
                         &wheel.filename,
-                        wheel.size,
                         &wheel_entry,
                         dist,
                         ArtifactHashPolicy::required(hashes.clone()),
@@ -509,7 +505,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                                 wheel.url.raw().clone(),
                                 None,
                                 &wheel.filename,
-                                wheel.size,
                                 &wheel_entry,
                                 dist,
                                 ArtifactHashPolicy::required(hashes),
@@ -831,15 +826,21 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         hashes: &ArtifactHashPolicy<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<bool, Error> {
+        // A changed index hash can require a new download with a different size.
+        if !hashes.can_reuse(archive, wheel_index_hashes(dist))
+            || !archive.has_output_hash(output_hash)
+            || !archive.exists(self.build_context.cache())
+        {
+            return Ok(false);
+        }
+
         if let Some(actual) = archive.size {
             Self::validate_size(dist, expected_size, actual)?;
         } else if expected_size.is_some() {
             return Ok(false);
         }
 
-        Ok(hashes.can_reuse(archive, wheel_index_hashes(dist))
-            && archive.has_output_hash(output_hash)
-            && archive.exists(self.build_context.cache()))
+        Ok(true)
     }
 
     fn validate_size(dist: &BuiltDist, expected: Option<u64>, actual: u64) -> Result<(), Error> {
@@ -856,29 +857,17 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     }
 
     /// Stream a wheel from a URL, unzipping it into the cache as it's downloaded.
-    ///
-    /// Note that `progress_size_hint` is a size hint for the progress reporter,
-    /// and is not guaranteed to be the true size of the wheel if/when fetched from the
-    /// origin.
     async fn stream_wheel(
         &self,
         url: SafeUrl,
         index: Option<&IndexUrl>,
         filename: &WheelFilename,
-        progress_size_hint: Option<u64>,
         wheel_entry: &CacheEntry,
         dist: &BuiltDist,
         hashes: ArtifactHashPolicy<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<Archive, Error> {
-        // Sometimes we can promote the size hint to a trusted effective size.
-        let expected_size = match dist {
-            BuiltDist::Registry(dist) if dist.best_wheel().size_is_authoritative => {
-                progress_size_hint
-            }
-            BuiltDist::DirectUrl(_) => progress_size_hint,
-            _ => None,
-        };
+        let expected_size = dist.size();
 
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
@@ -890,7 +879,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             async {
                 let verifier = hashes.for_download(wheel_index_hashes(dist));
 
-                let progress_size_hint = progress_size_hint.or_else(|| content_length(&response));
+                let progress_size_hint = expected_size.or_else(|| content_length(&response));
 
                 let progress = self.reporter.as_ref().map(|reporter| {
                     (
@@ -1026,29 +1015,17 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     }
 
     /// Download a wheel from a URL, then unzip it into the cache.
-    ///
-    /// Note that, like [`Self::stream_wheel`], `progress_size_hint` is
-    /// a size hint for the progress reporter, and is not guaranteed to be the size
-    /// of the wheel if/when fetched from the origin.
     async fn download_wheel(
         &self,
         url: SafeUrl,
         index: Option<&IndexUrl>,
         filename: &WheelFilename,
-        progress_size_hint: Option<u64>,
         wheel_entry: &CacheEntry,
         dist: &BuiltDist,
         hashes: ArtifactHashPolicy<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<Archive, Error> {
-        // Sometimes we can promote the size hint to a trusted effective size.
-        let expected_size = match dist {
-            BuiltDist::Registry(dist) if dist.best_wheel().size_is_authoritative => {
-                progress_size_hint
-            }
-            BuiltDist::DirectUrl(_) => progress_size_hint,
-            _ => None,
-        };
+        let expected_size = dist.size();
 
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
@@ -1064,7 +1041,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 &download_url,
                 retry_state,
                 filename,
-                progress_size_hint,
                 expected_size,
                 wheel_entry,
                 dist,
@@ -1154,7 +1130,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         url: &SafeUrl,
         retry_state: &mut RetryState,
         filename: &WheelFilename,
-        progress_size_hint: Option<u64>,
         expected_size: Option<u64>,
         wheel_entry: &CacheEntry,
         dist: &BuiltDist,
@@ -1172,7 +1147,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let verifier = hashes.for_download(wheel_index_hashes(dist));
 
-        let progress_size_hint = progress_size_hint.or_else(|| content_length(&response));
+        let progress_size_hint = expected_size.or_else(|| content_length(&response));
         let mut download_size = content_length(&response).or(expected_size);
         let strong_etag = response
             .headers()
@@ -1471,8 +1446,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         // Acquire an advisory lock, to guard against concurrent writes.
         let _lock = Self::lock_wheel(&wheel_entry, filename).await?;
 
-        // Determine the last-modified time of the wheel.
-        let modified = Timestamp::from_path(path).map_err(Error::CacheRead)?;
+        let expected_size = dist.size();
+        let metadata = fs_err::metadata(path).map_err(Error::CacheRead)?;
+        let modified = Timestamp::from_metadata(&metadata);
 
         // Attempt to read the archive pointer from the cache.
         let pointer_entry = wheel_entry.with_file(format!("{}.rev", filename.cache_key()));
@@ -1482,15 +1458,18 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let needs_hashes = !hashes.is_empty() || !index_hashes.is_empty() || output_hash.is_some();
         let hash_policy = ArtifactHashPolicy::required(hashes);
 
-        // Extract the archive from the pointer.
-        let archive = pointer
-            .filter(|pointer| pointer.is_up_to_date(modified))
-            .map(PathArchivePointer::into_archive)
-            .filter(|archive| hash_policy.can_reuse(archive, index_hashes))
-            .filter(|archive| archive.has_output_hash(output_hash));
-
         // If the file is already unzipped, and the cache is up-to-date, return it.
-        if let Some(archive) = archive {
+        if let Some(pointer) = pointer
+            && pointer.is_up_to_date(modified)
+            && self.can_reuse_wheel(
+                &pointer.archive,
+                dist,
+                expected_size,
+                &hash_policy,
+                output_hash,
+            )?
+        {
+            let archive = pointer.into_archive();
             Ok(LocalWheel {
                 dist: Dist::Built(dist.clone()),
                 archive: self
@@ -1504,13 +1483,13 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 build: None,
             })
         } else if !needs_hashes {
-            // Otherwise, unzip the wheel.
+            Self::validate_size(dist, expected_size, metadata.len())?;
             let archive = Archive::new(
                 self.unzip_wheel(path, wheel_entry.path(), DistRef::Built(dist))
                     .await?,
                 HashDigests::empty(),
                 filename.clone(),
-                None,
+                Some(metadata.len()),
             );
 
             // Write the archive pointer to the cache.
@@ -1556,6 +1535,8 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
             // Exhaust the reader to compute the hash.
             hasher.finish().await.map_err(Error::HashExhaustion)?;
+            let actual_size = hasher.bytes_read();
+            Self::validate_size(dist, expected_size, actual_size)?;
 
             let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
@@ -1569,7 +1550,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .await?;
 
             // Create an archive.
-            let archive = Archive::new(id, computed_hashes, filename.clone(), None);
+            let archive = Archive::new(id, computed_hashes, filename.clone(), Some(actual_size));
 
             // Write the archive pointer to the cache.
             let pointer = PathArchivePointer {

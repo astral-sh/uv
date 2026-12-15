@@ -555,6 +555,36 @@ fn published_wheel_wins_over_stale_source_build() -> Result<()> {
     Ok(())
 }
 
+/// The listing can change while the local wheel and its timestamp stay the same.
+#[test]
+fn cached_index_wheel_size() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    let index = context.temp_dir.child("index.html");
+    index.write_str(&format!(r#"<a href="{filename}">{filename}</a>"#))?;
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .assert()
+        .success();
+    context.reset_venv();
+
+    index.write_str(&format!(
+        r#"<a href="{filename}" data-size="1">{filename}</a>"#
+    ))?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==1.0.0`
+      cause: Size mismatch for `ok==1.0.0`: expected 1 bytes, but downloaded 875 bytes
+    ");
+    Ok(())
+}
+
 /// Reject a cached wheel when the `--find-links` listing advertises a different
 /// hash for it, even if the file on disk still matches the cached digest.
 #[test]

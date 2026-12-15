@@ -72,6 +72,19 @@ impl IndexEntry<'_> {
             && self.dist.filename.name == source.name
             && self.dist.filename.version == source.version
     }
+
+    fn matches_size(&self, expected: Option<u64>) -> bool {
+        if let Some(expected) = expected
+            && self.size != Some(expected)
+        {
+            debug!(
+                "Skipping cached wheel `{}`: expected archive size {expected}, cached archive size {:?} (built from source: {})",
+                self.dist.filename, self.size, self.built,
+            );
+            return false;
+        }
+        true
+    }
 }
 
 /// A local index of distributions that originate from a registry, like `PyPI`.
@@ -124,6 +137,7 @@ impl<'a> RegistryWheelIndex<'a> {
         no_binary: bool,
     ) -> Option<&CachedRegistryDist> {
         let wheel = distribution.best_wheel();
+        let wheel_size = wheel.file.size;
         let is_proxy = self.index_locations.proxy_route_for(&wheel.index).is_some();
         let expected = self
             .hasher
@@ -132,32 +146,30 @@ impl<'a> RegistryWheelIndex<'a> {
             if !entry.matches_wheel(&wheel.index, &wheel.filename, no_build, no_binary) {
                 return false;
             }
-            if wheel.size_is_authoritative
-                && let Some(expected) = wheel.file.size
-                && (entry.built || entry.size != Some(expected))
-            {
-                debug!(
-                    "Skipping cached wheel `{}`: expected wheel archive size {expected}, cached archive size {:?} (built from source: {})",
-                    entry.dist.filename, entry.size, entry.built,
-                );
-                return false;
-            }
             let index_hashes = if entry.built {
+                // A wheel size in `pylock.toml` must be checked against the published wheel.
+                if wheel.size_is_authoritative && wheel_size.is_some() {
+                    return false;
+                }
                 // Built wheels record the source archive's hashes. A hashed wheel can only be
                 // replaced by a source whose bytes we can verify.
-                let source = distribution.sdist.as_ref().filter(|source| entry.matches_source(source));
+                let source = distribution
+                    .sdist
+                    .as_ref()
+                    .filter(|source| entry.matches_source(source));
                 if is_proxy && source.is_none() {
                     return false;
                 }
                 let source_hashes = source.map_or(&[][..], |source| source.file.hashes.as_slice());
-                if source_hashes.is_empty()
-                    && !wheel.file.hashes.is_empty()
-                    && expected.is_empty()
+                if source_hashes.is_empty() && !wheel.file.hashes.is_empty() && expected.is_empty()
                 {
                     return false;
                 }
                 source_hashes
             } else {
+                if !entry.matches_size(wheel_size) {
+                    return false;
+                }
                 wheel.file.hashes.as_slice()
             };
             ArtifactHashPolicy::for_registry(expected.clone(), is_proxy, index_hashes)
