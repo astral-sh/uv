@@ -4504,10 +4504,13 @@ fn apply_resolver_installer_env_defaults(
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
-    options.no_sources_package = options
-        .no_sources_package
-        .or(environment.no_sources_package.clone());
 
+    configured.no_sources_package = package_defaults(
+        options.no_sources.or(configured.no_sources),
+        options.no_sources_package.as_deref(),
+        environment.no_sources_package.clone(),
+        configured.no_sources_package,
+    );
     configured.no_binary_package = package_defaults(
         options.no_binary.or(configured.no_binary),
         options.no_binary_package.as_deref(),
@@ -4746,16 +4749,11 @@ impl PipSettings {
             .unwrap_or_default();
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
-        let no_sources = no_sources.combine(top_level_no_sources);
-        let no_sources_package = no_sources_package.combine(top_level_no_sources_package);
         let upgrade = upgrade.combine(top_level_upgrade);
         let upgrade_package = upgrade_package.combine(top_level_upgrade_package);
         let reinstall = reinstall.combine(top_level_reinstall);
         let reinstall_package = reinstall_package.combine(top_level_reinstall_package);
         let torch_backend = torch_backend.combine(top_level_torch_backend);
-        let args_no_sources_package = args
-            .no_sources_package
-            .or(environment.no_sources_package.clone());
 
         // Keep all CLI indexes ahead of file-based indexes, including the legacy URL options.
         let indexes = IndexOptions {
@@ -4775,6 +4773,17 @@ impl PipSettings {
             no_index: args.no_index.combine(no_index),
         };
         let index_options = environment.pip_indexes(indexes)?;
+
+        let no_sources = args
+            .no_sources
+            .combine(no_sources)
+            .combine(top_level_no_sources);
+        let no_sources_package = package_defaults(
+            no_sources,
+            args.no_sources_package.as_deref(),
+            environment.no_sources_package,
+            no_sources_package.combine(top_level_no_sources_package),
+        );
 
         let cli_no_binary = args.no_binary.unwrap_or_default();
         let cli_only_binary = args.only_binary.unwrap_or_default();
@@ -5000,8 +5009,8 @@ impl PipSettings {
                 .combine(compile_bytecode)
                 .unwrap_or_default(),
             sources: NoSources::from_args(
-                args.no_sources.combine(no_sources),
-                args_no_sources_package
+                no_sources,
+                args.no_sources_package
                     .combine(no_sources_package)
                     .unwrap_or_default(),
             ),
