@@ -28,6 +28,7 @@ use http::StatusCode;
 use indoc::{formatdoc, indoc};
 #[cfg(feature = "test-universal")]
 use regex::Regex;
+use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -5444,6 +5445,156 @@ fn generate_hashes_for_build_and_runtime_requirement() -> Result<()> {
     shared @ file://[TEMP_DIR]/shared-1.0.0-py3-none-any.whl \
         --hash=sha256:[SHA256]
         # via project (pyproject.toml)
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The build index serves stale PEP 658 metadata for the same wheel as the runtime
+/// index. The runtime resolution must see the dependency omitted by the build index.
+#[tokio::test]
+async fn build_and_runtime_index_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "shared".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0".parse()?)
+        .requires(&["missing".parse()?])
+        .build();
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let build = PackageServer::new(&name).await;
+    let runtime = PackageServer::new(&name).await;
+    for (server, dependency) in [(&build, ""), (&runtime, "Requires-Dist: missing\n")] {
+        let metadata = format!("Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n{dependency}");
+        let metadata_hash = hex::encode(Sha256::digest(&metadata));
+        server
+            .serve_with(
+                &filename,
+                &wheel,
+                Some(&hash),
+                json!({ "core-metadata": { "sha256": metadata_hash } }),
+            )
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}.metadata")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(metadata))
+            .expect(1)
+            .mount(server.mock_server())
+            .await;
+    }
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        dynamic = ["dependencies"]
+
+        [build-system]
+        requires = ["shared"]
+        backend-path = ["."]
+        build-backend = "backend"
+
+        [tool.uv.sources]
+        shared = {{ index = "build" }}
+
+        [[tool.uv.index]]
+        name = "build"
+        url = "{}"
+        explicit = true
+    "#, build.index_url()})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "project-1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text("Metadata-Version: 2.3\nName: project\nVersion: 1.0\n")
+            return info.name
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("shared")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("pyproject.toml")
+        .arg("requirements.in")
+        .arg("--default-index").arg(runtime.index_url()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because missing was not found in the package registry and all versions of shared depend on missing, we can conclude that all versions of shared cannot be used.
+             And because project depends on shared, we can conclude that your requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
+/// Both extras trigger lookahead for the same source. The solver can reuse the
+/// metadata and hash from that download even when the project version is dynamic.
+#[tokio::test]
+async fn generate_hashes_reuses_source_lookahead() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let mut source = Vec::new();
+    write_tar_gz(
+        &mut source,
+        &[
+            (
+                "demo-1.0/pyproject.toml",
+                indoc! {r#"
+                    [project]
+                    name = "demo"
+                    dynamic = ["version"]
+
+                    [project.optional-dependencies]
+                    a = []
+                    b = []
+                "#},
+            ),
+            (
+                "demo-1.0/PKG-INFO",
+                indoc! {"
+                    Metadata-Version: 2.3
+                    Name: demo
+                    Version: 1.0
+                    Provides-Extra: a
+                    Provides-Extra: b
+                "},
+            ),
+        ],
+    )?;
+    let context = context.with_filter((hex::encode(Sha256::digest(&source)), "[SHA256]"));
+    Mock::given(method("GET"))
+        .and(path("/source.tar.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_bytes(source),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/source.tar.gz", server.uri());
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!("demo[a] @ {url}\ndemo[b] @ {url}\n"))?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index")
+        .arg("--generate-hashes")
+        .arg("--no-header"), @r"
+    exit_code: 0 (success)
+    ----- stdout -----
+    demo @ http://[LOCALHOST]/source.tar.gz \
+        --hash=sha256:[SHA256]
+        # via -r requirements.in
 
     ----- stderr -----
     Resolved 1 package in [TIME]

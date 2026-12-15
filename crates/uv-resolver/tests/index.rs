@@ -1,35 +1,38 @@
 use std::error::Error;
-use std::sync::Arc;
 
-use uv_distribution_types::DistributionId;
+use uv_distribution_types::{FileLocation, Identifier, RegistryBuiltWheel, VerbatimFile};
+use uv_pypi_types::{Digest, HashDigest};
 use uv_resolver::InMemoryIndex;
-use uv_resolver_types::{MetadataResponse, MetadataUnavailable};
 
+/// Universal resolution can select the same wheel from different indexes under
+/// disjoint markers. Each index provides its own metadata response.
 #[test]
-fn invalidation_requires_exclusive_index() -> Result<(), Box<dyn Error>> {
-    let mut index = InMemoryIndex::default();
-    let id = DistributionId::AbsoluteUrl("https://example.com/package.whl".to_string());
-    index.distributions().done(
-        id.clone(),
-        Arc::new(MetadataResponse::Unavailable(MetadataUnavailable::Offline)),
-    );
-    {
-        let shared = index.clone();
-        let entry = shared
-            .distributions()
-            .get_registered(id.clone())
-            .ok_or("missing registration")?;
-        assert!(index.distributions_mut().is_none());
-        let response = entry.wait_blocking();
-        assert!(Arc::ptr_eq(
-            &response,
-            &index.distributions().get(&id).ok_or("missing result")?
-        ));
-    }
-    let metadata = index
-        .distributions_mut()
-        .ok_or("index should be exclusively owned")?;
-    assert!(metadata.remove(&id).is_some());
-    assert!(index.distributions().get_registered(id).is_none());
+fn registry_metadata_is_scoped_to_the_index() -> Result<(), Box<dyn Error>> {
+    let index = InMemoryIndex::default();
+    let filename = "demo-1.0-py3-none-any.whl";
+    let mut wheel = RegistryBuiltWheel {
+        filename: filename.parse()?,
+        file: Box::new(
+            VerbatimFile {
+                dist_info_metadata: Some(HashDigest::Sha256(Digest::from_bytes([1; 32])).into()),
+                filename: filename.into(),
+                hashes: HashDigest::Sha256(Digest::from_bytes([2; 32])).into(),
+                requires_python: None,
+                size: None,
+                upload_time_utc_ms: None,
+                location: FileLocation::new(filename.into(), &"https://example.com/".into()),
+                yanked: None,
+            }
+            .assume_canonical(),
+        ),
+        index: "https://example.com/first/".parse()?,
+        size_is_authoritative: false,
+    };
+    assert!(index.distributions().register(wheel.distribution_id()));
+    assert!(!index.distributions().register(wheel.distribution_id()));
+    wheel.index = "https://example.com/second/".parse()?;
+    assert!(index.distributions().register(wheel.distribution_id()));
+    wheel.file.dist_info_metadata = Some(HashDigest::Sha256(Digest::from_bytes([3; 32])).into());
+    assert!(index.distributions().register(wheel.distribution_id()));
     Ok(())
 }

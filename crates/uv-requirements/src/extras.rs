@@ -3,8 +3,8 @@ use std::sync::Arc;
 use futures::{TryStreamExt, stream::FuturesOrdered};
 
 use uv_distribution::{DistributionDatabase, Reporter};
-use uv_distribution_types::Requirement;
-use uv_resolver::InMemoryIndex;
+use uv_distribution_types::{Identifier, Requirement};
+use uv_resolver::{InMemoryIndex, MetadataResponse};
 use uv_types::{BuildContext, HashStrategy};
 
 use crate::{Error, required_dist};
@@ -84,15 +84,38 @@ impl<'a, Context: BuildContext> ExtrasResolver<'a, Context> {
         database.record_metadata(&dist);
 
         // Collect the available extras from the distribution metadata.
-        let mut extras = index
-            .get_or_build_wheel_metadata(
-                &dist,
-                hasher.hash_options_for_metadata(&dist),
-                database,
-                |metadata| metadata.provides_extra.to_vec(),
-            )
-            .await
-            .map_err(|err| Error::from_dist(dist, err))?;
+        let mut extras = {
+            let id = dist.distribution_id();
+            if let Some(archive) = index
+                .distributions()
+                .get(&id)
+                .as_deref()
+                .and_then(|response| {
+                    if let MetadataResponse::Found(archive, ..) = response {
+                        Some(archive)
+                    } else {
+                        None
+                    }
+                })
+            {
+                archive.metadata.provides_extra.to_vec()
+            } else {
+                // Run the PEP 517 build process to extract metadata from the source distribution.
+                let archive = database
+                    .get_or_build_wheel_metadata(&dist, hasher.hash_options_for_metadata(&dist))
+                    .await
+                    .map_err(|err| Error::from_dist(dist, err))?;
+
+                let extras = archive.metadata.provides_extra.to_vec();
+
+                // Insert the metadata into the index.
+                index
+                    .distributions()
+                    .done(id, Arc::new(MetadataResponse::Found(archive)));
+
+                extras
+            }
+        };
 
         // Sort extras for consistency.
         extras.sort_unstable();

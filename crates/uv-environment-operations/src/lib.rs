@@ -37,8 +37,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1735,7 +1735,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        &InMemoryIndex::default(),
         &resolve_dispatch,
         concurrency,
         options,
@@ -2132,7 +2132,7 @@ pub async fn update_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        &InMemoryIndex::default(),
         &build_dispatch,
         concurrency,
         options,

@@ -264,7 +264,7 @@ impl<'a> RegistryClientBuilder<'a> {
             read_timeout,
             flat_indexes: Arc::default(),
             simple_indexes: Arc::default(),
-            registry_wheels: Arc::default(),
+            remote_wheels: Arc::default(),
             parse_concurrency: Arc::new(Semaphore::new(
                 thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4)),
             )),
@@ -296,7 +296,7 @@ pub struct RegistryClient {
     /// Simple API responses shared by resolutions using this client's registry configuration.
     simple_indexes: Arc<SimpleIndexCache>,
     /// Parsed remote wheel metadata, before applying user-provided dependency overrides.
-    registry_wheels: Arc<Mutex<RegistryWheelCache>>,
+    remote_wheels: Arc<Mutex<RemoteWheelCache>>,
     /// Bound CPU work for large remote index responses independently of network requests.
     parse_concurrency: Arc<Semaphore>,
     /// Limit decoded input bytes held by offloaded parsers, independently of parsed output size.
@@ -325,7 +325,13 @@ impl From<bool> for MetadataRangeRequest {
     }
 }
 
-type RegistryWheelCache = FxHashMap<RegistryBuiltWheel, Arc<OnceCell<ResolutionMetadata>>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RemoteWheel {
+    Registry(RegistryBuiltWheel),
+    DirectUrl(DirectUrlBuiltDist),
+}
+
+type RemoteWheelCache = FxHashMap<RemoteWheel, Arc<OnceCell<ResolutionMetadata>>>;
 
 /// The format of the package metadata returned by querying an index.
 #[derive(Debug)]
@@ -1132,6 +1138,14 @@ impl RegistryClient {
         capabilities: &IndexCapabilities,
         reporter: Option<Arc<dyn Reporter>>,
     ) -> Result<ResolutionMetadata, Error> {
+        let cache = async |key| {
+            self.remote_wheels
+                .lock()
+                .await
+                .entry(key)
+                .or_default()
+                .clone()
+        };
         let validate = |metadata: ResolutionMetadata| {
             if metadata.name != *built_dist.name() {
                 return Err(Error::from(ErrorKind::NameMismatch {
@@ -1153,35 +1167,39 @@ impl RegistryClient {
                         .map_err(|()| ErrorKind::NonFileUrl(request.into_url()))?;
                     Self::wheel_metadata_local(&path, &path, &wheel.filename, built_dist).await?
                 } else {
-                    // The selected file identifies both the originating index and any
-                    // advertised hashes for its PEP 658 sidecar.
-                    let entry = self
-                        .registry_wheels
-                        .lock()
-                        .await
-                        .entry(wheel.clone())
-                        .or_default()
-                        .clone();
+                    let entry = cache(RemoteWheel::Registry(wheel.clone())).await;
                     return entry
                         .get_or_try_init(|| async {
-                            let metadata = self
-                                .wheel_metadata_registry(wheel, request, capabilities)
-                                .await?;
-                            validate(metadata)
+                            validate(
+                                self.wheel_metadata_registry(wheel, request, capabilities)
+                                    .await?,
+                            )
                         })
                         .await
                         .cloned();
                 }
             }
             BuiltDist::DirectUrl(wheel) => {
-                if wheel.filename.variant().is_some() {
-                    self.direct_url_variant_wheel_metadata(wheel, capabilities)
-                        .await?
-                        .core
-                } else {
-                    self.wheel_metadata_no_pep658(&wheel.filename, &wheel.url, None, capabilities)
-                        .await?
-                }
+                let entry = cache(RemoteWheel::DirectUrl(wheel.clone())).await;
+                return entry
+                    .get_or_try_init(|| async {
+                        let metadata = if wheel.filename.variant().is_some() {
+                            self.direct_url_variant_wheel_metadata(wheel, capabilities)
+                                .await?
+                                .core
+                        } else {
+                            self.wheel_metadata_no_pep658(
+                                &wheel.filename,
+                                &wheel.url,
+                                None,
+                                capabilities,
+                            )
+                            .await?
+                        };
+                        validate(metadata)
+                    })
+                    .await
+                    .cloned();
             }
             BuiltDist::Path(wheel) => {
                 Self::wheel_metadata_local(

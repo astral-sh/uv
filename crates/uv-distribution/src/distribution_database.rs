@@ -779,7 +779,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let url_hashes;
         let mut output_hash = None;
         if output != HashOutput::None {
-            url_hashes = source_url_hashes(source);
+            url_hashes = match source {
+                BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
+                BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
+                _ => None,
+            };
             if let Some(digests) = &url_hashes {
                 expected = ExpectedHashes::all(digests.as_slice());
             } else {
@@ -1708,65 +1712,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     /// Return the [`ManagedClient`] used by this resolver.
     pub fn client(&self) -> &ManagedClient<'a> {
         &self.client
-    }
-}
-
-impl ArchiveMetadata {
-    /// Whether this response supplies the metadata and archive hashes the caller needs.
-    pub fn can_reuse(&self, dist: &Dist, hashes: &ArchiveHashOptions<'_>) -> bool {
-        if dist.name() != &self.metadata.name
-            || dist
-                .version()
-                .is_some_and(|version| version != &self.metadata.version)
-        {
-            return false;
-        }
-
-        match dist {
-            // Wheel verification happens during installation. A metadata-only response
-            // suffices unless the caller also needs a digest of the wheel.
-            Dist::Built(wheel) => self
-                .hashes
-                .as_slice()
-                .has_output_hash(wheel_output_hash(wheel, hashes)),
-            Dist::Source(source) => self.can_reuse_source(&BuildableSource::Dist(source), hashes),
-        }
-    }
-
-    /// A source archive must pass verification before its backend can run. During
-    /// name discovery we may know the archive URL before we know the package name.
-    pub fn can_reuse_source(
-        &self,
-        source: &BuildableSource<'_>,
-        hashes: &ArchiveHashOptions<'_>,
-    ) -> bool {
-        let actual = self.hashes.as_slice();
-        if self.metadata.dynamic || !hashes.expected.matches(actual) {
-            return false;
-        }
-        if let BuildableSource::Dist(SourceDist::Registry(source)) = source
-            && !source.file.hashes.iter().all(|hash| actual.contains(hash))
-        {
-            return false;
-        }
-        if hashes.output_for_missing_hashes() == HashOutput::None
-            || source.is_source_tree()
-            || source.is_git_checkout()
-        {
-            return true;
-        }
-        if let Some(digests) = source_url_hashes(source) {
-            return ExpectedHashes::all(digests.as_slice()).matches(actual);
-        }
-        actual.has_output_hash(Some(HashAlgorithm::Sha256))
-    }
-}
-
-fn source_url_hashes(source: &BuildableSource<'_>) -> Option<HashDigests> {
-    match source {
-        BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
-        BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
-        _ => None,
     }
 }
 

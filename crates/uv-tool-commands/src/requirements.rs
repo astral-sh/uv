@@ -11,7 +11,7 @@ use uv_preview::Preview;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_requirements::{NamedRequirementsResolver, partition_requirements};
 use uv_resolve_operations::reporters::ResolverReporter;
-use uv_resolver::FlatIndex;
+use uv_resolver::{FlatIndex, InMemoryIndex};
 use uv_settings::ResolverSettings;
 use uv_torch::TorchStrategy;
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -165,7 +165,7 @@ pub(super) async fn resolve_names(
     requirements.extend(
         NamedRequirementsResolver::new(
             &hasher,
-            state.index(),
+            &InMemoryIndex::default(),
             DistributionDatabase::new(
                 &client,
                 &build_dispatch,

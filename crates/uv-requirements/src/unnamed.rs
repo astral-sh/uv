@@ -12,14 +12,14 @@ use uv_distribution::{DistributionDatabase, Reporter};
 use uv_distribution_filename::{DistExtension, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
     ArchiveHashOptions, BuildableSource, DirectSourceUrl, DirectorySourceUrl,
-    GitDirectorySourceUrl, GitPathSourceUrl, PathSourceUrl, RemoteSource, Requirement, SourceUrl,
-    UnresolvedRequirement, UnresolvedRequirementSpecification,
+    GitDirectorySourceUrl, GitPathSourceUrl, Identifier, PathSourceUrl, RemoteSource, Requirement,
+    SourceUrl, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
 use uv_pep508::{UnnamedRequirement, VersionOrUrl};
 use uv_pypi_types::{Metadata10, ParsedUrl, PyProjectToml, VerbatimParsedUrl};
-use uv_resolver::InMemoryIndex;
+use uv_resolver::{InMemoryIndex, MetadataResponse};
 use uv_types::{BuildContext, HashStrategy};
 
 use crate::Error;
@@ -280,19 +280,45 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
             }
         };
 
-        let hashes = ArchiveHashOptions {
-            expected: hasher.expected_for_url(source.url()),
-            output: hasher.output(),
+        // Fetch the metadata for the distribution.
+        let name = {
+            let id = source.distribution_id();
+            if let Some(archive) = index
+                .distributions()
+                .get(&id)
+                .as_deref()
+                .and_then(|response| {
+                    if let MetadataResponse::Found(archive) = response {
+                        Some(archive)
+                    } else {
+                        None
+                    }
+                })
+            {
+                // If the metadata is already in the index, return it.
+                archive.metadata.name.clone()
+            } else {
+                // Run the PEP 517 build process to extract metadata from the source distribution.
+                let hashes = ArchiveHashOptions {
+                    expected: hasher.expected_for_url(source.url()),
+                    output: hasher.output(),
+                };
+                let source = BuildableSource::Url(source);
+                let archive = database
+                    .build_wheel_metadata(&source, hashes)
+                    .await
+                    .map_err(Box::new)?;
+
+                let name = archive.metadata.name.clone();
+
+                // Insert the metadata into the index.
+                index
+                    .distributions()
+                    .done(id, Arc::new(MetadataResponse::Found(archive)));
+
+                name
+            }
         };
-        let name = index
-            .build_wheel_metadata(
-                &BuildableSource::Url(source),
-                hashes,
-                database,
-                |metadata| metadata.name.clone(),
-            )
-            .await
-            .map_err(Box::new)?;
 
         Ok(uv_pep508::Requirement {
             name,

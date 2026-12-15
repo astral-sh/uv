@@ -249,8 +249,7 @@ impl<'a> BuildDispatch<'a> {
 
     /// Fork the dispatch with a different hash strategy.
     ///
-    /// In-memory resolution, download, and build caches are reset, since they may depend on the
-    /// previous policy.
+    /// Reset downloads and build environments that depend on the previous policy.
     #[must_use]
     pub fn fork<'fork>(&'fork self, hasher: &'fork HashStrategy) -> BuildDispatch<'fork> {
         BuildDispatch {
@@ -399,6 +398,10 @@ impl BuildContext for BuildDispatch<'_> {
         }
         .map_err(uv_requirements::Error::from)?;
 
+        // A build can recursively resolve the same package under different requirements.
+        // Only this lookahead and its solver can complete each other's metadata requests.
+        let index = InMemoryIndex::default();
+
         // Walk any URL requirements transitively so their sub-URLs (for example, a workspace
         // member that depends on another workspace member) are known before the resolver runs
         // its URL allow-list check. This mirrors what the project resolver does in
@@ -410,7 +413,7 @@ impl BuildContext for BuildDispatch<'_> {
             self.constraints,
             &modifiers,
             &hasher,
-            &self.shared_state.index,
+            &index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -440,7 +443,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            &self.shared_state.index,
+            &index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -755,8 +758,6 @@ pub struct SharedState {
     git: GitResolver,
     /// The discovered capabilities for each registry index.
     capabilities: IndexCapabilities,
-    /// The fetched package versions and metadata.
-    index: InMemoryIndex,
     /// The downloaded distributions.
     in_flight: InFlight,
     /// Build directories for any PEP 517 builds executed during resolution or installation.
@@ -764,7 +765,7 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Fork the [`SharedState`], creating a new in-memory index and in-flight cache.
+    /// Fork the [`SharedState`], creating a new in-flight cache.
     ///
     /// State that is universally applicable (like the Git resolver and index capabilities)
     /// are retained.
@@ -781,17 +782,6 @@ impl SharedState {
     /// Return the [`GitResolver`] used by the [`SharedState`].
     pub fn git(&self) -> &GitResolver {
         &self.git
-    }
-
-    /// Return the [`InMemoryIndex`] used by the [`SharedState`].
-    pub fn index(&self) -> &InMemoryIndex {
-        &self.index
-    }
-
-    /// Return mutable access to the index owner. Removing cached entries additionally requires
-    /// exclusive access to the index's shared storage.
-    fn index_mut(&mut self) -> &mut InMemoryIndex {
-        &mut self.index
     }
 
     /// Return the [`InFlight`] used by the [`SharedState`].
@@ -813,11 +803,6 @@ impl std::ops::Deref for UniversalState {
 }
 
 impl UniversalState {
-    /// Return mutable access to the index owner between lock operations.
-    pub fn index_mut(&mut self) -> &mut InMemoryIndex {
-        self.0.index_mut()
-    }
-
     /// Fork the [`UniversalState`] to create a [`PlatformState`].
     pub fn fork(&self) -> PlatformState {
         PlatformState(self.0.fork())
@@ -837,7 +822,7 @@ impl std::ops::Deref for PlatformState {
 }
 
 impl PlatformState {
-    /// Discard interpreter-specific metadata and prepared build environments.
+    /// Discard downloads and prepared build environments when switching interpreters.
     #[must_use]
     pub fn fork_for_interpreter(&self) -> Self {
         Self(SharedState {

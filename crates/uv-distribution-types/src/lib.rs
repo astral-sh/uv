@@ -1514,7 +1514,11 @@ impl Identifier for CanonicalFileLocation {
 
 impl Identifier for RegistryBuiltWheel {
     fn distribution_id(&self) -> DistributionId {
-        self.file.distribution_id()
+        DistributionId::RegistryWheel(
+            self.index.clone(),
+            Box::new(self.file.distribution_id()),
+            self.file.dist_info_metadata.clone(),
+        )
     }
 
     fn resource_id(&self) -> ResourceId {

@@ -44,7 +44,8 @@ use uv_requirements::{
 };
 use uv_resolver::{
     AnnotationStyle, DependencyMode, DisplayResolutionGraph, ExcludeNewer, FlatIndex, ForkStrategy,
-    OptionsBuilder, Prerelease, PythonRequirement, ResolutionMode, ResolverEnvironment,
+    InMemoryIndex, OptionsBuilder, Prerelease, PythonRequirement, ResolutionMode,
+    ResolverEnvironment,
 };
 use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_static::EnvVars;
@@ -358,6 +359,7 @@ pub async fn pip_compile(
 
     // Create the shared state.
     let state = SharedState::default();
+    let index = InMemoryIndex::default();
 
     // Determine the Python requirement, if the user requested a specific version.
     let python_requirement = if universal {
@@ -505,7 +507,7 @@ pub async fn pip_compile(
         &index_locations,
         &flat_index,
         &dependency_metadata,
-        state.clone(),
+        state,
         index_strategy,
         &config_settings,
         &config_settings_package,
@@ -574,7 +576,7 @@ pub async fn pip_compile(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        &index,
         &build_dispatch,
         &concurrency,
         options,
@@ -627,7 +629,7 @@ pub async fn pip_compile(
             if include_marker_expression {
                 if let Some(marker_env) = resolver_env.marker_environment() {
                     let relevant_markers =
-                        resolution.marker_tree(state.index().distributions(), marker_env)?;
+                        resolution.marker_tree(index.distributions(), marker_env)?;
                     if let Some(relevant_markers) = relevant_markers.contents() {
                         writeln!(
                             writer,

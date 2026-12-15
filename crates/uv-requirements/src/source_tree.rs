@@ -9,14 +9,15 @@ use uv_configuration::ExtrasSpecification;
 use uv_distribution::{DistributionDatabase, FlatRequiresDist, Reporter, RequiresDist};
 use uv_distribution_types::Requirement;
 use uv_distribution_types::{
-    ArchiveHashOptions, BuildableSource, DirectorySourceUrl, ExpectedHashes, HashOutput, SourceUrl,
+    ArchiveHashOptions, BuildableSource, DirectorySourceUrl, ExpectedHashes, HashOutput,
+    Identifier, SourceUrl,
 };
 use uv_fs::Simplified;
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::RequirementOrigin;
 use uv_pypi_types::PyProjectToml;
 use uv_redacted::SafeUrl;
-use uv_resolver::InMemoryIndex;
+use uv_resolver::{InMemoryIndex, MetadataResponse};
 use uv_types::{BuildContext, HashStrategy, HashVerification};
 
 #[derive(Debug, Clone)]
@@ -222,15 +223,29 @@ impl<'a, Context: BuildContext> SourceTreeResolver<'a, Context> {
             expected: ExpectedHashes::none(),
         };
 
-        let metadata = self
-            .index
-            .build_wheel_metadata(
-                &BuildableSource::Url(source),
-                hashes,
-                &self.database,
-                Clone::clone,
-            )
-            .await?;
+        // Fetch the metadata for the distribution.
+        let metadata = {
+            let id = source.distribution_id();
+            if let Some(response) = self.index.distributions().register_or_wait(&id).await {
+                let MetadataResponse::Found(archive) = &*response else {
+                    panic!("Failed to find metadata for: {}", path.user_display());
+                };
+                archive.metadata.clone()
+            } else {
+                // Run the PEP 517 build process to extract metadata from the source distribution.
+                let source = BuildableSource::Url(source);
+                let archive = self.database.build_wheel_metadata(&source, hashes).await?;
+
+                let metadata = archive.metadata.clone();
+
+                // Insert the metadata into the index.
+                self.index
+                    .distributions()
+                    .done(id, Arc::new(MetadataResponse::Found(archive)));
+
+                metadata
+            }
+        };
 
         // This source tree was requested as an input, so preserve its authored path spelling.
         Ok(RequiresDist::from(metadata.with_force_relative(false)))

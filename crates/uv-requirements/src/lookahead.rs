@@ -7,8 +7,8 @@ use tracing::trace;
 
 use uv_configuration::{Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution::{DistributionDatabase, Reporter};
-use uv_distribution_types::{Dist, Requirement, RequirementSource};
-use uv_resolver::{InMemoryIndex, ResolverEnvironment};
+use uv_distribution_types::{Dist, Identifier, Requirement, RequirementSource};
+use uv_resolver::{InMemoryIndex, MetadataResponse, ResolverEnvironment};
 use uv_types::{BuildContext, HashStrategy, HashVerification, RequestedRequirements};
 
 use crate::{Error, required_dist};
@@ -184,16 +184,32 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
 
         self.database.record_metadata(&dist);
 
-        let metadata = self
-            .index
-            .get_or_build_wheel_metadata(
-                &dist,
-                hasher.hash_options_for_metadata(&dist),
-                &self.database,
-                Clone::clone,
-            )
-            .await
-            .map_err(|err| Error::from_dist(dist, err))?;
+        // Fetch the metadata for the distribution.
+        let metadata = {
+            let id = dist.distribution_id();
+            if let Some(response) = self.index.distributions().register_or_wait(&id).await {
+                let MetadataResponse::Found(archive) = &*response else {
+                    panic!("Failed to find metadata for: {requirement}");
+                };
+                archive.metadata.clone()
+            } else {
+                // Run the PEP 517 build process to extract metadata from the source distribution.
+                let archive = self
+                    .database
+                    .get_or_build_wheel_metadata(&dist, hasher.hash_options_for_metadata(&dist))
+                    .await
+                    .map_err(|err| Error::from_dist(dist, err))?;
+
+                let metadata = archive.metadata.clone();
+
+                // Insert the metadata into the index.
+                self.index
+                    .distributions()
+                    .done(id, Arc::new(MetadataResponse::Found(archive)));
+
+                metadata
+            }
+        };
 
         // Respect recursive extras by propagating the source extras to the dependencies.
         let package = metadata.name.clone();

@@ -2309,7 +2309,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         Dist::Source(_) => "source",
                     };
                     trace!("Received {dist_kind} distribution metadata for: {dist}");
-                    if let MetadataResponse::Unavailable(reason) = metadata.as_ref() {
+                    if let MetadataResponse::Unavailable(reason) = &metadata {
                         let message = UnavailableVersion::from(reason).singular_message();
                         if let Some(err) = reason.source() {
                             // Show the detailed error for metadata parse errors.
@@ -2320,7 +2320,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                     self.index
                         .distributions()
-                        .done(dist.distribution_id(), metadata);
+                        .done(dist.distribution_id(), Arc::new(metadata));
                 }
                 Some(Response::VariantsJson {
                     variants_json,
@@ -2343,25 +2343,17 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         provider: &Provider,
         dist: &Dist,
-    ) -> Result<Arc<MetadataResponse>, ResolveError> {
-        let hashes = self.hasher.hash_options_for_metadata(dist);
-        let response = self
-            .index
-            .shared
-            .get_or_fetch_metadata(dist, &hashes, async || {
-                if let Some(metadata) = self.registry_metadata(dist)
-                    && metadata.can_reuse(dist, &hashes)
-                {
-                    debug!("Found registry-provided metadata for: {dist}");
-                    return Ok(MetadataResponse::Found(metadata));
-                }
-                provider
-                    .get_or_build_wheel_metadata(dist)
-                    .boxed_local()
-                    .await
-            })
-            .await?;
-        if let MetadataResponse::Found(metadata) = response.as_ref()
+    ) -> Result<MetadataResponse, ResolveError> {
+        let response = if let Some(metadata) = self.registry_metadata(dist) {
+            debug!("Found registry-provided metadata for: {dist}");
+            MetadataResponse::Found(metadata)
+        } else {
+            provider
+                .get_or_build_wheel_metadata(dist)
+                .boxed_local()
+                .await?
+        };
+        if let MetadataResponse::Found(metadata) = &response
             && &metadata.metadata.name != dist.name()
         {
             return Err(ResolveError::MismatchedPackageName {
@@ -3688,7 +3680,7 @@ enum Response {
     /// The returned metadata for a distribution.
     Dist {
         dist: Dist,
-        metadata: Arc<MetadataResponse>,
+        metadata: MetadataResponse,
     },
     /// The returned metadata for an already-installed distribution.
     Installed {

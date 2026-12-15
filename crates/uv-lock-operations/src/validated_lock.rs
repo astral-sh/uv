@@ -64,7 +64,6 @@ impl ValidatedLock {
         refresh: Option<&Refresh>,
         options: &Options,
         hasher: &HashStrategy,
-        index: &InMemoryIndex,
         database: &DistributionDatabase<'_, BuildDispatch<'_>>,
         preview: Preview,
         printer: Printer,
@@ -317,7 +316,7 @@ impl ValidatedLock {
             interpreter.markers(),
             &options.build_options,
             hasher,
-            index.distributions(),
+            InMemoryIndex::default().distributions(),
             database,
             preview.is_enabled(PreviewFeature::LockWithoutMetadata),
         ))
