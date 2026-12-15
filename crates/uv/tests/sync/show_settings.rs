@@ -5599,6 +5599,45 @@ fn sync_build_packages_combine_cli_and_environment() {
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a c d"), @"");
 }
 
+/// `--show-settings` runs before the upgrade reads each tool's receipt.
+#[test]
+fn tool_upgrade_package_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.tool_upgrade()).args(["--show-settings", "demo"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_upgrade())
+        .args(["--show-settings", "demo"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b"), @r#"
+    ...
+             no_binary_package: None,
+         },
+         environment: PackageEnvironment {
+    -        no_binary_package: None,
+    -        no_build_package: None,
+    +        no_binary_package: Some(
+    +            [
+    +                PackageName(
+    +                    "b",
+    +                ),
+    +            ],
+    +        ),
+    +        no_build_package: Some(
+    +            [
+    +                PackageName(
+    +                    "a",
+    +                ),
+    +            ],
+    +        ),
+         },
+     }
+    ...
+    "#);
+}
+
 /// With `--no-build` on the CLI, a file reset cannot turn the wheel ban
 /// for `dep` into permission to build it from source.
 #[test]

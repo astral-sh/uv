@@ -759,7 +759,12 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     context
         .tool_install()
         .arg("--offline")
-        .args(["--no-build-package", "b", "--no-binary-package", "d"])
+        .args([
+            "--no-build-package",
+            "simple-launcher",
+            "--no-binary-package",
+            "d",
+        ])
         .arg(wheel)
         .assert()
         .success();
@@ -768,7 +773,7 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
         .tool_upgrade()
         .args(["--offline", "simple-launcher"])
         .args(["--no-build-package", "z", "--no-binary-package", "y"])
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "b")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "d")
         .assert()
         .success();
@@ -777,12 +782,12 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
     // Older versions of `uvx` compare the lists in input order.
-    assert_snapshot!(options["no-build-package"].to_string(), @r#"["z", "b"]"#);
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["z", "simple-launcher"]"#);
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["y", "d"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
-        .args(["--no-build-package", "b", "--no-build-package", "z"])
+        .args(["--no-build-package", "simple-launcher", "--no-build-package", "z"])
         .args(["--no-binary-package", "d", "--no-binary-package", "y"])
         .arg("simple_launcher"), @"
     exit_code: 0 (success)

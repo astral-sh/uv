@@ -1280,6 +1280,42 @@ fn tool_upgrade_respects_saved_build_restriction() {
     ");
 }
 
+/// The saved `--binary` disables the environment's exception to `--no-build`.
+/// A new dependency available only as source cannot be installed on upgrade.
+#[test]
+fn tool_upgrade_respects_saved_binary_reset() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "a");
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build", "--binary"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
 /// A wheel ban inherited at install time must not allow `a` to build from
 /// source after a file reset clears the ban.
 #[test]
@@ -1410,13 +1446,14 @@ fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
     Ok(())
 }
 
-/// Repeating a named exception must not re-enable unrelated exceptions from configuration.
+/// A named exception must leave the saved reset in effect for unrelated packages.
 #[test]
 fn tool_upgrade_repeated_package_override() -> Result<()> {
     let index = old_tool_index();
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
         .with_tool_dirs()
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "python-dotenv")
         .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
     let bin_dir = context.temp_dir.child("bin");
     context
@@ -1440,7 +1477,7 @@ fn tool_upgrade_repeated_package_override() -> Result<()> {
         .success();
 
     // The new release only has a wheel. It would be rejected if the first upgrade
-    // had removed the saved reset and re-enabled the configured wheel ban.
+    // had removed the saved reset and re-enabled the wheel ban from the file or environment.
     let updated = new_tool_index();
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("python-dotenv>=1")

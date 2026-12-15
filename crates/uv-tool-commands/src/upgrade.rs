@@ -28,7 +28,7 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_settings::{
-    Combine, EnvironmentOptions, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
+    Combine, PackageEnvironment, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
 };
 use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
@@ -53,7 +53,7 @@ pub async fn upgrade(
     install_mirrors: PythonInstallMirrors,
     args: ResolverInstallerOptions,
     filesystem: ResolverInstallerOptions,
-    environment: &EnvironmentOptions,
+    environment: &PackageEnvironment,
     client_builder: BaseClientBuilder<'_>,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -336,7 +336,7 @@ async fn upgrade_tool(
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
     filesystem: &ResolverInstallerOptions,
-    environment_options: &EnvironmentOptions,
+    environment_options: &PackageEnvironment,
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
@@ -391,26 +391,20 @@ async fn upgrade_tool(
     );
     receipt.apply_receipt_overrides(&saved.rules.overrides);
 
-    // Resolve the booleans once. Reapplying a saved reset after adding the
-    // environment lists could erase a restriction under a new global ban.
+    // A reset in the receipt outranks the environment, which outranks file resets.
+    // Apply current flags to the receipt so an explicit global ban replaces
+    // a saved reset before the environment's package rules take effect.
+    receipt.no_build = args.no_build.or(receipt.no_build);
+    receipt.no_binary = args.no_binary.or(receipt.no_binary);
     let mut defaults = filesystem.clone();
-    defaults.no_build = args
-        .no_build
-        .or(receipt.no_build.take())
-        .or(defaults.no_build);
-    defaults.no_binary = args
-        .no_binary
-        .or(receipt.no_binary.take())
-        .or(defaults.no_binary);
+    defaults.no_build = receipt.no_build.or(defaults.no_build);
+    defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
     let reset_no_build = saved.reset_no_build || defaults.no_build == Some(false);
     let reset_no_binary = saved.reset_no_binary || defaults.no_binary == Some(false);
 
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
-    if saved.reset_no_build && args.no_build.is_none() {
-        defaults.no_build = None;
-        defaults.no_build_package = None;
-    } else if defaults.no_build == Some(false) {
+    if defaults.no_build == Some(false) {
         defaults.no_build_package = None;
         if let Some(names) = &mut receipt.no_build_package {
             names.retain(|name| saved.rules.no_build_package.contains(name));
@@ -419,10 +413,7 @@ async fn upgrade_tool(
             }
         }
     }
-    if saved.reset_no_binary && args.no_binary.is_none() {
-        defaults.no_binary = None;
-        defaults.no_binary_package = None;
-    } else if defaults.no_binary == Some(false) {
+    if defaults.no_binary == Some(false) {
         defaults.no_binary_package = None;
         if let Some(names) = &mut receipt.no_binary_package {
             names.retain(|name| saved.rules.no_binary_package.contains(name));
@@ -432,6 +423,17 @@ async fn upgrade_tool(
         }
     }
     let mut defaults = defaults.with_build_environment(environment_options);
+
+    // A saved reset still applies outside the tool's named exceptions.
+    // Keep new environment rules from granting additional exceptions.
+    if saved.reset_no_build && args.no_build.is_none() {
+        defaults.no_build = None;
+        defaults.no_build_package = None;
+    }
+    if saved.reset_no_binary && args.no_binary.is_none() {
+        defaults.no_binary = None;
+        defaults.no_binary_package = None;
+    }
 
     // Only repeat overrides the user explicitly made. An inherited source-only
     // rule must not silently override a new `UV_NO_BUILD_PACKAGE` restriction.
@@ -455,6 +457,8 @@ async fn upgrade_tool(
     if let Some(packages) = &mut defaults.no_binary_package {
         packages.retain(|name| !build_overrides.contains(name));
     }
+    // Changing a saved package rule does not grant an exception to a future
+    // environment or file restriction. Record only overrides of current settings.
     let mut rules = args.build_rules(&defaults);
     rules.overrides.extend(build_overrides);
     let mut options = args

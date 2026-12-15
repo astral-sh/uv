@@ -47,10 +47,10 @@ use uv_redacted::SafeUrl;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
-    PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
-    PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, TlsCaStore, ToolBuildDefaults,
-    resolve_build_hash_checking, resolve_prerelease,
+    PackageEnvironment, PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption,
+    PublishOptions, PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions,
+    ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings, TlsCaStore,
+    ToolBuildDefaults, resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -1090,17 +1090,17 @@ impl ToolInstallSettings {
         let no_build_package = args
             .no_build_package
             .clone()
-            .or_else(|| environment.no_build_package.clone())
+            .or_else(|| environment.packages.no_build_package.clone())
             .combine(configured.and_then(|options| options.no_build_package.clone()));
         let no_binary_package = args
             .no_binary_package
             .clone()
-            .or_else(|| environment.no_binary_package.clone())
+            .or_else(|| environment.packages.no_binary_package.clone())
             .combine(configured.and_then(|options| options.no_binary_package.clone()));
         let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
-        let defaults = defaults.with_build_environment(&environment);
+        let defaults = defaults.with_build_environment(&environment.packages);
         let rules = args.build_rules(&defaults);
         let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
@@ -1166,13 +1166,14 @@ pub struct ToolUpgradeSettings {
     pub install_mirrors: PythonInstallMirrors,
     pub args: ResolverInstallerOptions,
     pub filesystem: ResolverInstallerOptions,
+    pub environment: PackageEnvironment,
 }
 impl ToolUpgradeSettings {
     /// Resolve the [`ToolUpgradeSettings`] from the CLI and filesystem configuration.
     pub fn resolve(
         args: ToolUpgradeArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let ToolUpgradeArgs {
             name,
@@ -1225,7 +1226,7 @@ impl ToolUpgradeSettings {
         // Keep named CLI restrictions separate until each tool's receipt is available.
         let args = apply_resolver_installer_env_defaults(
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
-            environment,
+            &environment,
         );
         let filesystem_install_mirrors = filesystem
             .as_ref()
@@ -1236,10 +1237,10 @@ impl ToolUpgradeSettings {
             python: python.and_then(Maybe::into_option),
             python_platform,
             args,
-            filesystem: filesystem_resolver_installer_options(filesystem, environment),
+            filesystem: filesystem_resolver_installer_options(filesystem, &environment),
+            environment: environment.packages,
             install_mirrors: environment
                 .install_mirrors
-                .clone()
                 .combine(filesystem_install_mirrors),
         })
     }
@@ -4460,7 +4461,7 @@ fn combine_resolver_installer_options(
 ) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
     let defaults = resolver_installer_build_defaults(&args, filesystem, environment);
-    args.combine_with_defaults(defaults.with_build_environment(environment))
+    args.combine_with_defaults(defaults.with_build_environment(&environment.packages))
 }
 
 /// A global CLI flag can supersede a file reset. Resolve it before adding
@@ -4481,7 +4482,7 @@ fn configured_resolver_installer_options(
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     filesystem_resolver_installer_options(filesystem, environment)
-        .with_build_environment(environment)
+        .with_build_environment(&environment.packages)
 }
 
 fn filesystem_resolver_installer_options(
@@ -4783,8 +4784,14 @@ impl PipSettings {
         let mut reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
         let mut reset_build =
             args.no_build == Some(false) || cli_only_binary.contains(&PackageNameSpecifier::None);
-        let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
-        let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
+        let env_binary_packages = environment
+            .packages
+            .no_binary_package
+            .filter(|_| !reset_binary);
+        let env_build_packages = environment
+            .packages
+            .no_build_package
+            .filter(|_| !reset_build);
         let env = BuildOptions::new(
             NoBinary::from_args(env_no_binary, env_binary_packages.unwrap_or_default()),
             NoBuild::from_args(env_no_build, env_build_packages.unwrap_or_default()),
