@@ -52,12 +52,32 @@ impl<'a> ExpectedHashes<'a> {
         }
     }
 
-    /// A lockfile restriction leaves the ordinary index integrity check in effect.
-    /// Only explicitly supplied hashes take precedence over those from the index.
-    pub fn requires_index_hashes(&self) -> bool {
-        self.checks
-            .iter()
-            .all(|check| matches!(check, HashCheck::Locked(_)))
+    /// A locked digest leaves the index integrity check in effect. Explicit hashes
+    /// take precedence except when downloading through a proxy.
+    #[must_use]
+    pub fn index_requirement(&self, is_proxy: bool, advertised: &'a [HashDigest]) -> Self {
+        if is_proxy && advertised.is_empty() {
+            // A proxy without index hashes must still pass the caller's checks on cache hits.
+            return self.clone();
+        }
+        if !advertised.is_empty()
+            && (is_proxy
+                || self
+                    .checks
+                    .iter()
+                    .all(|check| matches!(check, HashCheck::Locked(_))))
+        {
+            Self::all(advertised)
+        } else {
+            Self::none()
+        }
+    }
+
+    /// Check a download or a cached file against every applicable requirement.
+    #[must_use]
+    pub fn with_index(&self, is_proxy: bool, advertised: &'a [HashDigest]) -> Self {
+        self.index_requirement(is_proxy, advertised)
+            .and(self.clone())
     }
 
     /// Match every digest. An empty list rejects the archive.
@@ -94,6 +114,13 @@ impl<'a> ExpectedHashes<'a> {
 
     fn iter(&self) -> impl Iterator<Item = &HashDigest> {
         self.checks.iter().flat_map(HashCheck::digests)
+    }
+
+    /// Whether one recorded digest is insufficient to represent these checks.
+    pub fn requires_multiple_digests(&self) -> bool {
+        self.iter()
+            .next()
+            .is_some_and(|digest| !self.matches(std::slice::from_ref(digest)))
     }
 
     /// Return the expected digests used for validation.

@@ -13,42 +13,25 @@ pub(crate) const HTTP_DEFAULT_HASH_ALGORITHMS: [HashAlgorithm; 1] = [HashAlgorit
 pub(crate) struct ArtifactHashPolicy<'a> {
     /// Hash checks requested by the caller.
     required: ExpectedHashes<'a>,
-    /// Additional hash checks for admitting or reusing an archive in the cache.
-    cache: ExpectedHashes<'a>,
+    is_proxy: bool,
 }
 
 impl<'a> ArtifactHashPolicy<'a> {
-    fn new(required: ExpectedHashes<'a>, cache: ExpectedHashes<'a>) -> Self {
-        Self { required, cache }
-    }
-
     /// Use the caller's checks with the standard index hash fallback.
     pub(crate) fn required(required: ExpectedHashes<'a>) -> Self {
-        Self::new(required, ExpectedHashes::none())
+        Self::for_registry(required, false)
     }
 
-    /// Proxy downloads must match the selected index file as well as the caller's hashes.
-    pub(crate) fn for_registry(
-        required: ExpectedHashes<'a>,
-        is_proxy: bool,
-        index_hashes: &'a [HashDigest],
-    ) -> Self {
-        let cache = if is_proxy {
-            if index_hashes.is_empty() {
-                required.clone()
-            } else {
-                ExpectedHashes::all(index_hashes)
-            }
-        } else {
-            ExpectedHashes::none()
-        };
-        Self::new(required, cache)
+    pub(crate) fn for_registry(required: ExpectedHashes<'a>, is_proxy: bool) -> Self {
+        Self { required, is_proxy }
     }
 
-    /// A cache hit must match the applicable index and cache hashes and record the caller's algorithms.
+    /// Refresh stale index data or missing algorithms. Report a mismatch against a
+    /// caller-supplied digest separately so the user sees which check failed.
     pub(crate) fn can_reuse(&self, artifact: &impl Hashed, index_hashes: &[HashDigest]) -> bool {
-        self.index_fallback(index_hashes).matches(artifact.hashes())
-            && self.cache.matches(artifact.hashes())
+        self.required
+            .index_requirement(self.is_proxy, index_hashes)
+            .matches(artifact.hashes())
             && self.required.has_algorithms(artifact.hashes())
     }
 
@@ -62,21 +45,7 @@ impl<'a> ArtifactHashPolicy<'a> {
     }
 
     pub(crate) fn for_download(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
-        self.index_fallback(index_hashes)
-            .and(self.cache.clone())
-            .and(self.required.clone())
-    }
-
-    /// Index hashes are a fallback unless the caller or proxy supplies its own check.
-    fn index_fallback(&self, index_hashes: &'a [HashDigest]) -> ExpectedHashes<'a> {
-        if !self.cache.is_empty()
-            || !self.required.requires_index_hashes()
-            || index_hashes.is_empty()
-        {
-            ExpectedHashes::none()
-        } else {
-            ExpectedHashes::all(index_hashes)
-        }
+        self.required.with_index(self.is_proxy, index_hashes)
     }
 }
 
@@ -116,12 +85,9 @@ mod tests {
         assert!(caller.can_reuse(&cached_hashes, &advertised));
         assert!(caller.verify_required("archive", &cached_hashes).is_err());
 
-        let cache =
-            ArtifactHashPolicy::new(ExpectedHashes::none(), ExpectedHashes::any(&cached_hashes));
-        assert!(cache.can_reuse(&cached_hashes, &advertised));
-        let cache =
-            ArtifactHashPolicy::new(ExpectedHashes::none(), ExpectedHashes::any(&advertised));
-        assert!(!cache.can_reuse(&cached_hashes, &cached_hashes));
+        let proxy = ArtifactHashPolicy::for_registry(ExpectedHashes::any(&cached_hashes), true);
+        assert!(proxy.can_reuse(&cached_hashes, &[]));
+        assert!(!proxy.can_reuse(&cached_hashes, &advertised));
     }
 
     /// An index hash must not authorize an archive when the caller requires a hash but has none.
@@ -142,7 +108,7 @@ mod tests {
         let file_hashes = [sha256.clone(), sha512];
         let incomplete = [sha256];
         let caller = ExpectedHashes::any(&incomplete);
-        let proxy = ArtifactHashPolicy::for_registry(caller, true, &file_hashes);
+        let proxy = ArtifactHashPolicy::for_registry(caller, true);
         assert!(!proxy.can_reuse(&incomplete.as_slice(), &file_hashes));
         assert!(verify_hashes(&proxy.for_download(&file_hashes), "archive", &incomplete).is_err());
         assert!(verify_hashes(&proxy.for_download(&file_hashes), "archive", &file_hashes).is_ok());
@@ -152,9 +118,8 @@ mod tests {
     fn download_verifier_requires_both_caller_and_cache_hashes() {
         let caller = [HashDigest::Sha256(Digest::from_bytes([0xaa; 32]))];
         let cache = [HashDigest::Sha512(Digest::from_bytes([0xbb; 64]))];
-        let verifier =
-            ArtifactHashPolicy::new(ExpectedHashes::all(&caller), ExpectedHashes::any(&cache))
-                .for_download(&[]);
+        let verifier = ArtifactHashPolicy::for_registry(ExpectedHashes::all(&caller), true)
+            .for_download(&cache);
         assert_eq!(
             verifier.algorithms_with(HTTP_DEFAULT_HASH_ALGORITHMS),
             vec![HashAlgorithm::Sha256, HashAlgorithm::Sha512]

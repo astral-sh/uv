@@ -17,6 +17,7 @@ use uv_platform_tags::{
     AbiTag, BinaryFormat, IncompatibleTag, LanguageTag, PlatformTag, TagPriority, Tags,
 };
 use uv_pypi_types::{HashDigest, Yanked};
+use uv_types::HashComparison;
 
 use crate::known_platform::KnownPlatform;
 use crate::resolved::ResolvedDistRef;
@@ -404,29 +405,6 @@ pub enum IncompatibleSource {
     NoBuild,
     /// The source distribution's filename does not confirm to PEP 625.
     NotPep625Filename,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum HashComparison {
-    /// The hash is present, but does not match the expected value.
-    Mismatched,
-    /// The hash is missing.
-    Missing,
-    /// The hash matches the expected value.
-    Matched,
-}
-
-impl HashComparison {
-    pub(crate) fn compare(expected: Option<&[HashDigest]>, advertised: &[HashDigest]) -> Self {
-        match expected {
-            None => Self::Matched,
-            Some(_) if advertised.is_empty() => Self::Missing,
-            Some(expected) if advertised.iter().any(|hash| expected.contains(hash)) => {
-                Self::Matched
-            }
-            Some(_) => Self::Mismatched,
-        }
-    }
 }
 
 impl PrioritizedDist {

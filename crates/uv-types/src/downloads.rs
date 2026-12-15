@@ -46,21 +46,17 @@ impl InFlight {
             return download().await;
         }
 
-        let (key, index_hashes) = match wheel {
+        let (key, checks) = match wheel {
             BuiltDist::Registry(wheels) => {
                 let wheel = wheels.best_wheel();
                 let proxy = indexes.proxy_route_for(&wheel.index);
-                let index_hashes = if proxy.is_some() || expected.requires_index_hashes() {
-                    wheel.file.hashes.as_slice()
-                } else {
-                    &[]
-                };
+                let checks = expected.with_index(proxy.is_some(), wheel.file.hashes.as_slice());
                 let proxy = proxy.map(|route| route.effective_url().clone());
-                (Wheel::Registry(wheel.clone(), proxy), index_hashes)
+                (Wheel::Registry(wheel.clone(), proxy), checks)
             }
-            BuiltDist::DirectUrl(wheel) => (Wheel::DirectUrl(wheel.clone()), &[][..]),
-            BuiltDist::Path(wheel) => (Wheel::Path(wheel.clone()), &[][..]),
-            BuiltDist::GitPath(wheel) => (Wheel::GitPath(wheel.clone()), &[][..]),
+            BuiltDist::DirectUrl(wheel) => (Wheel::DirectUrl(wheel.clone()), expected.clone()),
+            BuiltDist::Path(wheel) => (Wheel::Path(wheel.clone()), expected.clone()),
+            BuiltDist::GitPath(wheel) => (Wheel::GitPath(wheel.clone()), expected.clone()),
         };
         let entry = self
             .downloads
@@ -73,7 +69,7 @@ impl InFlight {
                 CachedDist::Registry(wheel) => wheel.hashes.as_slice(),
                 CachedDist::Url(wheel) => wheel.hashes.as_slice(),
             };
-            if expected.matches(hashes) && index_hashes.iter().all(|hash| hashes.contains(hash)) {
+            if checks.matches(hashes) {
                 return Ok(cached.clone());
             }
         }

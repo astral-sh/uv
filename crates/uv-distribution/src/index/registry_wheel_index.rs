@@ -18,7 +18,6 @@ use uv_platform_tags::Tags;
 use uv_types::HashStrategy;
 
 use crate::download::check_wheel_variant_compatibility;
-use crate::hash::ArtifactHashPolicy;
 use crate::index::cached_wheel::{CachedWheel, ResolvedWheel};
 use crate::source::{HTTP_REVISION, HttpRevisionPointer, LOCAL_REVISION, LocalRevisionPointer};
 
@@ -140,12 +139,9 @@ impl<'a> RegistryWheelIndex<'a> {
         let wheel = distribution.best_wheel();
         let is_proxy = self.index_locations.proxy_route_for(&wheel.index).is_some();
         let hasher = self.hasher;
-        let expected = hasher.expected_for_registry(
-            &wheel.filename.name,
-            &wheel.filename.version,
-            &wheel.index,
-            &wheel.file.filename,
-        );
+        let expected = hasher
+            .requirements_for_wheel(&wheel.filename, &wheel.index)
+            .verification();
         self.matching(&wheel.filename.name, |entry| {
             if !entry.matches_wheel(&wheel.index, &wheel.filename, no_build, no_binary) {
                 return false;
@@ -169,12 +165,9 @@ impl<'a> RegistryWheelIndex<'a> {
                 if !entry.matches_source(source) {
                     return false;
                 }
-                let required = hasher.expected_for_registry(
-                    &source.name,
-                    &source.version,
-                    &source.index,
-                    &source.file.filename,
-                );
+                let required = hasher
+                    .requirements_for_sdist(&source.name, &source.version, &source.index)
+                    .verification();
                 if required.is_empty()
                     && (!expected.is_empty()
                         || (source.file.hashes.is_empty() && !wheel.file.hashes.is_empty()))
@@ -185,8 +178,7 @@ impl<'a> RegistryWheelIndex<'a> {
             } else {
                 (expected.clone(), wheel.file.hashes.as_slice())
             };
-            let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes);
-            entry.dist.satisfies(&hashes.for_download(index_hashes))
+            entry.dist.satisfies(&required.with_index(is_proxy, index_hashes))
         })
         .next()
         .map(IndexEntry::dist)
@@ -209,14 +201,11 @@ impl<'a> RegistryWheelIndex<'a> {
             .index_locations
             .proxy_route_for(&source.index)
             .is_some();
-        let required = self.hasher.expected_for_registry(
-            &source.name,
-            &source.version,
-            &source.index,
-            &source.file.filename,
-        );
-        let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes)
-            .for_download(index_hashes);
+        let required = self
+            .hasher
+            .requirements_for_sdist(&source.name, &source.version, &source.index)
+            .verification();
+        let hashes = required.with_index(is_proxy, index_hashes);
         self.matching(&source.name, |entry| {
             entry.matches_source(source) && entry.dist.satisfies(&hashes)
         })
@@ -318,10 +307,11 @@ impl<'a> RegistryWheelIndex<'a> {
                             {
                                 if wheel.filename.tag_compatibility(tags).is_compatible() {
                                     // Enforce hash-checking based on the built distribution.
-                                    if wheel.satisfies(&hasher.expected_for_package(
-                                        &wheel.filename.name,
-                                        &wheel.filename.version,
-                                    )) {
+                                    if wheel.satisfies(
+                                        &hasher
+                                            .requirements_for_wheel(&wheel.filename, index.url())
+                                            .verification(),
+                                    ) {
                                         entries.push(IndexEntry {
                                             size: wheel.size,
                                             dist: wheel.into_registry_dist(),
@@ -344,10 +334,11 @@ impl<'a> RegistryWheelIndex<'a> {
                             {
                                 if wheel.filename.tag_compatibility(tags).is_compatible() {
                                     // Enforce hash-checking based on the built distribution.
-                                    if wheel.satisfies(&hasher.expected_for_package(
-                                        &wheel.filename.name,
-                                        &wheel.filename.version,
-                                    )) {
+                                    if wheel.satisfies(
+                                        &hasher
+                                            .requirements_for_wheel(&wheel.filename, index.url())
+                                            .verification(),
+                                    ) {
                                         entries.push(IndexEntry {
                                             size: wheel.size,
                                             dist: wheel.into_registry_dist(),
@@ -430,10 +421,15 @@ impl<'a> RegistryWheelIndex<'a> {
                         if let Some(wheel) = ResolvedWheel::from_built_source(wheel_dir, cache) {
                             if wheel.filename.compatibility(tags).is_compatible() {
                                 // Enforce hash-checking based on the source distribution.
-                                if revision.satisfies(&hasher.expected_for_package(
-                                    &wheel.filename.name,
-                                    &wheel.filename.version,
-                                )) {
+                                if revision.satisfies(
+                                    &hasher
+                                        .requirements_for_sdist(
+                                            &wheel.filename.name,
+                                            &wheel.filename.version,
+                                            index.url(),
+                                        )
+                                        .verification(),
+                                ) {
                                     let wheel = CachedWheel::from_entry(
                                         wheel,
                                         revision.hashes().into(),

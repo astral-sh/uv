@@ -331,11 +331,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     None,
                     dist.ext,
                     tags,
-                    ArtifactHashPolicy::for_registry(
-                        hashes,
-                        request.is_proxy,
-                        dist.file.hashes.as_slice(),
-                    ),
+                    ArtifactHashPolicy::for_registry(hashes, request.is_proxy),
                     client,
                 )
                 .boxed_local()
@@ -504,11 +500,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     &cache_shard,
                     None,
                     dist.ext,
-                    ArtifactHashPolicy::for_registry(
-                        hashes,
-                        request.is_proxy,
-                        dist.file.hashes.as_slice(),
-                    ),
+                    ArtifactHashPolicy::for_registry(hashes, request.is_proxy),
                     client,
                 )
                 .boxed_local()

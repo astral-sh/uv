@@ -447,7 +447,7 @@ pub async fn add(
                     Err(err) => return Err(UvError::from(err).into()),
                 }
             };
-            let hasher = HashStrategy::default().with_locked(locked_artifacts.clone());
+            let hasher = HashStrategy::for_lock(locked_artifacts.clone());
 
             // Initialize the registry client.
             let client = RegistryClientBuilder::new(client_builder.clone(), cache.clone())

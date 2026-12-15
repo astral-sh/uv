@@ -19988,6 +19988,89 @@ async fn project_build_hashes_unselected_extra() -> Result<()> {
     Ok(())
 }
 
+/// Both build tags satisfy the explicit constraints, but only the older wheel is locked.
+#[tokio::test]
+async fn project_build_hashes_prefer_locked_wheel() -> Result<()> {
+    let (context, hash) = build_hash_project()?;
+    let name = "build-dependency".parse()?;
+    let first = "build_dependency-1.0.0-1-py3-none-any.whl";
+    let second = "build_dependency-1.0.0-2-py3-none-any.whl";
+    let wheel = context.read_bytes("wheels/build_dependency-1.0.0-py3-none-any.whl");
+    let (_, newer) = WheelBuilder::new(&name, &"1.0.0".parse()?)
+        .files(&[("build_dependency/newer.py", "")])
+        .build();
+    let newer_hash = hex::encode(Sha256::digest(&newer));
+    let server = PackageServer::new(&name).await;
+    server.serve(first, &wheel, Some(&hash)).await;
+
+    context.temp_dir.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["build-dependency==1.0.0"]
+
+        [build-system]
+        requires = ["build-dependency==1.0.0"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [tool.uv]
+        build-constraint-dependencies = [
+            {{ requirement = "build-dependency==1.0.0", hashes = ["sha256:{hash}", "sha256:{newer_hash}"] }},
+        ]
+
+        [[tool.uv.index]]
+        url = "{}"
+        default = true
+    "#, server.index_url()})?;
+    context
+        .lock()
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .assert()
+        .success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(first));
+    assert!(!locked.contains(second));
+
+    let server = server.mock_server();
+    server.reset().await;
+    Mock::given(path("/simple/build-dependency/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            formatdoc! {r#"
+                <a href="/{first}#sha256={hash}">{first}</a>
+                <a href="/{second}#sha256={newer_hash}">{second}</a>
+            "#},
+            "text/html",
+        ))
+        .mount(server)
+        .await;
+    Mock::given(path(format!("/{first}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+        .mount(server)
+        .await;
+    Mock::given(path(format!("/{second}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(newer))
+        .expect(0)
+        .mount(server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-editable", "--no-cache", "--require-build-hashes"])
+        .arg("--preview-features=build-dependency-hashes")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + project==0.1.0 (from file://[TEMP_DIR]/)
+    ");
+    Ok(())
+}
+
 #[test]
 fn project_build_hashes_lock_dynamic_metadata() -> Result<()> {
     let (context, hash) = build_hash_project()?;

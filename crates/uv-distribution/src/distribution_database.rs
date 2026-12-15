@@ -379,11 +379,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 }
 
                 // Download and unzip.
-                let hashes = ArtifactHashPolicy::for_registry(
-                    hashes,
-                    request.is_proxy,
-                    wheel.file.hashes.as_slice(),
-                );
+                let hashes = ArtifactHashPolicy::for_registry(hashes, request.is_proxy);
                 match self
                     .stream_wheel(
                         request.url.clone(),
@@ -689,19 +685,23 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
     /// Fetch wheel metadata, along with any hashes requested for resolution.
     ///
-    /// Wheel archive hash validation is deferred to installation. Metadata sidecar hashes are
-    /// checked by the client when downloading sidecars with index-provided hashes.
+    /// Wheel verification can be deferred to installation when the lockfile can
+    /// represent all checks on the selected wheel.
     async fn get_wheel_metadata(
         &self,
         dist: &BuiltDist,
         hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        // Box the full-wheel futures to keep their state out of metadata-only requests.
-        // Fetch the entire wheel only when we need to compute a hash for resolution.
-        // TODO(charlie): Request the hashes via a separate method, to reduce the coupling in this API.
         let output_hash = wheel_output_hash(dist, &hashes);
-        if output_hash.is_some() {
-            let wheel = Box::pin(self.get_wheel(dist, hashes.expected, output_hash)).await?;
+        // A direct wheel has only one hash in uv.lock. If its URL and the lock
+        // use different algorithms, verify both before writing a single digest.
+        let verify = hashes.output == HashOutput::Direct
+            && matches!(dist, BuiltDist::DirectUrl(_) | BuiltDist::Path(_))
+            && hashes.expected.requires_multiple_digests();
+        if output_hash.is_some() || verify {
+            let wheel =
+                Box::pin(self.get_wheel(dist, hashes.expected.clone(), output_hash)).await?;
+            verify_hashes(&hashes.expected, dist, wheel.hashes.as_slice())?;
             // If the metadata was provided by the user directly, prefer it.
             let metadata = if let Some(metadata) =
                 self.dependency_metadata(dist.name(), Some(dist.version()))
@@ -774,19 +774,20 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
         }
 
-        let output = hashes.output_for_missing_hashes();
         let mut expected = hashes.expected;
         let url_hashes;
         let mut output_hash = None;
-        if output != HashOutput::None {
+        if hashes.output != HashOutput::None {
+            // Name discovery can fetch an archive before the URL has been lowered
+            // to a named requirement. Enforce its fragment alongside any locked hashes.
             url_hashes = match source {
                 BuildableSource::Dist(SourceDist::DirectUrl(dist)) => parse_url_hashes(&dist.url),
                 BuildableSource::Url(SourceUrl::Direct(url)) => parse_url_hashes(url.url),
                 _ => None,
             };
             if let Some(digests) = &url_hashes {
-                expected = ExpectedHashes::all(digests.as_slice());
-            } else {
+                expected = expected.and(ExpectedHashes::all(digests.as_slice()));
+            } else if expected.is_empty() {
                 output_hash = Some(HashAlgorithm::Sha256);
             }
         }

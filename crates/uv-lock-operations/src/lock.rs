@@ -11,7 +11,7 @@ use uv_configuration::{Concurrency, ExtrasSpecification, Override, PackageOverri
 use uv_dispatch::{BuildDispatch, UniversalState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
-    HashOutput, NameRequirementSpecification, RequiresPython, ResolutionRecorder,
+    NameRequirementSpecification, RequiresPython, ResolutionRecorder,
     UnresolvedRequirementSpecification,
 };
 use uv_git::ResolvedRepositoryReference;
@@ -732,7 +732,7 @@ async fn do_lock(
         (HashStrategy::default(), LockedArtifacts::default())
     };
 
-    let hasher = HashStrategy::collect(HashOutput::Direct).with_locked(locked_artifacts.clone());
+    let hasher = HashStrategy::for_lock(locked_artifacts.clone());
     let resolution_build_hasher = HashStrategy::from_constraints(
         &build_constraints,
         Some(&interpreter.to_resolver_marker_environment()),

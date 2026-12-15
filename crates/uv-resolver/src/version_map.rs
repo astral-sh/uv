@@ -24,7 +24,7 @@ use uv_warnings::warn_user_once;
 
 use crate::flat_index::FlatDistributions;
 use crate::prioritized_distribution::{
-    HashComparison, IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
+    IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
     SourceDistCompatibility, WheelCompatibility,
 };
 use crate::yanks::AllowedYanks;
@@ -859,13 +859,14 @@ impl VersionMapLazy {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NotPep625Filename);
         }
 
-        let hash = HashComparison::compare(
-            self.hasher
-                .hashes_for_package(&filename.name, &filename.version)
-                .filter(|hashes| !hashes.is_empty()),
-            hashes,
-        );
-
+        let hash = self
+            .hasher
+            .requirements_for_sdist(
+                &filename.name,
+                &filename.version,
+                self.index_route.canonical(),
+            )
+            .compatibility(hashes);
         SourceDistCompatibility::Compatible(hash)
     }
 
@@ -921,13 +922,10 @@ impl VersionMapLazy {
             None
         };
 
-        let hash = HashComparison::compare(
-            self.hasher
-                .hashes_for_package(name, version)
-                .filter(|hashes| !hashes.is_empty()),
-            hashes,
-        );
-
+        let hash = self
+            .hasher
+            .requirements_for_wheel(filename, self.index_route.canonical())
+            .compatibility(hashes);
         WheelCompatibility::from_tag_priority(filename, hash, priority)
     }
 }

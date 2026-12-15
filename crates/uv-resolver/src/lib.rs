@@ -3,7 +3,7 @@ pub use exclusions::Exclusions;
 pub use flat_index::{FlatDistributions, FlatIndex};
 pub use manifest::Manifest;
 pub use preferences::{Preference, PreferenceError, Preferences};
-pub use prioritized_distribution::{HashComparison, PrioritizedDist, SourceDistCompatibility};
+pub use prioritized_distribution::{PrioritizedDist, SourceDistCompatibility};
 pub use pubgrub::PubGrubHint;
 pub use python_requirement::PythonRequirement;
 pub use resolution::{ConflictingDistributionError, DisplayResolutionGraph, ResolverOutput};
@@ -23,6 +23,7 @@ pub use uv_configuration::{
 };
 pub use uv_distribution_types::{ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue};
 pub use uv_resolver_types::{Flexibility, Options, OptionsBuilder};
+pub use uv_types::HashComparison;
 pub use version_map::VersionMap;
 pub use yanks::AllowedYanks;
 

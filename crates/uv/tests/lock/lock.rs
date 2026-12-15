@@ -12,7 +12,7 @@ use insta::assert_snapshot;
 #[cfg(feature = "test-universal")]
 use serde_json::json;
 #[cfg(feature = "test-universal")]
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 #[cfg(feature = "test-universal")]
 use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
@@ -2572,8 +2572,9 @@ async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
         .with_filter((second_hash.clone(), "[SECOND_HASH]"));
 
     let server = MockServer::start().await;
-    let selected = "review_dep-1.0.0-2-py3-none-any.whl";
-    Mock::given(path("/simple/review-dep/"))
+    // The index spelling differs from the normalized name recorded for the locked wheel.
+    let selected = "Review_Dep-1.0.0-2-py3-none-any.whl";
+    let index = Mock::given(path("/simple/review-dep/"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
             formatdoc! {r#"
                 <a href="/review_dep-1.0.0-1-py3-none-any.whl#sha256={first_hash}">review_dep-1.0.0-1-py3-none-any.whl</a>
@@ -2581,7 +2582,7 @@ async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
             "#},
             "text/html",
         ))
-        .mount(&server)
+        .mount_as_scoped(&server)
         .await;
     Mock::given(path(format!("/{selected}.metadata")))
         .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
@@ -2589,12 +2590,6 @@ async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
             Name: review-dep
             Version: 1.0.0
         "}))
-        .mount(&server)
-        .await;
-    // Serve the first wheel's bytes at the second wheel's URL.
-    Mock::given(path(format!("/{selected}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(first))
-        .expect(1)
         .mount(&server)
         .await;
 
@@ -2623,8 +2618,27 @@ async fn lock_build_dependency_checks_selected_wheel_hash() -> Result<()> {
     assert!(locked.contains(&first_hash));
     assert!(locked.contains(&second_hash));
 
-    // A dynamic version forces a metadata build using the already locked package.
-    let project = project.replace(r#"version = "1.0""#, r#"dynamic = ["version"]"#);
+    // The index now serves and advertises the first wheel's bytes under the second build tag.
+    // Only the locked hash for that specific wheel can detect the substitution.
+    drop(index);
+    Mock::given(path("/simple/review-dep/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"<a href="/{selected}#sha256={first_hash}" data-core-metadata="true">{selected}</a>"#),
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{selected}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // A dynamic version forces a metadata build. The trailing slash still
+    // identifies the same index that supplied the locked wheels.
+    let project = project
+        .replace(r#"version = "1.0""#, r#"dynamic = ["version"]"#)
+        .replace(r#"/simple""#, r#"/simple/""#);
     manifest.write_str(&formatdoc! {r#"
         {project}
 
@@ -2742,6 +2756,92 @@ fn lock_wheel_path_relock_hash_mismatch() -> Result<()> {
         context.read("uv.lock"),
         locked.replace(&trusted_digest, &replacement_digest)
     );
+    Ok(())
+}
+
+/// A locked SHA-512 digest cannot establish whether a new SHA-256 URL fragment is correct.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_wheel_url_relock_changed_hash_algorithm() -> Result<()> {
+    let name = "demo-pkg".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?).build();
+    let original = hex::encode(Sha512::digest(&wheel));
+    let changed = "a".repeat(64);
+    let context = uv_test::test_context!("3.12")
+        .with_filter((original.clone(), "[ORIGINAL_HASH]"))
+        .with_filter((changed.clone(), "[CHANGED_HASH]"))
+        .with_filter((hex::encode(Sha256::digest(&wheel)), "[COMPUTED_HASH]"));
+    let server = PackageServer::new(&name).await;
+    server.serve(&filename, &wheel, None).await;
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg @ {}#sha512={original}"]
+    "#, server.file_url(&filename)};
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&project)?;
+    context.lock().arg("--no-cache").assert().success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(&original));
+
+    pyproject
+        .write_str(&project.replace(&format!("sha512={original}"), &format!("sha256={changed}")))?;
+    uv_snapshot!(context.filters(), context.sync().arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0-py3-none-any.whl#sha256=[CHANGED_HASH]`
+      cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0-py3-none-any.whl#sha256=[CHANGED_HASH]`
+
+             Expected:
+               sha256:[CHANGED_HASH]
+
+             Computed:
+               sha256:[COMPUTED_HASH]
+               sha512:[ORIGINAL_HASH]
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+    Ok(())
+}
+
+/// A locked archive must also satisfy the current URL hash before its backend can run.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_sdist_url_relock_changed_fragment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let archive = generate_source_archive(&name, &"1.0.0".parse()?, "", Some(sentinel.path()))?;
+    let original = hex::encode(Sha256::digest(&archive));
+    let changed = "a".repeat(64);
+    let context = context
+        .with_filter((original.clone(), "[ORIGINAL_HASH]"))
+        .with_filter((changed.clone(), "[CHANGED_HASH]"));
+    let server = PackageServer::new(&name).await;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    server.serve(filename, &archive, None).await;
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg @ {}#sha256={original}"]
+    "#, server.file_url(filename)};
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&project)?;
+    context.lock().arg("--no-cache").assert().success();
+    let locked = context.read("uv.lock");
+    fs_err::remove_file(&sentinel)?;
+
+    pyproject.write_str(&project.replace(&original, &changed))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Conflicting archive URL hashes for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#sha256=[CHANGED_HASH]`: `sha256:[ORIGINAL_HASH]` conflicts with `sha256:[CHANGED_HASH]`
+    ");
+    assert!(!sentinel.exists());
+    assert_eq!(context.read("uv.lock"), locked);
     Ok(())
 }
 

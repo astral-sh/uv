@@ -3139,13 +3139,16 @@ impl Lock {
                     else {
                         continue;
                     };
-                    let wheels = package.wheels.iter().filter_map(|wheel| {
-                        Some((Some(wheel.filename.to_string()), wheel.hash.clone()?))
-                    });
-                    let sdist = package.sdist.as_ref().and_then(|sdist| {
-                        Some((sdist.filename().map(Cow::into_owned), sdist.hash()?.clone()))
-                    });
-                    locked.insert_registry(package.name(), version, &index, wheels.chain(sdist));
+                    let wheels = package
+                        .wheels
+                        .iter()
+                        .filter_map(|wheel| Some((wheel.filename.clone(), wheel.hash.clone()?)));
+                    let sdist = package
+                        .sdist
+                        .as_ref()
+                        .and_then(|sdist| sdist.hash())
+                        .cloned();
+                    locked.insert_registry(package.name(), version, &index, wheels, sdist);
                     continue;
                 }
                 Source::Direct(url, source) => (
@@ -4064,6 +4067,7 @@ impl Lock {
         dependency_groups: BTreeMap<GroupName, Box<[Requirement]>>,
         source_requirements: &DependencySources<'_>,
         modifiers: &DependencyModifiers,
+        hasher: &HashStrategy,
         package_requires_python: Option<&VersionSpecifiers>,
         package_version: Option<&Version>,
         package: &Package,
@@ -4084,6 +4088,16 @@ impl Lock {
                 _ => None,
             })
             .collect::<Vec<_>>();
+
+        if let Some(requirement) = requires_dist
+            .iter()
+            .chain(dependency_groups.values().flatten())
+            .find(|requirement| !hasher.matches_locked_hashes(requirement))
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedRequirementHashes(requirement.name.clone()),
+            ));
+        }
 
         let normalizer = RequirementNormalizer::new(root, &self.requires_python);
 
@@ -4711,6 +4725,14 @@ impl Lock {
                     .chain(dependency_groups.values().flatten()),
             )
             .collect::<Vec<_>>();
+        if let Some(requirement) = root_requirements
+            .iter()
+            .find(|requirement| !hasher.matches_locked_hashes(requirement))
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedRequirementHashes(requirement.name.clone()),
+            ));
+        }
         let dependency_sources = if allow_missing_package_metadata {
             Box::pin(self.collect_dependency_sources(
                 normalized_constraints,
@@ -4982,6 +5004,7 @@ impl Lock {
                             metadata.dependency_groups,
                             &dependency_sources,
                             &dependency_modifiers,
+                            hasher,
                             requires_python.as_ref(),
                             Some(version),
                             package,
@@ -5051,6 +5074,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -5118,6 +5142,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         requires_python.as_ref(),
                         None,
                         package,
@@ -5184,6 +5209,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -6382,6 +6408,9 @@ pub enum LockSatisfactionError {
         name = .0.cyan(), current = .2.cyan(), locked = .1.cyan(),
     )]
     MismatchedVersion(PackageName, Version, Version),
+    /// A URL fragment declares a digest the lockfile cannot confirm.
+    #[error("The archive hashes for `{0}` have changed")]
+    MismatchedRequirementHashes(PackageName),
     /// The lockfile uses a different set of requirements.
     #[error("Requirements {}", set_difference(.0, .1))]
     MismatchedRequirements(BTreeSet<Requirement>, BTreeSet<Requirement>),

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use uv_configuration::{Constraints, HashCheckingMode};
+use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     ArchiveHashOptions, BuiltDist, DistRef, DistributionMetadata, ExpectedHashes, HashOutput,
     IndexUrl, Name, Requirement, RequirementSource, Resolution, SourceDist, UnresolvedRequirement,
@@ -28,7 +29,13 @@ struct LockedPackage {
     digests: Vec<HashDigest>,
     // Each file points into the version's digests. The same release can be
     // present on several indexes in a universal lock.
-    files: FxHashMap<SafeUrl, FxHashMap<String, usize>>,
+    files: FxHashMap<IndexUrl, LockedFiles>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct LockedFiles {
+    wheels: FxHashMap<WheelFilename, usize>,
+    source: Option<usize>,
 }
 
 impl LockedArtifacts {
@@ -48,24 +55,72 @@ impl LockedArtifacts {
         name: &PackageName,
         version: &Version,
         index: &IndexUrl,
-        files: impl IntoIterator<Item = (Option<String>, HashDigest)>,
+        wheels: impl IntoIterator<Item = (WheelFilename, HashDigest)>,
+        source: Option<HashDigest>,
     ) {
-        let id = VersionId::from_registry(name.clone(), version.clone());
-        let packages = Arc::make_mut(&mut self.0);
-        let mut files = files.into_iter().peekable();
-        if files.peek().is_none() {
+        let mut wheels = wheels.into_iter().peekable();
+        if source.is_none() && wheels.peek().is_none() {
             return;
         }
-        let package = packages.entry(id).or_default();
-        let entries = package
-            .files
-            .entry(index.without_credentials().into_owned())
-            .or_default();
-        for (filename, digest) in files {
-            if let Some(filename) = filename {
-                entries.insert(filename, package.digests.len());
-            }
+        let id = VersionId::from_registry(name.clone(), version.clone());
+        let package = Arc::make_mut(&mut self.0).entry(id).or_default();
+        let files = package.files.entry(index.clone()).or_default();
+        for (filename, digest) in wheels {
+            files.wheels.insert(filename, package.digests.len());
             package.digests.push(digest);
+        }
+        if let Some(digest) = source {
+            files.source = Some(package.digests.len());
+            package.digests.push(digest);
+        }
+    }
+}
+
+/// The two independent sets of acceptable hashes for a registry artifact.
+/// Borrow them while ranking candidates and materialize checks only for a selected file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArtifactRequirements<'a> {
+    declared: Option<&'a [HashDigest]>,
+    locked: Option<&'a [HashDigest]>,
+}
+
+/// How well the advertised hashes establish compatibility, in increasing preference order.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HashComparison {
+    Mismatched,
+    Missing,
+    Matched,
+}
+
+impl<'a> ArtifactRequirements<'a> {
+    /// Each set accepts any one of its digests. Missing algorithms can only be
+    /// checked after downloading the archive.
+    pub fn compatibility(self, advertised: &[HashDigest]) -> HashComparison {
+        let mut result = HashComparison::Matched;
+        for allowed in [self.declared, self.locked].into_iter().flatten() {
+            if allowed.iter().any(|hash| advertised.contains(hash)) {
+                continue;
+            }
+            if allowed.iter().all(|hash| {
+                advertised
+                    .iter()
+                    .any(|actual| actual.algorithm() == hash.algorithm())
+            }) {
+                return HashComparison::Mismatched;
+            }
+            result = HashComparison::Missing;
+        }
+        result
+    }
+
+    /// Verify the bytes against both the declared hashes and the locked artifact.
+    pub fn verification(self) -> ExpectedHashes<'a> {
+        let declared = self
+            .declared
+            .map_or_else(ExpectedHashes::none, ExpectedHashes::any);
+        match self.locked {
+            Some(locked) => declared.and(ExpectedHashes::locked(locked)),
+            None => declared,
         }
     }
 }
@@ -118,6 +173,16 @@ impl HashStrategy {
         Self {
             output,
             ..Self::default()
+        }
+    }
+
+    /// Collect direct archive hashes and check URL declarations, even on the first lock.
+    pub fn for_lock(locked: LockedArtifacts) -> Self {
+        Self {
+            output: HashOutput::Direct,
+            verification: HashVerification::IfPresent(Arc::default()),
+            locked,
+            scope: HashScope::Runtime,
         }
     }
 
@@ -175,19 +240,12 @@ impl HashStrategy {
         match distribution.into() {
             DistRef::Built(BuiltDist::Registry(dist)) => {
                 let wheel = dist.best_wheel();
-                self.expected_for_registry(
-                    &wheel.filename.name,
-                    &wheel.filename.version,
-                    &wheel.index,
-                    &wheel.file.filename,
-                )
+                self.requirements_for_wheel(&wheel.filename, &wheel.index)
+                    .verification()
             }
-            DistRef::Source(SourceDist::Registry(dist)) => self.expected_for_registry(
-                &dist.name,
-                &dist.version,
-                &dist.index,
-                &dist.file.filename,
-            ),
+            DistRef::Source(SourceDist::Registry(dist)) => self
+                .requirements_for_sdist(&dist.name, &dist.version, &dist.index)
+                .verification(),
             DistRef::Built(wheel) => {
                 let expected = self.expected_for_id(|| wheel.version_id());
                 // A direct wheel can also be constrained by a name and version.
@@ -225,65 +283,78 @@ impl HashStrategy {
         self.expected_for_id(|| VersionId::from_url(url))
     }
 
-    /// Check a candidate before a specific registry file is selected.
-    pub fn expected_for_package(
+    /// Use the parsed wheel filename on both sides of the lockfile lookup.
+    pub fn requirements_for_wheel(
         &self,
-        name: &PackageName,
-        version: &Version,
-    ) -> ExpectedHashes<'_> {
-        self.expected_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
+        filename: &WheelFilename,
+        index: &IndexUrl,
+    ) -> ArtifactRequirements<'_> {
+        self.registry_requirements(&filename.name, &filename.version, index, |files| {
+            files.wheels.get(filename).copied()
+        })
     }
 
-    /// Check the exact file if recorded. A mirror or renamed file must still
-    /// match a digest from this exact release.
-    pub fn expected_for_registry(
+    /// A lock records at most one source archive per release and index.
+    pub fn requirements_for_sdist(
         &self,
         name: &PackageName,
         version: &Version,
         index: &IndexUrl,
-        filename: &str,
-    ) -> ExpectedHashes<'_> {
-        self.checks(
-            || VersionId::from_registry(name.clone(), version.clone()),
-            Some((index, filename)),
-        )
+    ) -> ArtifactRequirements<'_> {
+        self.registry_requirements(name, version, index, |files| files.source)
+    }
+
+    fn registry_requirements(
+        &self,
+        name: &PackageName,
+        version: &Version,
+        index: &IndexUrl,
+        lookup: impl FnOnce(&LockedFiles) -> Option<usize>,
+    ) -> ArtifactRequirements<'_> {
+        if self.locked.0.is_empty() && matches!(self.verification, HashVerification::Unspecified) {
+            return ArtifactRequirements::default();
+        }
+        let id = VersionId::from_registry(name.clone(), version.clone());
+        let declared = self.declared_hashes(&id);
+        let locked = self.locked_package(&id).map(|package| {
+            // Only canonicalize on a miss. Lockfiles strip credentials, and the
+            // current index URL can differ by a trailing slash.
+            let files = package.files.get(index).or_else(|| {
+                package
+                    .files
+                    .iter()
+                    .find(|(locked, _)| locked.is_same_index(index))
+                    .map(|(_, files)| files)
+            });
+            if let Some(i) = files.and_then(lookup) {
+                std::slice::from_ref(&package.digests[i])
+            } else {
+                // A mirror or renamed file must still match this release.
+                package.digests.as_slice()
+            }
+        });
+        ArtifactRequirements { declared, locked }
     }
 
     fn expected_for_id(&self, id: impl FnOnce() -> VersionId) -> ExpectedHashes<'_> {
-        self.checks(id, None)
-    }
-
-    fn checks(
-        &self,
-        id: impl FnOnce() -> VersionId,
-        file: Option<(&IndexUrl, &str)>,
-    ) -> ExpectedHashes<'_> {
         if self.locked.0.is_empty() && matches!(self.verification, HashVerification::Unspecified) {
             return ExpectedHashes::none();
         }
         let id = id();
-        let declared = match self.hashes_for_id(&id) {
-            Some(hashes) => expected_hashes(&id, hashes),
-            None if matches!(self.verification, HashVerification::Required(_)) => {
-                expected_hashes(&id, &[])
-            }
-            None => ExpectedHashes::none(),
-        };
-        let Some(package) = self.locked_package(&id) else {
-            return declared;
-        };
-        if !matches!(id, VersionId::NameVersion(..)) {
-            return declared.and(ExpectedHashes::all(&package.digests));
+        let declared = self
+            .declared_hashes(&id)
+            .map_or_else(ExpectedHashes::none, ExpectedHashes::all);
+        match self.locked_package(&id) {
+            Some(package) => declared.and(ExpectedHashes::all(&package.digests)),
+            None => declared,
         }
-        let locked = if let Some((index, filename)) = file
-            && let Some(files) = package.files.get(index.without_credentials().as_ref())
-            && let Some(&i) = files.get(filename)
-        {
-            std::slice::from_ref(&package.digests[i])
-        } else {
-            package.digests.as_slice()
-        };
-        declared.and(ExpectedHashes::locked(locked))
+    }
+
+    fn declared_hashes(&self, id: &VersionId) -> Option<&[HashDigest]> {
+        match self.hashes_for_id(id) {
+            None if matches!(self.verification, HashVerification::Required(_)) => Some(&[]),
+            hashes => hashes,
+        }
     }
 
     /// Look up supplied hashes, including public-version pins in verification mode.
@@ -297,25 +368,6 @@ impl HashStrategy {
                 .get(id)
                 .or_else(|| public_version(id).and_then(|public| hashes.get(&public)))
                 .map(Vec::as_slice),
-        }
-    }
-
-    /// Declared hashes for ranking registry files without constructing archive checks.
-    pub fn hashes_for_package(
-        &self,
-        name: &PackageName,
-        version: &Version,
-    ) -> Option<&[HashDigest]> {
-        if self.locked.0.is_empty() && matches!(self.verification, HashVerification::Unspecified) {
-            return None;
-        }
-        let id = VersionId::from_registry(name.clone(), version.clone());
-        match self.hashes_for_id(&id) {
-            Some(hashes) => Some(hashes),
-            None if matches!(self.verification, HashVerification::Required(_)) => Some(&[]),
-            None => self
-                .locked_package(&id)
-                .map(|package| package.digests.as_slice()),
         }
     }
 
@@ -343,10 +395,14 @@ impl HashStrategy {
         mut self,
         requirements: impl Iterator<Item = &'a Requirement>,
     ) -> Result<Self, HashStrategyError> {
+        let secure_only = self.output == HashOutput::Direct
+            || matches!(self.verification, HashVerification::Required(_));
         match &mut self.verification {
             HashVerification::Unspecified => {}
             HashVerification::IfPresent(existing) | HashVerification::Required(existing) => {
-                if let Some(hashes) = Self::augment_hashes(existing, requirements)? {
+                if let Some(hashes) =
+                    Self::augment_hashes(existing, &self.locked, requirements, secure_only)?
+                {
                     *existing = Arc::new(hashes);
                 }
             }
@@ -553,7 +609,9 @@ impl HashStrategy {
     /// Returns `Ok(None)` if no new hashes were added or updated.
     fn augment_hashes<'a>(
         existing: &FxHashMap<VersionId, Vec<HashDigest>>,
+        locked: &LockedArtifacts,
         requirements: impl Iterator<Item = &'a Requirement>,
+        secure_only: bool,
     ) -> Result<Option<FxHashMap<VersionId, Vec<HashDigest>>>, HashStrategyError> {
         let mut hashes = None;
 
@@ -563,9 +621,16 @@ impl HashStrategy {
             if requirement.marker.resolve_dependency_variants().is_none() {
                 continue;
             }
-            let Some((id, digests)) = Self::requirement_hashes(requirement)? else {
+            let Some((id, digests)) = Self::requirement_hashes(requirement, secure_only)? else {
                 continue;
             };
+            // A URL fragment and a locked digest for the same algorithm must agree.
+            // Keep the two sets separate so a lock never authorizes a build requirement.
+            if let Some(package) = locked.0.get(&id) {
+                for digest in &digests {
+                    check_digest(&package.digests, digest, requirement)?;
+                }
+            }
             let current = hashes.as_ref().unwrap_or(existing);
             let current_digests = current.get(&id);
             let mut merged = current_digests.cloned().unwrap_or_default();
@@ -583,14 +648,35 @@ impl HashStrategy {
         Ok(hashes)
     }
 
+    /// Check URL fragments before lock validation normalizes them away. A new
+    /// algorithm requires a fresh resolution to verify both hashes against the bytes.
+    pub fn matches_locked_hashes(&self, requirement: &Requirement) -> bool {
+        if requirement.marker.resolve_dependency_variants().is_none() {
+            return true;
+        }
+        match Self::requirement_hashes(requirement, true) {
+            Ok(Some((id, hashes))) => {
+                self.locked.0.get(&id).is_none_or(|package| {
+                    hashes.iter().all(|digest| package.digests.contains(digest))
+                })
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Extract the archive URL hash target and digests for a requirement, if any.
     fn requirement_hashes(
         requirement: &Requirement,
+        secure_only: bool,
     ) -> Result<Option<(VersionId, Vec<HashDigest>)>, HashStrategyError> {
         let Some(hashes) = requirement.hashes()? else {
             return Ok(None);
         };
         let mut digests = HashDigests::from(hashes).to_vec();
+        if secure_only {
+            digests.retain(satisfies_require_hashes);
+        }
         if digests.is_empty() {
             return Ok(None);
         }
@@ -643,17 +729,6 @@ impl HashStrategy {
                 Some(VersionId::from_directory(install_path))
             }
         }
-    }
-}
-
-fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
-    match id {
-        VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
-        VersionId::ArchiveUrl { .. }
-        | VersionId::Git { .. }
-        | VersionId::Path { .. }
-        | VersionId::Directory { .. }
-        | VersionId::Unknown { .. } => ExpectedHashes::all(digests),
     }
 }
 
@@ -759,24 +834,33 @@ fn merge_digests<'a>(
     requirement: impl Display,
 ) -> Result<(), HashStrategyError> {
     for digest in incoming {
-        match existing
-            .iter()
-            .find(|candidate| candidate.algorithm() == digest.algorithm())
-        {
-            Some(candidate) if candidate == digest => {}
-            Some(conflict) => {
-                return Err(HashStrategyError::ConflictingArchiveUrlHashes(
-                    requirement.to_string(),
-                    conflict.clone(),
-                    digest.clone(),
-                ));
-            }
-            None => existing.push(digest.clone()),
+        if !check_digest(existing, digest, &requirement)? {
+            existing.push(digest.clone());
         }
     }
     existing.sort_unstable();
 
     Ok(())
+}
+
+/// Return whether this digest is already present, rejecting a conflicting value.
+fn check_digest(
+    existing: &[HashDigest],
+    digest: &HashDigest,
+    requirement: impl Display,
+) -> Result<bool, HashStrategyError> {
+    match existing
+        .iter()
+        .find(|candidate| candidate.algorithm() == digest.algorithm())
+    {
+        Some(candidate) if candidate == digest => Ok(true),
+        Some(conflict) => Err(HashStrategyError::ConflictingArchiveUrlHashes(
+            requirement.to_string(),
+            conflict.clone(),
+            digest.clone(),
+        )),
+        None => Ok(false),
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -820,7 +904,7 @@ mod tests {
     use uv_redacted::SafeUrl;
     use uv_redacted::policy::Raw;
 
-    use super::{HashScope, HashStrategy, HashVerification, LockedArtifacts};
+    use super::{HashComparison, HashScope, HashStrategy, HashVerification, LockedArtifacts};
 
     fn requirement(url: &str) -> Requirement {
         Requirement {
@@ -905,6 +989,7 @@ mod tests {
         let url: SafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
         let unknown_url: SafeUrl = "https://example.com/anyio-4.1.0.tar.gz".parse()?;
         let name: PackageName = "anyio".parse()?;
+        let index = "https://example.com/simple/".parse()?;
         let version: Version = "4.0.0".parse()?;
         let unknown_version: Version = "4.1.0".parse()?;
         let digest = HashDigest::from_str(
@@ -942,11 +1027,15 @@ mod tests {
         );
         assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
-            strategy.expected_for_package(&name, &version),
+            strategy
+                .requirements_for_sdist(&name, &version, &index)
+                .verification(),
             ExpectedHashes::any(slice::from_ref(&digest))
         );
         assert_eq!(
-            strategy.expected_for_package(&name, &unknown_version),
+            strategy
+                .requirements_for_sdist(&name, &unknown_version, &index)
+                .verification(),
             ExpectedHashes::none()
         );
 
@@ -957,6 +1046,7 @@ mod tests {
     fn required_hashes_take_precedence_over_collection() -> Result<(), Box<dyn std::error::Error>> {
         let url: SafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
         let name: PackageName = "anyio".parse()?;
+        let index = "https://example.com/simple/".parse()?;
         let version: Version = "4.0.0".parse()?;
         let strategy = HashStrategy::collect(HashOutput::All)
             .with_verification(HashVerification::Required(Arc::default()));
@@ -964,7 +1054,9 @@ mod tests {
         assert_eq!(strategy.expected_for_url(&url), ExpectedHashes::all(&[]));
         assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
-            strategy.expected_for_package(&name, &version),
+            strategy
+                .requirements_for_sdist(&name, &version, &index)
+                .verification(),
             ExpectedHashes::any(&[])
         );
         assert!(!strategy.allows_url(&url));
@@ -989,15 +1081,32 @@ mod tests {
         );
         assert!(
             !strategy
-                .expected_for_package(&name, &version)
+                .requirements_for_sdist(&name, &version, &index)
+                .verification()
                 .matches(&[digest])
         );
         Ok(())
     }
 
     #[test]
+    fn md5_cannot_supply_a_lock_or_required_build_hash() -> Result<(), Box<dyn std::error::Error>> {
+        let url =
+            "https://example.com/anyio-4.0.0-py3-none-any.whl#md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dependency = requirement(url);
+        let url = url.parse()?;
+        let lock = HashStrategy::for_lock(LockedArtifacts::default())
+            .augment_with_requirements(std::iter::once(&dependency))?;
+        assert!(lock.expected_for_url(&url).is_empty());
+        let required = HashStrategy::require(Arc::default())
+            .augment_with_requirements(std::iter::once(&dependency))?;
+        assert!(!required.allows_url(&url));
+        Ok(())
+    }
+
+    #[test]
     fn locked_artifacts_restrict_exact_versions() -> Result<(), Box<dyn std::error::Error>> {
         let name: PackageName = "anyio".parse()?;
+        let index = "https://example.com/simple/".parse()?;
         let version: Version = "4.0.0".parse()?;
         let local: Version = "4.0.0+local".parse()?;
         let digest = HashDigest::from_str(
@@ -1014,17 +1123,33 @@ mod tests {
                 .with_locked(locked);
         assert!(
             !strategy
-                .expected_for_package(&name, &local)
+                .requirements_for_sdist(&name, &local, &index)
+                .verification()
                 .matches(slice::from_ref(&sha512))
         );
         strategy.scope = HashScope::Build;
-        let expected = strategy.expected_for_package(&name, &version);
+        let requirements = strategy.requirements_for_sdist(&name, &version, &index);
+        // A SHA-256 from the index cannot settle a SHA-512 constraint.
+        assert_eq!(
+            requirements.compatibility(slice::from_ref(&digest)),
+            HashComparison::Missing
+        );
+        assert_eq!(
+            requirements.compatibility(slice::from_ref(&sha512)),
+            HashComparison::Missing
+        );
+        assert_eq!(
+            requirements.compatibility(&[digest.clone(), sha512.clone()]),
+            HashComparison::Matched
+        );
+        let expected = requirements.verification();
         assert!(!expected.matches(slice::from_ref(&digest)));
         assert!(!expected.matches(slice::from_ref(&sha512)));
         assert!(expected.matches(&[digest, sha512.clone()]));
         assert!(
             strategy
-                .expected_for_package(&name, &local)
+                .requirements_for_sdist(&name, &local, &index)
+                .verification()
                 .matches(&[sha512])
         );
         Ok(())
