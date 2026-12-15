@@ -15,48 +15,45 @@ uv supports the following X.509 certificate signature algorithms:
 - RSA PKCS#1 v1.5 (2048–8192 bit) with SHA-256, SHA-384, or SHA-512
 - RSA-PSS (2048–8192 bit) with SHA-256, SHA-384, or SHA-512
 
-## System certificates
+## Certificate authority stores
 
-By default, uv uses bundled Mozilla root certificates for TLS verification. In some cases, you may
-want to use the platform's native certificate store instead — for example, if you're relying on a
-corporate trust root (e.g., for a mandatory proxy) that's included in your system's certificate
-store.
+A certificate authority (CA) store contains the root certificates that uv trusts when verifying
+a server's TLS certificate. By default, uv uses a bundled set of Mozilla root certificates.
 
-To use system certificates, run `uv sync --tls-ca-store system` or pass the
-[`--system-certs`](../../reference/cli.md#uv) flag. You can also set
-[`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs) or set
-[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
-
-When using system certificates, uv relies on
-[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
-Windows, it delegates certificate verification to the operating system. On Linux, it loads the
-system roots and verifies certificates with `webpki`.
-
-## Selecting CA stores
-
-Use [`--tls-ca-store`](../../reference/cli.md#uv) or set
-[`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store) to choose which roots uv
-trusts. Separate multiple stores with commas. The order does not matter.
+Use [`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store) or set
+[`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store) to choose which stores uv
+trusts.
 
 | Value                             | Trusted roots                                    |
 | --------------------------------- | ------------------------------------------------ |
+| `webpki`, `mozilla`, or `bundled` | Mozilla roots bundled with uv (default)          |
 | `system`                          | Roots in the operating system's certificate store |
-| `webpki`, `mozilla`, or `bundled` | Mozilla roots bundled with uv                    |
 | `system,webpki`                   | Roots from both stores                           |
 
-For example, to trust both a private CA in the system store and the Mozilla roots bundled with
-uv, use `uv sync --tls-ca-store system,webpki`.
+For example, if your organization installs a private CA in the system store for a corporate
+proxy, run `uv sync --tls-ca-store system`. You can also select the system store with
+[`--system-certs`](../../reference/cli.md#uv-sync--system-certs),
+[`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or
+[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
+
+To trust both the private CA and the bundled Mozilla roots, use
+`uv sync --tls-ca-store system,webpki`. The order of the stores does not matter.
 
 !!! warning
 
-    Use this combination with caution. If your organization has removed a root from the system
-    store, including `webpki` can cause uv to trust it again.
+    If your organization has removed a root from the system store, including `webpki` can
+    cause uv to trust it again.
 
 The command line takes precedence over the environment. For example, if
 `UV_TLS_CA_STORE=system,webpki`, passing `--tls-ca-store webpki` selects only the bundled roots.
 You cannot combine `--tls-ca-store` with `--system-certs` or `--no-system-certs`.
 In the environment, `UV_TLS_CA_STORE` takes precedence over `UV_SYSTEM_CERTS`.
 [Custom certificates](#custom-certificates) override the selected stores.
+
+When using the system store, uv relies on
+[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
+Windows, it delegates certificate verification to the operating system. On Linux, it loads the
+system roots and verifies certificates with `webpki`.
 
 ## Custom certificates
 
