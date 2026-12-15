@@ -487,12 +487,18 @@ impl BuildContext for BuildDispatch<'_> {
         // Determine the set of installed packages.
         let site_packages = SitePackages::from_environment(venv)?;
 
+        // Build environments are temporary. Only write metadata for newly installed wheels.
         let PackageChanges {
             cached,
             remote,
             reinstalls,
             extraneous: _,
-        } = Planner::new(resolution, Modifications::Sufficient).build(
+        } = Planner::new(
+            resolution,
+            Modifications::Sufficient,
+            &RequestedPackages::Disabled,
+        )
+        .build(
             site_packages,
             InstallationStrategy::Permissive,
             &Reinstall::default(),
@@ -507,7 +513,8 @@ impl BuildContext for BuildDispatch<'_> {
             venv,
             tags,
             self.variants_target,
-        )?;
+        )?
+        .packages;
 
         // Nothing to do.
         if remote.is_empty() && cached.is_empty() && reinstalls.is_empty() {

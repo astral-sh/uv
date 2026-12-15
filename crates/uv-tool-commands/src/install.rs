@@ -53,6 +53,7 @@ use uv_environment_operations::{
     sync_environment, update_environment,
 };
 use uv_install_operations::loggers::DefaultInstallLogger;
+use uv_install_operations::update_requested_markers;
 use uv_resolve_operations as operations;
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
@@ -640,7 +641,7 @@ pub async fn install(
                 );
                 // This fast path only validates the explicitly requested requirements. It can miss
                 // editable-mode drift for implicit workspace members.
-                if let Ok(SatisfiesResult::Fresh(_)) = site_packages.satisfies_requirements(
+                if let Ok(SatisfiesResult::Fresh(satisfied)) = site_packages.satisfies_requirements(
                     requirements.iter(),
                     receipt_constraints.iter().chain(latest.iter()),
                     &modifiers,
@@ -656,6 +657,10 @@ pub async fn install(
                         extra_build_variables,
                     }),
                 ) {
+                    let updates =
+                        satisfied.requested_marker_updates(&site_packages, installer_metadata)?;
+                    update_requested_markers(&updates)?;
+
                     // Then we're done! Though we might need to update the receipt.
                     if *tool_receipt.options() != options {
                         installed_tools.add_tool_receipt(

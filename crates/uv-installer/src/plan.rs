@@ -15,10 +15,12 @@ use uv_distribution::{
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     BuiltDist, CachedDirectUrlDist, CachedDist, ConfigSettings, Dist, Error, ExtraBuildRequires,
-    ExtraBuildVariables, Hashed, IndexLocations, InstalledDist, Name, PackageConfigSettings,
-    RequirementSource, Resolution, ResolvedDist, SourceDist, SupportedVariantProperties,
+    ExtraBuildVariables, Hashed, IndexLocations, InstalledDist, InstalledDistKind, Name,
+    PackageConfigSettings, RequirementSource, Resolution, ResolvedDist, SourceDist,
+    SupportedVariantProperties,
 };
 use uv_fs::Simplified;
+use uv_install_wheel::InstallerMetadata;
 use uv_normalize::PackageName;
 use uv_pep508::VerbatimUrl;
 use uv_platform_tags::{AbiTag, IncompatibleTag, LanguageTag, PlatformTag, TagCompatibility, Tags};
@@ -28,7 +30,7 @@ use uv_redacted::SafeUrl;
 use uv_types::HashStrategy;
 
 use crate::satisfies::{BuildSettings, RequirementSatisfaction};
-use crate::{InstallationStrategy, SitePackages};
+use crate::{InstallationStrategy, RequestedPackages, SitePackages};
 
 /// A failure while determining which distributions to install.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +45,12 @@ pub enum PlanError {
     NoBinaryPath(VerbatimUrl),
     #[error("A Git path dependency points to a wheel which conflicts with `--no-binary`: {0}")]
     NoBinaryGitPath(VerbatimUrl),
+    #[error("Failed to inspect `REQUESTED` for {name}")]
+    RequestedMarker {
+        name: PackageName,
+        #[source]
+        source: uv_install_wheel::Error,
+    },
     #[error(transparent)]
     DistributionTypes(#[from] Error),
     #[error(transparent)]
@@ -58,6 +66,7 @@ impl uv_errors::Hinted for PlanError {
             | Self::NoBinaryUrl(_)
             | Self::NoBinaryPath(_)
             | Self::NoBinaryGitPath(_)
+            | Self::RequestedMarker { .. }
             | Self::DistributionTypes(_) => uv_errors::Hints::none(),
         }
     }
@@ -270,14 +279,30 @@ impl uv_errors::Hinted for IncompatibleWheelError {
 pub struct Planner<'a> {
     resolution: &'a Resolution,
     modifications: Modifications,
+    requested: &'a RequestedPackages,
 }
 
 impl<'a> Planner<'a> {
-    pub fn new(resolution: &'a Resolution, modifications: Modifications) -> Self {
+    pub fn new(
+        resolution: &'a Resolution,
+        modifications: Modifications,
+        requested: &'a RequestedPackages,
+    ) -> Self {
         Self {
             resolution,
             modifications,
+            requested,
         }
+    }
+
+    fn requested_marker_update(
+        &self,
+        dist: &InstalledDist,
+    ) -> Result<Option<RequestedMarkerUpdate>, PlanError> {
+        if self.requested.metadata_for(dist.name()) != InstallerMetadata::Direct {
+            return Ok(None);
+        }
+        RequestedMarkerUpdate::for_dist(dist)
     }
 
     /// Partition a set of requirements into those that should be linked from the cache, those that
@@ -307,7 +332,7 @@ impl<'a> Planner<'a> {
         venv: &PythonEnvironment,
         tags: &Tags,
         variants_target: Option<&SupportedVariantProperties>,
-    ) -> Result<PackageChanges, PlanError> {
+    ) -> Result<Plan, PlanError> {
         // Index all the already-downloaded wheels in the cache.
         let mut registry_index = RegistryWheelIndex::new(
             cache,
@@ -334,6 +359,7 @@ impl<'a> Planner<'a> {
         let mut remote = vec![];
         let mut reinstalls = vec![];
         let mut extraneous = vec![];
+        let mut requested_marker_updates = vec![];
 
         // TODO(charlie): There are a few assumptions here that are hard to spot:
         //
@@ -394,6 +420,8 @@ impl<'a> Planner<'a> {
                                 // TODO(konsti): Reinstall if the resolver selected a different
                                 // wheel variant, even when the installed variant is compatible.
                                 debug!("Requirement already installed: {installed}");
+                                requested_marker_updates
+                                    .extend(self.requested_marker_update(installed)?);
                                 continue;
                             }
                             RequirementSatisfaction::OutOfDate => {
@@ -414,6 +442,8 @@ impl<'a> Planner<'a> {
                                     warn!(
                                         "Installed distribution was considered out-of-date, but returned by the resolver: {dist}"
                                     );
+                                    requested_marker_updates
+                                        .extend(self.requested_marker_update(installed)?);
                                     continue;
                                 }
                             }
@@ -826,11 +856,15 @@ impl<'a> Planner<'a> {
             }
         }
 
-        Ok(PackageChanges {
-            cached,
-            remote,
-            reinstalls,
-            extraneous,
+        requested_marker_updates.sort_unstable_by(|a, b| a.dist.name().cmp(b.dist.name()));
+        Ok(Plan {
+            packages: PackageChanges {
+                cached,
+                remote,
+                reinstalls,
+                extraneous,
+            },
+            requested_marker_updates,
         })
     }
 }
@@ -876,6 +910,43 @@ fn generate_wheel_compatibility_hint(
         }),
         _ => None,
     }
+}
+
+/// A change to the `REQUESTED` marker on an installed distribution.
+#[derive(Debug, Clone)]
+pub struct RequestedMarkerUpdate {
+    pub dist: InstalledDist,
+}
+
+impl RequestedMarkerUpdate {
+    /// Determine whether a retained direct requirement needs a `REQUESTED` marker.
+    pub(crate) fn for_dist(dist: &InstalledDist) -> Result<Option<Self>, PlanError> {
+        match &dist.kind {
+            InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {}
+            InstalledDistKind::EggInfoFile(_)
+            | InstalledDistKind::EggInfoDirectory(_)
+            | InstalledDistKind::LegacyEditable(_) => return Ok(None),
+        }
+        let update = uv_install_wheel::needs_requested_update(dist.install_path(), true).map_err(
+            |source| PlanError::RequestedMarker {
+                name: dist.name().clone(),
+                source,
+            },
+        )?;
+        if !update {
+            return Ok(None);
+        }
+        debug!("Need to add `REQUESTED` for {dist}");
+        Ok(Some(Self { dist: dist.clone() }))
+    }
+}
+
+/// Changes needed to satisfy a resolution.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub packages: PackageChanges,
+    /// Marker changes for distributions that remain installed.
+    pub requested_marker_updates: Vec<RequestedMarkerUpdate>,
 }
 
 /// Package operations that can be split into separate installation phases.

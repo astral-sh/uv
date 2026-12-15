@@ -23,7 +23,7 @@ pub struct SchemaReport {
 pub struct PackageChangesReport(Vec<PackageChangeReport>);
 
 impl PackageChangesReport {
-    /// Return `true` if the report has no package changes.
+    /// Return `true` if the report has no package or metadata changes.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
