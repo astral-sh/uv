@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     inputs:
       issue:
@@ -64,6 +66,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     outputs:
       bundle-artifact-id: ${{ steps.upload-fix.outputs.artifact-id }}
@@ -296,7 +299,7 @@ jobs:
       - name: "Fix reproduced bug"
         id: fix-bug
         if: steps.prepare.outputs.existing != 'true'
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           CARGO_HOME: ${{ runner.temp }}/fix-bug/cargo-home
           GH_TOKEN: ${{ github.token }}
@@ -305,8 +308,11 @@ jobs:
           TMPDIR: ${{ runner.temp }}/fix-bug
           UV_CACHE_DIR: ${{ runner.temp }}/fix-bug/uv-cache
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           codex-home: "${{ runner.temp }}/codex-home"
           model: gpt-6.2-sol
           effort: high
@@ -331,8 +337,10 @@ jobs:
         env:
           EXISTING_FIX: ${{ steps.prepare.outputs.existing }}
           FIX_RESULT: ${{ steps.fix-bug.outputs.final-message }}
+          GIT_INDEX_FILE: ${{ runner.temp }}/fix-bug.index
           PARENT_HEAD_SHA: ${{ steps.prepare.outputs.parent-head-sha }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
           if [ "$EXISTING_FIX" = "true" ]; then
             FIX_RESULT="$(jaq --null-input --compact-output \
               --arg issue_title "$(jaq --raw-output '.title' \
@@ -347,7 +355,16 @@ jobs:
           printf '%s\n' "$FIX_RESULT" > "$RUNNER_TEMP/bug-fix-result.json"
           fix_outcome="$(jaq --raw-output '.outcome' "$RUNNER_TEMP/bug-fix-result.json")"
 
-          if [ -z "$(git status --porcelain)" ] && [ "$EXISTING_FIX" != "true" ]; then
+          # Start with a clean index and reject embedded repositories before Git can inspect them.
+          git read-tree HEAD
+          git -c core.hooksPath=/dev/null add -A
+          staged_modes="$(git ls-files --format='%(objectmode)')"
+          if grep -Fxq '160000' <<< "$staged_modes"; then
+            echo "The bug fix contains an embedded Git repository." >&2
+            exit 1
+          fi
+
+          if git diff --cached --quiet && [ "$EXISTING_FIX" != "true" ]; then
             if [ "$fix_outcome" != "not_fixed" ]; then
               echo "Codex reported a fix, but the checkout is unchanged." >&2
               exit 1
@@ -373,7 +390,6 @@ jobs:
             exit 1
           fi
 
-          git -c core.hooksPath=/dev/null add -A
           source_changed=false
           regression_changed=false
           changed_files=0
@@ -435,12 +451,22 @@ jobs:
             jaq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: "Collect updated README"
+        run: |
+          # Move the context out of the writable sandbox before checking the upload path.
+          context="$RUNNER_TEMP/issue-context"
+          mv "$RUNNER_TEMP/fix-bug/issue-context" "$context"
+          if [ -L "$context" ] || [ -L "$context/README.md" ] || [ ! -f "$context/README.md" ]; then
+            echo "The updated README must be a regular file." >&2
+            exit 1
+          fi
+
       - name: "Upload issue context"
         id: upload-context
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: issue-fix-context-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.issue-context.outputs.path }}/README.md
+          path: ${{ runner.temp }}/issue-context/README.md
           if-no-files-found: error
           retention-days: 1
 
