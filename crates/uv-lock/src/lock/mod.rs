@@ -5460,6 +5460,9 @@ impl Lock {
                 &self.conflicts,
             );
 
+            // An unpinned requirement can inherit an index from another dependency section.
+            // Record the matching locked registry and the conditions under which the pin
+            // applies so we can check where that requirement can use the registry.
             if let RequirementSource::Registry {
                 index,
                 conflict: selector,
