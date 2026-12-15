@@ -369,14 +369,26 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         }
     }?;
 
-    // On Windows, we just ignore the console CTRL_C_EVENT and assume it will always be sent to the
-    // child by the console. There's not a clear programmatic way to forward the signal anyway.
+    // On Windows, we just ignore the console CTRL_C_EVENT and CTRL_BREAK_EVENT and assume they will
+    // always be sent to the child by the console. There's not a clear programmatic way to forward
+    // the signals anyway.
     #[cfg(not(unix))]
     let status = {
-        let _ctrl_c_handler =
-            tokio::spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
-        handle.wait().await?
-    };
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+C: {err}"))
+            .ok();
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+Break: {err}"))
+            .ok();
+
+        loop {
+            tokio::select! {
+                result = handle.wait() => break result,
+                Some(()) = async { ctrl_c.as_mut()?.recv().await } => {}
+                Some(()) = async { ctrl_break.as_mut()?.recv().await } => {}
+            }
+        }
+    }?;
 
     // Exit based on the result of the command.
     if let Some(code) = status.code() {

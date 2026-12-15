@@ -8,6 +8,8 @@ use insta::assert_snapshot;
 use predicates::{prelude::predicate, str::contains};
 use serde_json::json;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use uv_python_discovery::PYTHON_VERSION_FILENAME;
 use uv_static::EnvVars;
@@ -8115,5 +8117,42 @@ fn run_centralized_environment_path_file() -> Result<()> {
     ----- stderr -----
     warning: Using incompatible environment (`project-cp3.12.[X]-[HASH]`) due to `--no-sync` (The project environment's Python version does not satisfy the request: `Python 3.11`)
     "#);
+    Ok(())
+}
+
+/// `uv run` must wait for a child that handles Ctrl+Break, then return the child's exit status.
+#[test]
+#[cfg(windows)]
+fn run_waits_for_child_after_ctrl_break() -> Result<()> {
+    // Ctrl+Break reaches every process on a console, so `uv` needs a console of its own.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let context = uv_test::test_context!("3.12");
+
+    let test_script = context.temp_dir.child("main.py");
+    test_script.write_str(indoc! { r#"
+        import os, signal, sys, time
+
+        received = []
+        signal.signal(signal.SIGBREAK, lambda *_: received.append(True))
+        os.kill(0, signal.CTRL_BREAK_EVENT)
+        while not received:
+            time.sleep(0.01)
+
+        # Give `uv` the chance to exit early.
+        time.sleep(0.5)
+        print("cleanup complete", flush=True)
+        sys.exit(42)
+    "#})?;
+
+    let mut command = context.run();
+    command.arg("main.py").creation_flags(CREATE_NO_WINDOW);
+
+    uv_snapshot!(context.filters(), command, @"
+    exit_code: 42 (failure)
+    ----- stdout -----
+    cleanup complete
+    ");
+
     Ok(())
 }
