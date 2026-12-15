@@ -1196,21 +1196,20 @@ impl ToolUpgradeSettings {
             sources,
         };
 
-        // Upgrade merges each saved receipt between the CLI and filesystem options.
-        let args = apply_resolver_installer_env_defaults(
-            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
-            environment,
-        );
+        let args =
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?;
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
+        let filesystem = configured_resolver_installer_options(filesystem, environment);
 
         Ok(Self {
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
-            args,
-            filesystem: configured_resolver_installer_options(filesystem, environment),
+            // Upgrade merges each saved receipt between the CLI and filesystem options.
+            args: apply_resolver_installer_env_defaults(args, &filesystem, environment),
+            filesystem,
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -4432,11 +4431,9 @@ fn combine_resolver_installer_options(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
-    let args = apply_resolver_installer_env_defaults(args, environment);
-    args.combine(configured_resolver_installer_options(
-        filesystem,
-        environment,
-    ))
+    let configured = configured_resolver_installer_options(filesystem, environment);
+    let args = apply_resolver_installer_env_defaults(args, &configured, environment);
+    args.combine(configured)
 }
 
 fn configured_resolver_installer_options(
@@ -4455,6 +4452,7 @@ fn configured_resolver_installer_options(
 
 fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
+    configured: &ResolverInstallerOptions,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     options.variants_target = options
@@ -4463,12 +4461,26 @@ fn apply_resolver_installer_env_defaults(
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
-    options.no_binary_package = options
-        .no_binary_package
-        .combine(environment.no_binary_package.clone());
-    options.no_build_package = options
-        .no_build_package
-        .combine(environment.no_build_package.clone());
+
+    // A named CLI rule overrides the opposite environment rule unless an explicit
+    // `false` clears the list. Resolve conflicts before a global ban drops redundant
+    // names, or the inherited rule can turn one of those names into an exception.
+    let mut no_binary_package = environment.no_binary_package.clone();
+    let mut no_build_package = environment.no_build_package.clone();
+    if options.no_build.or(configured.no_build) != Some(false)
+        && let (Some(packages), Some(no_build)) =
+            (&mut no_binary_package, &options.no_build_package)
+    {
+        packages.retain(|name| !no_build.contains(name));
+    }
+    if options.no_binary.or(configured.no_binary) != Some(false)
+        && let (Some(packages), Some(no_binary)) =
+            (&mut no_build_package, &options.no_binary_package)
+    {
+        packages.retain(|name| !no_binary.contains(name));
+    }
+    options.no_binary_package = options.no_binary_package.combine(no_binary_package);
+    options.no_build_package = options.no_build_package.combine(no_build_package);
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());

@@ -5581,12 +5581,37 @@ fn sync_build_packages_combine_cli_and_environment() {
             .args(["--no-build-package", "c", "--no-build-package", "d"])
     );
 
+    // The CLI decides the format for `a` and `c`. The environment still supplies `b` and `d`.
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
         .arg("--show-settings")
         .args(["--no-binary-package", "a"])
         .args(["--no-build-package", "c"])
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b")
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "d"), @"");
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b c")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d"), @"");
+}
+
+/// A cleared wheel restriction cannot override an inherited build ban.
+#[test]
+fn sync_cleared_no_binary_package() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-build-package", "a"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .args(["--show-settings", "--binary", "--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str("no-binary = false")?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .args(["--show-settings", "--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    Ok(())
 }
 
 #[test]

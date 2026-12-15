@@ -10367,6 +10367,7 @@ fn no_binary_package_empty_environment_variable() -> Result<()> {
 
 #[test]
 fn no_binary_error() -> Result<()> {
+    let server = PackseServer::new("wheels/only-wheels.toml");
     let context = uv_test::test_context!("3.12");
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -10376,17 +10377,36 @@ fn no_binary_error() -> Result<()> {
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["odrive"]
+        dependencies = ["a==1.0.0"]
         "#,
     )?;
 
-    context.lock().assert().success();
+    context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .assert()
+        .success();
 
-    uv_snapshot!(context.filters(), context.sync().arg("--no-binary-package").arg("odrive"), @"
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--no-binary-package", "a"]), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Resolved 31 packages in [TIME]
-    error: Distribution `odrive==0.6.8 @ registry+https://pypi.org/simple` can't be installed because it is marked as `--no-binary` but has no source distribution
+    Resolved 2 packages in [TIME]
+    error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as `--no-binary` but has no source distribution
+    ");
+
+    // Only `b` is exempt from the wheel ban. The CLI explicitly forbids wheels for `a`.
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-binary"])
+        .args(["--no-build-package", "b"])
+        .args(["--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as `--no-binary` but has no source distribution
     ");
 
     assert!(context.temp_dir.child("uv.lock").exists());
@@ -10466,6 +10486,17 @@ fn no_build_error() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as both `--no-binary` and `--no-build`
+    ");
+
+    // Only `b` is exempt from the build ban. The CLI explicitly forbids building `a`.
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-build"])
+        .args(["--no-binary-package", "b"])
+        .args(["--no-build-package", "a"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as `--no-build` but has no binary distribution
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--index-url").arg(server.index_url()).arg("--no-build-package").arg("a"), @"
