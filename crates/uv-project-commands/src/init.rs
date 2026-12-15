@@ -35,7 +35,7 @@ use uv_python_discovery::PythonVersionFile;
 use uv_python_discovery::VersionFileDiscoveryOptions;
 use uv_python_discovery::find_requires_python;
 use uv_python_discovery::init_script_python_requirement;
-use uv_python_interpreter::PythonEnvironment;
+use uv_python_interpreter::{PythonEnvironment, PythonPath};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
     PythonVariant, VersionRequest,
@@ -52,7 +52,8 @@ use crate::ProjectError;
 
 /// Find an existing environment in the directory being initialized, including a `.venv` redirect.
 fn find_existing_environment(path: &Path, cache: &Cache) -> Option<PythonEnvironment> {
-    let root = resolve_project_env(&path.join(".venv"), cache).ok()?;
+    let path = PythonPath::new(path.join(".venv")).ok()?;
+    let root = resolve_project_env(path, cache).ok()?;
     PythonEnvironment::from_root(root.discovery_path()?, cache).ok()
 }
 

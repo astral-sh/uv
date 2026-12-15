@@ -20,7 +20,7 @@ use uv_fs::cachedir::ensure_cachedir_tag;
 use uv_fs::{CWD, PythonExt, Simplified};
 use uv_platform_tags::Os;
 use uv_pypi_types::Scheme;
-use uv_python_interpreter::{Interpreter, VirtualEnvironment};
+use uv_python_interpreter::{Interpreter, PythonPath, VirtualEnvironment};
 use uv_python_managed::{
     PythonExecutable, PythonMinorVersionLink, UpgradePolicy, replace_link_to_executable,
 };
@@ -74,7 +74,7 @@ fn write_cfg(f: &mut impl Write, data: &[(String, String)]) -> io::Result<()> {
 
 /// Create a [`VirtualEnvironment`] at the given location.
 pub(crate) fn create(
-    location: &Path,
+    location: &PythonPath,
     interpreter: &Interpreter,
     prompt: Prompt,
     system_site_packages: bool,

@@ -20,7 +20,7 @@ use uv_distribution_types::{
     BuiltDist, Dist, Identifier, Node, Resolution, ResolvedDist, SourceDist,
 };
 use uv_preview::Preview;
-use uv_python_interpreter::{Interpreter, PythonEnvironment, canonicalize_executable};
+use uv_python_interpreter::{Interpreter, PythonEnvironment, PythonPath, canonicalize_executable};
 use uv_settings::MalwareCheckSettings;
 use uv_types::{HashStrategy, HashVerification, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
@@ -256,7 +256,7 @@ impl CachedEnvironment {
         // Create the environment in the cache, then relocate it to its content-addressed location.
         let temp_dir = cache.venv_dir()?;
         let venv = uv_virtualenv::create_venv(
-            temp_dir.path(),
+            &PythonPath::new(temp_dir.path())?,
             interpreter.clone(),
             uv_virtualenv::Prompt::None,
             false,

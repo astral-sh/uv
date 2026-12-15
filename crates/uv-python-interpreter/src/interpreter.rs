@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env::consts::ARCH;
 use std::fmt::{Display, Formatter};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::OnceLock;
 use std::{env, io};
@@ -34,6 +34,7 @@ use uv_warnings::warn_user_once_with_chain;
 
 use crate::PointerSize;
 use crate::PyVenvConfiguration;
+use crate::PythonPath;
 use crate::VirtualEnvironment;
 use crate::virtualenv::virtualenv_python_executable;
 use uv_python_types::{
@@ -68,20 +69,20 @@ pub struct Interpreter {
     prefix: Option<Prefix>,
     pointer_size: PointerSize,
     gil_disabled: bool,
-    real_executable: PathBuf,
+    real_executable: PythonPath,
     debug_enabled: bool,
 }
 
 impl Interpreter {
     /// Detect the interpreter info for the given Python executable.
     pub fn query(executable: impl AsRef<Path>, cache: &Cache) -> Result<Self, Error> {
-        let executable = executable.as_ref();
+        let executable = PythonPath::new(executable.as_ref())?;
         let InterpreterInfo {
             platform,
             metadata: info,
             ..
-        } = InterpreterInfo::query_cached(executable, cache, || {
-            InterpreterInfo::query(executable, cache)
+        } = InterpreterInfo::query_cached(&executable, cache, || {
+            InterpreterInfo::query(&executable, cache)
         })?;
 
         debug_assert!(
@@ -111,7 +112,7 @@ impl Interpreter {
             tags: OnceLock::new(),
             target: None,
             prefix: None,
-            real_executable: executable.to_path_buf(),
+            real_executable: executable,
         })
     }
 
@@ -895,47 +896,6 @@ impl Interpreter {
     }
 }
 
-/// Check that the filesystem and Python agree on an environment or interpreter path.
-pub fn validate_python_path(path: &Path, variable: Option<&'static str>) -> Result<(), Error> {
-    if !cfg!(unix) {
-        return Ok(());
-    }
-
-    // CPython collapses `..` before looking for `pyvenv.cfg`, while Unix follows symlinks first.
-    // Compare only through the last `..` so the environment need not exist and we never follow
-    // the final `bin/python` symlink to the base interpreter.
-    let Some(prefix) = path.ancestors().find(|prefix| prefix.ends_with("..")) else {
-        return Ok(());
-    };
-    let mut resolved = PathBuf::new();
-    let mut normalized = PathBuf::new();
-    for component in std::path::absolute(prefix)?.components() {
-        if component == Component::ParentDir {
-            // A directory before `..` may itself need to be created. Only a symlink can
-            // change which directory we reach when we go up a level.
-            if resolved.is_symlink() {
-                resolved = fs::canonicalize(&resolved)?;
-            }
-            resolved.pop();
-            normalized.pop();
-        } else {
-            resolved.push(component);
-            normalized.push(component);
-        }
-    }
-    if uv_fs::is_same_file_allow_missing(&resolved, &normalized) == Some(true) {
-        return Ok(());
-    }
-
-    let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
-    Err(Error::AmbiguousPath {
-        path: path.to_path_buf(),
-        resolved: resolved.join(suffix),
-        normalized: normalized.join(suffix),
-        variable,
-    })
-}
-
 /// Calls `fs_err::canonicalize` on Unix. On Windows, avoids attempting to resolve symlinks
 /// but will resolve junctions if they are part of a trampoline target.
 pub fn canonicalize_executable(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
@@ -1288,7 +1248,7 @@ struct InterpreterMetadata {
 impl InterpreterInfo {
     /// Query the given Python executable for its interpreter information.
     fn query(
-        interpreter: &Path,
+        interpreter: &PythonPath,
         cache: &Cache,
     ) -> Result<(InterpreterInfoWire, Option<Timestamp>), Error> {
         let tempdir = tempfile::tempdir_in(cache.root())?;
@@ -1305,7 +1265,7 @@ impl InterpreterInfo {
             r"import sys; sys.path = [{}] + sys.path; from python.get_interpreter_info import main; main()",
             tempdir.path().escape_for_python()
         );
-        let mut command = Command::new(interpreter);
+        let mut command = Command::new(interpreter.as_os_str());
         command
             .arg("-I") // Isolated mode.
             .arg("-B") // Don't write bytecode.
@@ -1541,7 +1501,7 @@ impl InterpreterInfo {
 
     /// Cache the probe result until one of its file inputs changes.
     fn query_cached(
-        executable: &Path,
+        executable: &PythonPath,
         cache: &Cache,
         probe: impl FnOnce() -> Result<(InterpreterInfoWire, Option<Timestamp>), Error>,
     ) -> Result<Self, Error> {
@@ -1572,7 +1532,6 @@ impl InterpreterInfo {
         };
 
         let canonical = canonicalize_executable(&absolute).map_err(handle_io_error)?;
-        validate_python_path(&absolute, None)?;
         let cache_entry = Self::cache_entry(&absolute, &canonical, cache);
         if let Some(info) = Self::read_cached(cache, &cache_entry, executable) {
             return Ok(info);
@@ -1896,10 +1855,10 @@ mod tests {
     use uv_pep440::Version;
     use uv_platform_tags::CpuInfo;
 
-    use crate::Interpreter;
     use crate::interpreter::{
         Error, InterpreterInfo, InterpreterInfoResult, InterpreterInfoWire, canonicalize_executable,
     };
+    use crate::{Interpreter, PythonPath};
 
     fn mocked_interpreter_response(executable: &Path) -> Result<InterpreterInfoWire> {
         let InterpreterInfoResult::Success(mut response) = serde_json::from_str(indoc! {r##"
@@ -1974,7 +1933,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_invalidation() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = mock_dir.path().join("python");
+        let mocked_interpreter = PythonPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;
@@ -2057,7 +2016,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_eviction_with_unchanged_executable() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = mock_dir.path().join("python");
+        let mocked_interpreter = PythonPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;

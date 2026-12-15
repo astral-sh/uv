@@ -2,6 +2,7 @@
 
 mod environment;
 mod interpreter;
+mod path;
 mod pointer_size;
 mod requested;
 mod virtualenv;
@@ -12,8 +13,9 @@ pub use environment::{
 };
 pub use interpreter::{
     BrokenLink, Error as InterpreterError, ExternallyManaged, Interpreter, InterpreterInfoError,
-    StatusCodeError, UnexpectedResponseError, canonicalize_executable, validate_python_path,
+    StatusCodeError, UnexpectedResponseError, canonicalize_executable,
 };
+pub use path::PythonPath;
 pub use pointer_size::PointerSize;
 pub use requested::RequestedInterpreter;
 pub use virtualenv::{
