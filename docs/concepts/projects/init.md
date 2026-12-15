@@ -25,6 +25,10 @@ which will cause the target directory path to be interpreted relative to the spe
 directory. If there's already a project in the target directory, i.e., if there's a
 `pyproject.toml`, uv will exit with an error.
 
+In your home directory, provide a path such as `uv init foo`. To initialize the home directory
+itself, run `uv init .`. A `pyproject.toml` there can affect commands run in unrelated
+subdirectories.
+
 ## Applications
 
 Application projects are suitable for web servers, scripts, and command-line interfaces.

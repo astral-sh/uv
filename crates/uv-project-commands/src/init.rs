@@ -133,6 +133,14 @@ pub async fn init(
                 return Err(ProjectError::PyprojectTomlExists { path, hint }.into());
             }
 
+            // uv can discover a home-level `pyproject.toml` from unrelated directories.
+            if explicit_path.is_none()
+                && let Some(home) = std::env::home_dir()
+                && uv_fs::is_same_file_allow_missing(&path, &home) == Some(true)
+            {
+                bail!("To initialize a project in your home directory, run `uv init .`");
+            }
+
             // Default to the directory name if a name was not provided.
             let name = match name {
                 Some(name) => name,

@@ -2891,6 +2891,8 @@ pub struct InitArgs {
     /// Defaults to the current working directory when initializing an app or library; required when
     /// initializing a script. Accepts relative and absolute paths.
     ///
+    /// To initialize a project in your home directory, pass an explicit path, e.g., `uv init .`.
+    ///
     /// If a `pyproject.toml` is found in any of the parent directories of the target path, the
     /// project will be added as a workspace member of the parent, unless `--no-workspace` is
     /// provided.

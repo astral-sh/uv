@@ -1487,6 +1487,41 @@ fn init_application_current_dir() -> Result<()> {
 }
 
 #[test]
+fn init_home_directory() {
+    let context = uv_test::test_context!("3.12");
+    let home = [
+        (EnvVars::HOME, context.temp_dir.path()),
+        (EnvVars::USERPROFILE, context.temp_dir.path()),
+    ];
+
+    uv_snapshot!(context.filters(), context.init().envs(home).args(["--bare", "--name", "demo"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: To initialize a project in your home directory, run `uv init .`
+    ");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .assert(predicate::path::missing());
+
+    uv_snapshot!(context.filters(), context.init().envs(home).args(["--bare", "--name", "demo", "."]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `demo` at `[TEMP_DIR]/`
+    ");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+
+    uv_snapshot!(context.filters(), context.init().envs(home), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot initialize a project in `[TEMP_DIR]/` because `pyproject.toml` already exists
+    ");
+}
+
+#[test]
 fn init_dot_args() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
