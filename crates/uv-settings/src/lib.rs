@@ -945,7 +945,7 @@ pub struct EnvironmentOptions {
     pub no_managed_python: EnvFlag,
     pub native_tls: Option<bool>,
     pub system_certs: Option<bool>,
-    tls_ca_store: Option<String>,
+    pub tls_ca_store: Option<String>,
     pub preview: EnvFlag,
     pub isolated: EnvFlag,
     pub no_progress: EnvFlag,
