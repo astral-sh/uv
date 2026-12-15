@@ -4307,27 +4307,15 @@ fn install_no_binary_env() {
     "
     );
 
-    let mut command = context.pip_install();
-    command
-        .arg("anyio")
-        .arg("--reinstall")
-        .env(EnvVars::UV_NO_BINARY, "anyio");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
-
     context.assert_command("import anyio").success();
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("anyio")
+        .env(EnvVars::UV_NO_BINARY, "anyio"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_NO_BINARY` with invalid value `anyio`: expected a boolish value
+    ");
 
     let mut command = context.pip_install();
     command
