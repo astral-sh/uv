@@ -791,6 +791,62 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     Ok(())
 }
 
+/// A no-op upgrade can override a saved reset. With the same package rules, `uvx`
+/// should run the local tool without looking up its name on an index.
+#[test]
+fn tool_run_reuses_package_overrides_after_upgrade() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-binary = false")?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--build"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .args(["--no-build-package", "simple-launcher"])
+        .args(["--no-binary-package", "dep"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build-package", "simple-launcher"])
+        .args(["--no-binary-package", "dep"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    // The next upgrade has no CLI flags to override the saved resets.
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .assert()
+        .success();
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert!(options.get("no-build").is_none());
+    assert!(options.get("no-binary").is_none());
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["dep"]"#);
+
+    Ok(())
+}
+
 /// Older receipts can include empty lists or multiple entries for the same package.
 #[test]
 fn tool_run_reuses_legacy_package_lists() -> Result<()> {

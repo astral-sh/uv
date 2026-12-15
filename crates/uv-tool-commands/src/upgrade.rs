@@ -28,7 +28,7 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
-use uv_tool::{InstalledTools, Tool};
+use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
@@ -349,9 +349,36 @@ async fn upgrade_tool(
         }
     }
 
+    // Apply resets before adding the tool's own package rules. A configured
+    // `no-binary = false`, for example, clears configured wheel bans but can't
+    // undo a `--no-binary-package foo` saved by an install or upgrade.
+    let mut defaults = filesystem.clone();
+    let saved = existing_tool_receipt.build_defaults();
+    if saved.reset_no_build
+        || (defaults.no_build == Some(false) && receipt.no_build_package.is_some())
+    {
+        defaults.no_build = None;
+        defaults.no_build_package = None;
+    }
+    if saved.reset_no_binary
+        || (defaults.no_binary == Some(false) && receipt.no_binary_package.is_some())
+    {
+        defaults.no_binary = None;
+        defaults.no_binary_package = None;
+    }
+
+    let reset_no_build = saved.reset_no_build || receipt.no_build == Some(false);
+    let reset_no_binary = saved.reset_no_binary || receipt.no_binary == Some(false);
     let options = args
         .clone()
-        .combine_with_defaults(receipt.combine(filesystem.clone()));
+        .combine_with_defaults(receipt.combine(defaults));
+
+    // An explicit global option replaces the reset. Named restrictions leave it
+    // in effect for future upgrades without changing what `uvx` compares for reuse.
+    let build_defaults = ToolBuildDefaults {
+        reset_no_build: reset_no_build && options.no_build.is_none(),
+        reset_no_binary: reset_no_binary && options.no_binary.is_none(),
+    };
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
@@ -543,8 +570,7 @@ async fn upgrade_tool(
         (environment, outcome, None)
     };
 
-    let options = ToolOptions::from_options(options, &settings.resolver.index_locations)
-        .with_build_defaults_from(existing_tool_receipt.options());
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
@@ -566,6 +592,7 @@ async fn upgrade_tool(
             &entrypoints,
             installed_tools,
             &options,
+            build_defaults,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -580,8 +607,12 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools
-            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
+        installed_tools.add_tool_receipt(
+            name,
+            existing_tool_receipt
+                .clone()
+                .with_options(options, build_defaults),
+        )?;
     }
 
     let constraint = match &outcome {

@@ -1114,9 +1114,50 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert_eq!(options["no-binary"].as_bool(), Some(false));
+    assert!(options.get("no-binary").is_none());
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
+
+    Ok(())
+}
+
+/// A package rule saved at install time still overrides the configured reset when
+/// the user upgrades without repeating the rule.
+#[test]
+fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build = false
+        no-build-package = ["other"]
+        no-binary = false
+        no-binary-package = ["other"]
+    "#})?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build-package", "simple-launcher"])
+        .args(["--no-binary-package", "dep"])
+        .arg(wheel)
+        .assert()
+        .success();
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert!(options.get("no-build").is_none());
+    assert!(options.get("no-binary").is_none());
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["dep"]"#);
 
     Ok(())
 }

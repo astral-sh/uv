@@ -35,6 +35,17 @@ pub struct Tool {
     entrypoints: Vec<ToolEntrypoint>,
     /// The [`ToolOptions`] used to install this tool.
     options: ToolOptions,
+    build_defaults: ToolBuildDefaults,
+}
+
+/// A saved `--build` or `--binary` can clear configured package lists even after
+/// an upgrade adds named restrictions. Putting the reset in the effective
+/// [`ToolOptions`] would disable those restrictions too.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ToolBuildDefaults {
+    pub reset_no_build: bool,
+    pub reset_no_binary: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +65,8 @@ struct ToolWire {
     entrypoints: Vec<ToolEntrypoint>,
     #[serde(default)]
     options: ToolOptionsWire,
+    #[serde(flatten)]
+    build_defaults: ToolBuildDefaults,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -82,6 +95,7 @@ impl From<Tool> for ToolWire {
             python: tool.python,
             entrypoints: tool.entrypoints,
             options: tool.options.into(),
+            build_defaults: tool.build_defaults,
         }
     }
 }
@@ -106,6 +120,7 @@ impl TryFrom<ToolWire> for Tool {
             python: tool.python,
             entrypoints: tool.entrypoints,
             options: tool.options.into(),
+            build_defaults: tool.build_defaults,
         })
     }
 }
@@ -182,6 +197,7 @@ impl Tool {
         python: Option<PythonRequest>,
         entrypoints: impl IntoIterator<Item = ToolEntrypoint>,
         options: ToolOptions,
+        build_defaults: ToolBuildDefaults,
     ) -> Self {
         let mut entrypoints: Vec<_> = entrypoints.into_iter().collect();
         entrypoints.sort();
@@ -194,13 +210,18 @@ impl Tool {
             python,
             entrypoints,
             options,
+            build_defaults,
         }
     }
 
     /// Create a new [`Tool`] with the given [`ToolOptions`].
     #[must_use]
-    pub fn with_options(self, options: ToolOptions) -> Self {
-        Self { options, ..self }
+    pub fn with_options(self, options: ToolOptions, build_defaults: ToolBuildDefaults) -> Self {
+        Self {
+            options,
+            build_defaults,
+            ..self
+        }
     }
 
     /// Returns the TOML table for this tool.
@@ -337,6 +358,15 @@ impl Tool {
             value(entrypoints)
         });
 
+        // Older versions of uv accept new fields on `[tool]` but reject unknown
+        // entries in `[tool.options]`, which would make the whole receipt unreadable.
+        if self.build_defaults.reset_no_build {
+            table.insert("reset-no-build", value(true));
+        }
+        if self.build_defaults.reset_no_binary {
+            table.insert("reset-no-binary", value(true));
+        }
+
         if self.options != ToolOptions::default() {
             let serialized = serde::Serialize::serialize(
                 &ToolOptionsWire::from(self.options.clone()),
@@ -383,6 +413,10 @@ impl Tool {
 
     pub fn options(&self) -> &ToolOptions {
         &self.options
+    }
+
+    pub fn build_defaults(&self) -> ToolBuildDefaults {
+        self.build_defaults
     }
 }
 

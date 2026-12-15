@@ -33,7 +33,7 @@ use uv_python_types::{
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
 use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
-use uv_tool::{InstalledTools, Tool};
+use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::{warn_user, warn_user_once, warn_user_with_chain};
 use uv_workspace::WorkspaceCache;
@@ -665,10 +665,14 @@ pub async fn install(
                     update_requested_markers(&updates)?;
 
                     // Then we're done! Though we might need to update the receipt.
-                    if *tool_receipt.options() != options {
+                    if *tool_receipt.options() != options
+                        || tool_receipt.build_defaults() != ToolBuildDefaults::default()
+                    {
                         installed_tools.add_tool_receipt(
                             package_name,
-                            tool_receipt.clone().with_options(options),
+                            tool_receipt
+                                .clone()
+                                .with_options(options, ToolBuildDefaults::default()),
                         )?;
                     }
 
@@ -825,6 +829,7 @@ pub async fn install(
                         python,
                         existing_tool_receipt.entrypoints().iter().cloned(),
                         options.clone(),
+                        ToolBuildDefaults::default(),
                     ),
                 )?;
                 writeln!(
@@ -1051,6 +1056,7 @@ pub async fn install(
         entrypoints,
         &installed_tools,
         &options,
+        ToolBuildDefaults::default(),
         force || invalid_tool_receipt,
         // Only persist the Python request if it was explicitly provided
         if explicit_python_request {

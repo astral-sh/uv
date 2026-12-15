@@ -2569,16 +2569,6 @@ impl ToolOptions {
         self
     }
 
-    /// A named CLI rule overrides a saved `--build` or `--binary` for this upgrade.
-    /// Keep the saved reset for subsequent upgrades so it still suppresses unrelated
-    /// package rules from configuration. An explicit global flag replaces the reset.
-    #[must_use]
-    pub fn with_build_defaults_from(mut self, receipt: &Self) -> Self {
-        self.no_build = self.no_build.or(receipt.no_build);
-        self.no_binary = self.no_binary.or(receipt.no_binary);
-        self
-    }
-
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
     pub fn from_options(value: ResolverInstallerOptions, locations: &IndexLocations) -> Self {
         Self {
@@ -2768,9 +2758,9 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             upgrade: None,
             reinstall: None,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: value.no_build_package.filter(|names| !names.is_empty()),
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: value.no_binary_package.filter(|names| !names.is_empty()),
             torch_backend: value.torch_backend,
         }
     }

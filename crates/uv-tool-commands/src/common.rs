@@ -49,7 +49,7 @@ use uv_requirements::RequirementsSpecification;
 use uv_resolver::{FlatIndex, OptionsBuilder, Preference, ResolverOutput};
 use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
-use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
+use uv_tool::{InstalledTools, Tool, ToolBuildDefaults, ToolEntrypoint, entrypoint_paths};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::WorkspaceCache;
@@ -744,6 +744,7 @@ pub(super) fn finalize_tool_install(
     entrypoints: &[PackageName],
     installed_tools: &InstalledTools,
     options: &ToolOptions,
+    build_defaults: ToolBuildDefaults,
     force: bool,
     python: Option<PythonRequest>,
     requirements: Vec<Requirement>,
@@ -948,6 +949,7 @@ pub(super) fn finalize_tool_install(
         python,
         installed_entrypoints,
         options.clone(),
+        build_defaults,
     );
     ToolLock::write(&installed_tools.tool_dir(name), lock)?;
     installed_tools.add_tool_receipt(name, tool)?;
