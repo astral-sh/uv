@@ -4,19 +4,25 @@ use std::{env, io};
 use fs_err as fs;
 use uv_fs::read_venv_redirect;
 use uv_preview::PreviewFeature;
-use uv_python_interpreter::VirtualEnvError as Error;
+use uv_python_interpreter::{PythonEnvironmentPath, VirtualEnvError};
+use uv_python_types::PythonSource;
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
+
+use crate::DiscoveryError;
 
 /// Locate an active virtual environment by inspecting environment variables.
 ///
 /// Supports `VIRTUAL_ENV`.
-pub(crate) fn virtualenv_from_env() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os(EnvVars::VIRTUAL_ENV).filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-
-    None
+pub(crate) fn virtualenv_from_env() -> Result<Option<PythonEnvironmentPath>, DiscoveryError> {
+    let Some(dir) = env::var_os(EnvVars::VIRTUAL_ENV).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    PythonEnvironmentPath::with_env_var(PathBuf::from(&dir), Some(EnvVars::VIRTUAL_ENV))
+        .map(Some)
+        .map_err(|err| {
+            DiscoveryError::Query(Box::new(err), dir.into(), PythonSource::ActiveEnvironment)
+        })
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -101,13 +107,23 @@ pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<P
 /// Searches for a `.venv` directory, directory link, or redirect file in the current or any parent
 /// directory. If the current directory is itself a virtual environment (or a subdirectory of a
 /// virtual environment), the containing virtual environment is returned.
-pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
-    let current_dir = crate::current_dir()?;
+pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PythonEnvironmentPath>, DiscoveryError>
+{
+    let current_dir = crate::current_dir().map_err(VirtualEnvError::from)?;
+    let resolve = |path: &Path| {
+        PythonEnvironmentPath::new(path).map_err(|err| {
+            DiscoveryError::Query(
+                Box::new(err),
+                path.to_path_buf(),
+                PythonSource::DiscoveredEnvironment,
+            )
+        })
+    };
 
     for dir in current_dir.ancestors() {
         // If we're _within_ a virtualenv, return it.
         if uv_fs::is_virtualenv_base(dir) {
-            return Ok(Some(dir.to_path_buf()));
+            return Ok(Some(resolve(dir)?));
         }
 
         // Otherwise, search for a `.venv` directory.
@@ -115,18 +131,19 @@ pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
         let metadata = match fs::symlink_metadata(&dot_venv) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(VirtualEnvError::Io(err).into()),
         };
         let redirect = dot_venv.is_file();
         let root = if redirect {
-            read_venv_redirect(&dot_venv)?
+            read_venv_redirect(&dot_venv).map_err(VirtualEnvError::from)?
         } else if metadata.is_dir() || metadata.is_symlink() {
             dot_venv
         } else {
             continue;
         };
+        let root = resolve(&root)?;
         if !uv_fs::is_virtualenv_base(&root) {
-            return Err(Error::MissingPyVenvCfg(root));
+            return Err(VirtualEnvError::MissingPyVenvCfg(root.to_path_buf()).into());
         }
         if redirect && !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
             warn_user_once!(

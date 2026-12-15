@@ -9336,10 +9336,85 @@ fn sync_custom_environment_path() -> Result<()> {
     Ok(())
 }
 
-/// A new environment has no `pyvenv.cfg` yet, so check the parent before creating it.
+/// Creation and subsequent interpreter probes must agree on the destination of `link/../env`.
 #[test]
 #[cfg(unix)]
 fn sync_ambiguous_environment_path() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: other/env
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.run()
+        .env_remove(EnvVars::VIRTUAL_ENV)
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env")
+        .args(["--no-sync", "python", "-c", "import sys; print(sys.prefix)"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/other/env
+    ");
+
+    assert_path_missing(context.temp_dir.child("env"));
+    Ok(())
+}
+
+/// Only the path obtained by collapsing `..` before following `link` has an environment.
+#[test]
+#[cfg(unix)]
+fn sync_ambiguous_environment_path_with_existing_venv() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--active")
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert_path_missing(context.temp_dir.child("other/.venv"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_ambiguous_environment_path_with_two_venvs() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
     context
         .temp_dir
@@ -9347,6 +9422,8 @@ fn sync_ambiguous_environment_path() -> Result<()> {
         .write_str("[tool.uv.workspace]")?;
     context.temp_dir.child("other/child").create_dir_all()?;
     uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
 
     uv_snapshot!(context.filters(), context.sync()
         .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
@@ -9354,36 +9431,8 @@ fn sync_ambiguous_environment_path() -> Result<()> {
     ----- stderr -----
     error: The path `link/../env` is ambiguous: the filesystem resolves it to `other/env`, but Python normalizes it to `env`
 
-    hint: Set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` to use the filesystem path
+    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
     ");
-
-    assert_path_missing(context.temp_dir.child("other/env"));
-    assert_path_missing(context.temp_dir.child("env"));
-    Ok(())
-}
-
-#[test]
-#[cfg(unix)]
-fn sync_ambiguous_environment_path_with_existing_venv() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str("[tool.uv.workspace]")?;
-    context.temp_dir.child("other/child").create_dir_all()?;
-    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
-
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--active")
-        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: The path `link/../.venv` is ambiguous: the filesystem resolves it to `other/.venv`, but Python normalizes it to `.venv`
-
-    hint: Set `VIRTUAL_ENV` to `[VENV]/` to target the existing virtual environment
-    ");
-
-    assert_path_missing(context.temp_dir.child("other/.venv"));
     Ok(())
 }
 
@@ -9673,6 +9722,34 @@ fn sync_active_script_environment() -> Result<()> {
      + sniffio==1.3.1
     ");
 
+    Ok(())
+}
+
+/// Discover the normalized active environment before deciding whether to recreate it.
+#[test]
+#[cfg(unix)]
+fn sync_active_script_ambiguous_environment_path() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("script.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        "#
+    })?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--active", "--script", "script.py"])
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using script environment at: .venv
+    Resolved in [TIME]
+    Checked in [TIME]
+    ");
+    assert_path_missing(context.temp_dir.child("other/.venv"));
     Ok(())
 }
 

@@ -2366,8 +2366,11 @@ fn create_venv_ambiguous_environment_path() -> Result<()> {
     context.temp_dir.child("other/child").create_dir_all()?;
     symlink("other/child", context.temp_dir.join("link"))?;
     context.venv().arg("other/env").assert().success();
-    let marker = context.temp_dir.child("other/env/marker");
-    marker.touch()?;
+    context.venv().arg("env").assert().success();
+    let resolved_marker = context.temp_dir.child("other/env/marker");
+    resolved_marker.touch()?;
+    let normalized_marker = context.temp_dir.child("env/marker");
+    normalized_marker.touch()?;
 
     uv_snapshot!(context.filters(), context.venv()
         .arg("--clear")
@@ -2377,10 +2380,11 @@ fn create_venv_ambiguous_environment_path() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: The path `link/../env` is ambiguous: the filesystem resolves it to `other/env`, but Python normalizes it to `env`
 
-    hint: Use `[TEMP_DIR]/other/env` to target the existing virtual environment
+    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
     ");
 
-    marker.assert(predicate::path::is_file());
+    resolved_marker.assert(predicate::path::is_file());
+    normalized_marker.assert(predicate::path::is_file());
     Ok(())
 }
 

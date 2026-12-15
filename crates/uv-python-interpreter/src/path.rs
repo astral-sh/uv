@@ -1,6 +1,8 @@
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
+use same_file::is_same_file;
+
 use crate::InterpreterError;
 
 /// A path to a Python environment directory or interpreter executable that Python and the
@@ -9,6 +11,8 @@ use crate::InterpreterError;
 pub struct PythonEnvironmentPath(PathBuf);
 
 impl PythonEnvironmentPath {
+    /// Prefer an existing virtual environment. For a new environment, follow symlinks before
+    /// resolving `..` so the destination agrees with other filesystem operations.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
         Self::with_env_var(path.into(), None)
     }
@@ -49,13 +53,34 @@ impl PythonEnvironmentPath {
         }
 
         let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
-        Err(InterpreterError::AmbiguousPath {
-            resolved: resolved.join(suffix),
-            normalized: normalized.join(suffix),
-            path,
-            variable,
-        })
+        let resolved = resolved.join(suffix);
+        let normalized = normalized.join(suffix);
+
+        // Compare environment directories, since two distinct environments can link their
+        // `bin/python` executables to the same base interpreter.
+        match (virtualenv_root(&resolved), virtualenv_root(&normalized)) {
+            (Some(left), Some(right)) if !is_same_file(left, right)? => {
+                Err(InterpreterError::AmbiguousPath {
+                    path,
+                    resolved,
+                    normalized,
+                    variable,
+                })
+            }
+            (None, Some(_)) => Ok(Self(normalized)),
+            (Some(_), _) | (None, None) => Ok(Self(resolved)),
+        }
     }
+}
+
+/// Locate `pyvenv.cfg` for an environment directory or its interpreter without running Python.
+fn virtualenv_root(path: &Path) -> Option<&Path> {
+    let root = if path.is_file() {
+        path.parent()?.parent()?
+    } else {
+        path
+    };
+    uv_fs::is_virtualenv_base(root).then_some(root)
 }
 
 impl AsRef<Path> for PythonEnvironmentPath {

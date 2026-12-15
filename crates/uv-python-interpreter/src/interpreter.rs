@@ -1066,38 +1066,20 @@ impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
             Self::AmbiguousPath {
+                path,
                 resolved,
                 normalized,
                 variable,
-                ..
             } => {
-                // Look for `pyvenv.cfg` without running either interpreter. An existing
-                // environment can guide the hint, but doesn't establish the user's intent.
-                let has_venv = |path: &Path| {
-                    uv_fs::is_virtualenv_base(path)
-                        || (path.is_file() && uv_fs::is_virtualenv_executable(path))
-                };
                 let action = match variable {
-                    Some(variable) => format!("Set `{variable}` to"),
-                    None => "Use".to_string(),
+                    Some(variable) => format!("set `{variable}` to"),
+                    None => format!("replace `{}` with", path.user_display()),
                 };
-                let environments = (has_venv(resolved), has_venv(normalized));
-                let resolved = resolved.display();
-                let normalized = normalized.display();
-                Hints::from(match environments {
-                    (true, true) => format!(
-                        "Both paths refer to virtual environments. {action} `{resolved}` or `{normalized}`"
-                    ),
-                    (true, false) => {
-                        format!("{action} `{resolved}` to target the existing virtual environment")
-                    }
-                    (false, true) => {
-                        format!(
-                            "{action} `{normalized}` to target the existing virtual environment"
-                        )
-                    }
-                    (false, false) => format!("{action} `{resolved}` to use the filesystem path"),
-                })
+                Hints::from(format!(
+                    "Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, {action} `{}` or `{}`",
+                    resolved.display(),
+                    normalized.display(),
+                ))
             }
             Self::BrokenLink(err) => err.hints(),
             _ => uv_errors::Hints::none(),
