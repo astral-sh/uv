@@ -1136,8 +1136,9 @@ fn tool_run_reuses_cli_build_default() -> Result<()> {
     Ok(())
 }
 
-/// Older installations recorded only the CLI names when an environment list
-/// was also set. The extra exclusions do not apply to this standalone wheel.
+/// Older installers recorded only the CLI list. A ban on source builds still
+/// permits the installed wheel. Resolving its name again could run a different
+/// tool from the registry.
 #[test]
 fn tool_run_reuses_legacy_package_exclusions() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -1157,7 +1158,7 @@ fn tool_run_reuses_legacy_package_exclusions() {
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "b"])
         .args(["--no-binary-package", "c"])
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "e")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "e simple-launcher")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)

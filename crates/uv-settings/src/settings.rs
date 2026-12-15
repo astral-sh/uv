@@ -2797,9 +2797,8 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// For prebuilt wheels, compare restrictions only for installed packages.
-    /// Resolving an unrelated change can select a registry package with the
-    /// same name as a locally installed wheel.
+    /// Reuse a compatible tool when build restrictions change. Resolving a
+    /// local wheel by name can select a different tool from the registry.
     pub fn matches_for_reuse<'a>(
         self,
         receipt: &Self,
@@ -2818,14 +2817,10 @@ impl ToolOptions {
             return true;
         }
 
-        // A source build may depend on packages that are only present in an
-        // isolated build environment. Ignore unrelated names only for wheels.
-        installed.all(|dist| {
-            let name = dist.name();
-            build.no_build_package(name) == saved_build.no_build_package(name)
-                && build.no_binary_package(name) == saved_build.no_binary_package(name)
-                && dist.is_prebuilt_wheel()
-        })
+        // A prebuilt wheel satisfies a ban on source builds. For source
+        // installations, a new rule may affect an isolated build dependency
+        // that is absent from the installed environment.
+        installed.all(|dist| !build.no_binary_package(dist.name()) && dist.is_prebuilt_wheel())
     }
 
     fn split_package_options(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
