@@ -584,7 +584,7 @@ pub enum RequirementSource {
         specifier: VersionSpecifiers,
         /// Choose a version from the index at the given URL.
         index: Option<IndexMetadata>,
-        /// The conflict item associated with the source, if any.
+        /// The extra or group that selects this index, even if it has no declared conflicts.
         conflict: Option<ConflictItem>,
     },
     // TODO(konsti): Track and verify version specifier from `project.dependencies` matches the
@@ -654,6 +654,18 @@ pub enum RequirementSource {
 }
 
 impl RequirementSource {
+    /// Return the extra or group that selects this index.
+    pub fn index_selector(&self) -> Option<&ConflictItem> {
+        match self {
+            Self::Registry { conflict, .. } => conflict.as_ref(),
+            Self::Url { .. }
+            | Self::GitDirectory { .. }
+            | Self::GitPath { .. }
+            | Self::Path { .. }
+            | Self::Directory { .. } => None,
+        }
+    }
+
     /// Construct a [`RequirementSource`] for a URL source, given a URL parsed into components and
     /// the PEP 508 string (after the `@`) as [`VerbatimUrl`].
     pub(crate) fn from_parsed_url(parsed_url: ParsedUrl, url: VerbatimUrl) -> Self {

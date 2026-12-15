@@ -275,7 +275,7 @@ impl LoweredRequirement {
                             extra,
                             group,
                         } => {
-                            let conflict = project_name.and_then(|project_name| {
+                            let selector = project_name.and_then(|project_name| {
                                 if let Some(extra) = extra {
                                     Some(ConflictItem::from((project_name.clone(), extra)))
                                 } else {
@@ -298,7 +298,7 @@ impl LoweredRequirement {
                                 indexes.declared(),
                                 project_proxies,
                                 indexes.global,
-                                conflict,
+                                selector,
                                 credentials_cache,
                             )?;
                             (source, marker)
@@ -831,7 +831,7 @@ fn registry_source<'a>(
     declared_indexes: impl Iterator<Item = &'a Index>,
     declared_proxies: impl Iterator<Item = &'a ProxyIndex>,
     locations: &'a IndexLocations,
-    conflict: Option<ConflictItem>,
+    selector: Option<ConflictItem>,
     credentials_cache: &CredentialsCache,
 ) -> Result<RequirementSource, LoweringError> {
     let Some(index) = locations
@@ -869,22 +869,14 @@ fn registry_source<'a>(
         format: index.format,
     };
 
-    Ok(match &requirement.version_or_url {
-        None => RequirementSource::Registry {
-            specifier: VersionSpecifiers::empty(),
-            index: Some(index),
-            conflict,
-        },
-        Some(VersionOrUrl::VersionSpecifier(version)) => RequirementSource::Registry {
-            specifier: version.clone(),
-            index: Some(index),
-            conflict,
-        },
-        Some(VersionOrUrl::Url(_)) => RequirementSource::Registry {
-            specifier: VersionSpecifiers::empty(),
-            index: Some(index),
-            conflict,
-        },
+    let specifier = match &requirement.version_or_url {
+        Some(VersionOrUrl::VersionSpecifier(version)) => version.clone(),
+        None | Some(VersionOrUrl::Url(_)) => VersionSpecifiers::empty(),
+    };
+    Ok(RequirementSource::Registry {
+        specifier,
+        index: Some(index),
+        conflict: selector,
     })
 }
 
