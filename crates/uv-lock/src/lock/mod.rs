@@ -5368,9 +5368,11 @@ impl Lock {
         // A reachable provider shares its sources across environments. Only its conflict
         // selections constrain where those sources can apply.
         let package_marker = package_marker.only_extras();
-        let context = group
-            .map(DependencyContext::Group)
-            .unwrap_or(DependencyContext::Production);
+        let context = if let Some(group) = group {
+            DependencyContext::Group(group)
+        } else {
+            DependencyContext::Production
+        };
         let requirements = Self::preprocess_requirements(
             &package.id.name,
             package_version,
