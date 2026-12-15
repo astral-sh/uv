@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use uv_fs::Simplified;
-use uv_python_interpreter::{Interpreter, InterpreterError, PythonEnvironment, PythonPath};
+use uv_python_interpreter::{
+    Interpreter, InterpreterError, PythonEnvironment, PythonEnvironmentPath,
+};
 pub use uv_python_managed::UpgradePolicy;
 
 pub use virtualenv::{ClearNonVirtualenv, OnExisting, RemovalReason, Seed};
@@ -82,7 +84,7 @@ impl Prompt {
 
 /// Create a virtualenv.
 pub fn create_venv(
-    location: &PythonPath,
+    location: &PythonEnvironmentPath,
     interpreter: Interpreter,
     prompt: Prompt,
     system_site_packages: bool,

@@ -15,7 +15,7 @@ use uv_install_wheel::read_record;
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_python_interpreter::{BrokenLink, Interpreter, PythonEnvironment, PythonPath};
+use uv_python_interpreter::{BrokenLink, Interpreter, PythonEnvironment, PythonEnvironmentPath};
 use uv_state::{StateBucket, StateStore};
 use uv_static::EnvVars;
 use uv_virtualenv::UpgradePolicy;
@@ -330,7 +330,7 @@ impl InstalledTools {
         interpreter: Interpreter,
     ) -> Result<PythonEnvironment, Error> {
         let environment_path =
-            PythonPath::new(self.tool_dir(name)).map_err(uv_virtualenv::Error::from)?;
+            PythonEnvironmentPath::new(self.tool_dir(name)).map_err(uv_virtualenv::Error::from)?;
 
         // Remove any existing environment.
         match uv_fs::remove_virtualenv(&environment_path) {

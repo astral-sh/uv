@@ -34,7 +34,7 @@ use uv_warnings::warn_user_once_with_chain;
 
 use crate::PointerSize;
 use crate::PyVenvConfiguration;
-use crate::PythonPath;
+use crate::PythonEnvironmentPath;
 use crate::VirtualEnvironment;
 use crate::virtualenv::virtualenv_python_executable;
 use uv_python_types::{
@@ -69,14 +69,14 @@ pub struct Interpreter {
     prefix: Option<Prefix>,
     pointer_size: PointerSize,
     gil_disabled: bool,
-    real_executable: PythonPath,
+    real_executable: PythonEnvironmentPath,
     debug_enabled: bool,
 }
 
 impl Interpreter {
     /// Detect the interpreter info for the given Python executable.
     pub fn query(executable: impl AsRef<Path>, cache: &Cache) -> Result<Self, Error> {
-        let executable = PythonPath::new(executable.as_ref())?;
+        let executable = PythonEnvironmentPath::new(executable.as_ref())?;
         let InterpreterInfo {
             platform,
             metadata: info,
@@ -1248,7 +1248,7 @@ struct InterpreterMetadata {
 impl InterpreterInfo {
     /// Query the given Python executable for its interpreter information.
     fn query(
-        interpreter: &PythonPath,
+        interpreter: &PythonEnvironmentPath,
         cache: &Cache,
     ) -> Result<(InterpreterInfoWire, Option<Timestamp>), Error> {
         let tempdir = tempfile::tempdir_in(cache.root())?;
@@ -1501,7 +1501,7 @@ impl InterpreterInfo {
 
     /// Cache the probe result until one of its file inputs changes.
     fn query_cached(
-        executable: &PythonPath,
+        executable: &PythonEnvironmentPath,
         cache: &Cache,
         probe: impl FnOnce() -> Result<(InterpreterInfoWire, Option<Timestamp>), Error>,
     ) -> Result<Self, Error> {
@@ -1858,7 +1858,7 @@ mod tests {
     use crate::interpreter::{
         Error, InterpreterInfo, InterpreterInfoResult, InterpreterInfoWire, canonicalize_executable,
     };
-    use crate::{Interpreter, PythonPath};
+    use crate::{Interpreter, PythonEnvironmentPath};
 
     fn mocked_interpreter_response(executable: &Path) -> Result<InterpreterInfoWire> {
         let InterpreterInfoResult::Success(mut response) = serde_json::from_str(indoc! {r##"
@@ -1933,7 +1933,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_invalidation() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = PythonPath::new(mock_dir.path().join("python"))?;
+        let mocked_interpreter = PythonEnvironmentPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;
@@ -2016,7 +2016,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_eviction_with_unchanged_executable() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = PythonPath::new(mock_dir.path().join("python"))?;
+        let mocked_interpreter = PythonEnvironmentPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;

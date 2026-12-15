@@ -26,7 +26,7 @@ use uv_normalize::DefaultGroups;
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
-use uv_python_interpreter::PythonPath;
+use uv_python_interpreter::PythonEnvironmentPath;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -206,7 +206,7 @@ pub(crate) async fn venv(
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
 
-    let path = PythonPath::with_env_var(
+    let path = PythonEnvironmentPath::with_env_var(
         path,
         project_environment
             .as_ref()

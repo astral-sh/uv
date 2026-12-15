@@ -3,11 +3,12 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::InterpreterError;
 
-/// An environment or interpreter path that Python and the filesystem resolve consistently.
+/// A path to a Python environment directory or interpreter executable that Python and the
+/// filesystem resolve consistently.
 #[derive(Debug, Clone)]
-pub struct PythonPath(PathBuf);
+pub struct PythonEnvironmentPath(PathBuf);
 
-impl PythonPath {
+impl PythonEnvironmentPath {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
         Self::with_env_var(path.into(), None)
     }
@@ -57,13 +58,13 @@ impl PythonPath {
     }
 }
 
-impl AsRef<Path> for PythonPath {
+impl AsRef<Path> for PythonEnvironmentPath {
     fn as_ref(&self) -> &Path {
         &self.0
     }
 }
 
-impl Deref for PythonPath {
+impl Deref for PythonEnvironmentPath {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {

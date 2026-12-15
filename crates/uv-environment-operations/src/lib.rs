@@ -29,7 +29,7 @@ use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::{ConflictItem, ConflictKind, ConflictSet, Conflicts};
 use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentCache, PythonInstallation};
 use uv_python_interpreter::{
-    BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment, PythonPath,
+    BrokenLink, Interpreter, InvalidEnvironmentKind, PythonEnvironment, PythonEnvironmentPath,
 };
 use uv_python_managed::UpgradePolicy;
 use uv_python_types::{
@@ -391,11 +391,11 @@ fn is_centralized_environment_link(path: &Path, cache: &Cache) -> bool {
 /// The paths used to discover and, if needed, recreate a project environment.
 #[derive(Debug)]
 pub enum ProjectEnvironmentRoot {
-    Directory(PythonPath),
+    Directory(PythonEnvironmentPath),
     /// Replace the reference while retaining the cached target, which may have been pruned.
     CacheReference {
-        reference: PythonPath,
-        target: Option<PythonPath>,
+        reference: PythonEnvironmentPath,
+        target: Option<PythonEnvironmentPath>,
     },
 }
 
@@ -408,7 +408,7 @@ impl ProjectEnvironmentRoot {
         let path = selection
             .explicit_path()
             .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
-        let path = PythonPath::with_env_var(path, selection.env_var())?;
+        let path = PythonEnvironmentPath::with_env_var(path, selection.env_var())?;
         match selection {
             ProjectEnvironmentSelection::Default | ProjectEnvironmentSelection::Override(_) => {
                 resolve_project_env(path, cache)
@@ -417,14 +417,14 @@ impl ProjectEnvironmentRoot {
         }
     }
 
-    fn from_path(path: PythonPath, cache: &Cache) -> Result<Self, EnvironmentError> {
+    fn from_path(path: PythonEnvironmentPath, cache: &Cache) -> Result<Self, EnvironmentError> {
         if let Ok(target) = fs_err::read_link(&path) {
             let target = path.parent().unwrap_or(Path::new("")).join(target);
             if is_centralized_environment_path(&target, cache) {
                 return Ok(Self::CacheReference {
                     reference: path,
                     target: uv_fs::is_virtualenv_base(&target)
-                        .then(|| PythonPath::new(target))
+                        .then(|| PythonEnvironmentPath::new(target))
                         .transpose()?,
                 });
             }
@@ -433,7 +433,7 @@ impl ProjectEnvironmentRoot {
     }
 
     /// Return the environment to inspect, if it has not been pruned.
-    pub fn discovery_path(&self) -> Option<&PythonPath> {
+    pub fn discovery_path(&self) -> Option<&PythonEnvironmentPath> {
         match self {
             Self::Directory(path) => Some(path),
             Self::CacheReference { target, .. } => target.as_ref(),
@@ -443,11 +443,11 @@ impl ProjectEnvironmentRoot {
 
 /// Resolve the project environment root, following a redirect file if present.
 pub fn resolve_project_env(
-    path: PythonPath,
+    path: PythonEnvironmentPath,
     cache: &Cache,
 ) -> Result<ProjectEnvironmentRoot, EnvironmentError> {
     let target = match read_venv_redirect(&path) {
-        Ok(target) => PythonPath::new(target)?,
+        Ok(target) => PythonEnvironmentPath::new(target)?,
         Err(err) => {
             let root = ProjectEnvironmentRoot::from_path(path, cache)?;
             if let ProjectEnvironmentRoot::Directory(path) = &root
@@ -894,14 +894,14 @@ pub enum ProjectEnvironment {
     /// requirements. A new environment would've been created, but `--dry-run` mode is enabled; as
     /// such, a temporary environment was created instead.
     WouldReplace(
-        PythonPath,
+        PythonEnvironmentPath,
         PythonEnvironment,
         #[allow(unused)] tempfile::TempDir,
     ),
     /// A new [`PythonEnvironment`] would've been created, but `--dry-run` mode is enabled; as such,
     /// a temporary environment was created instead.
     WouldCreate(
-        PythonPath,
+        PythonEnvironmentPath,
         PythonEnvironment,
         #[allow(unused)] tempfile::TempDir,
     ),
@@ -1003,7 +1003,7 @@ impl ProjectEnvironment {
                 let upgrade_policy = UpgradePolicy::from_request(requested.request());
                 let interpreter = requested.into_interpreter();
                 let root = if centralized {
-                    ProjectEnvironmentRoot::Directory(PythonPath::new(
+                    ProjectEnvironmentRoot::Directory(PythonEnvironmentPath::new(
                         centralized_environment_root(target, &interpreter, upgrade_policy, cache),
                     )?)
                 } else {
@@ -1076,7 +1076,7 @@ impl ProjectEnvironment {
                 if dry_run.enabled() {
                     let temp_dir = cache.venv_dir()?;
                     let environment = uv_virtualenv::create_venv(
-                        &PythonPath::new(temp_dir.path())?,
+                        &PythonEnvironmentPath::new(temp_dir.path())?,
                         interpreter,
                         prompt,
                         false,
@@ -1217,14 +1217,14 @@ pub enum ScriptEnvironment {
     /// requirements. A new environment would've been created, but `--dry-run` mode is enabled; as
     /// such, a temporary environment was created instead.
     WouldReplace(
-        PythonPath,
+        PythonEnvironmentPath,
         PythonEnvironment,
         #[allow(unused)] tempfile::TempDir,
     ),
     /// A new [`PythonEnvironment`] would've been created, but `--dry-run` mode is enabled; as such,
     /// a temporary environment was created instead.
     WouldCreate(
-        PythonPath,
+        PythonEnvironmentPath,
         PythonEnvironment,
         #[allow(unused)] tempfile::TempDir,
     ),
@@ -1278,7 +1278,8 @@ impl ScriptEnvironment {
             ScriptInterpreter::Interpreter(requested) => {
                 let upgrade_policy = UpgradePolicy::from_request(requested.request());
                 let interpreter = requested.into_interpreter();
-                let root = PythonPath::new(ScriptInterpreter::root(script, active, cache))?;
+                let root =
+                    PythonEnvironmentPath::new(ScriptInterpreter::root(script, active, cache))?;
 
                 // The derived cache entry is owned by uv and can be repaired, but an active
                 // destination may contain user data.
@@ -1319,7 +1320,7 @@ impl ScriptEnvironment {
                 if dry_run.enabled() {
                     let temp_dir = cache.venv_dir()?;
                     let environment = uv_virtualenv::create_venv(
-                        &PythonPath::new(temp_dir.path())?,
+                        &PythonEnvironmentPath::new(temp_dir.path())?,
                         interpreter,
                         prompt,
                         false,

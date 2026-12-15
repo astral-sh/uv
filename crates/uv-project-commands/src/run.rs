@@ -51,7 +51,9 @@ use uv_python_discovery::PythonDownloadReporter;
 use uv_python_discovery::PythonInstallation;
 use uv_python_discovery::PythonVersionFile;
 use uv_python_discovery::VersionFileDiscoveryOptions;
-use uv_python_interpreter::{Interpreter, PyVenvConfiguration, PythonEnvironment, PythonPath};
+use uv_python_interpreter::{
+    Interpreter, PyVenvConfiguration, PythonEnvironment, PythonEnvironmentPath,
+};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -614,7 +616,7 @@ pub async fn run(
                 // Create a virtual environment
                 temp_dir = cache.venv_dir()?;
                 uv_virtualenv::create_venv(
-                    &PythonPath::new(temp_dir.path())?,
+                    &PythonEnvironmentPath::new(temp_dir.path())?,
                     interpreter.into_interpreter(),
                     uv_virtualenv::Prompt::None,
                     false,
@@ -819,7 +821,7 @@ pub async fn run(
                 // If we're isolating the environment, use an ephemeral virtual environment.
                 temp_dir = cache.venv_dir()?;
                 let venv = uv_virtualenv::create_venv(
-                    &PythonPath::new(temp_dir.path())?,
+                    &PythonEnvironmentPath::new(temp_dir.path())?,
                     interpreter,
                     uv_virtualenv::Prompt::None,
                     false,
@@ -951,7 +953,7 @@ pub async fn run(
             );
 
             uv_virtualenv::create_venv(
-                &PythonPath::new(dir.path())?,
+                &PythonEnvironmentPath::new(dir.path())?,
                 base_interpreter.clone(),
                 uv_virtualenv::Prompt::None,
                 false,
