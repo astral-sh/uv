@@ -289,8 +289,9 @@ fn install_hardlink() -> Result<()> {
 /// This test exhausts the hardlink limit on a cached file, then verifies that
 /// a subsequent install still succeeds by resetting the file's inode.
 ///
-/// Requires `UV_INTERNAL__TEST_LOWLINKS_FS` pointing to a filesystem with a
-/// low hardlink limit (e.g., minix with ~250).
+/// Requires `UV_INTERNAL__TEST_LOWLINKS_FS` pointing to a filesystem that
+/// supports 64-character cache filenames and limits each file to fewer than
+/// 66,000 hardlinks (e.g., ext4 with 65,000).
 #[test]
 fn install_hardlink_after_emlink() -> anyhow::Result<()> {
     use walkdir::WalkDir;
@@ -328,7 +329,7 @@ fn install_hardlink_after_emlink() -> anyhow::Result<()> {
             .expect("cache dir should have a parent"),
     )?;
 
-    // Create hardlinks until we hit EMLINK or reach 66000 (minix limit is 250, ext4 is 65000).
+    // Stop after 66,000 attempts in case the filesystem has a higher link limit.
     let mut hit_emlink = false;
     for i in 0..66000 {
         let link_path = hardlink_dir.path().join(format!("link_{i}"));

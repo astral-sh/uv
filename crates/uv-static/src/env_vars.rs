@@ -799,7 +799,8 @@ impl EnvVars {
     #[attr_added_in("0.11.16")]
     pub const UV_INTERNAL__TEST_SMB_FS: &'static str = "UV_INTERNAL__TEST_SMB_FS";
 
-    /// Path to a directory on a filesystem with a low hardlink limit (e.g., minix with ~250).
+    /// Path to a directory on a filesystem that supports 64-character cache filenames
+    /// and limits each file to fewer than 66,000 hardlinks, such as ext4.
     ///
     /// When populated, uv will run additional tests that exercise EMLINK recovery.
     #[attr_hidden]
