@@ -753,8 +753,11 @@ fn reusable_site_packages(
     environment: &PythonEnvironment,
     receipt: &Tool,
     options: ToolOptions,
-    spec: &RequirementsSpecification,
 ) -> anyhow::Result<Option<SitePackages>> {
+    if &options == receipt.options() && receipt.build_defaults().rules.overrides.is_empty() {
+        return SitePackages::from_environment(environment).map(Some);
+    }
+
     let (options, build) = options.split_package_options(&BTreeSet::new());
     let (saved, saved_build) = receipt
         .options()
@@ -764,19 +767,18 @@ fn reusable_site_packages(
         return Ok(None);
     }
 
+    // With different settings, reuse is an optimization. If we cannot
+    // establish compatibility, resolve the requested tool from scratch.
+    let Ok(packages) = SitePackages::from_environment(environment) else {
+        return Ok(None);
+    };
+
     // A less restrictive policy still permits every installed artifact,
     // including dependencies that existed only during an isolated build.
     if build.allows_all(&saved_build) {
-        return SitePackages::from_environment(environment).map(Some);
+        return Ok(Some(packages));
     }
 
-    // Requirements from a project can select the tool itself or add build
-    // dependencies. They have not been resolved yet.
-    if !spec.source_trees.is_empty() {
-        return Ok(None);
-    }
-
-    let packages = SitePackages::from_environment(environment)?;
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
         !build.no_binary_package(name) && dist.is_prebuilt_wheel()
@@ -1130,8 +1132,9 @@ async fn get_or_create_environment(
     )
     .await?;
 
-    // Check if the tool is already installed in a compatible environment.
-    if !isolated && !request.is_latest() {
+    // A project passed with `--with-requirements` can add dependencies that
+    // are absent from the explicit requirements checked by `satisfies_requirements`.
+    if !isolated && !request.is_latest() && spec.source_trees.is_empty() {
         let installed_tools = InstalledTools::from_settings()?.init()?;
         let _lock = installed_tools.lock().await?;
 
@@ -1154,7 +1157,7 @@ async fn get_or_create_environment(
                 let options =
                     ToolOptions::from_options(options, &settings.resolver.index_locations);
                 if let Some(site_packages) =
-                    reusable_site_packages(environment.environment(), &receipt, options, &spec)?
+                    reusable_site_packages(environment.environment(), &receipt, options)?
                 {
                     let ResolverInstallerSettings {
                         resolver:
