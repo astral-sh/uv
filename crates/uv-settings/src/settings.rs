@@ -2766,13 +2766,6 @@ impl ToolBuildDefaults {
     }
 }
 
-fn sorted_package_names(packages: Option<Vec<PackageName>>) -> Vec<PackageName> {
-    let mut packages = packages.unwrap_or_default();
-    packages.sort_unstable();
-    packages.dedup();
-    packages
-}
-
 impl ToolOptions {
     /// Before receipts recorded overrides, a global ban ignored its own package
     /// list. A name in both lists was an exception to that ban.
@@ -2792,15 +2785,28 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Compare the restrictions that would apply to the tool. A name under a global
-    /// ban can still matter when the opposite list also names that package.
-    pub fn matches_for_reuse(self, receipt: &Self, overrides: &BTreeSet<PackageName>) -> bool {
-        (&self == receipt && overrides.is_empty())
-            || self.normalized_for_reuse(&BTreeSet::new())
-                == receipt.clone().normalized_for_reuse(overrides)
+    /// Compare package restrictions only for installed distributions. Resolving a
+    /// tool again for a package it does not use can select a registry package
+    /// with the same name as a locally installed wheel.
+    pub fn matches_for_reuse<'a>(
+        self,
+        receipt: &Self,
+        overrides: &BTreeSet<PackageName>,
+        mut installed: impl Iterator<Item = &'a PackageName>,
+    ) -> bool {
+        if &self == receipt && overrides.is_empty() {
+            return true;
+        }
+        let (options, build) = self.split_package_options(&BTreeSet::new());
+        let (saved, saved_build) = receipt.clone().split_package_options(overrides);
+        options == saved
+            && installed.all(|name| {
+                build.no_build_package(name) == saved_build.no_build_package(name)
+                    && build.no_binary_package(name) == saved_build.no_binary_package(name)
+            })
     }
 
-    fn normalized_for_reuse(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
+    fn split_package_options(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
         let mut options = ResolverInstallerOptions {
             no_build: self.no_build.take(),
             no_build_package: self.no_build_package.take(),
@@ -2811,9 +2817,9 @@ impl ToolOptions {
         options.apply_receipt_overrides(overrides);
         let build_options = BuildOptions::from_args(
             options.no_binary,
-            sorted_package_names(options.no_binary_package),
+            options.no_binary_package.unwrap_or_default(),
             options.no_build,
-            sorted_package_names(options.no_build_package),
+            options.no_build_package.unwrap_or_default(),
         );
         (self, build_options)
     }

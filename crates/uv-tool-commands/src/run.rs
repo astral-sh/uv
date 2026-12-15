@@ -1110,20 +1110,17 @@ async fn get_or_create_environment(
                     )
                 });
 
-            // Check if the installed packages meet the requirements.
-            if let Some(environment) = existing_environment {
-                if installed_tools
-                    .get_tool_receipt(&requirement.name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|receipt| {
-                        ToolOptions::from_options(options, &settings.resolver.index_locations)
-                            .matches_for_reuse(
-                                receipt.options(),
-                                &receipt.build_defaults().rules.overrides,
-                            )
-                    })
-                {
+            if let Some(environment) = existing_environment
+                && let Ok(Some(receipt)) = installed_tools.get_tool_receipt(&requirement.name)
+            {
+                let site_packages = SitePackages::from_environment(environment.environment())?;
+                let options =
+                    ToolOptions::from_options(options, &settings.resolver.index_locations);
+                if options.matches_for_reuse(
+                    receipt.options(),
+                    &receipt.build_defaults().rules.overrides,
+                    site_packages.iter().map(Name::name),
+                ) {
                     let ResolverInstallerSettings {
                         resolver:
                             ResolverSettings {
@@ -1148,7 +1145,6 @@ async fn get_or_create_environment(
                     let tags = resolution_tags(None, python_platform.as_ref(), &interpreter)?;
 
                     // Check if the installed packages meet the requirements.
-                    let site_packages = SitePackages::from_environment(environment.environment())?;
                     if matches!(
                         site_packages.satisfies_requirements(
                             requirements.iter(),

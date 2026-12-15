@@ -5599,6 +5599,31 @@ fn sync_build_packages_combine_cli_and_environment() {
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a c d"), @"");
 }
 
+/// With `--no-build` on the CLI, a file reset cannot turn the wheel ban
+/// for `dep` into permission to build it from source.
+#[test]
+fn tool_run_cli_build_default() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "dep");
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(r#"no-build-package = ["dep"]"#)?;
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.tool_run()).args(["--show-settings", "--no-build", "anyio"])
+    );
+
+    config.write_str(indoc::indoc! {r#"
+        no-build = false
+        no-build-package = ["dep"]
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_run())
+        .args(["--show-settings", "--no-build", "anyio"]), @"");
+
+    Ok(())
+}
+
 /// An explicit `--binary` clears the CLI package list, while a lower-priority setting cannot.
 #[test]
 fn sync_cleared_no_binary_package() -> anyhow::Result<()> {

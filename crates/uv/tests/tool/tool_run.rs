@@ -1070,7 +1070,37 @@ fn tool_run_reuses_saved_build_conflict() -> Result<()> {
     Ok(())
 }
 
-/// Naming a package in both lists closes an exception to the global build ban.
+/// Older installations recorded only the CLI names when an environment list
+/// was also set. The extra exclusions do not apply to this standalone wheel.
+#[test]
+fn tool_run_reuses_legacy_package_exclusions() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build-package", "b"])
+        .args(["--no-binary-package", "c"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build-package", "b"])
+        .args(["--no-binary-package", "c"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "e")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "f")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+}
+
+/// Naming a package in both lists closes an exception to the global wheel ban.
 /// A run with that restriction must resolve the tool again.
 #[test]
 fn tool_run_changed_build_exception() {
@@ -1080,15 +1110,20 @@ fn tool_run_changed_build_exception() {
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
     context
         .tool_install()
-        .args(["--offline", "--no-build", "--no-binary-package", "dep"])
+        .args([
+            "--offline",
+            "--no-binary",
+            "--no-build-package",
+            "simple-launcher",
+        ])
         .arg(wheel)
         .assert()
         .success();
 
     uv_snapshot!(context.filters(), context.tool_run()
-        .args(["--offline", "--no-cache", "--no-build"])
-        .args(["--no-binary-package", "dep", "--no-build-package", "dep"])
-        .arg("simple_launcher"), @"
+        .args(["--offline", "--no-cache", "--no-binary"])
+        .args(["--no-build-package", "simple-launcher"])
+        .args(["--no-binary-package", "simple-launcher", "simple_launcher"]), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving tool dependencies
