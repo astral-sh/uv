@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::path::Path;
@@ -753,11 +752,8 @@ fn reusable_site_packages(
     requirement: &Requirement,
     options: ToolOptions,
 ) -> anyhow::Result<Option<SitePackages>> {
-    let (options, build) = options.split_package_options(&BTreeSet::new());
-    let (saved, saved_build) = receipt
-        .options()
-        .clone()
-        .split_package_options(&receipt.build_defaults().rules.overrides);
+    let (options, build) = options.split_package_options();
+    let (saved, saved_build) = receipt.options().clone().split_package_options();
     if options != saved {
         return Ok(None);
     }

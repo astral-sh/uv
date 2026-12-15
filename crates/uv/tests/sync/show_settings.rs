@@ -1272,12 +1272,14 @@ fn tool_install_baseline() {
         build_defaults: ToolBuildDefaults {
             reset_no_build: false,
             reset_no_binary: false,
-            build_restrictions: None,
-            wheel_restrictions: None,
             rules: ToolBuildRules {
                 no_build_package: {},
                 no_binary_package: {},
                 overrides: {},
+            },
+            receipt_lists: ToolReceiptLists {
+                build_restrictions: None,
+                wheel_restrictions: None,
             },
         },
         force: false,
