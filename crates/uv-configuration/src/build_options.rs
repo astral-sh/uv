@@ -103,6 +103,16 @@ impl PipBuildOptions {
                 .cloned()
                 .collect::<FxHashSet<_>>();
             for layer in source {
+                // A package named on the CLI overrides the opposite restriction for
+                // that name in the environment and configuration.
+                layer
+                    .no_binary
+                    .packages
+                    .retain(|name| !self.cli.no_build.packages.contains(name));
+                layer
+                    .no_build
+                    .packages
+                    .retain(|name| !self.cli.no_binary.packages.contains(name));
                 if builds_disabled {
                     layer
                         .no_binary

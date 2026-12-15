@@ -7969,6 +7969,43 @@ fn emit_build_options_config_file_resets() -> Result<()> {
     Ok(())
 }
 
+/// A CLI rule overrides the opposite setting for that package alone.
+#[test]
+fn emit_build_options_cli_overrides_config() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-binary-package = ["a", "b"]
+
+        [pip]
+        only-binary = ["c", "d"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options")
+        .args(["--only-binary", "a", "--no-binary", "c"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --no-binary c
+    --no-binary b
+    --only-binary a
+    --only-binary d
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {
