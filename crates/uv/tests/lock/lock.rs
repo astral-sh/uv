@@ -2766,11 +2766,12 @@ async fn lock_wheel_url_relock_changed_hash_algorithm() -> Result<()> {
     let name = "demo-pkg".parse()?;
     let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?).build();
     let original = hex::encode(Sha512::digest(&wheel));
+    let computed = hex::encode(Sha256::digest(&wheel));
     let changed = "a".repeat(64);
     let context = uv_test::test_context!("3.12")
         .with_filter((original.clone(), "[ORIGINAL_HASH]"))
         .with_filter((changed.clone(), "[CHANGED_HASH]"))
-        .with_filter((hex::encode(Sha256::digest(&wheel)), "[COMPUTED_HASH]"));
+        .with_filter((computed.clone(), "[COMPUTED_HASH]"));
     let server = PackageServer::new(&name).await;
     server.serve(&filename, &wheel, None).await;
     let project = formatdoc! {r#"
@@ -2801,6 +2802,109 @@ async fn lock_wheel_url_relock_changed_hash_algorithm() -> Result<()> {
                sha256:[COMPUTED_HASH]
                sha512:[ORIGINAL_HASH]
     ");
+    assert_eq!(context.read("uv.lock"), locked);
+
+    // Once the fragment is corrected, validation can use the new digest without the wheel.
+    pyproject.write_str(
+        &project.replace(&format!("sha512={original}"), &format!("sha256={computed}")),
+    )?;
+    context.lock().arg("--no-cache").assert().success();
+    assert!(
+        context
+            .read("uv.lock")
+            .contains(&format!("sha256:{computed}"))
+    );
+    uv_snapshot!(context.filters(), context.lock().args(["--locked", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// Two URL fragments for one wheel produce a single requirement in the lockfile.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_wheel_url_multiple_hash_algorithms() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "demo-pkg".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?).build();
+    let server = PackageServer::new(&name).await;
+    server.serve(&filename, &wheel, None).await;
+    let url = server.file_url(&filename);
+    let sha512 = hex::encode(Sha512::digest(&wheel));
+    let sha256 = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg @ {url}#sha512={sha512}", "demo-pkg @ {url}#sha256={sha256}"]
+    "#})?;
+
+    context.lock().arg("--no-cache").assert().success();
+    uv_snapshot!(context.filters(), context.lock().args(["--locked", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// Supplying metadata skips the backend, but an sdist still has to satisfy both URL digests.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_sdist_url_relock_changed_hash_algorithm_with_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let name = "demo-pkg".parse()?;
+    let archive = generate_source_archive(&name, &"1.0.0".parse()?, "", Some(sentinel.path()))?;
+    let original = hex::encode(Sha512::digest(&archive));
+    let changed = "a".repeat(64);
+    let context = context
+        .with_filter((original.clone(), "[ORIGINAL_HASH]"))
+        .with_filter((changed.clone(), "[CHANGED_HASH]"))
+        .with_filter((hex::encode(Sha256::digest(&archive)), "[COMPUTED_HASH]"));
+    let server = PackageServer::new(&name).await;
+    let filename = "demo_pkg-1.0.0.tar.gz";
+    server.serve(filename, &archive, None).await;
+    let project = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg @ {}#sha512={original}"]
+
+        [[tool.uv.dependency-metadata]]
+        name = "demo-pkg"
+        version = "1.0.0"
+        requires-dist = []
+    "#, server.file_url(filename)};
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&project)?;
+    context.lock().arg("--no-cache").assert().success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(&original));
+
+    pyproject
+        .write_str(&project.replace(&format!("sha512={original}"), &format!("sha256={changed}")))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#sha256=[CHANGED_HASH]`
+      cause: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/demo_pkg-1.0.0.tar.gz#sha256=[CHANGED_HASH]`
+
+             Expected:
+               sha256:[CHANGED_HASH]
+
+             Computed:
+               sha256:[COMPUTED_HASH]
+               sha512:[ORIGINAL_HASH]
+    ");
+    assert!(!sentinel.exists());
     assert_eq!(context.read("uv.lock"), locked);
     Ok(())
 }
@@ -5052,6 +5156,36 @@ async fn lock_mismatched_wheel_name_explicit_index() -> Result<()> {
 
     hint: The index at `http://[LOCALHOST]/simple` listed a wheel for `ok` when queried for `validation`; the wheel was ignored
     ");
+    Ok(())
+}
+
+/// Two groups can declare conflicting hashes for an archive excluded from the entire workspace.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_excluded_archive_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+            [tool.uv.workspace]
+            members = []
+
+            [dependency-groups]
+            dev = ["demo @ https://example.com/demo-1.0-py3-none-any.whl#sha256={}"]
+            test = ["demo @ https://example.com/demo-1.0-py3-none-any.whl#sha256={}"]
+
+            [tool.uv]
+            exclude-dependencies = ["demo"]
+        "#, "a".repeat(64), "b".repeat(64)})?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: No `requires-python` value found in the workspace. Defaulting to `>=3.12`.
+    Resolved in [TIME]
+    ");
+
     Ok(())
 }
 

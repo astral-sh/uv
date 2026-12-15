@@ -5,7 +5,7 @@ use indoc::{formatdoc, indoc};
 use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 #[cfg(feature = "test-git")]
 use std::process::Command;
 use tempfile::tempdir_in;
@@ -8196,13 +8196,18 @@ fn project_no_build() -> Result<()> {
 }
 
 /// A change in hash policy between locking and installation must preserve prepared build metadata.
-#[test]
-fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
+#[tokio::test]
+async fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    // The unselected extra adds a hash to the lockfile without affecting the child's build.
-    let (other, wheel) = WheelBuilder::new(&"other".parse()?, &"1.0".parse()?).build();
-    context.temp_dir.child(&other).write_binary(&wheel)?;
+    // The initial build records only SHA-256. The unselected extra adds a SHA-512
+    // digest to the lock, so installation needs to verify the wheel again.
+    let other = "other".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&other, &"1.0".parse()?).build();
+    let server = PackageServer::new(&other).await;
+    server.serve(&filename, &wheel, None).await;
+    let url = server.file_url(&filename);
+    let hash = hex::encode(Sha512::digest(&wheel));
     context
         .temp_dir
         .child("pyproject.toml")
@@ -8214,17 +8219,16 @@ fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
         dependencies = ["child"]
 
         [project.optional-dependencies]
-        extra = ["other"]
+        extra = ["other @ {url}#sha512={hash}"]
 
         [tool.uv.sources]
         child = {{ path = "child" }}
-        other = {{ path = "{other}" }}
     "#})?;
 
     let child = context.temp_dir.child("child");
-    child.child("pyproject.toml").write_str(indoc! {r#"
+    child.child("pyproject.toml").write_str(&formatdoc! {r#"
         [build-system]
-        requires = []
+        requires = ["other @ {url}"]
         build-backend = "backend"
         backend-path = ["."]
     "#})?;
@@ -8232,6 +8236,7 @@ fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
     child.child(&filename).write_binary(&wheel)?;
     child.child("backend.py").write_str(&formatdoc! {r#"
         import shutil
+        import sys
         from pathlib import Path
         from zipfile import ZipFile
 
@@ -8239,16 +8244,19 @@ fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
             info = Path(metadata_directory) / "child-1.0.dist-info"
             with ZipFile("{filename}") as wheel:
                 wheel.extract("child-1.0.dist-info/METADATA", metadata_directory)
+            (info / "environment").write_text(sys.prefix)
             (info / "wheel-name").write_text("{filename}")
             return info.name
 
         def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-            filename = (Path(metadata_directory) / "wheel-name").read_text()
+            info = Path(metadata_directory)
+            assert (info / "environment").read_text() != sys.prefix
+            filename = (info / "wheel-name").read_text()
             shutil.copy(filename, wheel_directory)
             return filename
     "#})?;
 
-    uv_snapshot!(context.filters(), context.sync().arg("--offline"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--no-index"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]

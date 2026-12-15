@@ -7,7 +7,7 @@ use anyhow::Result;
 use rustc_hash::FxHashSet;
 
 use uv_cache::Cache;
-use uv_configuration::{BuildKind, BuildOptions, BuildOutput, NoSources};
+use uv_configuration::{BuildKind, BuildOptions, BuildOutput, NoSources, Reinstall};
 use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
     BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, DistributionId,
@@ -174,6 +174,7 @@ pub trait BuildContext {
         &'a self,
         requirements: &'a ResolvedRequirements,
         venv: &'a PythonEnvironment,
+        reinstall: &'a Reinstall,
         build_stack: &'a BuildStack,
     ) -> impl Future<Output = Result<Vec<CachedDist>, impl IsBuildBackendError>> + 'a;
 

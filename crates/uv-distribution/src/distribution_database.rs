@@ -763,17 +763,6 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         source: &BuildableSource<'_>,
         hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        // If the metadata was provided by the user directly, prefer it.
-        if let Some(dist) = source.as_dist() {
-            if let Some(metadata) = self.dependency_metadata(dist.name(), dist.version()) {
-                // If we skipped the build, we should still resolve any Git dependencies to precise
-                // commits.
-                self.builder.resolve_revision(source, &self.client).await?;
-
-                return Ok(Metadata::from_dependency_metadata(metadata).into());
-            }
-        }
-
         let mut expected = hashes.expected;
         let url_hashes;
         let mut output_hash = None;
@@ -790,6 +779,18 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             } else if expected.is_empty() {
                 output_hash = Some(HashAlgorithm::Sha256);
             }
+        }
+
+        if let Some(dist) = source.as_dist()
+            && let Some(metadata) = self.dependency_metadata(dist.name(), dist.version())
+        {
+            // Supplied metadata avoids running the backend. When the lock cannot
+            // represent all URL digests, check them before retaining only one.
+            if hashes.output == HashOutput::Direct && expected.requires_multiple_digests() {
+                Box::pin(self.builder.verify_archive(source, expected, &self.client)).await?;
+            }
+            self.builder.resolve_revision(source, &self.client).await?;
+            return Ok(Metadata::from_dependency_metadata(metadata).into());
         }
 
         let ArchiveMetadata { metadata, hashes } = self

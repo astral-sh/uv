@@ -2478,6 +2478,48 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         ))
     }
 
+    /// Verify the bytes of a direct archive without asking its backend for metadata.
+    pub(crate) async fn verify_archive(
+        &self,
+        source: &BuildableSource<'_>,
+        hashes: ExpectedHashes<'_>,
+        client: &ManagedClient<'_>,
+    ) -> Result<(), Error> {
+        match source {
+            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => {
+                let shard = self.build_context.cache().shard(
+                    CacheBucket::SourceDistributions,
+                    WheelCache::Url(&dist.url).root(),
+                );
+                let _lock = shard.lock().await.map_err(Error::CacheLock)?;
+                self.url_revision(
+                    source,
+                    dist.ext,
+                    &dist.url,
+                    None,
+                    &shard,
+                    ArtifactHashPolicy::required(hashes),
+                    client,
+                )
+                .await?;
+            }
+            BuildableSource::Dist(SourceDist::Path(dist)) => {
+                let shard = self.build_context.cache().shard(
+                    CacheBucket::SourceDistributions,
+                    WheelCache::Path(&dist.url).root(),
+                );
+                let _lock = shard.lock().await.map_err(Error::CacheLock)?;
+                let archive = LocalSourceArchive::new(&dist.install_path, &dist.url, dist.ext)?;
+                let pointer = self
+                    .archive_revision(source, &archive, &shard, hashes.clone())
+                    .await?;
+                verify_hashes(&hashes, source, pointer.revision().hashes())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Resolve a source to a specific revision.
     pub(crate) async fn resolve_revision(
         &self,

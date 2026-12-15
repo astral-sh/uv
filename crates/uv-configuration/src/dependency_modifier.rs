@@ -87,16 +87,6 @@ impl DependencyModifiers {
         self.excludes.contains(dependency)
     }
 
-    /// Return whether a dependency is excluded from a specific package version.
-    pub fn is_excluded_for(
-        &self,
-        package: &PackageName,
-        version: &Version,
-        dependency: &PackageName,
-    ) -> bool {
-        self.excludes.contains_for(package, version, dependency)
-    }
-
     /// Apply dependency overrides and exclusions in the given scope.
     pub fn apply<'a, 'scope, I>(
         &'a self,

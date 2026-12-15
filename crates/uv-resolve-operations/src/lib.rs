@@ -9,8 +9,8 @@ use owo_colors::OwoColorize;
 use uv_client::{BaseClientBuilder, RegistryClient};
 use uv_command_support::Printer;
 use uv_configuration::{
-    Concurrency, Constraints, DependencyGroups, DependencyModifiers, ExcludeDependency, Excludes,
-    ExtrasSpecification, Override, Overrides, Reinstall, Upgrade,
+    Concurrency, Constraints, DependencyGroups, DependencyModifierScope, DependencyModifiers,
+    ExcludeDependency, Excludes, ExtrasSpecification, Override, Overrides, Reinstall, Upgrade,
 };
 use uv_dispatch::BuildDispatch;
 use uv_distribution::{DistributionDatabase, SourcedDependencyGroups};
@@ -253,11 +253,6 @@ pub async fn resolve(
         requirements
     };
 
-    // Incorporate hashes from requirements discovered while resolving source trees and groups.
-    let mut hasher = hasher
-        .clone()
-        .augment_with_requirements(requirements.iter())?;
-
     // Resolve the overrides from the provided sources.
     let overrides = {
         // Partition the overrides into named and unnamed requirements.
@@ -267,7 +262,7 @@ pub async fn resolve(
         if !unnamed.is_empty() {
             overrides.extend(
                 NamedRequirementsResolver::new(
-                    &hasher,
+                    hasher,
                     index,
                     DistributionDatabase::new(
                         client,
@@ -301,6 +296,11 @@ pub async fn resolve(
     let excludes = Excludes::from_entries(excludes);
     let modifiers = DependencyModifiers::new(overrides, excludes);
     let preferences = Preferences::from_iter(preferences, &resolver_env);
+
+    // Collect URL hashes from source trees and groups after applying overrides and exclusions.
+    let mut hasher = hasher.clone().augment_with_requirements(
+        modifiers.apply(DependencyModifierScope::Global, &requirements),
+    )?;
 
     // Determine any lookahead requirements.
     let lookaheads = match options.dependency_mode {

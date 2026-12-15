@@ -30,11 +30,11 @@ use tracing::{Instrument, debug, info_span, instrument, warn};
 use uv_auth::CredentialsCache;
 use uv_cache::Cache;
 use uv_cache_key::cache_digest;
-use uv_configuration::{BuildKind, BuildOutput, NoSources};
+use uv_configuration::{BuildKind, BuildOutput, NoSources, Reinstall};
 use uv_distribution::BuildRequires;
 use uv_distribution_types::{
-    CachedDist, ConfigSettings, Dist, ExtraBuildRequirement, ExtraBuildRequires, IndexLocations,
-    Name, Requirement, ResolvedDist,
+    BuiltDist, CachedDist, ConfigSettings, Dist, ExtraBuildRequirement, ExtraBuildRequires,
+    IndexLocations, Name, Requirement, ResolvedDist, SourceDist,
 };
 use uv_fs::{LockedFile, LockedFileMode};
 use uv_fs::{PythonExt, Simplified};
@@ -248,8 +248,7 @@ struct PreparedMetadata {
     _root: Arc<TempDir>,
 }
 
-/// The selected distribution identifies the archive to check. Its digests come
-/// from the installed artifact, since a resolution can list multiple files.
+/// The archive that supplied an installed build dependency and its verified digests.
 struct BuildDependency {
     /// If the installer returned a wheel we cannot identify, rebuild the environment.
     dist: Option<Arc<Dist>>,
@@ -260,7 +259,7 @@ impl BuildDependency {
     fn installed(
         requirements: &ResolvedRequirements,
         wheels: Vec<CachedDist>,
-    ) -> impl Iterator<Item = Self> {
+    ) -> impl Iterator<Item = (PackageName, Self)> {
         let distributions = requirements
             .resolution()
             .distributions()
@@ -270,13 +269,33 @@ impl BuildDependency {
             })
             .collect::<FxHashMap<_, _>>();
 
-        wheels.into_iter().map(move |wheel| Self {
-            dist: distributions.get(wheel.name()).copied().cloned(),
-            hashes: match wheel {
+        wheels.into_iter().map(move |wheel| {
+            let name = wheel.name().clone();
+            let dist = distributions.get(&name).and_then(|dist| {
+                // A cached wheel built from source records the source archive's
+                // digests, even when the resolver selected a published wheel.
+                if let Dist::Built(BuiltDist::Registry(registry)) = dist.as_ref()
+                    && wheel.build_info().is_some()
+                {
+                    return registry
+                        .sdist
+                        .clone()
+                        .map(|source| Arc::new(Dist::Source(SourceDist::Registry(source))));
+                }
+                Some(Arc::clone(dist))
+            });
+            let hashes = match wheel {
                 CachedDist::Registry(dist) => dist.hashes,
                 CachedDist::Url(dist) => dist.hashes,
-            },
+            };
+            (name, Self { dist, hashes })
         })
+    }
+
+    fn satisfies(&self, hasher: &HashStrategy) -> bool {
+        self.dist
+            .as_deref()
+            .is_some_and(|dist| hasher.expected_for(dist).matches(self.hashes.as_slice()))
     }
 }
 
@@ -310,7 +329,7 @@ pub struct SourceBuild {
     /// > it created.
     metadata_directory: Option<PreparedMetadata>,
     /// Include both the initial requirements and anything requested by the backend hook.
-    build_dependencies: Vec<BuildDependency>,
+    build_dependencies: FxHashMap<PackageName, BuildDependency>,
     /// The name of the package, if known.
     package_name: Option<PackageName>,
     /// The version of the package, if known.
@@ -435,7 +454,7 @@ impl SourceBuild {
 
         // Set up the build environment. If build isolation is disabled, we assume the build
         // environment is already set up.
-        let mut build_dependencies = Vec::new();
+        let mut build_dependencies = FxHashMap::default();
         let resolved_requirements = if build_isolation.is_isolated(package_name.as_ref()) {
             debug!("Resolving build requirements");
 
@@ -455,7 +474,7 @@ impl SourceBuild {
             .await?;
 
             let installed = build_context
-                .install(&resolved_requirements, &venv, build_stack)
+                .install(&resolved_requirements, &venv, &Reinstall::None, build_stack)
                 .await
                 .map_err(|err| Error::RequirementsInstall(dependency_sources, err.into()))?;
             build_dependencies.extend(BuildDependency::installed(
@@ -560,8 +579,16 @@ impl SourceBuild {
                         )
                     })?;
 
+                // A hook can add a hash for an already installed requirement.
+                // Have the installer verify it if the recorded digests are insufficient.
+                let mut reinstall = Reinstall::None;
+                for (name, dependency) in &build_dependencies {
+                    if !dependency.satisfies(resolution.hasher()) {
+                        reinstall = reinstall.with_package(name.clone());
+                    }
+                }
                 let installed = build_context
-                    .install(&resolution, &venv, build_stack)
+                    .install(&resolution, &venv, &reinstall, build_stack)
                     .await
                     .map_err(|err| {
                         Error::RequirementsInstall(
@@ -1175,13 +1202,9 @@ impl SourceBuildTrait for SourceBuild {
         let Ok(hasher) = hasher.clone().augment_with_requirements(requirements) else {
             return false;
         };
-        self.build_dependencies.iter().all(|dependency| {
-            dependency.dist.as_deref().is_some_and(|dist| {
-                hasher
-                    .expected_for(dist)
-                    .matches(dependency.hashes.as_slice())
-            })
-        })
+        self.build_dependencies
+            .values()
+            .all(|dependency| dependency.satisfies(&hasher))
     }
 
     fn reuse_metadata(&mut self, previous: &Self) {

@@ -479,6 +479,7 @@ impl BuildContext for BuildDispatch<'_> {
         &'data self,
         requirements: &'data ResolvedRequirements,
         venv: &'data PythonEnvironment,
+        reinstall: &'data Reinstall,
         build_stack: &'data BuildStack,
     ) -> Result<Vec<CachedDist>, BuildDispatchError> {
         let resolution = requirements.resolution();
@@ -507,7 +508,7 @@ impl BuildContext for BuildDispatch<'_> {
         } = Planner::new(resolution).build(
             site_packages,
             InstallationStrategy::Permissive,
-            &Reinstall::default(),
+            reinstall,
             self.build_options,
             hasher,
             self.index_locations,

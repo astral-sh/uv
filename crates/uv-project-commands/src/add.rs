@@ -442,7 +442,7 @@ pub async fn add(
                         let upgrade_packages = lock.upgrade_packages(&settings.resolver.upgrade);
                         lock.locked_artifacts(lock_target.install_path(), &upgrade_packages)?
                     }
-                    // The lock operation warns and regenerates an unparseable lockfile.
+                    // The lock operation warns and regenerates a lockfile that fails to parse.
                     Ok(None) | Err(LockError::Lock(_)) => LockedArtifacts::default(),
                     Err(err) => return Err(UvError::from(err).into()),
                 }

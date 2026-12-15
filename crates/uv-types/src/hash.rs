@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
@@ -138,7 +139,8 @@ pub struct HashStrategy {
 }
 
 /// Runtime locks preserve the integrity of a pinned release across relocks.
-/// For build dependencies a runtime lock can restrict the exact release only.
+/// For builds, use the public release as a fallback for a local version only
+/// if the build has no independent hash for it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum HashScope {
     #[default]
@@ -198,7 +200,7 @@ impl HashStrategy {
 
     /// Set verification independently of hash collection.
     #[must_use]
-    pub fn with_verification(mut self, verification: HashVerification) -> Self {
+    fn with_verification(mut self, verification: HashVerification) -> Self {
         self.verification = verification;
         self
     }
@@ -221,10 +223,11 @@ impl HashStrategy {
     }
 
     fn locked_package(&self, id: &VersionId) -> Option<&LockedPackage> {
-        // Relocking a runtime pin like `foo==1.0` may pick `foo==1.0+local`.
-        // An unrelated build of `foo==1.0+local` does not inherit that pin.
+        // A public pin such as `foo==1.0` can select `foo==1.0+local`, including
+        // during a build with `match-runtime`. Only an explicit build hash can
+        // independently authorize the local release.
         self.locked.0.get(id).or_else(|| {
-            if self.scope == HashScope::Runtime {
+            if self.scope == HashScope::Runtime || self.hashes_for_id(id).is_none() {
                 public_version(id).and_then(|public| self.locked.0.get(&public))
             } else {
                 None
@@ -281,6 +284,17 @@ impl HashStrategy {
 
     pub fn expected_for_url(&self, url: &SafeUrl) -> ExpectedHashes<'_> {
         self.expected_for_id(|| VersionId::from_url(url))
+    }
+
+    /// A direct archive in `uv.lock` can record only one digest. When a URL changes
+    /// hash algorithms, verify both digests but write the current declaration.
+    pub fn hashes_for_url_output(&self, url: &SafeUrl) -> HashDigests {
+        if self.output == HashOutput::Direct
+            && let Some(hashes) = self.hashes_for_id(&VersionId::from_url(url))
+        {
+            return HashDigests::from(hashes);
+        }
+        HashDigests::from(self.expected_for_url(url).digests())
     }
 
     /// Use the parsed wheel filename on both sides of the lockfile lookup.
@@ -391,9 +405,9 @@ impl HashStrategy {
 
     /// Return a [`HashStrategy`] augmented with archive URL hashes discovered in additional
     /// requirements after the initial command-line parse.
-    pub fn augment_with_requirements<'a>(
+    pub fn augment_with_requirements(
         mut self,
-        requirements: impl Iterator<Item = &'a Requirement>,
+        requirements: impl Iterator<Item = impl Borrow<Requirement>>,
     ) -> Result<Self, HashStrategyError> {
         let secure_only = self.output == HashOutput::Direct
             || matches!(self.verification, HashVerification::Required(_));
@@ -417,9 +431,9 @@ impl HashStrategy {
     /// untrusted metadata cannot authorize a requirement that was absent from the input hash set.
     /// Explicit requirements, such as `build-system.requires` and user-provided metadata, can still
     /// contribute hashes via [`Self::augment_with_requirements`].
-    pub fn augment_with_metadata_requirements<'a>(
+    pub fn augment_with_metadata_requirements(
         self,
-        requirements: impl Iterator<Item = &'a Requirement>,
+        requirements: impl Iterator<Item = impl Borrow<Requirement>>,
     ) -> Result<Self, HashStrategyError> {
         if matches!(&self.verification, HashVerification::Required(_)) {
             return Ok(self);
@@ -607,15 +621,16 @@ impl HashStrategy {
     /// digest set.
     ///
     /// Returns `Ok(None)` if no new hashes were added or updated.
-    fn augment_hashes<'a>(
+    fn augment_hashes(
         existing: &FxHashMap<VersionId, Vec<HashDigest>>,
         locked: &LockedArtifacts,
-        requirements: impl Iterator<Item = &'a Requirement>,
+        requirements: impl Iterator<Item = impl Borrow<Requirement>>,
         secure_only: bool,
     ) -> Result<Option<FxHashMap<VersionId, Vec<HashDigest>>>, HashStrategyError> {
         let mut hashes = None;
 
         for requirement in requirements {
+            let requirement = requirement.borrow();
             // TODO(konsti): A contradiction folded during parsing has already lost its
             // variant marker. Decide how to handle hashes on all such declarations.
             if requirement.marker.resolve_dependency_variants().is_none() {
@@ -1128,6 +1143,15 @@ mod tests {
                 .matches(slice::from_ref(&sha512))
         );
         strategy.scope = HashScope::Build;
+        let without_build_hash = strategy
+            .clone()
+            .with_verification(HashVerification::Unspecified);
+        let local_hashes = without_build_hash
+            .requirements_for_sdist(&name, &local, &index)
+            .verification();
+        assert!(local_hashes.matches(slice::from_ref(&digest)));
+        assert!(!local_hashes.matches(slice::from_ref(&sha512)));
+
         let requirements = strategy.requirements_for_sdist(&name, &version, &index);
         // A SHA-256 from the index cannot settle a SHA-512 constraint.
         assert_eq!(

@@ -40,7 +40,7 @@ use uv_distribution_types::{
     MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
     PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
-    StaticMetadata, ToUrlError, UrlString, VersionId,
+    StaticMetadata, ToUrlError, UrlString, VersionId, parse_url_hashes,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -3135,21 +3135,27 @@ impl Lock {
             }
             let (id, package_hashes) = match &package.id.source {
                 Source::Registry(_) => {
-                    let (Some(version), Some(index)) = (&package.id.version, package.index(root)?)
-                    else {
+                    let Some(version) = &package.id.version else {
                         continue;
                     };
-                    let wheels = package
-                        .wheels
-                        .iter()
-                        .filter_map(|wheel| Some((wheel.filename.clone(), wheel.hash.clone()?)));
-                    let sdist = package
-                        .sdist
-                        .as_ref()
-                        .and_then(|sdist| sdist.hash())
-                        .cloned();
-                    locked.insert_registry(package.name(), version, &index, wheels, sdist);
-                    continue;
+                    if let Ok(Some(index)) = package.index(root) {
+                        let wheels = package.wheels.iter().filter_map(|wheel| {
+                            Some((wheel.filename.clone(), wheel.hash.clone()?))
+                        });
+                        let sdist = package
+                            .sdist
+                            .as_ref()
+                            .and_then(|sdist| sdist.hash())
+                            .cloned();
+                        locked.insert_registry(package.name(), version, &index, wheels, sdist);
+                        continue;
+                    }
+                    // Lock validation can recover from an invalid registry URL.
+                    // Retain the release hashes even if we cannot identify the index.
+                    (
+                        VersionId::from_registry(package.name().clone(), version.clone()),
+                        package.hashes(),
+                    )
                 }
                 Source::Direct(url, source) => (
                     VersionId::from_archive(
@@ -8090,6 +8096,23 @@ impl PackageMetadata {
         // Apply the path policy to the cloned requirements so shared metadata remains unchanged.
         let relative_requirement = |requirement: &Requirement| {
             let mut requirement = requirement.clone();
+            // Direct requirements serialize the archive location and subdirectory.
+            // Keep the same representation in memory so two hashes of the same
+            // archive compare equal to the single requirement read from disk.
+            if let RequirementSource::Url {
+                location,
+                subdirectory,
+                ext,
+                url,
+            } = &mut requirement.source
+                && parse_url_hashes(url).is_some()
+            {
+                *url = VerbatimUrl::from_url(SafeUrl::from(ParsedArchiveUrl {
+                    url: location.as_url().clone(),
+                    subdirectory: subdirectory.clone(),
+                    ext: *ext,
+                }));
+            }
             match package_role {
                 PackageRole::Project | PackageRole::WorkspaceMember => {
                     requirement.set_force_relative(false);
