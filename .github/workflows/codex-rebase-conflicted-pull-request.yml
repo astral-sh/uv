@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     inputs:
       number:
@@ -43,6 +45,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
     outputs:
       base_sha: ${{ steps.prepare.outputs.base_sha }}
     steps:
@@ -67,13 +70,14 @@ jobs:
       - uses: $/.github/actions/setup-uv-toolchain
         with:
           enable-cache: auto
+          save-cache: false
 
       - name: "Install cargo nextest"
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/cargo-tools
           UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
         run: |
-          uv sync --only-dev
+          uv sync --only-dev --link-mode copy
           echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
 
       - name: Prepare pull request branch
@@ -85,11 +89,11 @@ jobs:
           HEAD_SHA: ${{ inputs.head-sha }}
           HEAD_REPOSITORY: ${{ inputs.head-repository }}
         run: |
-          mkdir -p "$RUNNER_TEMP/codex-home"
+          mkdir "$RUNNER_TEMP/codex-home" "$RUNNER_TEMP/codex-scratch"
           cp agents/codex/config.toml "$RUNNER_TEMP/codex-home/config.toml"
           cp agents/prompts/rebase-pull-request.md "$RUNNER_TEMP/rebase-pull-request.md"
 
-          git fetch --no-tags "https://github.com/$HEAD_REPOSITORY.git" "refs/heads/$HEAD_REF"
+          git fetch --no-tags --no-recurse-submodules "https://github.com/$HEAD_REPOSITORY.git" "refs/heads/$HEAD_REF"
           current_head=$(git rev-parse 'FETCH_HEAD^{commit}')
           if [ "$current_head" != "$HEAD_SHA" ]; then
             echo "The pull request head changed; refusing to rebase a stale revision." >&2
@@ -101,11 +105,20 @@ jobs:
             exit 1
           fi
 
-          git checkout --detach "$HEAD_SHA"
-          git config user.name "astral-automations-bot[bot]"
-          git config user.email "305554984+astral-automations-bot[bot]@users.noreply.github.com"
           base_sha=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+          # Codex needs writable Git metadata. Give it a separate clone so post-actions
+          # keep using the trusted checkout. Borrow objects without hard-linking them.
+          worktree="$RUNNER_TEMP/rebase"
+          git clone --quiet --shared --no-checkout "$GITHUB_WORKSPACE" "$worktree"
+          git -C "$worktree" update-ref "refs/remotes/origin/$BASE_REF" "$base_sha"
+          if [ -d "$GITHUB_WORKSPACE/target" ]; then
+            mv "$GITHUB_WORKSPACE/target" "$worktree/target"
+          fi
+          git -C "$worktree" checkout --detach "$HEAD_SHA"
+          git -C "$worktree" config user.name "astral-automations-bot[bot]"
+          git -C "$worktree" config user.email "305554984+astral-automations-bot[bot]@users.noreply.github.com"
 
       - name: Enable Linux user namespaces for bubblewrap
         run: |
@@ -120,14 +133,19 @@ jobs:
           fi
 
       - name: Rebase pull request
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           BASE_REF: ${{ inputs.base-ref }}
           BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha }}
-          TMPDIR: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}/codex-scratch
+          UV_CACHE_DIR: ${{ runner.temp }}/codex-scratch/uv-cache
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+          working-directory: "${{ runner.temp }}/rebase"
           model: gpt-6.2-sol
           effort: high
           codex-home: "${{ runner.temp }}/codex-home"
@@ -137,21 +155,56 @@ jobs:
           prompt-file: "${{ runner.temp }}/rebase-pull-request.md"
 
       - name: Verify rebased pull request
+        shell: bash
         env:
-          BASE_REF: ${{ inputs.base-ref }}
+          BASE_SHA: ${{ steps.prepare.outputs.base_sha }}
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
         run: |
-          if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+          set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
+
+          worktree="${RUNNER_TEMP:?}/rebase"
+          cd "$worktree"
+          if [[ -L "$worktree" || -L .git || ! -d .git/objects || -L .git/objects ||
+                ! -f .git/HEAD || -L .git/HEAD ||
+                ! -f .git/index || -L .git/index ]]; then
+            echo "Invalid Git metadata in the rebase checkout." >&2
+            exit 1
+          fi
+          if [[ -e .git/rebase-merge || -e .git/rebase-apply ]]; then
             echo "The rebase is still in progress; refusing to push." >&2
             exit 1
           fi
+          head_sha=$(<.git/HEAD)
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a detached commit after the rebase." >&2
+            exit 1
+          fi
 
-          git diff --check "refs/remotes/origin/$BASE_REF...HEAD"
-          if [ -n "$(git status --porcelain)" ]; then
+          # Codex can change Git configuration and hooks. Use a fresh Git directory
+          # and replace the shared clone's alternates with the two known object stores.
+          if [[ -e .git/objects/info || -L .git/objects/info ]]; then
+            mv .git/objects/info "$RUNNER_TEMP/rebase-object-info"
+          fi
+          export GIT_DIR="$RUNNER_TEMP/verified"
+          export GIT_WORK_TREE="$worktree"
+          export GIT_ALTERNATE_OBJECT_DIRECTORIES="${GITHUB_WORKSPACE:?}/.git/objects:$worktree/.git/objects"
+          git init --quiet
+          git update-ref --no-deref HEAD "$head_sha"
+          git merge-base --is-ancestor "${BASE_SHA:?}" HEAD
+          git diff --no-ext-diff --no-textconv --check "$BASE_SHA..HEAD"
+
+          # Check staged changes separately so the clone's index cannot hide edits on disk.
+          GIT_INDEX_FILE="$worktree/.git/index" git diff --cached --no-ext-diff --no-textconv --quiet HEAD --
+          git read-tree HEAD
+          changes=$(git status --porcelain --ignore-submodules=all)
+          if [[ -n "$changes" ]]; then
             echo "The worktree is not clean after the rebase; refusing to push." >&2
             exit 1
           fi
 
-          git bundle create "$RUNNER_TEMP/rebased.bundle" "refs/remotes/origin/$BASE_REF..HEAD"
+          git bundle create "$RUNNER_TEMP/rebased.bundle" "$BASE_SHA..HEAD"
 
       - name: Upload rebased pull request
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

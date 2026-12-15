@@ -3,7 +3,9 @@ name: Rebase conflicted pull request
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
       STS_API_URL:
         required: true
@@ -37,9 +39,11 @@ jobs:
   rebase:
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
     uses: $/.github/workflows/codex-rebase-conflicted-pull-request.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       number: ${{ fromJSON(inputs.number) }}
       base-ref: ${{ inputs.base-ref }}
@@ -76,9 +80,15 @@ jobs:
         env:
           BASE_REF: ${{ inputs.base-ref }}
           BASE_SHA: ${{ needs.rebase.outputs.base_sha }}
+          HEAD_REF: ${{ inputs.head-ref }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: "1"
         run: |
+          if [[ "${HEAD_REF:?}" == main ]]; then
+            echo "Refusing to push a rebase to main." >&2
+            exit 1
+          fi
+
           current_base_sha=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
           if [ "$current_base_sha" != "$BASE_SHA" ]; then
             echo "The pull request base changed from $BASE_SHA to $current_base_sha; skipping the stale rebase."
