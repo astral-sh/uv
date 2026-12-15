@@ -112,10 +112,12 @@ jobs:
     if: github.repository == 'astral-sh/uv'
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     uses: $/.github/workflows/codex-issue-triage.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       issue-context: ${{ needs.initialize-context.outputs.issue-context }}
       prompt-title: ${{ needs.initialize-context.outputs.prompt-title }}
