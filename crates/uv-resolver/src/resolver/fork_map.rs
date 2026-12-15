@@ -82,7 +82,7 @@ impl<T> Default for ForkMap<T> {
 }
 
 impl<T> ForkMap<T> {
-    pub(super) fn matching_entries(
+    fn matching_entries(
         &self,
         name: &PackageName,
         env: &ResolverEnvironment,
