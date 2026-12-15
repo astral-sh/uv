@@ -1110,6 +1110,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-build-package = ["d"]
         no-binary-package = ["e"]
+        no-sources-package = ["f"]
     "#})?;
     let wheel = context
         .workspace_root
@@ -1118,6 +1119,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
         .tool_install()
         .arg("--offline")
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .args(["--no-sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
@@ -1126,8 +1128,10 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .args(["--no-sources-package", "c"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "b e")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1150,6 +1154,7 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .arg("--offline")
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
@@ -1158,8 +1163,10 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .args(["--offline", "--no-cache"])
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "c"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "e")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1229,12 +1236,8 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     context
         .tool_install()
         .arg("--offline")
-        .args([
-            "--no-build-package",
-            "simple-launcher",
-            "--no-binary-package",
-            "d",
-        ])
+        .args(["--no-build-package", "simple-launcher", "--no-binary-package", "d"])
+        .args(["--no-sources-package", "f"])
         .arg(wheel)
         .assert()
         .success();
@@ -1243,8 +1246,10 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
         .tool_upgrade()
         .args(["--offline", "simple-launcher"])
         .args(["--no-build-package", "z", "--no-binary-package", "y"])
+        .args(["--no-sources-package", "x"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "d")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "f")
         .assert()
         .success();
 
@@ -1254,11 +1259,13 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     // Older versions of `uvx` compare the lists in input order.
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["z", "simple-launcher"]"#);
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["y", "d"]"#);
+    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["x", "f"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "simple-launcher", "--no-build-package", "z"])
         .args(["--no-binary-package", "d", "--no-binary-package", "y"])
+        .args(["--no-sources-package", "f", "--no-sources-package", "x"])
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
