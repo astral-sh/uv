@@ -1,0 +1,114 @@
+# Keep Codex in a separate workflow so it cannot get write access to uv-dev through STS.
+on:
+  workflow_call:
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+    inputs:
+      issue:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+    outputs:
+      issue-number:
+        value: ${{ jobs.reproduce.outputs.issue-number }}
+      result:
+        value: ${{ jobs.reproduce.outputs.result }}
+      thread-artifact-id:
+        value: ${{ jobs.reproduce.outputs.thread-artifact-id }}
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  reproduce:
+    runs-on: ${{ inputs.runner }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      issue-number: ${{ steps.issue.outputs.number }}
+      result: ${{ steps.reproduce.outputs.final-message }}
+      thread-artifact-id: ${{ steps.upload-thread.outputs.artifact-id }}
+    steps:
+      - if: runner.os == 'macOS'
+        uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
+      - name: "Collect issue context"
+        id: issue
+        run: |
+          gh issue view "$ISSUE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json number,title,body,author \
+            > .issue-triage-event.json
+
+          issue_number="$(jaq --raw-output '.number' .issue-triage-event.json)"
+          echo "number=$issue_number" >> "$GITHUB_OUTPUT"
+
+          git init --quiet "$RUNNER_TEMP/issue-context"
+          git -C "$RUNNER_TEMP/issue-context" fetch --quiet --depth 1 \
+            https://github.com/astral-sh/uv-dev.git \
+            "refs/heads/issue/$issue_number"
+          git -C "$RUNNER_TEMP/issue-context" checkout --quiet FETCH_HEAD
+
+          {
+            printf 'Issue reproduction for #%s: %s\n\n' \
+              "$issue_number" \
+              "$(jaq -r '.title | gsub("[\r\n]+"; " ")' .issue-triage-event.json)"
+            cat agents/prompts/reproduce-bug.md
+          } > "$RUNNER_TEMP/reproduce-bug-prompt.md"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ inputs.issue }}
+
+      - name: "Reproduce issue behavior"
+        id: reproduce
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TMPDIR: ${{ runner.temp }}
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-reproduce-cache
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: "0.169.0"
+          codex-home: "agents/codex"
+          model: gpt-6.2-sol
+          effort: high
+          permission-profile: "reproduce-bug"
+          safety-strategy: drop-sudo
+          allow-users: "*"
+          prompt-file: "${{ runner.temp }}/reproduce-bug-prompt.md"
+          output-schema-file: "agents/schemas/issue-triage-bug.json"
+
+      - name: "Upload issue context"
+        if: steps.reproduce.outputs.final-message != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-context-${{ steps.issue.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/issue-context/README.md
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: "Upload Codex thread"
+        id: upload-thread
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codex-thread-reproduce-bug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: agents/codex/sessions
+          if-no-files-found: warn

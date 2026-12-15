@@ -1,0 +1,152 @@
+# Keep Codex in a separate workflow so it cannot get write access to uv-dev through STS.
+on:
+  workflow_call:
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+    inputs:
+      issue:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      issue-number:
+        type: string
+        required: true
+      reproduction-result:
+        type: string
+        required: true
+    outputs:
+      bundle-artifact-id:
+        value: ${{ jobs.create-integration-test.outputs.bundle-artifact-id }}
+      created:
+        value: ${{ jobs.create-integration-test.outputs.created }}
+      result:
+        value: ${{ jobs.create-integration-test.outputs.result }}
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  create-integration-test:
+    runs-on: ${{ inputs.runner }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      bundle-artifact-id: ${{ steps.upload-test.outputs.artifact-id }}
+      created: ${{ steps.commit-test.outputs.created }}
+      result: ${{ steps.create-test.outputs.final-message }}
+    steps:
+      - if: runner.os == 'macOS'
+        uses: astral-sh/github-actions/demudhra@15e091bd1372b02db0d7b8f163364ed58197bf15 # 2026.12.11.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      - name: "Install required Python versions"
+        env:
+          UV_PYTHON_DOWNLOADS_JSON_URL: crates/uv-python-managed/download-metadata.json
+        run: uv python install
+
+      - name: "Collect reproduction context"
+        run: |
+          gh issue view "$ISSUE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json number,title,body,author \
+            > "$RUNNER_TEMP/issue-triage-event.json"
+          printf '%s\n' "$REPRODUCTION_RESULT" > "$RUNNER_TEMP/bug-reproduction-result.json"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ inputs.issue }}
+          REPRODUCTION_RESULT: ${{ inputs.reproduction-result }}
+
+      - name: "Create integration test"
+        id: create-test
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INSTA_UPDATE: "no"
+          TMPDIR: ${{ runner.temp }}
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-create-test-cache
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: "0.169.0"
+          codex-home: "agents/codex"
+          model: gpt-6.2-sol
+          effort: high
+          permission-profile: "create-bug-test"
+          safety-strategy: drop-sudo
+          allow-users: "*"
+          prompt-file: "agents/prompts/create-bug-test.md"
+          output-schema-file: "agents/schemas/create-bug-test.json"
+
+      - name: "Commit integration test"
+        id: commit-test
+        run: |
+          # codex-action rewrites its tracked config to configure the Responses API proxy.
+          git restore -- agents/codex/config.toml
+          git add -- crates/uv/tests crates/uv-client/tests/it
+
+          if [ -n "$(git ls-files --others --exclude-standard)" ] || ! git diff --quiet; then
+            echo "Codex changed files outside the integration-test directories."
+            git status --short
+            exit 1
+          fi
+
+          if git diff --cached --quiet; then
+            if [ "$CREATE_TEST_OUTCOME" != "not_created" ]; then
+              echo "Codex reported an integration test was created, but the checkout is unchanged."
+              exit 1
+            fi
+            echo "Codex did not create a suitable integration test."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            {
+              printf '%s\n\n' '### Integration test not created'
+              printf '%s\n' "$CREATE_TEST_SUMMARY"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$CREATE_TEST_OUTCOME" != "created" ]; then
+            echo "Codex changed integration-test files, but reported that no test was created."
+            exit 1
+          fi
+
+          git diff --cached --check
+          git \
+            -c core.hooksPath=/dev/null \
+            -c user.name="github-actions[bot]" \
+            -c user.email="github-actions[bot]@users.noreply.github.com" \
+            commit --message "Add regression test"
+
+          git -c core.hooksPath=/dev/null bundle create \
+            "$RUNNER_TEMP/regression-test.bundle" "$GITHUB_SHA..HEAD"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+        env:
+          CREATE_TEST_OUTCOME: ${{ fromJSON(steps.create-test.outputs.final-message).outcome }}
+          CREATE_TEST_SUMMARY: ${{ fromJSON(steps.create-test.outputs.final-message).summary }}
+
+      - name: "Upload regression test"
+        id: upload-test
+        if: steps.commit-test.outputs.created == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: regression-test-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/regression-test.bundle
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
