@@ -81,8 +81,8 @@ marketing, generic apologies, unnecessary praise, and promises you cannot suppor
 distinguish source-backed findings from hypotheses, and do not claim an unconfirmed root cause. The
 response is a draft for maintainer review only; do not post it or make any other changes on GitHub.
 
-Author the complete `$RUNNER_TEMP/issue-context/README.md` as a coherent, self-contained maintainer
-handoff, using the existing template as its starting structure. Replace the template heading with
+Author the complete `$TMPDIR/README.md` as a coherent, self-contained maintainer handoff, using
+the existing template as its starting structure. Replace the template heading with
 the issue title, identify the issue using its canonical owner/repository#number reference, and
 include its classification. Replace every instructional placeholder with issue-specific content
 explaining the report, draft response, classification reasoning, related issues or pull requests,
