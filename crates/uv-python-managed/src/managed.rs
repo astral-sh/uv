@@ -599,10 +599,8 @@ impl ManagedPythonInstallation {
         Ok(())
     }
 
-    /// On macOS, ensure that the `install_name` for the Python dylib is set
-    /// correctly, rather than pointing at `/install/lib/libpython{version}.dylib`.
-    /// This is necessary to ensure that native extensions written in Rust
-    /// link to the correct location for the Python library.
+    /// On macOS, give programs that link against `libpython` the absolute path to the
+    /// installed library so they can load it without setting a runtime search path.
     ///
     /// See <https://github.com/astral-sh/uv/issues/10598> for more information.
     pub fn ensure_dylib_patched(&self) -> Result<(), macos_dylib::Error> {

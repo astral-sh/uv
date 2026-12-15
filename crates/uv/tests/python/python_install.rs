@@ -2604,7 +2604,7 @@ fn python_install_patch_dylib() {
         .with_filtered_python_keys()
         .with_managed_python_dirs();
 
-    // Install the latest version
+    // Builds without a linker stub template need the dylib rewrite even in preview.
     context
         .python_install()
         .arg("--preview")
@@ -2635,6 +2635,63 @@ fn python_install_patch_dylib() {
     [TEMP_DIR]/managed/cpython-3.13.1-[PLATFORM]/lib/libpython3.13.dylib:
     [TEMP_DIR]/managed/cpython-3.13.1-[PLATFORM]/lib/libpython3.13.dylib
     "###);
+}
+
+/// A subsequent install without preview should not invalidate the library's signature.
+#[cfg(target_os = "macos")]
+#[test]
+fn python_install_tbd() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_latest_python_versions()
+        .with_managed_python_dirs();
+
+    uv_snapshot!(context.filters(), context.python_install().arg("3.12").arg("--preview-features").arg("python-install-tbd"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.[LATEST] in [TIME]
+     + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
+    ");
+
+    let lib = context
+        .temp_dir
+        .child("managed")
+        .child(format!(
+            "cpython-{LATEST_PYTHON_3_12}-{}",
+            platform_key_from_env()?
+        ))
+        .child("lib");
+    let stub = lib.child("libpython3.12.tbd");
+    let contents = context.read(stub.path());
+    let install_name = contents
+        .lines()
+        .find(|line| line.starts_with("install-name:"))
+        .context("Missing install name in linker stub")?;
+    insta::with_settings!({ filters => context.filters() }, {
+        insta::assert_snapshot!(install_name, @r#"install-name: "[TEMP_DIR]/managed/cpython-3.12.[LATEST]-[PLATFORM]/lib/libpython3.12.dylib""#);
+    });
+
+    uv_snapshot!(context.filters(), context.python_install().arg("3.12"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Python 3.12 is already installed
+    ");
+    assert_eq!(context.read(stub.path()), contents);
+    uv_snapshot!(context.filters(), Command::new("otool").arg("-D").arg(lib.join("libpython3.12.dylib")), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/managed/cpython-3.12.[LATEST]-[PLATFORM]/lib/libpython3.12.dylib:
+    @rpath/libpython3.12.dylib
+    ");
+
+    uv_snapshot!(context.filters(), context.python_install().arg("3.12").arg("--reinstall"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.[LATEST] in [TIME]
+     ~ cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
+    ");
+    assert_path_missing(stub.path());
+    Ok(())
 }
 
 #[test]

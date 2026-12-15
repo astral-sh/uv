@@ -485,6 +485,14 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
+    /// On macOS, uv installs a text-based linker stub (`.tbd`) when a managed CPython build
+    /// includes a `.tbd.in` template. The linker uses the stub to record the absolute path
+    /// to `libpython` in programs that embed Python, leaving the library and its code signature
+    /// intact. Builds without a template still require `install_name_tool`.
+    ///
+    /// Once installed, the stub remains in use even if the feature is disabled. To switch
+    /// back, run `uv python install --reinstall` without the feature enabled.
+    PythonInstallTbd,
 }
 
 impl Display for PreviewFeature {

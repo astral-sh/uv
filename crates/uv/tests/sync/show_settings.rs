@@ -4131,6 +4131,7 @@ fn preview_features() {
     +            Http2KeepAlive,
     +            ProxyIndex,
     +            PypiAttestations,
+    +            PythonInstallTbd,
     +        ],
          },
          python_preference: Managed,
