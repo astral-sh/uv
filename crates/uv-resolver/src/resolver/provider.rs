@@ -223,7 +223,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
             .fetcher
             .client()
             .manual(|client, semaphore| {
-                client.simple_detail_for_resolution(
+                client.simple_detail(
                     package_name,
                     index.map(IndexMetadataRef::from),
                     self.capabilities,

@@ -351,9 +351,6 @@ impl ArchivedCachePolicy {
         }
         // "Request header fields nominated by the stored response (if any)
         // match those presented, and..."
-        //
-        // We don't support the `Vary` header, so if it was set, we
-        // conservatively require revalidation.
         if !self.vary.matches(request.headers()) {
             tracing::trace!(
                 "Request `{}` does not match cached request because of the 'Vary' header",
@@ -1383,10 +1380,9 @@ impl Vary {
             let Ok(csv) = header.to_str() else { continue };
             for header_name in csv.split(',') {
                 let header_name = header_name.trim().to_ascii_lowercase();
-                // When we see a `*`, that means a failed match is an
-                // inevitability, regardless of anything else. So just give up
-                // and return a `Vary` that will never match.
-                if header_name == "*" {
+                // Authentication middleware can add the header after the cache lookup.
+                // Revalidate responses that vary by account and keep credentials off disk.
+                if matches!(header_name.as_str(), "*" | "authorization") {
                     return Self::always_fails_to_match();
                 }
                 let value = request
@@ -1410,8 +1406,8 @@ impl ArchivedVary {
     /// [RFC 9111 S4.1]: https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1
     fn matches(&self, request_headers: &http::HeaderMap) -> bool {
         for field in self.fields.iter() {
-            // A `*` anywhere means the match always fails.
-            if field.name == "*" {
+            // Older cache entries can still name the Authorization header explicitly.
+            if matches!(field.name.as_str(), "*" | "authorization") {
                 return false;
             }
             let request_header_value = request_headers
@@ -1558,6 +1554,22 @@ mod tests {
         let now = SystemTime::now() + Duration::from_secs(5);
         assert_eq!(archived.age(now), Duration::from_secs(u64::MAX));
         assert!(!archived.is_fresh(now, &request));
+    }
+
+    #[test]
+    fn revalidate_when_authorization_is_added_by_middleware() {
+        let mut request = http_request(http::Method::GET, "https://example.com/");
+        let archived = archived_cache_policy(
+            &request,
+            http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CACHE_CONTROL, "max-age=3600")
+                .header(http::header::VARY, "Accept, Authorization"),
+        );
+        assert_matches!(
+            archived.before_request(&mut request),
+            BeforeRequest::Stale(_)
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
 
 use uv_auth::{CredentialsCache, Indexes};
@@ -44,7 +44,6 @@ use uv_torch::TorchStrategy;
 use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
-use self::simple_index::SimpleIndexCache;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
 use crate::cached_client::CacheControl;
 use crate::flat_index::FlatIndexEntry;
@@ -57,7 +56,6 @@ use crate::{
 };
 
 mod registry_wheel_request;
-mod simple_index;
 
 /// Cache parsed core metadata and variant requirements from the same wheel.
 #[derive(Serialize, Deserialize)]
@@ -263,8 +261,7 @@ impl<'a> RegistryClientBuilder<'a> {
             client,
             read_timeout,
             flat_indexes: Arc::default(),
-            simple_indexes: Arc::default(),
-            remote_wheels: Arc::default(),
+            metadata_locks: Arc::default(),
             parse_concurrency: Arc::new(Semaphore::new(
                 thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4)),
             )),
@@ -293,10 +290,8 @@ pub struct RegistryClient {
     read_timeout: Duration,
     /// The flat index entries for each `--find-links`-style index URL, with one slot per index.
     flat_indexes: Arc<Mutex<FlatIndexCache>>,
-    /// Simple API responses shared by resolutions using this client's registry configuration.
-    simple_indexes: Arc<SimpleIndexCache>,
-    /// Parsed remote wheel metadata, before applying user-provided dependency overrides.
-    remote_wheels: Arc<Mutex<RemoteWheelCache>>,
+    /// Serialize lookups for the same HTTP cache entry across concurrent resolutions.
+    metadata_locks: Arc<Mutex<MetadataLocks>>,
     /// Bound CPU work for large remote index responses independently of network requests.
     parse_concurrency: Arc<Semaphore>,
     /// Limit decoded input bytes held by offloaded parsers, independently of parsed output size.
@@ -325,24 +320,31 @@ impl From<bool> for MetadataRangeRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RemoteWheel {
-    Registry(RegistryBuiltWheel),
-    DirectUrl(DirectUrlBuiltDist),
-}
-
-type RemoteWheelCache = FxHashMap<RemoteWheel, Arc<OnceCell<ResolutionMetadata>>>;
-
 /// The format of the package metadata returned by querying an index.
 #[derive(Debug)]
 pub enum MetadataFormat {
     /// The metadata adheres to the Simple Repository API format.
-    Simple(Arc<OwnedArchive<SimpleDetailMetadata>>),
+    Simple(OwnedArchive<SimpleDetailMetadata>),
     /// The metadata consists of a list of distributions from a "flat" index.
     Flat(Vec<FlatIndexEntry>),
 }
 
+type MetadataLocks = FxHashMap<PathBuf, Arc<Mutex<()>>>;
+
 impl RegistryClient {
+    /// Wait for a concurrent writer before checking freshness. Each caller still
+    /// applies the HTTP cache policy and sends its own request when required.
+    async fn lock_metadata(&self, entry: &CacheEntry) -> OwnedMutexGuard<()> {
+        let lock = self
+            .metadata_locks
+            .lock()
+            .await
+            .entry(entry.path().to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     /// Return the configured package index locations.
     pub fn index_locations(&self) -> &IndexLocations {
         &self.indexes
@@ -415,49 +417,13 @@ impl RegistryClient {
     /// "Simple" here refers to [PEP 503 – Simple Repository API](https://peps.python.org/pep-0503/)
     /// and [PEP 691 – JSON-based Simple API for Python Package Indexes](https://peps.python.org/pep-0691/),
     /// which the PyPI JSON API implements.
+    #[instrument(skip_all, fields(package = % package_name))]
     pub async fn simple_detail<'index>(
         &'index self,
         package_name: &PackageName,
         index: Option<IndexMetadataRef<'index>>,
         capabilities: &IndexCapabilities,
         download_concurrency: &Semaphore,
-    ) -> Result<Vec<(&'index IndexUrl, MetadataFormat)>, Error> {
-        self.fetch_simple_detail(
-            package_name,
-            index,
-            capabilities,
-            download_concurrency,
-            None,
-        )
-        .await
-    }
-
-    /// Share the raw index responses across resolutions without caching candidate selection.
-    pub async fn simple_detail_for_resolution<'index>(
-        &'index self,
-        package_name: &PackageName,
-        index: Option<IndexMetadataRef<'index>>,
-        capabilities: &IndexCapabilities,
-        download_concurrency: &Semaphore,
-    ) -> Result<Vec<(&'index IndexUrl, MetadataFormat)>, Error> {
-        self.fetch_simple_detail(
-            package_name,
-            index,
-            capabilities,
-            download_concurrency,
-            Some(&self.simple_indexes),
-        )
-        .await
-    }
-
-    #[instrument(skip_all, fields(package = % package_name))]
-    async fn fetch_simple_detail<'index>(
-        &'index self,
-        package_name: &PackageName,
-        index: Option<IndexMetadataRef<'index>>,
-        capabilities: &IndexCapabilities,
-        download_concurrency: &Semaphore,
-        cache: Option<&SimpleIndexCache>,
     ) -> Result<Vec<(&'index IndexUrl, MetadataFormat)>, Error> {
         // If `--no-index` is specified, avoid fetching regardless of whether the index is implicit,
         // explicit, etc.
@@ -471,37 +437,28 @@ impl RegistryClient {
             Either::Right(self.index_urls_for(package_name))
         };
 
-        let fetch_simple =
-            async |index: &IndexUrl, status_code_strategy: IndexStatusCodeStrategy<'_>| {
-                let fetch = async || {
-                    let _permit = download_concurrency.acquire().await;
-                    self.simple_detail_single_index(
-                        package_name,
-                        self.indexes.effective_url(index),
-                        capabilities,
-                        status_code_strategy,
-                    )
-                    .await
-                };
-                match cache {
-                    Some(cache) => cache.get_or_fetch(package_name, index, fetch).await,
-                    None => fetch().await,
-                }
-            };
-
         let mut results = Vec::new();
 
         match self.index_strategy_for(package_name) {
             // If we're searching for the first index that contains the package, fetch serially.
             IndexStrategy::FirstIndex => {
                 for index in indexes {
+                    let _permit = download_concurrency.acquire().await;
                     match index.format {
                         IndexFormat::Simple => {
                             let status_code_strategy = self
                                 .indexes
                                 .request_policy(index.url)
                                 .status_code_strategy();
-                            match fetch_simple(index.url, status_code_strategy).await? {
+                            match self
+                                .simple_detail_single_index(
+                                    package_name,
+                                    self.indexes.effective_url(index.url),
+                                    capabilities,
+                                    status_code_strategy,
+                                )
+                                .await?
+                            {
                                 SimpleMetadataSearchOutcome::Found(metadata) => {
                                     results.push((index.url, MetadataFormat::Simple(metadata)));
                                     break;
@@ -519,7 +476,6 @@ impl RegistryClient {
                             }
                         }
                         IndexFormat::Flat => {
-                            let _permit = download_concurrency.acquire().await;
                             let entries = self.flat_single_index(package_name, index.url).await?;
                             if entries
                                 .iter()
@@ -537,12 +493,19 @@ impl RegistryClient {
             IndexStrategy::UnsafeBestMatch | IndexStrategy::UnsafeFirstMatch => {
                 results = futures::stream::iter(indexes)
                     .map(async |index| {
+                        let _permit = download_concurrency.acquire().await;
                         match index.format {
                             IndexFormat::Simple => {
                                 // For unsafe matches, ignore authentication failures.
                                 let status_code_strategy =
                                     IndexStatusCodeStrategy::ignore_authentication_error_codes();
-                                let metadata = match fetch_simple(index.url, status_code_strategy)
+                                let metadata = match self
+                                    .simple_detail_single_index(
+                                        package_name,
+                                        self.indexes.effective_url(index.url),
+                                        capabilities,
+                                        status_code_strategy,
+                                    )
                                     .await?
                                 {
                                     SimpleMetadataSearchOutcome::Found(metadata) => Some(metadata),
@@ -551,7 +514,6 @@ impl RegistryClient {
                                 Ok((index.url, metadata.map(MetadataFormat::Simple)))
                             }
                             IndexFormat::Flat => {
-                                let _permit = download_concurrency.acquire().await;
                                 let entries =
                                     self.flat_single_index(package_name, index.url).await?;
                                 Ok((index.url, Some(MetadataFormat::Flat(entries))))
@@ -676,6 +638,7 @@ impl RegistryClient {
             WheelCache::Index(index).root(),
             format!("{package_name}.rkyv"),
         );
+        let _guard = self.lock_metadata(&cache_entry).await;
         let cache_control = match self.connectivity {
             Connectivity::Online
                 if let Some(header) = self
@@ -708,7 +671,7 @@ impl RegistryClient {
         };
 
         match result {
-            Ok(metadata) => Ok(SimpleMetadataSearchOutcome::Found(Arc::new(metadata))),
+            Ok(metadata) => Ok(SimpleMetadataSearchOutcome::Found(metadata)),
             Err(err) => match err.kind() {
                 // The package could not be found in the remote index.
                 ErrorKind::WrappedReqwestError(.., reqwest_err) => {
@@ -1079,6 +1042,7 @@ impl RegistryClient {
             WheelCache::Index(self.indexes.effective_url(index)).wheel_dir(package_name.as_ref()),
             format!("{cache_key}.msgpack"),
         );
+        let _guard = self.lock_metadata(&cache_entry).await;
         // TODO(konsti): Revisit cache freshness once variant metadata mutability is specified.
         let cache_control = match self.connectivity {
             Connectivity::Online
@@ -1138,23 +1102,6 @@ impl RegistryClient {
         capabilities: &IndexCapabilities,
         reporter: Option<Arc<dyn Reporter>>,
     ) -> Result<ResolutionMetadata, Error> {
-        let cache = async |key| {
-            self.remote_wheels
-                .lock()
-                .await
-                .entry(key)
-                .or_default()
-                .clone()
-        };
-        let validate = |metadata: ResolutionMetadata| {
-            if metadata.name != *built_dist.name() {
-                return Err(Error::from(ErrorKind::NameMismatch {
-                    metadata: metadata.name,
-                    given: built_dist.name().clone(),
-                }));
-            }
-            Ok(metadata)
-        };
         let metadata = match &built_dist {
             BuiltDist::Registry(wheels) => {
                 let wheel = wheels.best_wheel();
@@ -1167,39 +1114,19 @@ impl RegistryClient {
                         .map_err(|()| ErrorKind::NonFileUrl(request.into_url()))?;
                     Self::wheel_metadata_local(&path, &path, &wheel.filename, built_dist).await?
                 } else {
-                    let entry = cache(RemoteWheel::Registry(wheel.clone())).await;
-                    return entry
-                        .get_or_try_init(|| async {
-                            validate(
-                                self.wheel_metadata_registry(wheel, request, capabilities)
-                                    .await?,
-                            )
-                        })
-                        .await
-                        .cloned();
+                    self.wheel_metadata_registry(wheel, request, capabilities)
+                        .await?
                 }
             }
             BuiltDist::DirectUrl(wheel) => {
-                let entry = cache(RemoteWheel::DirectUrl(wheel.clone())).await;
-                return entry
-                    .get_or_try_init(|| async {
-                        let metadata = if wheel.filename.variant().is_some() {
-                            self.direct_url_variant_wheel_metadata(wheel, capabilities)
-                                .await?
-                                .core
-                        } else {
-                            self.wheel_metadata_no_pep658(
-                                &wheel.filename,
-                                &wheel.url,
-                                None,
-                                capabilities,
-                            )
-                            .await?
-                        };
-                        validate(metadata)
-                    })
-                    .await
-                    .cloned();
+                if wheel.filename.variant().is_some() {
+                    self.direct_url_variant_wheel_metadata(wheel, capabilities)
+                        .await?
+                        .core
+                } else {
+                    self.wheel_metadata_no_pep658(&wheel.filename, &wheel.url, None, capabilities)
+                        .await?
+                }
             }
             BuiltDist::Path(wheel) => {
                 Self::wheel_metadata_local(
@@ -1237,7 +1164,14 @@ impl RegistryClient {
             }
         };
 
-        validate(metadata)
+        if metadata.name != *built_dist.name() {
+            return Err(Error::from(ErrorKind::NameMismatch {
+                metadata: metadata.name,
+                given: built_dist.name().clone(),
+            }));
+        }
+
+        Ok(metadata)
     }
 
     /// Read and parse local wheel metadata in one blocking task.
@@ -1286,6 +1220,7 @@ impl RegistryClient {
                 WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
                 format!("{}.msgpack", filename.cache_key()),
             );
+            let _guard = self.lock_metadata(&cache_entry).await;
             // Select the sidecar policy through the original index, even if another index shares
             // the proxy's URL. The cache entry itself belongs to the effective endpoint.
             let cache_control = self.wheel_metadata_cache_control(
@@ -1428,6 +1363,7 @@ impl RegistryClient {
                 .map_err(|err| Error::from(ErrorKind::Metadata(url.to_string(), err)))
         };
 
+        let _guard = self.lock_metadata(&cache_entry).await;
         let cache_control =
             self.wheel_metadata_cache_control(&cache_entry, &filename.name, effective_index)?;
 
@@ -1607,10 +1543,10 @@ impl RegistryClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum SimpleMetadataSearchOutcome {
     /// Simple metadata was found
-    Found(Arc<OwnedArchive<SimpleDetailMetadata>>),
+    Found(OwnedArchive<SimpleDetailMetadata>),
     /// Simple metadata was not found
     NotFound,
     /// A status code failure was encountered when searching for

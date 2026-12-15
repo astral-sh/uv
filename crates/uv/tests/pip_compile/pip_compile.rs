@@ -13641,22 +13641,29 @@ fn unnamed_https_requirement() -> Result<()> {
     Ok(())
 }
 
-/// Both build steps use one registry listing. Only the backend's exact pin
-/// in the second resolution allows the yanked wheel.
+/// Only the backend's exact pin allows the yanked release. The index serves
+/// a new download URL for it after the initial build requirements are installed.
 #[tokio::test]
 async fn backend_pins_yanked_build_requirement() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = MockServer::start().await;
+    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "no-store");
     Mock::given(method("GET"))
         .and(path("/simple/shared/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Cache-Control", "no-store")
-                .set_body_raw(indoc! {r#"
-                    <a href="/shared-1.0-py3-none-any.whl">shared-1.0-py3-none-any.whl</a>
-                    <a href="/shared-2.0-py3-none-any.whl" data-yanked="broken">shared-2.0-py3-none-any.whl</a>
-                "#}, "text/html"),
-        )
+        .respond_with(response.clone().set_body_raw(indoc! {r#"
+            <a href="/shared-1.0-py3-none-any.whl">shared-1.0-py3-none-any.whl</a>
+            <a href="/expired/shared-2.0-py3-none-any.whl" data-yanked="broken">shared-2.0-py3-none-any.whl</a>
+        "#}, "text/html"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/simple/shared/"))
+        .respond_with(response.set_body_raw(indoc! {r#"
+            <a href="/shared-1.0-py3-none-any.whl">shared-1.0-py3-none-any.whl</a>
+            <a href="/shared-2.0-py3-none-any.whl" data-yanked="broken">shared-2.0-py3-none-any.whl</a>
+        "#}, "text/html"))
         .expect(1)
         .mount(&server)
         .await;
