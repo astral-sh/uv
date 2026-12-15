@@ -2,7 +2,9 @@
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     inputs:
       issue:
@@ -39,6 +41,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     outputs:
       bundle-artifact-id: ${{ steps.upload-test.outputs.artifact-id }}
@@ -64,6 +67,10 @@ jobs:
 
       - name: "Collect reproduction context"
         run: |
+          # The action configures its proxy in config.toml. Keep those edits out of the test diff.
+          mkdir "$RUNNER_TEMP/codex-scratch" "$RUNNER_TEMP/codex-home"
+          cp agents/codex/config.toml "$RUNNER_TEMP/codex-home/config.toml"
+
           gh issue view "$ISSUE" \
             --repo "$GITHUB_REPOSITORY" \
             --json number,title,body,author \
@@ -76,16 +83,20 @@ jobs:
 
       - name: "Create integration test"
         id: create-test
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INSTA_UPDATE: "no"
-          TMPDIR: ${{ runner.temp }}
-          UV_CACHE_DIR: ${{ runner.temp }}/uv-create-test-cache
+          # Keep runner command files outside the sandbox's writable temporary directory.
+          TMPDIR: ${{ runner.temp }}/codex-scratch
+          UV_CACHE_DIR: ${{ runner.temp }}/codex-scratch/uv-cache
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          codex-home: "agents/codex"
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+          codex-home: "${{ runner.temp }}/codex-home"
           model: gpt-6.2-sol
           effort: high
           permission-profile: "create-bug-test"
@@ -97,8 +108,7 @@ jobs:
       - name: "Commit integration test"
         id: commit-test
         run: |
-          # codex-action rewrites its tracked config to configure the Responses API proxy.
-          git restore -- agents/codex/config.toml
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
           git add -- crates/uv/tests crates/uv-client/tests/it
 
           if [ -n "$(git ls-files --others --exclude-standard)" ] || ! git diff --quiet; then

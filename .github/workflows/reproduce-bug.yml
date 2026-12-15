@@ -4,7 +4,9 @@ name: "reproduce-bug"
 on:
   workflow_call:
     secrets:
-      OPENAI_API_KEY:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
         required: true
       STS_API_URL:
         required: true
@@ -70,10 +72,12 @@ jobs:
     if: github.repository == 'astral-sh/uv'
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     uses: $/.github/workflows/codex-reproduce-bug.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       issue: ${{ inputs.issue }}
       runner: ${{ inputs.runner }}
@@ -157,10 +161,12 @@ jobs:
       fromJSON(needs.reproduce.outputs.result).reproduction == 'reproducible'
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
     uses: $/.github/workflows/codex-create-integration-test.yml
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       issue: ${{ inputs.issue }}
       runner: ${{ inputs.runner }}
