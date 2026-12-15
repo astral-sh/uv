@@ -5655,6 +5655,34 @@ fn pip_build_policy_reset() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Only the package named by `--only-binary` should be removed from `no-binary-package`.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_policy_package_override() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let expected = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .args(["anyio", "tqdm", "--show-settings"])
+            .args(["--only-binary", "anyio"])
+            .args(["--no-binary", "tqdm"])
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"no-binary-package = ["anyio", "tqdm"]"#)?;
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .args(["anyio", "tqdm", "--show-settings"])
+        .args(["--only-binary", "anyio"]), @"");
+
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     windows,

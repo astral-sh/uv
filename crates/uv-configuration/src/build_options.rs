@@ -44,11 +44,19 @@ impl BuildOptions {
             NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default()),
         );
 
-        if reset_binary {
+        // Named packages are exceptions to the opposite `:all:` policy. Only keep
+        // inherited names that don't conflict with the higher-priority selection.
+        if reset_binary || overrides.no_build == NoBuild::All {
             self.no_binary = NoBinary::None;
+        } else if let NoBinary::Packages(mut packages) = self.no_binary {
+            packages.retain(|name| !overrides.no_build_package(name));
+            self.no_binary = NoBinary::from_args(None, packages);
         }
-        if reset_build {
+        if reset_build || overrides.no_binary == NoBinary::All {
             self.no_build = NoBuild::None;
+        } else if let NoBuild::Packages(mut packages) = self.no_build {
+            packages.retain(|name| !overrides.no_binary_package(name));
+            self.no_build = NoBuild::from_args(None, packages);
         }
         overrides.combine(self.no_binary, self.no_build)
     }
