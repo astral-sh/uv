@@ -1618,6 +1618,33 @@ impl<'lock> PackageMarkers<'lock> {
         self.markers.get(&(package, Some(extra))).copied()
     }
 
+    /// Return the conditions under which this package's source requirement applies.
+    /// An extra can activate a requirement in `Requires-Dist`, but dependency groups
+    /// are evaluated without extras.
+    fn source_requirement_marker(
+        &self,
+        package: &Package,
+        package_marker: MarkerTree,
+        context: DependencyContext<'_>,
+        marker: MarkerTree,
+        conflicts: &Conflicts,
+    ) -> MarkerTree {
+        let mut requirement_marker = package_marker
+            .and(context.conflict_marker(&package.id.name, conflicts))
+            .and(context.requirement_marker(marker));
+        if let DependencyContext::Production = context {
+            for extra in package.optional_dependencies.keys() {
+                let Some(extra_marker) = self.get_extra(&package.id, extra) else {
+                    continue;
+                };
+                let extra_requirement = DependencyContext::Extra(extra).requirement_marker(marker);
+                requirement_marker =
+                    requirement_marker.or(extra_marker.only_extras().and(extra_requirement));
+            }
+        }
+        requirement_marker
+    }
+
     /// Merge a reachable environment, returning the combined marker only when it grows.
     fn merge(
         &mut self,
@@ -5343,42 +5370,27 @@ impl Lock {
         // A reachable provider shares its sources across environments. Only its conflict
         // selections constrain where those sources can apply.
         let package_marker = package_marker.only_extras();
+        let context = if let Some(group) = group {
+            DependencyContext::Group(group)
+        } else {
+            DependencyContext::Production
+        };
         let requirements = Self::preprocess_requirements(
             &package.id.name,
             package_version,
             requirements,
-            group
-                .map(DependencyContext::Group)
-                .unwrap_or(DependencyContext::Production),
+            context,
             dependency_modifiers,
         );
 
         for requirement in requirements {
-            let requirement_marker = if let Some(group) = group {
-                let context = DependencyContext::Group(group);
-                package_marker
-                    .and(context.conflict_marker(&package.id.name, &self.conflicts))
-                    .and(context.requirement_marker(requirement.marker))
-            } else {
-                let production_marker =
-                    DependencyContext::Production.requirement_marker(requirement.marker);
-                let mut requirement_marker = package_marker
-                    .and(
-                        DependencyContext::Production
-                            .conflict_marker(&package.id.name, &self.conflicts),
-                    )
-                    .and(production_marker);
-                for extra in package.optional_dependencies.keys() {
-                    let Some(extra_marker) = package_markers.get_extra(&package.id, extra) else {
-                        continue;
-                    };
-                    let marker =
-                        DependencyContext::Extra(extra).requirement_marker(requirement.marker);
-                    requirement_marker =
-                        requirement_marker.or(extra_marker.only_extras().and(marker));
-                }
-                requirement_marker
-            };
+            let requirement_marker = package_markers.source_requirement_marker(
+                package,
+                package_marker,
+                context,
+                requirement.marker,
+                &self.conflicts,
+            );
 
             // Registry requirements do not select a reusable direct source.
             if requirement_marker.is_false()
