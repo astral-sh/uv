@@ -379,7 +379,7 @@ async fn upgrade_tool(
         args.no_build_package
             .clone()
             .or_else(|| environment_options.no_build_package.clone()),
-        receipt.no_build_package.clone(),
+        saved.build_restrictions.clone(),
         filesystem.no_build_package.clone(),
     );
     let no_binary_package = upgraded_package_list(
@@ -488,6 +488,7 @@ async fn upgrade_tool(
     let build_defaults = ToolBuildDefaults {
         reset_no_build: reset_no_build && options.no_build.is_none(),
         reset_no_binary: reset_no_binary && options.no_binary.is_none(),
+        build_restrictions: no_build_package.clone(),
         rules,
     };
     let settings = ResolverInstallerSettings::try_from(options.clone())?;

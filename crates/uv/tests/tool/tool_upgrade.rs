@@ -1368,6 +1368,51 @@ fn tool_upgrade_restores_build_conflict() -> Result<()> {
     Ok(())
 }
 
+/// With `--no-binary`, older upgraders consult only `no-build-package` to
+/// decide whether they can build `a`. Newer upgraders must reject both formats.
+#[test]
+fn tool_upgrade_keeps_build_ban_under_no_binary() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-binary"])
+        .args(["--no-build-package", "python-dotenv"])
+        .args(["--no-build-package", "a", "--no-binary-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["python-dotenv", "a"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["a"]"#);
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
 /// The saved `--binary` disables the environment's exception to `--no-build`.
 /// A new dependency available only as source cannot be installed on upgrade.
 #[test]

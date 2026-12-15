@@ -769,6 +769,7 @@ fn same_package_names(left: Option<&[PackageName]>, right: Option<&[PackageName]
 pub struct ToolBuildDefaults {
     pub reset_no_build: bool,
     pub reset_no_binary: bool,
+    pub build_restrictions: Option<Vec<PackageName>>,
     pub rules: ToolBuildRules,
 }
 
@@ -2700,9 +2701,10 @@ pub struct ToolOptionsWire {
 }
 
 impl ToolBuildDefaults {
-    /// Older versions ignore a global ban's own package list. If both lists name
-    /// a package, the opposite list alone would allow the banned format. Keep
-    /// these conflicts outside `[tool.options]` so the global ban still applies.
+    /// Older upgraders treat the opposite list as exceptions to a global ban.
+    /// A conflict must never allow a source build under `--no-build`. Under
+    /// `--no-binary`, keep the build bans those upgraders already enforce
+    /// without granting new exceptions to the wheel ban.
     pub fn receipt_options(
         &self,
         options: ToolOptions,
@@ -2711,13 +2713,16 @@ impl ToolBuildDefaults {
         conflicts.retain(|name| !self.rules.overrides.contains(name));
         let mut options = ToolOptionsWire::from(options);
         if !conflicts.is_empty() {
-            let exceptions = if options.no_build == Some(true) {
-                &mut options.no_binary_package
+            let (exceptions, build_bans) = if options.no_build == Some(true) {
+                (&mut options.no_binary_package, &[][..])
             } else {
-                &mut options.no_build_package
+                (
+                    &mut options.no_build_package,
+                    self.build_restrictions.as_deref().unwrap_or_default(),
+                )
             };
             if let Some(names) = exceptions {
-                names.retain(|name| !conflicts.contains(name));
+                names.retain(|name| !conflicts.contains(name) || build_bans.contains(name));
                 if names.is_empty() {
                     *exceptions = None;
                 }
@@ -2749,7 +2754,13 @@ impl ToolBuildDefaults {
             wire.no_binary = None;
         }
         let mut options = ToolOptions::from(wire);
-        self.rules.overrides = overrides.unwrap_or_else(|| options.legacy_build_overrides());
+        self.build_restrictions
+            .clone_from(&options.no_build_package);
+        if let Some(overrides) = overrides {
+            self.rules.overrides = overrides;
+        } else if conflicts.is_empty() {
+            self.rules.overrides = options.legacy_build_overrides();
+        }
         if !conflicts.is_empty() {
             for packages in [
                 &mut options.no_build_package,
