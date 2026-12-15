@@ -9,6 +9,7 @@ use assert_fs::prelude::*;
 #[cfg(unix)]
 use fs_err::{metadata, set_permissions};
 use indoc::indoc;
+use insta::assert_snapshot;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -701,6 +702,85 @@ fn tool_run_reuses_inactive_package_restrictions() {
     ----- stdout -----
     Hi from the simple launcher!
     ");
+}
+
+/// A no-op upgrade must not duplicate a restriction in the receipt when the environment
+/// repeats it. The order of the flags passed to `uvx` doesn't affect package selection.
+#[test]
+fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build-package", "b", "--no-binary-package", "d"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .args(["--no-build-package", "a", "--no-binary-package", "c"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "b")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "d")
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["a", "b"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["c", "d"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build-package", "b", "--no-build-package", "a"])
+        .args(["--no-binary-package", "d", "--no-binary-package", "c"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
+/// Older receipts can include empty lists or multiple entries for the same package.
+#[test]
+fn tool_run_reuses_legacy_package_lists() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-binary-package", "a"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let file = context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml");
+    let mut receipt: toml::Value = toml::from_str(&context.read(&file))?;
+    let options = receipt["tool"]["options"].as_table_mut().unwrap();
+    options.extend(toml::from_str::<toml::Table>(indoc! {r#"
+        no-build-package = []
+        no-binary-package = ["a", "a"]
+    "#})?);
+    file.write_str(&toml::to_string(&receipt)?)?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "simple_launcher"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
 }
 
 /// A migrated `index-url` must match the tool receipt even when the upstream has a name.

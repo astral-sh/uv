@@ -1114,9 +1114,58 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert!(options.get("no-binary").is_none());
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
+
+    Ok(())
+}
+
+/// Repeating a named exception must not re-enable unrelated exceptions from configuration.
+#[test]
+fn tool_upgrade_repeated_package_override() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"no-binary-package = ["python-dotenv"]"#)?;
+    context
+        .tool_install()
+        .args(["python-dotenv", "--binary", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .arg("python-dotenv")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    // The new release only has a wheel. It would be rejected if the first upgrade
+    // had removed the saved reset and re-enabled the configured wheel ban.
+    let updated = new_tool_index();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.1
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.1
+    Installed 1 executable: dotenv
+    ");
 
     Ok(())
 }

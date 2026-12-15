@@ -588,7 +588,8 @@ async fn upgrade_tool(
         (environment, outcome, None)
     };
 
-    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations)
+        .with_build_defaults_from(existing_tool_receipt.options());
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
