@@ -225,7 +225,7 @@ pub struct GlobalArgs {
 
     /// Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
     ///
-    /// Equivalent to `--tls-ca-store system`. Use `--no-system-certs` to use bundled Mozilla
+    /// Equivalent to `--tls-ca-store system`. Use `--tls-ca-store webpki` to use bundled WebPKI
     /// root certificates instead.
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_system_certs", "native_tls", "no_native_tls"])]
     pub system_certs: bool,
@@ -246,7 +246,8 @@ pub struct GlobalArgs {
     /// system store.
     ///
     /// This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
-    /// `UV_SYSTEM_CERTS`. Custom CA bundles override the selected stores.
+    /// `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or
+    /// `SSL_CERT_DIR` override the selected stores.
     #[arg(
         global = true,
         long,

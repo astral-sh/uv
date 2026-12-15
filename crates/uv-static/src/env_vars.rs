@@ -171,8 +171,8 @@ impl EnvVars {
     /// To trust both stores, set `UV_TLS_CA_STORE=system,webpki`. Use this combination with
     /// caution, as it can restore trust in roots removed from the system store.
     ///
-    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA bundles override the
-    /// selected stores.
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
+    /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
     #[attr_added_in("next release")]
     pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
