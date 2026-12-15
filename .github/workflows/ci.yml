@@ -46,18 +46,14 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.review-security == 'true' }}
     # N.B. despite setting this, Depot jobs allow cache writes directly through the API
     cache-mode: read
-    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@114670ce49a10b432d3fc6282dd9fcc5cfec6643 # 2026.12.14.0
+    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@d99aa1437edabb387bac29fdcafc20f53f97d9c4 # 2026.12.15.2
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     with:
-      runner: depot-ubuntu-24.04
-      helper-runner: github-ubuntu-24.04-x86_64-4
-      # Install Rust tools such as cargo-nextest so the reviewer can test PR code.
-      # Keep the environment outside the checkout when switching to the PR head.
-      setup-command: |
-        export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/pull-request-review-tools"
-        export UV_PYTHON_DOWNLOADS_JSON_URL="$GITHUB_WORKSPACE/crates/uv-python-managed/download-metadata.json"
-        uv sync --locked --only-dev
-        echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
-    secrets: inherit
+      setup: uv-sync-dev
+      use-depot: true
     permissions:
       contents: read
       id-token: write
