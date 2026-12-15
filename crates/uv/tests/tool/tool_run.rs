@@ -863,7 +863,7 @@ fn tool_run_resolves_project_dependencies() -> Result<()> {
     Ok(())
 }
 
-/// A requirements project can select the tool itself via `tool.uv.sources`.
+/// A project passed with `--with-requirements` can select the tool via `tool.uv.sources`.
 /// Excluding that source must prevent reuse of the wheel it supplied.
 #[test]
 fn tool_run_with_project_source_exclusion() -> Result<()> {
@@ -1649,7 +1649,7 @@ fn tool_run_reuses_additional_source_exclusions() -> Result<()> {
     context
         .tool_install()
         .args(["--offline", "--no-sources-package", "a"])
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b simple-launcher")
         .arg(wheel)
         .assert()
         .success();
@@ -1664,11 +1664,11 @@ fn tool_run_reuses_additional_source_exclusions() -> Result<()> {
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let tool = &receipt["tool"];
     assert_snapshot!(tool["options"]["no-sources-package"].to_string(), @r#"["a"]"#);
-    assert_snapshot!(tool["additional-source-exclusions"].to_string(), @r#"["b"]"#);
+    assert_snapshot!(tool["additional-source-exclusions"].to_string(), @r#"["b", "simple-launcher"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-sources-package", "a"])
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b simple-launcher")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1678,18 +1678,23 @@ fn tool_run_reuses_additional_source_exclusions() -> Result<()> {
     Ok(())
 }
 
-/// Older updaters read only `tool.options`, so an exclusion for the installed
-/// tool must be visible there even when it came from the environment.
+/// Older updaters read only `tool.options`, so an exclusion for an installed
+/// dependency must be visible there even when it came from the environment.
 #[test]
 fn tool_run_reuses_installed_source_exclusion() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
     let wheel = context
         .workspace_root
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    let dependency = context
+        .workspace_root
+        .join("test/links/basic_package-0.1.0-py3-none-any.whl");
     context
         .tool_install()
+        .arg("--with")
+        .arg(dependency)
         .args(["--offline", "--no-sources-package", "a"])
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "simple-launcher")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "basic-package")
         .arg(wheel)
         .assert()
         .success();
@@ -1697,11 +1702,11 @@ fn tool_run_reuses_installed_source_exclusion() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["a", "simple-launcher"]"#);
+    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["a", "basic-package"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-sources-package", "a"])
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "simple-launcher")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "basic-package")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----

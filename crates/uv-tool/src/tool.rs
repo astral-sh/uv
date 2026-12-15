@@ -287,10 +287,11 @@ impl Tool {
             let packages = SitePackages::from_environment(environment).map_err(|err| {
                 crate::Error::EnvironmentRead(environment.root().to_path_buf(), err.to_string())
             })?;
-            if packages
-                .iter()
-                .any(|dist| additional.contains(dist.name()) || !dist.is_prebuilt_wheel())
-            {
+            let direct = self.direct_archive_name();
+            if packages.iter().any(|dist| {
+                (Some(dist.name()) != direct && additional.contains(dist.name()))
+                    || !dist.is_prebuilt_wheel()
+            }) {
                 self.build_defaults
                     .use_effective_source_exclusions(&self.options);
             }
