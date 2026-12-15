@@ -24,6 +24,10 @@ pub enum BuildOutput {
 pub struct BuildOptions {
     no_binary: NoBinary,
     no_build: NoBuild,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    binary_exceptions: Vec<PackageName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    build_exceptions: Vec<PackageName>,
 }
 
 impl BuildOptions {
@@ -31,7 +35,20 @@ impl BuildOptions {
         Self {
             no_binary,
             no_build,
+            ..Self::default()
         }
+    }
+
+    /// Lift a global restriction for a package without requiring that distribution format.
+    #[must_use]
+    pub fn with_package_exceptions(
+        mut self,
+        binary_exceptions: Vec<PackageName>,
+        build_exceptions: Vec<PackageName>,
+    ) -> Self {
+        self.binary_exceptions = binary_exceptions;
+        self.build_exceptions = build_exceptions;
+        self
     }
 
     #[must_use]
@@ -39,6 +56,7 @@ impl BuildOptions {
         Self {
             no_binary: self.no_binary.combine(no_binary),
             no_build: self.no_build.combine(no_build),
+            ..self
         }
     }
 
@@ -46,14 +64,18 @@ impl BuildOptions {
         if self.no_binary.packages.contains(package_name) {
             return true;
         }
-        self.no_binary.all && !self.no_build.packages.contains(package_name)
+        self.no_binary.all
+            && !self.binary_exceptions.contains(package_name)
+            && !self.no_build.packages.contains(package_name)
     }
 
     pub fn no_build_package(&self, package_name: &PackageName) -> bool {
         if self.no_build.packages.contains(package_name) {
             return true;
         }
-        self.no_build.all && !self.no_binary.packages.contains(package_name)
+        self.no_build.all
+            && !self.build_exceptions.contains(package_name)
+            && !self.no_binary.packages.contains(package_name)
     }
 
     pub fn no_build_requirement(&self, package_name: Option<&PackageName>) -> bool {
@@ -316,6 +338,21 @@ mod tests {
     use anyhow::Error;
 
     use super::*;
+
+    #[test]
+    fn package_exceptions_allow_either_format() -> Result<(), Error> {
+        let allowed = PackageName::from_str("allowed")?;
+        let other = PackageName::from_str("other")?;
+        let options = BuildOptions::new(NoBinary::all(), NoBuild::all())
+            .with_package_exceptions(vec![allowed.clone()], vec![allowed.clone()]);
+
+        assert!(!options.no_binary_package(&allowed));
+        assert!(!options.no_build_package(&allowed));
+        assert!(options.no_binary_package(&other));
+        assert!(options.no_build_package(&other));
+        assert!(options.no_build_requirement(None));
+        Ok(())
+    }
 
     #[test]
     fn conflicting_global_defaults() -> Result<(), Error> {

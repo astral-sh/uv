@@ -10244,6 +10244,15 @@ fn no_binary_error() -> Result<()> {
     error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as `--no-binary` but has no source distribution
     ");
 
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-build", "--no-binary", "--binary-package", "a"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
+    ");
+
     assert!(context.temp_dir.child("uv.lock").exists());
 
     Ok(())
@@ -10368,6 +10377,17 @@ fn no_build_error() -> Result<()> {
     error: invalid value 'a' for '--no-build': value was not a boolean
 
     For more information, try '--help'.
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--index-url").arg(server.index_url())
+        .args(["--no-build", "--build-package", "a"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
     ");
 
     assert!(context.temp_dir.child("uv.lock").exists());

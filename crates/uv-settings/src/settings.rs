@@ -705,8 +705,10 @@ pub struct ResolverInstallerOptions {
     pub reinstall: Option<Reinstall>,
     pub no_build: Option<bool>,
     pub no_build_package: Option<Vec<PackageName>>,
+    pub build_package: Option<Vec<PackageName>>,
     pub no_binary: Option<bool>,
     pub no_binary_package: Option<Vec<PackageName>>,
+    pub binary_package: Option<Vec<PackageName>>,
 }
 
 /// Sort and deduplicate package restrictions so repeated upgrades don't append
@@ -718,10 +720,39 @@ fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<Pac
     Some(packages)
 }
 
+fn remove_packages(packages: &mut Option<Vec<PackageName>>, names: &[PackageName]) {
+    let Some(entries) = packages else {
+        return;
+    };
+    entries.retain(|name| !names.contains(name));
+    if entries.is_empty() {
+        *packages = None;
+    }
+}
+
 impl ResolverInstallerOptions {
+    fn apply_package_exceptions(&mut self) {
+        if let Some(names) = &self.build_package {
+            remove_packages(&mut self.no_build_package, names);
+        }
+        if let Some(names) = &self.binary_package {
+            remove_packages(&mut self.no_binary_package, names);
+        }
+    }
+
     /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.
     #[must_use]
-    pub fn combine_with_defaults(self, mut defaults: Self) -> Self {
+    pub fn combine_with_defaults(mut self, mut defaults: Self) -> Self {
+        // A canceled CLI restriction must not override the other format's defaults.
+        self.apply_package_exceptions();
+        // An explicit global flag supersedes any exceptions saved in a tool receipt.
+        if self.no_build.is_some() {
+            defaults.build_package = None;
+        }
+        if self.no_binary.is_some() {
+            defaults.binary_package = None;
+        }
+
         // `--build` and `--binary` clear package lists from the same or lower priority.
         // A saved `--build`, for example, must not clear a new `--no-build-package`.
         if self.no_build != Some(false)
@@ -731,9 +762,8 @@ impl ResolverInstallerOptions {
                 defaults.no_build = None;
                 defaults.no_build_package = None;
             }
-            if let Some(packages) = &mut defaults.no_binary_package {
-                packages.retain(|name| !names.contains(name));
-            }
+            remove_packages(&mut defaults.build_package, names);
+            remove_packages(&mut defaults.no_binary_package, names);
         }
         if self.no_binary != Some(false)
             && let Some(names) = &self.no_binary_package
@@ -742,13 +772,24 @@ impl ResolverInstallerOptions {
                 defaults.no_binary = None;
                 defaults.no_binary_package = None;
             }
-            if let Some(packages) = &mut defaults.no_build_package {
-                packages.retain(|name| !names.contains(name));
-            }
+            remove_packages(&mut defaults.binary_package, names);
+            remove_packages(&mut defaults.no_build_package, names);
         }
         let mut options = self.combine(defaults);
+        options.apply_package_exceptions();
         options.no_build_package = normalize_package_names(options.no_build_package);
         options.no_binary_package = normalize_package_names(options.no_binary_package);
+        // Only global bans need a separate list of exceptions in the tool receipt.
+        options.build_package = normalize_package_names(
+            options
+                .build_package
+                .filter(|_| options.no_build == Some(true)),
+        );
+        options.binary_package = normalize_package_names(
+            options
+                .binary_package
+                .filter(|_| options.no_binary == Some(true)),
+        );
         options
     }
 
@@ -843,8 +884,10 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             reinstall: Reinstall::from_args(reinstall, reinstall_package.unwrap_or_default()),
             no_build,
             no_build_package,
+            build_package: None,
             no_binary,
             no_binary_package,
+            binary_package: None,
         }
     }
 }
@@ -2453,8 +2496,10 @@ pub struct ToolOptions {
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
     no_build_package: Option<Vec<PackageName>>,
+    build_package: Option<Vec<PackageName>>,
     no_binary: Option<bool>,
     no_binary_package: Option<Vec<PackageName>>,
+    binary_package: Option<Vec<PackageName>>,
     torch_backend: Option<TorchMode>,
 }
 
@@ -2494,8 +2539,10 @@ pub struct ToolOptionsWire {
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
     no_build_package: Option<Vec<PackageName>>,
+    build_package: Option<Vec<PackageName>>,
     no_binary: Option<bool>,
     no_binary_package: Option<Vec<PackageName>>,
+    binary_package: Option<Vec<PackageName>>,
     torch_backend: Option<TorchMode>,
 }
 
@@ -2511,6 +2558,13 @@ impl ToolOptions {
             normalize_package_names(self.no_build_package.filter(|_| self.no_build.is_none()));
         self.no_binary_package =
             normalize_package_names(self.no_binary_package.filter(|_| self.no_binary.is_none()));
+        // A package that requires one format already has permission to use it.
+        if let Some(names) = &self.no_binary_package {
+            remove_packages(&mut self.build_package, names);
+        }
+        if let Some(names) = &self.no_build_package {
+            remove_packages(&mut self.binary_package, names);
+        }
         self
     }
 
@@ -2568,8 +2622,10 @@ impl ToolOptions {
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
+            build_package: value.build_package,
             no_binary: value.no_binary,
             no_binary_package: value.no_binary_package,
+            binary_package: value.binary_package,
             torch_backend: value.torch_backend,
         }
     }
@@ -2620,8 +2676,10 @@ impl From<ToolOptionsWire> for ToolOptions {
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
+            build_package: value.build_package,
             no_binary: value.no_binary,
             no_binary_package: value.no_binary_package,
+            binary_package: value.binary_package,
             torch_backend: value.torch_backend,
         }
     }
@@ -2672,8 +2730,10 @@ impl From<ToolOptions> for ToolOptionsWire {
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
+            build_package: value.build_package,
             no_binary: value.no_binary,
             no_binary_package: value.no_binary_package,
+            binary_package: value.binary_package,
             torch_backend: value.torch_backend,
         }
     }
@@ -2714,8 +2774,10 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             reinstall: None,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
+            build_package: value.build_package,
             no_binary: value.no_binary,
             no_binary_package: value.no_binary_package,
+            binary_package: value.binary_package,
             torch_backend: value.torch_backend,
         }
     }

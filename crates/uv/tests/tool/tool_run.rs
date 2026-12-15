@@ -747,6 +747,46 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     Ok(())
 }
 
+/// A tool upgrade inherits exceptions to a global ban unless a new restriction
+/// explicitly names the package.
+#[test]
+fn tool_run_reuses_build_exceptions_after_upgrade() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", "--build-package", "a b"])
+        .args(["--no-binary-package", "d"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .args(["--no-build-package", "a", "--build-package", "c"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["build-package"].to_string(), @r#"["b", "c"]"#);
+
+    // Repeating the implicit build exception for `d` still matches the receipt.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build"])
+        .args(["--no-binary-package", "d"])
+        .args(["--build-package", "c", "--build-package", "b d"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
 /// Older receipts can include empty lists or multiple entries for the same package.
 #[test]
 fn tool_run_reuses_legacy_package_lists() -> Result<()> {

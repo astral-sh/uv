@@ -6918,6 +6918,10 @@ pub struct BuildOptionsArgs {
     )]
     no_build_package: Vec<PackageName>,
 
+    /// Allow source builds for the specified packages, even with `--no-build`.
+    #[arg(long, hide = true, value_delimiter = ' ')]
+    build_package: Option<Vec<PackageName>>,
+
     /// Don't install pre-built wheels.
     ///
     /// The given packages will be built and installed from source. The resolver will still use
@@ -6947,6 +6951,10 @@ pub struct BuildOptionsArgs {
         value_hint = ValueHint::Other,
     )]
     no_binary_package: Vec<PackageName>,
+
+    /// Allow pre-built wheels for the specified packages, even with `--no-binary`.
+    #[arg(long, hide = true, value_delimiter = ' ')]
+    binary_package: Option<Vec<PackageName>>,
 
     /// Require hashes for all build dependencies.
     ///

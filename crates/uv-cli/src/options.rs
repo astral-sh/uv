@@ -716,9 +716,11 @@ pub(crate) fn resolver_installer_options(
         no_build,
         build,
         no_build_package,
+        build_package,
         no_binary,
         binary,
         no_binary_package,
+        binary_package,
         require_build_hashes,
         no_require_build_hashes,
     } = build_args;
@@ -774,12 +776,14 @@ pub(crate) fn resolver_installer_options(
         } else {
             Some(no_build_package)
         },
+        build_package,
         no_binary: flag(no_binary, binary, "binary")?,
         no_binary_package: if no_binary_package.is_empty() {
             None
         } else {
             Some(no_binary_package)
         },
+        binary_package,
         no_sources: if no_sources { Some(true) } else { None },
         no_sources_package: if no_sources_package.is_empty() {
             None
