@@ -22317,6 +22317,41 @@ fn lock_reuses_newer_exclude_newer_timestamp() -> Result<()> {
     Ok(())
 }
 
+/// `--refresh` forces a fresh resolution, so `--check` compares the local date
+/// on the command line with the absolute timestamp read from the lockfile.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_check_refresh_exclude_newer_local_date() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    context
+        .lock()
+        .arg("--exclude-newer")
+        .arg("2024-01-01")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--check")
+        .arg("--refresh")
+        .arg("--exclude-newer")
+        .arg("2024-01-01"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Checks that compatible global and package-specific cutoffs and disabling a package cutoff do
 /// not mask a more restrictive package-specific `exclude-newer` cutoff.
 #[cfg(feature = "test-universal")]
