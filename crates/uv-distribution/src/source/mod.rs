@@ -200,6 +200,7 @@ async fn fetch_git_source_tree(
 }
 
 /// Fetch and build a source distribution from a remote source, or from a local cache.
+#[derive(Clone)]
 pub(crate) struct SourceDistributionBuilder<'a, T: BuildContext> {
     build_context: &'a T,
     build_stack: Option<&'a BuildStack>,
