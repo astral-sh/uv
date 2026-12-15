@@ -40,6 +40,7 @@ struct CachedEnvironmentDist {
     dist: ResolvedDist,
     hashes: uv_pypi_types::HashDigests,
     cache_info: Option<CacheInfo>,
+    requested: bool,
 }
 
 fn cached_environment_resolution_hash(
@@ -189,23 +190,21 @@ impl CachedEnvironment {
         printer: Printer,
         preview: Preview,
     ) -> Result<Self, EnvironmentError> {
-        // Hash the resolution by hashing the generated lockfile.
+        // The same distributions can be installed with different `REQUESTED` markers.
         let resolution_hash = {
-            let mut distributions = resolution
-                .graph()
-                .node_weights()
-                .filter_map(|node| match node {
-                    Node::Dist { dist, hashes } => Some((dist, hashes)),
-                    Node::Excluded { .. } | Node::Root => None,
-                })
-                .map(|(dist, hashes)| {
-                    Ok(CachedEnvironmentDist {
-                        dist: dist.clone(),
-                        hashes: hashes.clone(),
-                        cache_info: Self::cache_info(dist).map_err(EnvironmentError::from)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, EnvironmentError>>()?;
+            let graph = resolution.graph();
+            let mut distributions = Vec::with_capacity(graph.node_count());
+            for index in graph.node_indices() {
+                let Node::Dist { dist, hashes } = &graph[index] else {
+                    continue;
+                };
+                distributions.push(CachedEnvironmentDist {
+                    dist: dist.clone(),
+                    hashes: hashes.clone(),
+                    cache_info: Self::cache_info(dist)?,
+                    requested: installer_metadata && resolution.is_direct(index),
+                });
+            }
             distributions.sort_unstable_by(|left, right| {
                 left.dist
                     .distribution_id()

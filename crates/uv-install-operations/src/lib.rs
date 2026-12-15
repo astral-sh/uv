@@ -22,7 +22,9 @@ use uv_distribution_types::{
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
 use uv_install_wheel::{FormatError, LinkMode, installed_dist_info_path, read_record_into_iter};
-use uv_installer::{InstallationStrategy, Plan, Planner, Preparer, SitePackages};
+use uv_installer::{
+    InstallationStrategy, Plan, Planner, Preparer, RequestedPackages, SitePackages,
+};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_pep508::VerbatimUrl;
@@ -374,7 +376,7 @@ pub async fn install(
         cache,
         venv,
         logger,
-        installer_metadata,
+        RequestedPackages::from_resolution(resolution, installer_metadata),
         dry_run,
         printer,
         preview,
@@ -400,7 +402,7 @@ impl InstallationPlan {
         cache: &Cache,
         venv: &PythonEnvironment,
         logger: Box<dyn InstallLogger>,
-        installer_metadata: bool,
+        requested: RequestedPackages,
         dry_run: DryRun,
         printer: Printer,
         preview: Preview,
@@ -477,7 +479,7 @@ impl InstallationPlan {
                 cache,
                 venv,
                 logger.as_ref(),
-                installer_metadata,
+                &requested,
                 printer,
                 preview,
             )
@@ -506,7 +508,7 @@ impl InstallationPlan {
                 cache,
                 venv,
                 logger.as_ref(),
-                installer_metadata,
+                &requested,
                 printer,
                 preview,
             )
@@ -687,7 +689,7 @@ async fn execute_plan(
     cache: &Cache,
     venv: &PythonEnvironment,
     logger: &dyn InstallLogger,
-    installer_metadata: bool,
+    requested: &RequestedPackages,
     printer: Printer,
     preview: Preview,
 ) -> Result<(Vec<CachedDist>, Vec<InstalledDist>), Error> {
@@ -780,14 +782,13 @@ async fn execute_plan(
         installs = uv_installer::Installer::new(venv, preview)
             .with_link_mode(link_mode)
             .with_cache(cache)
-            .with_installer_metadata(installer_metadata)
             .with_reporter(Arc::new(
                 InstallReporter::from(printer).with_length(installs.len() as u64),
             ))
             // This technically can block the runtime, but we are on the main thread and
             // have no other running tasks at this point, so this lets us avoid spawning a blocking
             // task.
-            .install_blocking(installs)?;
+            .install_blocking(installs, requested)?;
 
         logger.on_install(installs.len(), start, printer, DryRun::Disabled)?;
     }

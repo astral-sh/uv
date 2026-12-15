@@ -19,6 +19,17 @@ use crate::wheel::{
 };
 use crate::{Error, FormatError, Layout};
 
+/// The installer metadata to write for a wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerMetadata {
+    /// Skip writing installer metadata.
+    Disabled,
+    /// Write installer metadata including a `REQUESTED` marker.
+    Direct,
+    /// Write installer metadata and remove any existing `REQUESTED` marker.
+    Transitive,
+}
+
 /// Return the path at which the wheel's `.dist-info` directory will be installed.
 pub fn installed_dist_info_path(
     layout: &Layout,
@@ -60,7 +71,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     cache_info: Option<&Cache>,
     build_info: Option<&Build>,
     installer: Option<&str>,
-    installer_metadata: bool,
+    installer_metadata: InstallerMetadata,
     link_mode: LinkMode,
     state: &InstallState,
 ) -> Result<(), Error> {
@@ -139,18 +150,21 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         trace!(?name, "No data");
     }
 
-    if installer_metadata {
-        trace!(?name, "Writing installer metadata");
-        write_installer_metadata(
-            site_packages,
-            &dist_info_prefix,
-            true,
-            direct_url,
-            cache_info,
-            build_info,
-            installer,
-            &mut record,
-        )?;
+    match installer_metadata {
+        InstallerMetadata::Disabled => {}
+        InstallerMetadata::Direct | InstallerMetadata::Transitive => {
+            trace!(?name, "Writing installer metadata");
+            write_installer_metadata(
+                site_packages,
+                &dist_info_prefix,
+                installer_metadata == InstallerMetadata::Direct,
+                direct_url,
+                cache_info,
+                build_info,
+                installer,
+                &mut record,
+            )?;
+        }
     }
 
     trace!(?name, "Writing record");
