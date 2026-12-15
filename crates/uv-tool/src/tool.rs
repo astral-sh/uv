@@ -6,7 +6,7 @@ use serde::Deserialize;
 use toml_edit::{Array, Item, Table, Value, value};
 
 use uv_configuration::ExcludeDependency;
-use uv_distribution_types::{NameRequirementSpecification, Requirement, RequirementSource};
+use uv_distribution_types::{Name, NameRequirementSpecification, Requirement, RequirementSource};
 use uv_fs::{PortablePath, Simplified};
 use uv_installer::SitePackages;
 use uv_macros::DeserializeUntagged;
@@ -258,30 +258,6 @@ impl Tool {
         }
     }
 
-    /// Only omit names from the list read by older versions of `uvx` if the
-    /// exclusions do not apply to the tool or any of its installed dependencies.
-    pub(crate) fn prepare_source_exclusions(
-        &mut self,
-        environment: &PythonEnvironment,
-    ) -> Result<(), crate::Error> {
-        let additional = self
-            .build_defaults
-            .additional_source_exclusions(&self.options);
-        if !additional.is_empty() {
-            let packages = SitePackages::from_environment(environment).map_err(|err| {
-                crate::Error::EnvironmentRead(environment.root().to_path_buf(), err.to_string())
-            })?;
-            if additional
-                .iter()
-                .any(|name| !packages.get_packages(name).is_empty())
-            {
-                self.build_defaults
-                    .use_effective_source_exclusions(&self.options);
-            }
-        }
-        Ok(())
-    }
-
     /// Only an unconditional archive requirement pins the tool directly.
     /// A marker or override can leave the choice to a project's `tool.uv.sources`.
     pub fn direct_archive_name(&self) -> Option<&PackageName> {
@@ -296,6 +272,30 @@ impl Tool {
             | RequirementSource::GitDirectory { .. }
             | RequirementSource::GitPath { .. } => None,
         }
+    }
+
+    /// Older upgraders need all exclusions unless we can rule out source
+    /// builds. Isolated build dependencies can be absent from the installation.
+    pub(crate) fn prepare_source_exclusions(
+        &mut self,
+        environment: &PythonEnvironment,
+    ) -> Result<(), crate::Error> {
+        let additional = self
+            .build_defaults
+            .additional_source_exclusions(&self.options);
+        if !additional.is_empty() {
+            let packages = SitePackages::from_environment(environment).map_err(|err| {
+                crate::Error::EnvironmentRead(environment.root().to_path_buf(), err.to_string())
+            })?;
+            if packages
+                .iter()
+                .any(|dist| additional.contains(dist.name()) || !dist.is_prebuilt_wheel())
+            {
+                self.build_defaults
+                    .use_effective_source_exclusions(&self.options);
+            }
+        }
+        Ok(())
     }
 
     /// Returns the TOML table for this tool.
