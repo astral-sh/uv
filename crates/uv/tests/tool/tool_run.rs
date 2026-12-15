@@ -646,6 +646,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-build-package = ["d"]
         no-binary-package = ["e"]
+        no-sources-package = ["f"]
     "#})?;
     let wheel = context
         .workspace_root
@@ -654,6 +655,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
         .tool_install()
         .arg("--offline")
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .args(["--no-sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
@@ -662,8 +664,10 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .args(["--no-sources-package", "c"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "b e")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -686,6 +690,7 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .arg("--offline")
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
@@ -694,8 +699,10 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .args(["--offline", "--no-cache"])
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
+        .args(["--no-sources", "--no-sources-package", "c"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "e")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----

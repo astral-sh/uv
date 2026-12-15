@@ -5315,7 +5315,7 @@ fn pip_no_sources_package_cli_and_environment() {
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
         .args(["--show-settings", "a", "b"])
         .args(["--no-sources-package", "a"])
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b"), @"");
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "a b"), @"");
 }
 
 #[test]
