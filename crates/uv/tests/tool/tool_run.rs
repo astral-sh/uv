@@ -655,7 +655,7 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
         .tool_install()
         .arg("--offline")
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
-        .args(["--no-sources-package", "c"])
+        .args(["--no-sources-package", "c", "--sources-package", "g"])
         .arg(wheel)
         .assert()
         .success();
@@ -664,10 +664,10 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
         .args(["--no-build-package", "a", "--no-binary-package", "b"])
-        .args(["--no-sources-package", "c"])
+        .args(["--no-sources-package", "c", "--sources-package", "g"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "b e")
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c f")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c f g")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -677,8 +677,8 @@ fn tool_run_reuses_matching_package_restrictions() -> Result<()> {
     Ok(())
 }
 
-/// Global flags make the package lists inactive. Extra environment names shouldn't force
-/// `uvx` to look up the installed tool on an index.
+/// Global flags and explicit exceptions make the environment restrictions redundant.
+/// Extra environment names shouldn't force `uvx` to look up the installed tool on an index.
 #[test]
 fn tool_run_reuses_inactive_package_restrictions() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -690,7 +690,7 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .arg("--offline")
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
-        .args(["--no-sources", "--no-sources-package", "c"])
+        .args(["--no-sources", "--sources-package", "c"])
         .arg(wheel)
         .assert()
         .success();
@@ -699,10 +699,10 @@ fn tool_run_reuses_inactive_package_restrictions() {
         .args(["--offline", "--no-cache"])
         .args(["--no-build", "--no-build-package", "a"])
         .args(["--binary", "--no-binary-package", "b"])
-        .args(["--no-sources", "--no-sources-package", "c"])
+        .args(["--no-sources", "--sources-package", "c"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "d")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "e")
-        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "f")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c f")
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----

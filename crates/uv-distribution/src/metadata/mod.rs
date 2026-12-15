@@ -11,7 +11,7 @@ use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pypi_types::{HashDigests, ResolutionMetadata};
 use uv_workspace::dependency_groups::DependencyGroupError;
-use uv_workspace::{WorkspaceCache, WorkspaceError};
+use uv_workspace::{MemberDiscovery, WorkspaceCache, WorkspaceError};
 
 pub use crate::metadata::build_requires::{BuildRequires, LoweredExtraBuildDependencies};
 pub use crate::metadata::dependency_groups::SourcedDependencyGroups;
@@ -23,6 +23,15 @@ mod build_requires;
 mod dependency_groups;
 mod lowering;
 mod requires_dist;
+
+fn member_discovery(sources: &NoSources) -> MemberDiscovery {
+    match sources {
+        NoSources::None => MemberDiscovery::All,
+        NoSources::All => MemberDiscovery::None,
+        // Enabled workspace sources need their members, but excluded members may be absent.
+        NoSources::Packages(_) | NoSources::AllExcept(_) => MemberDiscovery::Existing,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum MetadataError {

@@ -10,23 +10,40 @@ pub enum NoSources {
     /// Ignore `tool.uv.sources` when resolving dependencies for all packages.
     All,
 
+    /// Ignore `tool.uv.sources` for all packages except the specified ones.
+    AllExcept(Vec<PackageName>),
+
     /// Ignore `tool.uv.sources` when resolving dependencies for specific packages.
     Packages(Vec<PackageName>),
 }
 
 impl NoSources {
-    /// Determine the no sources strategy to use for the given arguments.
-    pub fn from_args(no_sources: Option<bool>, no_sources_package: Vec<PackageName>) -> Self {
+    /// A package named by `--sources-package` takes precedence over both global and
+    /// package-specific exclusions.
+    pub fn from_args(
+        no_sources: Option<bool>,
+        mut no_sources_package: Vec<PackageName>,
+        sources_package: Vec<PackageName>,
+    ) -> Self {
         match no_sources {
-            Some(true) => Self::All,
+            Some(true) => Self::all_except(sources_package),
             Some(false) => Self::None,
             None => {
+                no_sources_package.retain(|name| !sources_package.contains(name));
                 if no_sources_package.is_empty() {
                     Self::None
                 } else {
                     Self::Packages(no_sources_package)
                 }
             }
+        }
+    }
+
+    fn all_except(packages: Vec<PackageName>) -> Self {
+        if packages.is_empty() {
+            Self::All
+        } else {
+            Self::AllExcept(packages)
         }
     }
 
@@ -40,6 +57,7 @@ impl NoSources {
         match self {
             Self::None => false,
             Self::All => true,
+            Self::AllExcept(packages) => !packages.contains(package_name),
             Self::Packages(packages) => packages.contains(package_name),
         }
     }
@@ -48,10 +66,12 @@ impl NoSources {
     #[must_use]
     pub fn combine(self, other: Self) -> Self {
         match (self, other) {
-            (Self::None, Self::None) => Self::None,
+            (Self::None, other) | (other, Self::None) => other,
             (Self::All, _) | (_, Self::All) => Self::All,
-            (Self::Packages(a), Self::None) => Self::Packages(a),
-            (Self::None, Self::Packages(b)) => Self::Packages(b),
+            (Self::AllExcept(mut packages), other) | (other, Self::AllExcept(mut packages)) => {
+                packages.retain(|name| !other.for_package(name));
+                Self::all_except(packages)
+            }
             (Self::Packages(mut a), Self::Packages(b)) => {
                 a.extend(b);
                 Self::Packages(a)

@@ -9,12 +9,10 @@ use uv_distribution_types::{
 };
 use uv_normalize::PackageName;
 use uv_workspace::pyproject::{ExtraBuildDependencies, ExtraBuildDependency, ToolUvSources};
-use uv_workspace::{
-    DiscoveryOptions, MemberDiscovery, ProjectWorkspace, Workspace, WorkspaceCache,
-};
+use uv_workspace::{DiscoveryOptions, ProjectWorkspace, Workspace, WorkspaceCache};
 
 use crate::metadata::lowering::ProjectIndexes;
-use crate::metadata::{LoweredRequirement, MetadataError};
+use crate::metadata::{LoweredRequirement, MetadataError, member_discovery};
 
 /// Lowered requirements from a `[build-system.requires]` field in a `pyproject.toml` file.
 #[derive(Debug, Clone)]
@@ -52,11 +50,7 @@ impl BuildRequires {
     ) -> Result<Self, MetadataError> {
         let discovery = DiscoveryOptions {
             stop_discovery_at: stop_discovery_at.map(Path::to_path_buf),
-            members: if sources.all() {
-                MemberDiscovery::None
-            } else {
-                MemberDiscovery::default()
-            },
+            members: member_discovery(sources),
         };
         let Some(project_workspace) = ProjectWorkspace::from_maybe_project_root(
             install_path,
@@ -251,7 +245,7 @@ impl LoweredExtraBuildDependencies {
         credentials_cache: &CredentialsCache,
     ) -> Result<Self, MetadataError> {
         match source_strategy {
-            NoSources::None => {
+            NoSources::None | NoSources::Packages(_) | NoSources::AllExcept(_) => {
                 let indexes =
                     ProjectIndexes::new(workspace.pyproject_toml(), workspace, index_locations);
 
@@ -274,6 +268,13 @@ impl LoweredExtraBuildDependencies {
                         match_runtime,
                     } in requirements
                     {
+                        if source_strategy.for_package(&requirement.name) {
+                            lowered.push(ExtraBuildRequirement {
+                                requirement: requirement.into(),
+                                match_runtime,
+                            });
+                            continue;
+                        }
                         let requirement_name = requirement.name.clone();
                         let extra = requirement.marker.top_level_extra_name();
                         lowered.extend(
@@ -313,7 +314,7 @@ impl LoweredExtraBuildDependencies {
                 }
                 Ok(Self(build_requires))
             }
-            NoSources::All | NoSources::Packages(_) => {
+            NoSources::All => {
                 // Without source resolution, just return the dependencies as-is
                 Ok(Self::from_non_lowered(extra_build_dependencies))
             }

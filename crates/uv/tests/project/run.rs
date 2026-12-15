@@ -988,6 +988,19 @@ fn run_pep723_script_no_sources_package() -> Result<()> {
      + a==1.0.0
     ");
 
+    fs_err::remove_dir_all(&context.cache_dir)?;
+
+    uv_snapshot!(context.filters(), context.run()
+        .arg("--default-index").arg(default.index_url())
+        .args(["--no-sources", "--sources-package", "a", "main.py"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==2.0.0
+    ");
+
     Ok(())
 }
 

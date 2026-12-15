@@ -253,6 +253,7 @@ impl TryFrom<ResolverInstallerOptions> for ResolverInstallerSettings {
                 sources: NoSources::from_args(
                     value.no_sources,
                     value.no_sources_package.unwrap_or_default(),
+                    value.sources_package.unwrap_or_default(),
                 ),
                 torch_backend: value.torch_backend,
                 cuda_driver_version: None,
