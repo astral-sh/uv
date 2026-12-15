@@ -65,6 +65,11 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerSpan {
 pub enum ExcludeNewerValue {
     /// An absolute timestamp.
     Absolute(Timestamp),
+    /// A date or datetime configured without a UTC offset.
+    LocalDate {
+        input: Box<str>,
+        timestamp: Timestamp,
+    },
     /// A span used to compute a timestamp relative to the current time.
     Relative(ExcludeNewerSpan),
 }
@@ -80,7 +85,7 @@ impl ExcludeNewerValue {
     /// time on each call.
     pub fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Absolute(timestamp) => *timestamp,
+            Self::Absolute(timestamp) | Self::LocalDate { timestamp, .. } => *timestamp,
             Self::Relative(span) => {
                 let now = current_time();
                 now.checked_sub(span.0.abs())
@@ -92,7 +97,7 @@ impl ExcludeNewerValue {
     /// Return the [`ExcludeNewerSpan`], if any.
     pub fn span(&self) -> Option<&ExcludeNewerSpan> {
         match self {
-            Self::Absolute(_) => None,
+            Self::Absolute(_) | Self::LocalDate { .. } => None,
             Self::Relative(span) => Some(span),
         }
     }
@@ -212,6 +217,19 @@ impl FromStr for ExcludeNewerValue {
     type Err = String;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        // Lockfiles and tool receipts store these cutoffs as absolute timestamps. Derived
+        // equality treats `LocalDate` and `Absolute` as distinct even when the timestamps match.
+        let value = Self::parse(input)?;
+        if let Self::LocalDate { timestamp, .. } = value {
+            Ok(Self::absolute(timestamp))
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+impl ExcludeNewerValue {
+    fn parse(input: &str) -> Result<Self, String> {
         if let Ok(timestamp) = input.parse::<Timestamp>() {
             return Ok(Self::absolute(timestamp));
         }
@@ -227,7 +245,10 @@ impl FromStr for ExcludeNewerValue {
                             "`{input}` parsed to date `{date}`, but could not be converted to a timestamp: {err}",
                         )
                     })?;
-                return Ok(Self::absolute(timestamp));
+                return Ok(Self::LocalDate {
+                    input: input.into(),
+                    timestamp,
+                });
             }
             Err(err) => err,
         };
