@@ -708,11 +708,15 @@ async fn persist_with_retry(
 ) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
+        // On Windows, antivirus software can lock files temporarily, making them inaccessible.
+        // This is most common for DLLs, and the common suggestion is to retry the operation with
+        // some backoff.
+        //
+        // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
         let to = to.as_ref();
         let mut file = from;
         let mut backoff = backoff_file_move();
 
-        // Antivirus software can temporarily lock the destination on Windows.
         // `persist` takes ownership of the file and returns it on failure so we can retry.
         loop {
             let Err(err) = file.persist(to) else {
