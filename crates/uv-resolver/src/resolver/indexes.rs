@@ -55,16 +55,20 @@ impl Indexes {
             pins.add(requirement.as_ref(), index.clone());
         }
 
-        // Restrict index forks to workspace locks. `uv pip compile --universal`
-        // can emit only one set of hashes for a given package and version.
         let mut fork_markers = BTreeSet::new();
+        // Limit index forks to workspace locks so `uv pip compile --universal`
+        // doesn't lose hashes when it merges the same package version from
+        // different indexes into one `requirements.txt` entry.
         if env.marker_environment().is_none()
             && manifest.workspace_members.is_some()
             && uv_preview::is_enabled(PreviewFeature::LockWithoutMetadata)
         {
-            // As in ordinary dependency forks, the Python bounds can include
-            // excluded releases such as 3.14 in `>=3.13, !=3.14.*`.
+            // Use the project's Python bounds to check whether the unpinned
+            // requirement applies on both sides of the pin. `to_marker_tree`
+            // ignores gaps, so a pin for 3.14 alone can still trigger a fork
+            // under `>=3.13, !=3.14.*`.
             let python = python_requirement.to_marker_tree();
+
             // A constraint alone doesn't request a package.
             for requirement in manifest.user_requirements(env, dependencies) {
                 let RequirementSource::Registry { index: None, .. } = &requirement.source else {
