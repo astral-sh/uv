@@ -701,6 +701,7 @@ pub struct ResolverInstallerOptions {
     pub compile_bytecode: Option<bool>,
     pub no_sources: Option<bool>,
     pub no_sources_package: Option<Vec<PackageName>>,
+    pub sources_package: Option<Vec<PackageName>>,
     pub upgrade: Option<Upgrade>,
     pub reinstall: Option<Reinstall>,
     pub no_build: Option<bool>,
@@ -723,6 +724,16 @@ impl ResolverInstallerOptions {
     /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.
     #[must_use]
     pub fn combine_with_defaults(self, mut defaults: Self) -> Self {
+        // Omit overridden restrictions from tool receipts so `uvx` can reuse the installation.
+        if let Some(names) = &self.sources_package {
+            defaults.no_sources_package = without_packages(defaults.no_sources_package, names);
+        }
+        if self.no_sources == Some(true) {
+            defaults.sources_package = None;
+        } else if let Some(names) = &self.no_sources_package {
+            defaults.sources_package = without_packages(defaults.sources_package, names);
+        }
+
         // `--build` and `--binary` clear package lists from the same or lower priority.
         // A saved `--build`, for example, must not clear a new `--no-build-package`.
         if self.no_build != Some(false)
@@ -825,6 +836,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             compile_bytecode,
             no_sources,
             no_sources_package,
+            sources_package: None,
             upgrade: Upgrade::from_args(
                 upgrade,
                 upgrade_package
@@ -2300,6 +2312,9 @@ pub struct PipOptions {
         "#
     )]
     pub no_sources_package: Option<Vec<PackageName>>,
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub sources_package: Option<Vec<PackageName>>,
     /// Allow package upgrades, ignoring pinned versions in any existing output file.
     #[option(
         default = "false",
@@ -2445,6 +2460,7 @@ pub struct ToolOptions {
     compile_bytecode: Option<bool>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
+    sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
     no_build_package: Option<Vec<PackageName>>,
     no_binary: Option<bool>,
@@ -2486,6 +2502,7 @@ pub struct ToolOptionsWire {
     compile_bytecode: Option<bool>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
+    sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
     no_build_package: Option<Vec<PackageName>>,
     no_binary: Option<bool>,
@@ -2536,6 +2553,7 @@ impl ToolOptions {
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
+            sources_package: value.sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
             no_binary: value.no_binary,
@@ -2588,6 +2606,7 @@ impl From<ToolOptionsWire> for ToolOptions {
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
+            sources_package: value.sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
             no_binary: value.no_binary,
@@ -2640,6 +2659,7 @@ impl From<ToolOptions> for ToolOptionsWire {
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
+            sources_package: value.sources_package,
             no_build: value.no_build,
             no_build_package: value.no_build_package,
             no_binary: value.no_binary,
@@ -2680,6 +2700,7 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
+            sources_package: value.sources_package,
             upgrade: None,
             reinstall: None,
             no_build: value.no_build,

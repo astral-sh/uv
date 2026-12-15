@@ -1182,6 +1182,7 @@ fn tool_install_baseline() {
             compile_bytecode: None,
             no_sources: None,
             no_sources_package: None,
+            sources_package: None,
             upgrade: None,
             reinstall: None,
             no_build: None,
@@ -5316,6 +5317,31 @@ fn pip_no_sources_package_cli_and_environment() {
         .args(["--show-settings", "a", "b"])
         .args(["--no-sources-package", "a"])
         .env(EnvVars::UV_NO_SOURCES_PACKAGE, "a b"), @"");
+}
+
+#[test]
+fn pip_sources_package_overrides_exclusions() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .args(["--show-settings", "a", "b"])
+            .args(["--no-sources-package", "b"])
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+        no-sources-package = ["a"]
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "a", "b"])
+        .args(["--sources-package", "a c d"])
+        .args(["--no-sources-package", "c"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b d"), @"");
+
+    Ok(())
 }
 
 #[test]

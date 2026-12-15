@@ -12,11 +12,11 @@ use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep508::MarkerTree;
 use uv_workspace::dependency_groups::FlatDependencyGroups;
 use uv_workspace::pyproject::{Sources, ToolUvSources};
-use uv_workspace::{DiscoveryOptions, MemberDiscovery, ProjectWorkspace, WorkspaceCache};
+use uv_workspace::{DiscoveryOptions, ProjectWorkspace, WorkspaceCache};
 
 use crate::Metadata;
 use crate::metadata::lowering::ProjectIndexes;
-use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError};
+use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError, member_discovery};
 
 #[derive(Debug, Clone)]
 pub struct RequiresDist {
@@ -49,11 +49,7 @@ impl RequiresDist {
                     .expect("git checkout has a parent")
                     .to_path_buf()
             }),
-            members: if sources.is_none() {
-                MemberDiscovery::default()
-            } else {
-                MemberDiscovery::None
-            },
+            members: member_discovery(&sources),
         };
         let Some(project_workspace) = ProjectWorkspace::from_maybe_project_root(
             install_path,

@@ -6558,6 +6558,10 @@ pub struct SourcesArgs {
     /// Don't use sources from the `tool.uv.sources` table for the specified packages [env: `UV_NO_SOURCES_PACKAGE`=]
     #[arg(long, help_heading = "Resolver options", value_delimiter = ' ')]
     no_sources_package: Vec<PackageName>,
+
+    /// Allow sources from `tool.uv.sources` for the specified packages, even with `--no-sources`.
+    #[arg(long, hide = true, value_delimiter = ' ')]
+    sources_package: Option<Vec<PackageName>>,
 }
 
 /// Arguments that configure package version selection.

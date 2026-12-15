@@ -11852,6 +11852,65 @@ fn sync_no_sources_package_cli_and_environment() -> Result<()> {
     Ok(())
 }
 
+/// Re-enable the workspace member and a package without a source. The missing path for
+/// `sniffio` must still be ignored.
+#[test]
+fn sync_sources_package_with_no_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/dependency-groups.toml");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["child", "iniconfig", "sniffio"]
+
+        [tool.uv.workspace]
+        members = ["child"]
+
+        [tool.uv.sources]
+        child = { workspace = true }
+        sniffio = { path = "missing" }
+    "#})?;
+    context
+        .temp_dir
+        .child("child/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "child"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    context
+        .temp_dir
+        .child("child/src/child/__init__.py")
+        .touch()?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-sources")
+        .args(["--sources-package", "child", "--sources-package", "iniconfig"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + child==0.1.0 (from file://[TEMP_DIR]/child)
+     + iniconfig==2.0.0
+     + sniffio==1.3.1
+    ");
+
+    Ok(())
+}
+
 /// Test `--no-sources-package` with sync to selectively disable sources.
 #[test]
 #[cfg(feature = "test-git")]

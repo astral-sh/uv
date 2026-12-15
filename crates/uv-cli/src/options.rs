@@ -301,6 +301,7 @@ impl IntoPipOptions for ResolverArgs {
                 SourcesArgs {
                     no_sources,
                     no_sources_package,
+                    sources_package,
                 },
         } = self;
 
@@ -342,6 +343,7 @@ impl IntoPipOptions for ResolverArgs {
             } else {
                 Some(no_sources_package)
             },
+            sources_package,
             ..index_args.into_pip_options(configured_indexes)?
         })
     }
@@ -385,6 +387,7 @@ impl IntoPipOptions for InstallerArgs {
                 SourcesArgs {
                     no_sources,
                     no_sources_package,
+                    sources_package,
                 },
         } = self;
 
@@ -411,6 +414,7 @@ impl IntoPipOptions for InstallerArgs {
             } else {
                 Some(no_sources_package)
             },
+            sources_package,
             ..index_args.into_pip_options(configured_indexes)?
         })
     }
@@ -470,6 +474,7 @@ impl IntoPipOptions for ResolverInstallerArgs {
                 SourcesArgs {
                     no_sources,
                     no_sources_package,
+                    sources_package,
                 },
         } = self;
 
@@ -514,6 +519,7 @@ impl IntoPipOptions for ResolverInstallerArgs {
             } else {
                 Some(no_sources_package)
             },
+            sources_package,
             ..index_args.into_pip_options(configured_indexes)?
         })
     }
@@ -706,10 +712,12 @@ pub(crate) fn resolver_installer_options(
                 compile_bytecode,
                 no_compile_bytecode,
             },
-        sources: SourcesArgs {
-            no_sources,
-            no_sources_package,
-        },
+        sources:
+            SourcesArgs {
+                no_sources,
+                no_sources_package,
+                sources_package,
+            },
     } = resolver_installer_args;
 
     let BuildOptionsArgs {
@@ -786,6 +794,7 @@ pub(crate) fn resolver_installer_options(
         } else {
             Some(no_sources_package)
         },
+        sources_package,
         torch_backend: None,
     }
     .relative_to(&env::current_dir()?)

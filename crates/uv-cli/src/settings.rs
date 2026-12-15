@@ -4507,7 +4507,10 @@ fn apply_resolver_installer_env_defaults(
 
     configured.no_sources_package = package_defaults(
         options.no_sources.or(configured.no_sources),
-        options.no_sources_package.as_deref(),
+        options
+            .no_sources_package
+            .as_deref()
+            .or(options.sources_package.as_deref()),
         environment.no_sources_package.clone(),
         configured.no_sources_package,
     );
@@ -4664,6 +4667,7 @@ impl PipSettings {
             verify_hashes,
             no_sources,
             no_sources_package,
+            sources_package: _,
             upgrade,
             upgrade_package,
             reinstall,
@@ -5013,6 +5017,7 @@ impl PipSettings {
                 args.no_sources_package
                     .combine(no_sources_package)
                     .unwrap_or_default(),
+                args.sources_package.unwrap_or_default(),
             ),
             strict: args.strict.combine(strict).unwrap_or_default(),
             upgrade: Upgrade::from_args(

@@ -9,12 +9,11 @@ use uv_normalize::{GroupName, PackageName};
 use uv_workspace::dependency_groups::FlatDependencyGroups;
 use uv_workspace::pyproject::{Sources, ToolUvSources};
 use uv_workspace::{
-    DiscoveryOptions, MemberDiscovery, VirtualProject, WorkspaceCache, WorkspaceError,
-    WorkspaceErrorKind,
+    DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceError, WorkspaceErrorKind,
 };
 
 use crate::metadata::lowering::ProjectIndexes;
-use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError};
+use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError, member_discovery};
 
 /// Like [`crate::RequiresDist`] but only supporting dependency-groups.
 ///
@@ -79,11 +78,7 @@ impl SourcedDependencyGroups {
                     .expect("git checkout has a parent")
                     .to_path_buf()
             }),
-            members: if no_sources.is_none() {
-                MemberDiscovery::default()
-            } else {
-                MemberDiscovery::None
-            },
+            members: member_discovery(&no_sources),
         };
 
         // The subsequent API takes an absolute path to the dir the pyproject is in
@@ -99,7 +94,7 @@ impl SourcedDependencyGroups {
             FlatDependencyGroups::from_pyproject_toml(project.root(), project.pyproject_toml())?;
 
         // Early return if all sources are disabled
-        if matches!(no_sources, NoSources::All) {
+        if no_sources.all() {
             return Ok(Self {
                 name: project.project_name().cloned(),
                 dependency_groups: dependency_groups

@@ -102,7 +102,7 @@ impl Pep723ItemRef<'_> {
     /// Collect any `tool.uv.index` from the script.
     pub fn indexes(&self, source_strategy: &NoSources) -> &[uv_distribution_types::Index] {
         match source_strategy {
-            NoSources::None | NoSources::Packages(_) => self
+            NoSources::None | NoSources::Packages(_) | NoSources::AllExcept(_) => self
                 .metadata()
                 .tool
                 .as_ref()
@@ -127,10 +127,10 @@ impl Pep723ItemRef<'_> {
         match source_strategy {
             NoSources::None => Cow::Borrowed(sources),
             NoSources::All => Cow::Borrowed(&EMPTY),
-            NoSources::Packages(packages) => Cow::Owned(
+            NoSources::Packages(_) | NoSources::AllExcept(_) => Cow::Owned(
                 sources
                     .iter()
-                    .filter(|(name, _)| !packages.contains(name))
+                    .filter(|(name, _)| !source_strategy.for_package(name))
                     .map(|(name, sources)| (name.clone(), sources.clone()))
                     .collect(),
             ),
