@@ -1557,6 +1557,51 @@ fn tool_run_reuses_cli_build_default() -> Result<()> {
     Ok(())
 }
 
+/// Older versions of `uvx` distinguish an empty list from a missing option.
+/// With no other options, the empty list is the only reason to write the table.
+#[test]
+fn tool_run_reuses_empty_source_list() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-sources-package = []")?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-sources-package"].to_string(), @"[]");
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-sources-package"].to_string(), @"[]");
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// Older versions of `uvx` expect the CLI list in `tool.options` even when
 /// the environment excludes other packages. Upgrades still need both lists.
 #[test]
