@@ -415,17 +415,23 @@ impl Tool {
             }
         }
 
-        if self.options != ToolOptions::default()
-            || self.build_defaults.reset_no_build
-            || self.build_defaults.reset_no_binary
+        let serialized =
+            serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
+        let Value::InlineTable(serialized) = serialized else {
+            return Err(toml_edit::ser::Error::Custom(
+                "Expected an inline table".to_string(),
+            ));
+        };
+        // Without CLI metadata, readers infer overrides from overlapping lists
+        // in older receipts. An inactive name can appear on both lists even
+        // when the user never overrode a restriction.
+        if rules == &ToolBuildRules::default()
+            && serialized.contains_key("no-build-package")
+            && serialized.contains_key("no-binary-package")
         {
-            let serialized =
-                serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
-            let Value::InlineTable(serialized) = serialized else {
-                return Err(toml_edit::ser::Error::Custom(
-                    "Expected an inline table".to_string(),
-                ));
-            };
+            table.insert("build-overrides", value(Array::new()));
+        }
+        if !serialized.is_empty() {
             table.insert("options", Item::Table(serialized.into_table()));
         }
 
