@@ -45,8 +45,6 @@ impl InstallError {
 pub enum RequestedPackages {
     /// Skip writing installer metadata.
     Disabled,
-    /// Mark every installed wheel as requested.
-    All,
     /// Mark only the direct requirements of the resolution.
     Direct(FxHashSet<PackageName>),
 }
@@ -70,7 +68,6 @@ impl RequestedPackages {
     fn metadata_for(&self, name: &PackageName) -> InstallerMetadata {
         match self {
             Self::Disabled => InstallerMetadata::Disabled,
-            Self::All => InstallerMetadata::Direct,
             Self::Direct(names) if names.contains(name) => InstallerMetadata::Direct,
             Self::Direct(_) => InstallerMetadata::Transitive,
         }
