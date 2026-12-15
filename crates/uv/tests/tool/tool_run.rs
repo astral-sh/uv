@@ -889,6 +889,47 @@ fn tool_run_reuses_package_overrides_after_upgrade() -> Result<()> {
     Ok(())
 }
 
+/// Older receipts can name a package under a global wheel ban even when the
+/// user explicitly required a wheel for that package.
+#[test]
+fn tool_run_reuses_legacy_build_exception() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build-package", "simple-launcher"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let file = context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml");
+    let mut receipt: toml::Value = toml::from_str(&context.read(&file))?;
+    let options = receipt["tool"]["options"]
+        .as_table_mut()
+        .context("missing tool options")?;
+    options.extend(toml::from_str::<toml::Table>(indoc! {r#"
+        no-binary = true
+        no-binary-package = ["simple-launcher"]
+        no-build-package = ["simple-launcher"]
+    "#})?);
+    file.write_str(&toml::to_string(&receipt)?)?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-binary"])
+        .args(["--no-build-package", "simple-launcher"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// Older receipts can include empty lists or multiple entries for the same package.
 #[test]
 fn tool_run_reuses_legacy_package_lists() -> Result<()> {
@@ -907,7 +948,9 @@ fn tool_run_reuses_legacy_package_lists() -> Result<()> {
         .temp_dir
         .child("tools/simple-launcher/uv-receipt.toml");
     let mut receipt: toml::Value = toml::from_str(&context.read(&file))?;
-    let options = receipt["tool"]["options"].as_table_mut().unwrap();
+    let options = receipt["tool"]["options"]
+        .as_table_mut()
+        .context("missing tool options")?;
     options.extend(toml::from_str::<toml::Table>(indoc! {r#"
         no-build-package = []
         no-binary-package = ["a", "a"]

@@ -1115,7 +1115,8 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
 }
 
 /// The upgrade requires a wheel for the tool and a source build for its new
-/// dependency. Both choices override configured restrictions at install time.
+/// dependency. Both choices override configured restrictions at install time,
+/// including the package named under the global build ban.
 #[test]
 fn tool_upgrade_retains_package_overrides() -> Result<()> {
     let index = old_tool_index();
@@ -1126,6 +1127,7 @@ fn tool_upgrade_retains_package_overrides() -> Result<()> {
     let bin_dir = context.temp_dir.child("bin");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-binary-package = ["python-dotenv"]
+        no-build = true
         no-build-package = ["a"]
     "#})?;
     context
@@ -1160,7 +1162,7 @@ fn tool_upgrade_retains_package_overrides() -> Result<()> {
 /// A source-only rule saved without a conflicting build ban must not authorize
 /// a source build after the user adds `UV_NO_BUILD_PACKAGE`.
 #[test]
-fn tool_upgrade_respects_new_build_restriction() -> Result<()> {
+fn tool_upgrade_respects_new_build_restriction() {
     let index = old_tool_index();
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
@@ -1192,14 +1194,12 @@ fn tool_upgrade_respects_new_build_restriction() -> Result<()> {
 
     hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
     ");
-
-    Ok(())
 }
 
 /// Adding a global build ban must not turn an inherited wheel ban into an
 /// exception for a package whose source builds the user explicitly disabled.
 #[test]
-fn tool_upgrade_respects_saved_build_restriction() -> Result<()> {
+fn tool_upgrade_respects_saved_build_restriction() {
     let index = old_tool_index();
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
@@ -1231,8 +1231,6 @@ fn tool_upgrade_respects_saved_build_restriction() -> Result<()> {
 
     hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
     ");
-
-    Ok(())
 }
 
 /// A package rule saved at install time still overrides the configured reset when
