@@ -27,9 +27,7 @@ use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::RequirementsSpecification;
-use uv_settings::{
-    BuildPackageOptions, Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
-};
+use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_tool::{InstalledTools, Tool};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
@@ -52,7 +50,6 @@ pub async fn upgrade(
     python_platform: Option<TargetTriple>,
     install_mirrors: PythonInstallMirrors,
     args: ResolverInstallerOptions,
-    build_packages: BuildPackageOptions,
     filesystem: ResolverInstallerOptions,
     client_builder: BaseClientBuilder<'_>,
     python_preference: PythonPreference,
@@ -144,7 +141,6 @@ pub async fn upgrade(
             printer,
             &installed_tools,
             &args,
-            &build_packages,
             &client_builder,
             cache,
             workspace_cache,
@@ -312,7 +308,6 @@ async fn upgrade_tool(
     printer: Printer,
     installed_tools: &InstalledTools,
     args: &ResolverInstallerOptions,
-    build_packages: &BuildPackageOptions,
     client_builder: &BaseClientBuilder<'_>,
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
@@ -354,10 +349,9 @@ async fn upgrade_tool(
         }
     }
 
-    let configured = receipt.combine(filesystem.clone());
     let options = args
         .clone()
-        .combine_with_build_packages(build_packages.clone(), configured);
+        .combine_with_defaults(receipt.combine(filesystem.clone()));
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();

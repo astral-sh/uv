@@ -714,36 +714,6 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
-/// Append environment entries for packages that the CLI doesn't already name.
-///
-/// `uvx` compares these lists verbatim with the installed tool's receipt. Adding a second
-/// copy of a CLI entry would make it resolve the tool by name instead of reusing it.
-fn combine_package_names(
-    cli: Option<Vec<PackageName>>,
-    mut environment: Option<Vec<PackageName>>,
-) -> Option<Vec<PackageName>> {
-    if let (Some(cli), Some(environment)) = (&cli, &mut environment) {
-        environment.retain(|name| !cli.contains(name));
-    }
-    cli.combine(environment)
-}
-
-/// Package restrictions from the environment, before applying any CLI overrides.
-#[derive(Debug, Clone)]
-pub struct BuildPackageOptions {
-    no_binary_package: Option<Vec<PackageName>>,
-    no_build_package: Option<Vec<PackageName>>,
-}
-
-impl EnvironmentOptions {
-    pub fn build_packages(&self) -> BuildPackageOptions {
-        BuildPackageOptions {
-            no_binary_package: self.no_binary_package.clone(),
-            no_build_package: self.no_build_package.clone(),
-        }
-    }
-}
-
 /// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
@@ -777,34 +747,41 @@ pub struct ResolverInstallerOptions {
     pub no_binary_package: Option<Vec<PackageName>>,
 }
 
+/// A named CLI restriction overrides the opposite restriction for that package.
+fn without_packages(
+    packages: Option<Vec<PackageName>>,
+    overrides: &[PackageName],
+) -> Option<Vec<PackageName>> {
+    let mut packages = packages?;
+    packages.retain(|name| !overrides.contains(name));
+    (!packages.is_empty()).then_some(packages)
+}
+
 impl ResolverInstallerOptions {
-    /// Combine CLI options with the environment and configuration, including any tool receipt.
+    /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.
     #[must_use]
-    pub fn combine_with_build_packages(
-        mut self,
-        mut environment: BuildPackageOptions,
-        configured: Self,
-    ) -> Self {
-        // A named CLI rule overrides the opposite environment rule unless an explicit
-        // `false` clears the list. Resolve conflicts before a global ban drops redundant
-        // names, or the inherited rule can turn one of those names into an exception.
-        if self.no_build.or(configured.no_build) != Some(false)
-            && let (Some(packages), Some(no_build)) =
-                (&mut environment.no_binary_package, &self.no_build_package)
+    pub fn combine_with_defaults(self, mut defaults: Self) -> Self {
+        // `--build` and `--binary` clear package lists from the same or lower priority.
+        // A saved `--build`, for example, must not clear a new `--no-build-package`.
+        if self.no_build != Some(false)
+            && let Some(names) = &self.no_build_package
         {
-            packages.retain(|name| !no_build.contains(name));
+            if defaults.no_build == Some(false) {
+                defaults.no_build = None;
+                defaults.no_build_package = None;
+            }
+            defaults.no_binary_package = without_packages(defaults.no_binary_package, names);
         }
-        if self.no_binary.or(configured.no_binary) != Some(false)
-            && let (Some(packages), Some(no_binary)) =
-                (&mut environment.no_build_package, &self.no_binary_package)
+        if self.no_binary != Some(false)
+            && let Some(names) = &self.no_binary_package
         {
-            packages.retain(|name| !no_binary.contains(name));
+            if defaults.no_binary == Some(false) {
+                defaults.no_binary = None;
+                defaults.no_binary_package = None;
+            }
+            defaults.no_build_package = without_packages(defaults.no_build_package, names);
         }
-        self.no_binary_package =
-            combine_package_names(self.no_binary_package, environment.no_binary_package);
-        self.no_build_package =
-            combine_package_names(self.no_build_package, environment.no_build_package);
-        self.combine(configured)
+        self.combine(defaults)
     }
 
     /// Resolve the [`ResolverInstallerOptions`] relative to the given root directory.
