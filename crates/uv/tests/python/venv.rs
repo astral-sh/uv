@@ -1817,7 +1817,13 @@ fn windows_shims() -> Result<()> {
 
 #[test]
 fn verify_pyvenv_cfg() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_pyvenv_cfg_filters();
+    let context = uv_test::test_context!("3.12")
+        .with_pyvenv_cfg_filters()
+        // Without a minor-version link, version_info includes the patch number.
+        .with_filter((
+            r"version_info = 3\.12\.(?:\d+|\[X\])",
+            "version_info = 3.12",
+        ));
     let pyvenv_cfg = context.venv.child("pyvenv.cfg");
 
     context.venv.assert(predicates::path::is_dir());
