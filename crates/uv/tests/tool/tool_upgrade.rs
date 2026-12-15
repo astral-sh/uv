@@ -1280,6 +1280,94 @@ fn tool_upgrade_respects_saved_build_restriction() {
     ");
 }
 
+/// An environment restriction takes precedence over a file reset on both
+/// install and upgrade. Only the new release needs to build `a` from source.
+#[test]
+fn tool_upgrade_keeps_environment_restriction() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "a");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-build = false")?;
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build-package", "approved"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .args(["python-dotenv>=1", "--no-build-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
+/// Older updaters treat `no-binary-package` as permission to build from source
+/// under `--no-build`. The receipt must keep the conflict separately and restore
+/// it when a new release introduces a wheel-only dependency.
+#[test]
+fn tool_upgrade_restores_build_conflict() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["babel", "--no-build", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "setuptools")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "setuptools")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value = toml::from_str(&context.read("tools/babel/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["approved"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["setuptools"]"#);
+
+    let updated = new_tool_index();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("babel==2.13.1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade babel
+      cause: No solution found when resolving dependencies
+      cause: Because all versions of setuptools have no source distribution and babel==2.13.1 depends on setuptools, we can conclude that babel==2.13.1 cannot be used.
+             And because you require babel==2.13.1, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `setuptools` because using pre-built wheels is disabled for `setuptools` (i.e., with `--no-binary-package setuptools`)
+    ");
+
+    Ok(())
+}
+
 /// The saved `--binary` disables the environment's exception to `--no-build`.
 /// A new dependency available only as source cannot be installed on upgrade.
 #[test]

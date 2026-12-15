@@ -1098,9 +1098,9 @@ impl ToolInstallSettings {
             .or_else(|| environment.packages.no_binary_package.clone())
             .combine(configured.and_then(|options| options.no_binary_package.clone()));
         let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
+        let defaults = defaults.with_build_environment(&environment.packages);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
-        let defaults = defaults.with_build_environment(&environment.packages);
         let rules = args.build_rules(&defaults);
         let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;

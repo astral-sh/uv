@@ -399,38 +399,38 @@ async fn upgrade_tool(
     let mut defaults = filesystem.clone();
     defaults.no_build = receipt.no_build.or(defaults.no_build);
     defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
-    let reset_no_build = saved.reset_no_build || defaults.no_build == Some(false);
-    let reset_no_binary = saved.reset_no_binary || defaults.no_binary == Some(false);
 
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
-    if defaults.no_build == Some(false) {
-        defaults.no_build_package = None;
-        if let Some(names) = &mut receipt.no_build_package {
-            names.retain(|name| saved.rules.no_build_package.contains(name));
-            if !names.is_empty() {
-                defaults.no_build = None;
-            }
-        }
+    if defaults.no_build == Some(false)
+        && let Some(names) = &mut receipt.no_build_package
+    {
+        names.retain(|name| saved.rules.no_build_package.contains(name));
     }
-    if defaults.no_binary == Some(false) {
-        defaults.no_binary_package = None;
-        if let Some(names) = &mut receipt.no_binary_package {
-            names.retain(|name| saved.rules.no_binary_package.contains(name));
-            if !names.is_empty() {
-                defaults.no_binary = None;
-            }
-        }
+    if defaults.no_binary == Some(false)
+        && let Some(names) = &mut receipt.no_binary_package
+    {
+        names.retain(|name| saved.rules.no_binary_package.contains(name));
     }
     let mut defaults = defaults.with_build_environment(environment_options);
 
-    // A saved reset still applies outside the tool's named exceptions.
-    // Keep new environment rules from granting additional exceptions.
-    if saved.reset_no_build && args.no_build.is_none() {
+    // A package list from the environment supersedes a file reset. Only save
+    // resets that still apply when the tool's own named rules are added.
+    let reset_no_build =
+        saved.reset_no_build || receipt.no_build.or(defaults.no_build) == Some(false);
+    let reset_no_binary =
+        saved.reset_no_binary || receipt.no_binary.or(defaults.no_binary) == Some(false);
+    let saved_no_build = receipt.no_build_package.as_deref().unwrap_or_default();
+    let saved_no_binary = receipt.no_binary_package.as_deref().unwrap_or_default();
+    if (saved.reset_no_build && args.no_build.is_none())
+        || (defaults.no_build == Some(false) && !saved_no_build.is_empty())
+    {
         defaults.no_build = None;
         defaults.no_build_package = None;
     }
-    if saved.reset_no_binary && args.no_binary.is_none() {
+    if (saved.reset_no_binary && args.no_binary.is_none())
+        || (defaults.no_binary == Some(false) && !saved_no_binary.is_empty())
+    {
         defaults.no_binary = None;
         defaults.no_binary_package = None;
     }
@@ -438,8 +438,6 @@ async fn upgrade_tool(
     // Only repeat overrides the user explicitly made. An inherited source-only
     // rule must not silently override a new `UV_NO_BUILD_PACKAGE` restriction.
     // A CLI reset or a switch to the opposite format cancels the saved override.
-    let saved_no_build = receipt.no_build_package.as_deref().unwrap_or_default();
-    let saved_no_binary = receipt.no_binary_package.as_deref().unwrap_or_default();
     let cli_no_build = args.no_build_package.as_deref().unwrap_or_default();
     let cli_no_binary = args.no_binary_package.as_deref().unwrap_or_default();
     let mut build_overrides = saved.rules.overrides.clone();
