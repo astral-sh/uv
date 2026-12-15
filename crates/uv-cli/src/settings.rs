@@ -1085,10 +1085,24 @@ impl ToolInstallSettings {
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             &environment,
         );
+        // Older versions of `uvx` compare the receipt to the exact list of names
+        // from the CLI (or environment) followed by the configuration file.
+        let configured = filesystem.as_ref().map(|options| &options.top_level);
+        let no_build_package = args
+            .no_build_package
+            .clone()
+            .or_else(|| environment.no_build_package.clone())
+            .combine(configured.and_then(|options| options.no_build_package.clone()));
+        let no_binary_package = args
+            .no_binary_package
+            .clone()
+            .or_else(|| environment.no_binary_package.clone())
+            .combine(configured.and_then(|options| options.no_binary_package.clone()));
         let defaults = configured_resolver_installer_options(filesystem, &environment);
         let build_overrides = args.build_overrides(&defaults);
-        let options = args.combine_with_defaults(defaults);
+        let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
+        options.retain_receipt_lists(no_build_package, no_binary_package, &build_overrides);
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }

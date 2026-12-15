@@ -349,11 +349,13 @@ async fn upgrade_tool(
         }
     }
 
+    let saved = existing_tool_receipt.build_defaults();
+    receipt.apply_receipt_overrides(&saved.build_overrides);
+
     // Apply resets before adding the tool's own package rules. A configured
     // `no-binary = false`, for example, clears configured wheel bans but can't
     // undo a `--no-binary-package foo` saved by an install or upgrade.
     let mut defaults = filesystem.clone();
-    let saved = existing_tool_receipt.build_defaults();
     if saved.reset_no_build
         || (defaults.no_build == Some(false) && receipt.no_build_package.is_some())
     {

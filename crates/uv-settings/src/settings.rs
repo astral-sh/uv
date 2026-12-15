@@ -777,7 +777,60 @@ impl ResolverInstallerOptions {
         {
             overrides.extend(cli.iter().filter(|name| configured.contains(name)).cloned());
         }
+        if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package) {
+            overrides.retain(|name| !build.contains(name) || !binary.contains(name));
+        }
         overrides
+    }
+
+    /// Keep the exact input lists for older versions of `uvx` when they describe the
+    /// same restrictions. This includes repeated names and explicitly empty lists.
+    pub fn retain_receipt_lists(
+        &mut self,
+        no_build_package: Option<Vec<PackageName>>,
+        no_binary_package: Option<Vec<PackageName>>,
+        overrides: &BTreeSet<PackageName>,
+    ) {
+        let mut receipt = Self {
+            no_build: self.no_build,
+            no_binary: self.no_binary,
+            no_build_package: no_build_package.clone(),
+            no_binary_package: no_binary_package.clone(),
+            ..Self::default()
+        };
+        receipt.apply_receipt_overrides(overrides);
+
+        if self.no_build == Some(false) || self.no_build_package == receipt.no_build_package {
+            self.no_build_package = no_build_package;
+        }
+        if self.no_binary == Some(false) || self.no_binary_package == receipt.no_binary_package {
+            self.no_binary_package = no_binary_package;
+        }
+    }
+
+    /// Older versions of `uvx` expect the original lists even when a global flag
+    /// made some names inactive. Apply the saved resets and named exceptions
+    /// before using those lists as defaults for an upgrade.
+    pub fn apply_receipt_overrides(&mut self, overrides: &BTreeSet<PackageName>) {
+        if let (Some(build), Some(binary)) =
+            (&mut self.no_build_package, &mut self.no_binary_package)
+        {
+            if self.no_build == Some(true) && self.no_binary.is_none() {
+                build.retain(|name| !overrides.contains(name) || !binary.contains(name));
+            } else if self.no_binary == Some(true) && self.no_build.is_none() {
+                binary.retain(|name| !overrides.contains(name) || !build.contains(name));
+            }
+        }
+        self.no_build_package = normalize_package_names(
+            self.no_build_package
+                .take()
+                .filter(|_| self.no_build != Some(false)),
+        );
+        self.no_binary_package = normalize_package_names(
+            self.no_binary_package
+                .take()
+                .filter(|_| self.no_binary != Some(false)),
+        );
     }
 
     /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.

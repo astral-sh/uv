@@ -894,29 +894,26 @@ fn tool_run_reuses_package_overrides_after_upgrade() -> Result<()> {
 #[test]
 fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-binary = true
+        no-binary-package = ["simple-launcher"]
+    "#})?;
     let wheel = context
         .workspace_root
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
     context
         .tool_install()
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
         .args(["--offline", "--no-build-package", "simple-launcher"])
         .arg(wheel)
         .assert()
         .success();
 
-    let file = context
-        .temp_dir
-        .child("tools/simple-launcher/uv-receipt.toml");
-    let mut receipt: toml::Value = toml::from_str(&context.read(&file))?;
-    let options = receipt["tool"]["options"]
-        .as_table_mut()
-        .context("missing tool options")?;
-    options.extend(toml::from_str::<toml::Table>(indoc! {r#"
-        no-binary = true
-        no-binary-package = ["simple-launcher"]
-        no-build-package = ["simple-launcher"]
-    "#})?);
-    file.write_str(&toml::to_string(&receipt)?)?;
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["simple-launcher"]"#);
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-binary"])
@@ -934,28 +931,26 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
 #[test]
 fn tool_run_reuses_legacy_package_lists() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = []
+        no-binary-package = ["a"]
+    "#})?;
     let wheel = context
         .workspace_root
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
     context
         .tool_install()
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
         .args(["--offline", "--no-binary-package", "a"])
         .arg(wheel)
         .assert()
         .success();
 
-    let file = context
-        .temp_dir
-        .child("tools/simple-launcher/uv-receipt.toml");
-    let mut receipt: toml::Value = toml::from_str(&context.read(&file))?;
-    let options = receipt["tool"]["options"]
-        .as_table_mut()
-        .context("missing tool options")?;
-    options.extend(toml::from_str::<toml::Table>(indoc! {r#"
-        no-build-package = []
-        no-binary-package = ["a", "a"]
-    "#})?);
-    file.write_str(&toml::to_string(&receipt)?)?;
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @"[]");
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a", "a"]"#);
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "simple_launcher"])
