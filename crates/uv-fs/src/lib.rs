@@ -719,7 +719,9 @@ async fn persist_with_retry(
 
         // `persist` takes ownership of the file and returns it on failure so we can retry.
         loop {
-            let Err(err) = file.persist(to) else {
+            let path = to.to_owned();
+            let persist = tokio::task::spawn_blocking(move || file.persist(path).map(drop));
+            let Err(err) = persist.await? else {
                 return Ok(());
             };
 
