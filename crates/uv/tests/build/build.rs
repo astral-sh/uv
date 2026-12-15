@@ -2219,8 +2219,8 @@ fn build_requirement_hash_on_prerelease_python() -> Result<()> {
     Ok(())
 }
 
-/// Both builds add the same URL hash to the build constraints. They can share
-/// the registry listing, metadata, and prepared wheel for the backend.
+/// Both builds add the same URL hash to the build constraints. They can
+/// reuse the prepared backend wheel even when the HTTP cache cannot store it.
 #[tokio::test]
 async fn build_reuses_backend_with_matching_url_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -2241,7 +2241,7 @@ async fn build_reuses_backend_with_matching_url_hashes() -> Result<()> {
         .files(&[("shared/backend.py", backend)])
         .build();
     let server = MockServer::start().await;
-    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "no-store");
+    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "max-age=3600");
     Mock::given(path("/simple/shared/"))
         .respond_with(response.clone().set_body_raw(
             format!(r#"<a href="/{filename}" data-core-metadata="true">{filename}</a>"#),
@@ -2252,15 +2252,17 @@ async fn build_reuses_backend_with_matching_url_hashes() -> Result<()> {
         .await;
     Mock::given(path(format!("/{filename}.metadata")))
         .respond_with(
-            response
-                .clone()
-                .set_body_string("Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n"),
+            response.set_body_string("Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n"),
         )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(path(format!("/{filename}")))
-        .respond_with(response.set_body_bytes(wheel))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_bytes(wheel),
+        )
         .expect(1)
         .mount(&server)
         .await;
