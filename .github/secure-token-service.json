@@ -157,17 +157,7 @@
       "environment": "automations",
       "caller_ref": "refs/pull/*/merge",
       "caller_workflow": "ci.yml",
-      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@114670ce49a10b432d3fc6282dd9fcc5cfec6643",
-      "on": ["pull_request"],
-      "permissions": { "pull_requests": "write" },
-      "target": "uv"
-    },
-    {
-      "caller": "uv",
-      "environment": "automations",
-      "caller_ref": "refs/pull/*/merge",
-      "caller_workflow": "ci.yml",
-      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@d99aa1437edabb387bac29fdcafc20f53f97d9c4",
+      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@e3d054a0792b4a99979f920913d9647c1cd5cd09",
       "on": ["pull_request"],
       "permissions": { "pull_requests": "write" },
       "target": "uv"
