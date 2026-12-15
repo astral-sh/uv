@@ -179,7 +179,7 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         }
 
         // Get the parent PGID
-        let parent_pgid = getpgid(None).context("Failed to get current PID")?;
+        let parent_pgid = getpgid(None).context("Failed to get current process group ID")?;
         if let Some(child_pid) = *ChildPid::from(&handle) {
             debug!("Spawned child {child_pid} in process group {parent_pgid}");
         }
@@ -248,7 +248,7 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
                         // The terminal may have interrupted the child first.
                         // Let wait() report its exit status.
                         Err(Errno::ESRCH) => continue,
-                        Err(error) => return Err(error).context("Failed to get PID of child process"),
+                        Err(error) => return Err(error).context("Failed to get process group ID of child process"),
                     };
 
                     // If the pgid _differs_ from the parent, the child will not receive a SIGINT
