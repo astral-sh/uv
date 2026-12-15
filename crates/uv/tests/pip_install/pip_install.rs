@@ -12710,6 +12710,37 @@ fn resolve_derivation_chain() -> Result<()> {
     Ok(())
 }
 
+/// An inactive requirement on `idna` leaves it transitive, even though `anyio` installs it.
+#[test]
+fn requested_metadata() {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["anyio==3.0.0", "sniffio", "idna; python_version < '3'"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + anyio==3.0.0
+     + idna==3.6
+     + sniffio==1.3.1
+    ");
+
+    let site_packages = context.site_packages();
+    let anyio = site_packages.join("anyio-3.0.0.dist-info");
+    let sniffio = site_packages.join("sniffio-1.3.1.dist-info");
+    let idna = site_packages.join("idna-3.6.dist-info");
+
+    assert!(anyio.join("REQUESTED").is_file());
+    assert!(sniffio.join("REQUESTED").is_file());
+    assert!(idna.join("INSTALLER").is_file());
+    assert!(!idna.join("REQUESTED").exists());
+    assert!(!context.read(idna.join("RECORD")).contains("/REQUESTED,"));
+}
+
 /// Ensure that `UV_NO_INSTALLER_METADATA` env var is respected.
 #[test]
 fn respect_no_installer_metadata_env_var() {
@@ -12731,12 +12762,11 @@ fn respect_no_installer_metadata_env_var() {
 
     context.assert_command("import urllib3").success();
 
-    // Assert INSTALLER file was _not_ created.
-    let installer_file = context
-        .site_packages()
-        .join("urllib3-2.2.3.dist-info")
-        .join("INSTALLER");
-    assert!(!installer_file.exists());
+    let dist_info = context.site_packages().join("urllib3-2.2.1.dist-info");
+    assert!(dist_info.is_dir());
+
+    assert!(!dist_info.join("INSTALLER").exists());
+    assert!(!dist_info.join("REQUESTED").exists());
 }
 
 /// Check that we error if a source dist lies about its built wheel version.

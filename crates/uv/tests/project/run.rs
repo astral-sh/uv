@@ -5886,6 +5886,39 @@ fn exit_status_signal() -> Result<()> {
     Ok(())
 }
 
+/// Cached environments with identical wheels can have different direct requirements.
+#[test]
+fn run_with_requested_metadata() {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    let script = indoc! {r#"
+        from importlib.metadata import distribution
+
+        for name in ("anyio", "idna"):
+            if distribution(name).read_text("REQUESTED") is not None:
+                print(name)
+    "#};
+
+    uv_snapshot!(context.filters(), context.run()
+        .args(["--quiet", "--no-project", "--with", "anyio==3.0.0"])
+        .args(["python", "-c", script]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    anyio
+    ");
+
+    uv_snapshot!(context.filters(), context.run()
+        .args(["--quiet", "--no-project", "--with", "anyio==3.0.0,idna"])
+        .args(["python", "-c", script]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    anyio
+    idna
+    ");
+}
+
 #[test]
 fn run_repeated() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.13", "3.12"]);

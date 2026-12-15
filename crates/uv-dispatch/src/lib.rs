@@ -30,7 +30,9 @@ use uv_distribution_types::{
     PackageConfigSettings, Requirement, Resolution, SupportedVariantProperties, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
-use uv_installer::{InstallationStrategy, Installer, Plan, Planner, Preparer, SitePackages};
+use uv_installer::{
+    InstallationStrategy, Installer, Plan, Planner, Preparer, RequestedPackages, SitePackages,
+};
 use uv_preview::Preview;
 use uv_pypi_types::Conflicts;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
@@ -579,7 +581,7 @@ impl BuildContext for BuildDispatch<'_> {
             wheels = Installer::new(venv, self.preview)
                 .with_link_mode(self.link_mode)
                 .with_cache(self.cache)
-                .install(wheels)
+                .install(wheels, RequestedPackages::from_resolution(resolution, true))
                 .await
                 .map_err(BuildDispatchError::InstallBuildDependencies)?;
         }
