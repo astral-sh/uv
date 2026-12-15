@@ -164,7 +164,7 @@ pub trait Installable<'lock> {
             &roots,
             group_root,
             true,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -234,7 +234,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         roots: &[&Package],
         group_root: Option<&Package>,
         include_manifest: bool,
-        selection_context: DependencySelectionContext<'lock>,
+        selected_dependency: Option<&SelectedDependency<'lock>>,
         marker_env: &ResolverMarkerEnvironment,
         tags: &Tags,
         extras: &ExtrasSpecificationWithDefaults,
@@ -259,6 +259,10 @@ trait InstallableExt<'lock>: Installable<'lock> {
         let root = petgraph.add_node(Node::Root);
         let mut direct = FxHashSet::default();
 
+        let selection_context = selected_dependency.map_or(
+            DependencySelectionContext::None,
+            SelectedDependency::context,
+        );
         match selection_context {
             DependencySelectionContext::None => {}
             DependencySelectionContext::Production(project) => {
@@ -334,15 +338,22 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
             // Add an edge from the root.
             petgraph.add_edge(root, index, Edge::Prod);
-            direct.insert(index);
 
             // Push the package onto the queue.
             initialized_roots.push((dist, package_index, index, root_kind));
         }
 
         // Add the workspace dependencies to the queue.
+        let mut projects = FxHashSet::default();
         for (dist, package_index, index, root_kind) in initialized_roots {
+            // When a workspace member is selected as a tool, its dependencies are transitive.
+            let is_project = selected_dependency.is_none() && self.lock().is_workspace_member(dist);
             if root_kind == InstallableRootKind::Production && groups.prod() {
+                direct.insert(index);
+                if is_project {
+                    projects.insert(package_index);
+                }
+
                 // Push its dependencies onto the queue.
                 queue.push_back((package_index, None));
                 add_reachability(
@@ -431,6 +442,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     // satisfied, so we can safely drop the conflict marker.
                     Edge::Dev(group.clone()),
                 );
+                if is_project {
+                    direct.insert(dep_index);
+                }
 
                 // Persist any self-extras activated by this group dependency (e.g., a group
                 // that references `pkg[extra]`). Without this, conflict markers on transitive
@@ -746,6 +760,10 @@ trait InstallableExt<'lock>: Installable<'lock> {
 
         while let Some((package_index, extra)) = queue.pop_front() {
             let package = self.lock().package(package_index);
+            // Another package can activate an extra on a selected project. Only the
+            // project's own selected extras contribute direct dependencies.
+            let is_direct = projects.contains(&package_index)
+                && extra.is_none_or(|extra| extras.contains(extra));
             for dep in package_dependencies(package, extra) {
                 if validate_conflicts && dep.complexified_marker.has_conflict_marker() {
                     dependencies_for_conflict_validation.push((package, dep));
@@ -797,6 +815,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         Edge::Prod
                     },
                 );
+                if is_direct {
+                    direct.insert(dep_index);
+                }
 
                 // Push its dependencies on the queue.
                 if seen.insert((dep.index, None)) {
@@ -939,7 +960,7 @@ impl Lock {
             &[package],
             None,
             false,
-            dependency.context(),
+            Some(dependency),
             marker_env,
             tags,
             &extras,
@@ -1004,7 +1025,7 @@ impl Lock {
             &concrete_roots,
             None,
             false,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -1542,7 +1563,7 @@ provides-extras = ["cli"]
             &[project],
             Some(group_root),
             false,
-            DependencySelectionContext::None,
+            None,
             &DARWIN_MARKERS,
             &TAGS,
             &extras,
@@ -1555,6 +1576,11 @@ provides-extras = ["cli"]
         assert!(
             resolution
                 .distributions()
+                .any(|distribution| distribution.name() == group_root.name())
+        );
+        assert!(
+            !resolution
+                .direct_dependencies()
                 .any(|distribution| distribution.name() == group_root.name())
         );
     }

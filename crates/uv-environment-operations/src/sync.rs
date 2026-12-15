@@ -343,14 +343,6 @@ pub async fn sync_from_lock(
     )
     .await?;
 
-    // The root of a project lock points to workspace members, so its edges alone
-    // don't identify the dependencies requested by those projects.
-    let requested = if installer_metadata && !matches!(target, InstallTarget::Script { .. }) {
-        RequestedPackages::All
-    } else {
-        RequestedPackages::from_resolution(&resolution, installer_metadata)
-    };
-
     // Sync the environment.
     let changelog = installation_plan
         .execute(
@@ -368,7 +360,7 @@ pub async fn sync_from_lock(
             cache,
             venv,
             logger,
-            requested,
+            RequestedPackages::from_resolution(&resolution, installer_metadata),
             dry_run,
             printer,
             preview,
