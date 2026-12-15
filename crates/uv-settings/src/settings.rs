@@ -714,6 +714,20 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
+/// Append environment entries for packages that the CLI doesn't already name.
+///
+/// `uvx` compares these lists verbatim with the installed tool's receipt. Adding a second
+/// copy of a CLI entry would make it resolve the tool by name instead of reusing it.
+fn combine_package_names(
+    cli: Option<Vec<PackageName>>,
+    mut environment: Option<Vec<PackageName>>,
+) -> Option<Vec<PackageName>> {
+    if let (Some(cli), Some(environment)) = (&cli, &mut environment) {
+        environment.retain(|name| !cli.contains(name));
+    }
+    cli.combine(environment)
+}
+
 /// Package restrictions from the environment, before applying any CLI overrides.
 #[derive(Debug, Clone)]
 pub struct BuildPackageOptions {
@@ -786,10 +800,10 @@ impl ResolverInstallerOptions {
         {
             packages.retain(|name| !no_binary.contains(name));
         }
-        self.no_binary_package = self
-            .no_binary_package
-            .combine(environment.no_binary_package);
-        self.no_build_package = self.no_build_package.combine(environment.no_build_package);
+        self.no_binary_package =
+            combine_package_names(self.no_binary_package, environment.no_binary_package);
+        self.no_build_package =
+            combine_package_names(self.no_build_package, environment.no_build_package);
         self.combine(configured)
     }
 

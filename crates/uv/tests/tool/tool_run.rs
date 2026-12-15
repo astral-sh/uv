@@ -681,6 +681,34 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
+/// Repeating a CLI restriction in the environment must still match the installed tool's receipt.
+#[test]
+fn tool_run_reuses_matching_package_restrictions() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // Without the installed tool, resolving the name requires the cache or network.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build-package", "a", "--no-binary-package", "b"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+}
+
 /// A migrated `index-url` must match the tool receipt even when the upstream has a name.
 #[test]
 fn tool_run_reuses_migrated_proxy_default() -> Result<()> {

@@ -5586,8 +5586,8 @@ fn sync_build_packages_combine_cli_and_environment() {
         .arg("--show-settings")
         .args(["--no-binary-package", "a"])
         .args(["--no-build-package", "c"])
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b c")
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a d"), @"");
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a b c")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a c d"), @"");
 }
 
 /// A cleared wheel restriction cannot override an inherited build ban.
