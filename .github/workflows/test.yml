@@ -96,13 +96,13 @@ jobs:
           sudo mount -t tmpfs -o size=256m tmpfs /tmpfs
           sudo chown "$(id -u):$(id -g)" /tmpfs
 
-      - name: "Create ext4 filesystem (65,000 links per file)"
+      - name: "Create minix filesystem (low hardlink limit)"
         run: |
-          truncate -s 64M /tmp/ext4.img
-          mkfs.ext4 -q /tmp/ext4.img
-          sudo mkdir /ext4
-          sudo mount -o loop /tmp/ext4.img /ext4
-          sudo chown "$(id -u):$(id -g)" /ext4
+          truncate -s 16M /tmp/minix.img
+          mkfs.minix /tmp/minix.img
+          sudo mkdir /minix
+          sudo mount -o loop /tmp/minix.img /minix
+          sudo chown "$(id -u):$(id -g)" /minix
 
       - name: "Cargo test"
         env:
@@ -112,7 +112,7 @@ jobs:
           UV_INTERNAL__TEST_COW_FS: /btrfs
           UV_INTERNAL__TEST_NOCOW_FS: /tmpfs
           UV_INTERNAL__TEST_ALT_FS: /tmpfs
-          UV_INTERNAL__TEST_LOWLINKS_FS: /ext4
+          UV_INTERNAL__TEST_LOWLINKS_FS: /minix
           # Write pending snapshots to a separate directory for artifact upload
           INSTA_UPDATE: new
           INSTA_PENDING_DIR: ${{ github.workspace }}/pending-snapshots
