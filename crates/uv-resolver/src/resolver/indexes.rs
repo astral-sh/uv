@@ -55,6 +55,7 @@ impl Indexes {
             pins.add(requirement.as_ref(), index.clone());
         }
 
+        // Collect how different non-index-pinned requirements will be affected by forking.
         let mut fork_markers = BTreeSet::new();
         // Limit index forks to workspace locks so `uv pip compile --universal`
         // doesn't lose hashes when it merges the same package version from
