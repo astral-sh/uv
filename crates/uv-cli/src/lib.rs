@@ -4939,7 +4939,7 @@ pub struct AuditArgs {
     ///
     /// May be provided multiple times.
     #[arg(long, value_delimiter = ' ', value_hint = ValueHint::Other)]
-    pub no_group: Vec<GroupName>,
+    pub no_group: Option<Vec<GroupName>>,
 
     /// Don't audit dependency groups unless explicitly requested.
     ///
@@ -6660,7 +6660,7 @@ pub struct ProjectDependencyGroupsArgs<const CHECKS_CONFLICTS: bool = false> {
     ///
     /// May be provided multiple times.
     #[arg(long, value_delimiter = ' ', value_hint = ValueHint::Other)]
-    no_group: Vec<GroupName>,
+    no_group: Option<Vec<GroupName>>,
 
     /// Ignore the default dependency groups.
     ///

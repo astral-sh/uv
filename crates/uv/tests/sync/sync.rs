@@ -5716,8 +5716,7 @@ fn sync_exclude_group_with_environment_variable() -> Result<()> {
     Checked 4 packages in [TIME]
     ");
 
-    // Test that CLI flag takes precedence over environment variable
-    // When --no-group is used on CLI, it overrides UV_NO_GROUP env var
+    // Splitting the exclusions between the CLI and environment selects the same groups.
     uv_snapshot!(context.filters(), context.sync()
         .arg("--group").arg("foo")
         .arg("--group").arg("bar")
@@ -5727,9 +5726,7 @@ fn sync_exclude_group_with_environment_variable() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 7 packages in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + certifi==2024.2.2
+    Checked 4 packages in [TIME]
     ");
 
     Ok(())
