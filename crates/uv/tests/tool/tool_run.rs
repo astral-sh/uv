@@ -792,6 +792,55 @@ fn tool_run_reuses_package_restrictions_after_upgrade() -> Result<()> {
     Ok(())
 }
 
+/// Older versions of `uvx` compare the exact upgrade inputs, even when a
+/// global option makes the package list inactive.
+#[test]
+fn tool_run_reuses_upgraded_package_lists() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build-package", "a"])
+        .args(["--no-binary-package", "b"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["c"]
+        no-binary-package = ["d"]
+    "#})?;
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "x")
+        .args(["--binary", "--no-binary-package", "y"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["x", "a", "c"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["y", "b", "d"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .args(["--no-build-package", "x", "--no-build-package", "a"])
+        .args(["--binary", "--no-binary-package", "y", "--no-binary-package", "b"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// A configured reset and an absent build ban both permit builds when no named
 /// restrictions remain. `uvx` should reuse the installed tool in either case.
 #[test]

@@ -1097,7 +1097,12 @@ impl ToolInstallSettings {
             .clone()
             .or_else(|| environment.no_binary_package.clone())
             .combine(configured.and_then(|options| options.no_binary_package.clone()));
-        let defaults = configured_resolver_installer_options(filesystem, &environment);
+        // A global CLI flag can supersede a file reset. Resolve it before the
+        // reset discards the configured names that the tool overrides.
+        let mut defaults = filesystem_resolver_installer_options(filesystem, &environment);
+        defaults.no_build = args.no_build.or(defaults.no_build);
+        defaults.no_binary = args.no_binary.or(defaults.no_binary);
+        let defaults = defaults.with_build_environment(&environment);
         let build_rules = args.build_rules(&defaults);
         let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;

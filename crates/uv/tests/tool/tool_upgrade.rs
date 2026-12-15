@@ -1115,8 +1115,8 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
 }
 
 /// The upgrade requires a wheel for the tool and a source build for its new
-/// dependency. Both choices override configured restrictions at install time,
-/// including the package named under the global build ban.
+/// dependency. The CLI build ban overrides the file reset, so the exception
+/// for `a` must also override the file's package restriction on later upgrades.
 #[test]
 fn tool_upgrade_retains_package_overrides() -> Result<()> {
     let index = old_tool_index();
@@ -1127,12 +1127,13 @@ fn tool_upgrade_retains_package_overrides() -> Result<()> {
     let bin_dir = context.temp_dir.child("bin");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         no-binary-package = ["python-dotenv"]
-        no-build = true
+        no-build = false
         no-build-package = ["a"]
     "#})?;
     context
         .tool_install()
-        .arg("python-dotenv")
+        .args(["python-dotenv", "--no-build"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
         .args(["--no-build-package", "python-dotenv"])
         .args(["--no-binary-package", "a"])
         .arg("--index-url")

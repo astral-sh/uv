@@ -303,6 +303,26 @@ impl Hinted for ToolUpgradeError {
     }
 }
 
+/// Older versions of `uvx` expect the CLI list (or the environment list if
+/// omitted), followed by the receipt and configuration. Repeating the same
+/// upgrade should not append names to the receipt indefinitely.
+fn upgraded_package_list(
+    requested: Option<Vec<PackageName>>,
+    saved: Option<Vec<PackageName>>,
+    configured: Option<Vec<PackageName>>,
+) -> Option<Vec<PackageName>> {
+    if let Some(names) = &saved
+        && requested
+            .iter()
+            .chain(&configured)
+            .flatten()
+            .all(|name| names.contains(name))
+    {
+        return saved;
+    }
+    requested.combine(saved).combine(configured)
+}
+
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -355,15 +375,27 @@ async fn upgrade_tool(
     }
 
     let saved = existing_tool_receipt.build_defaults();
-    let no_build_package = receipt.no_build_package.clone();
-    let no_binary_package = receipt.no_binary_package.clone();
+    let no_build_package = upgraded_package_list(
+        args.no_build_package
+            .clone()
+            .or_else(|| environment_options.no_build_package.clone()),
+        receipt.no_build_package.clone(),
+        filesystem.no_build_package.clone(),
+    );
+    let no_binary_package = upgraded_package_list(
+        args.no_binary_package
+            .clone()
+            .or_else(|| environment_options.no_binary_package.clone()),
+        receipt.no_binary_package.clone(),
+        filesystem.no_binary_package.clone(),
+    );
     receipt.apply_receipt_overrides(&saved.rules.overrides);
 
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
     let mut defaults = filesystem.clone();
-    defaults.no_build = receipt.no_build.or(defaults.no_build);
-    defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
+    defaults.no_build = args.no_build.or(receipt.no_build).or(defaults.no_build);
+    defaults.no_binary = args.no_binary.or(receipt.no_binary).or(defaults.no_binary);
     if saved.reset_no_build {
         defaults.no_build = None;
         defaults.no_build_package = None;

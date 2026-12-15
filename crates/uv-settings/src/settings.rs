@@ -810,7 +810,7 @@ impl ResolverInstallerOptions {
 
         // When both CLI lists name a package, both restrictions apply.
         for name in rules.no_build_package.difference(&rules.no_binary_package) {
-            if defaults.no_binary != Some(false)
+            if self.no_binary.or(defaults.no_binary) != Some(false)
                 && defaults
                     .no_binary_package
                     .as_ref()
@@ -820,7 +820,7 @@ impl ResolverInstallerOptions {
             }
         }
         for name in rules.no_binary_package.difference(&rules.no_build_package) {
-            if defaults.no_build != Some(false)
+            if self.no_build.or(defaults.no_build) != Some(false)
                 && defaults
                     .no_build_package
                     .as_ref()
