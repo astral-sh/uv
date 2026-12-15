@@ -2670,11 +2670,7 @@ impl ToolReceiptLists {
 
     /// Only keep a compatible spelling if reading it back applies the same rules.
     #[must_use]
-    pub fn for_options(
-        mut self,
-        options: &ResolverInstallerOptions,
-        overrides: &BTreeSet<PackageName>,
-    ) -> Self {
+    fn for_options(mut self, options: &ToolOptions, overrides: &BTreeSet<PackageName>) -> Self {
         let effective = self
             .clone()
             .into_effective(options.no_build, options.no_binary, overrides);
@@ -2828,7 +2824,11 @@ impl ToolBuildDefaults {
     pub fn receipt_options(&self, options: ToolOptions) -> (ToolOptionsWire, ToolBuildMetadata) {
         let mut conflicts = options.legacy_build_overrides();
         conflicts.retain(|name| !self.rules.overrides.contains(name));
-        let mut options = ToolOptionsWire::from_options(options, &self.receipt_lists);
+        let lists = self
+            .receipt_lists
+            .clone()
+            .for_options(&options, &self.rules.overrides);
+        let mut options = ToolOptionsWire::from_options(options, lists);
         if !conflicts.is_empty() {
             let (exceptions, original) = if options.no_build == Some(true) {
                 (
@@ -3061,7 +3061,7 @@ impl ToolOptions {
 
 impl ToolOptionsWire {
     /// Only the wire representation uses the original package lists.
-    fn from_options(value: ToolOptions, lists: &ToolReceiptLists) -> Self {
+    fn from_options(value: ToolOptions, lists: ToolReceiptLists) -> Self {
         let (exclude_newer, exclude_newer_span) = match &value.exclude_newer {
             Some(ExcludeNewerOverride::Disabled) => (Some(ExcludeNewerOverride::Disabled), None),
             Some(ExcludeNewerOverride::Enabled(value)) => match value.as_ref() {
@@ -3104,9 +3104,9 @@ impl ToolOptionsWire {
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
-            no_build_package: lists.build_restrictions.clone(),
+            no_build_package: lists.build_restrictions,
             no_binary: value.no_binary,
-            no_binary_package: lists.wheel_restrictions.clone(),
+            no_binary_package: lists.wheel_restrictions,
             torch_backend: value.torch_backend,
         }
     }

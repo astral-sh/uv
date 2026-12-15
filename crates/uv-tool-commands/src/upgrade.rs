@@ -460,7 +460,7 @@ async fn upgrade_tool(
     let build_defaults = ToolBuildDefaults {
         reset_no_build: reset_no_build && options.no_build.is_none(),
         reset_no_binary: reset_no_binary && options.no_binary.is_none(),
-        receipt_lists: receipt_lists.for_options(&options, &rules.overrides),
+        receipt_lists,
         rules,
     };
     build_defaults.apply_new_global_bans(existing_tool_receipt.options(), &mut options);
