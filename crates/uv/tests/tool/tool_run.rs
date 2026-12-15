@@ -682,6 +682,60 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
+/// `basic-package` is installed only in the isolated build environment. A
+/// restriction on it can change whether the tool can be built at all.
+#[test]
+fn tool_run_checks_build_dependencies() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let project = context.temp_dir.child("tool");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "simple-launcher"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["basic-package"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [tool.uv.sources]
+        basic-package = { path = "basic_package-0.1.0-py3-none-any.whl" }
+    "#})?;
+    let links = context.workspace_root.join("test/links");
+    let dependency = "basic_package-0.1.0-py3-none-any.whl";
+    fs_err::copy(links.join(dependency), project.child(dependency))?;
+    let launcher = "simple_launcher-0.1.0-py3-none-any.whl";
+    fs_err::copy(links.join(launcher), project.child(launcher))?;
+    project.child("backend.py").write_str(indoc! {r#"
+        import shutil
+        from pathlib import Path
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            wheel = Path(__file__).with_name("simple_launcher-0.1.0-py3-none-any.whl")
+            shutil.copy(wheel, wheel_directory)
+            return wheel.name
+    "#})?;
+    context
+        .tool_install()
+        .args(["--offline", "./tool"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--from", "./tool"])
+        .args(["--no-binary-package", "basic-package"])
+        .arg("simple_launcher"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to build `simple-launcher @ file://[TEMP_DIR]/tool`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: A path dependency points to a wheel which conflicts with `--no-binary`: file://[TEMP_DIR]/tool/basic_package-0.1.0-py3-none-any.whl
+    ");
+
+    Ok(())
+}
+
 /// Repeating CLI or config restrictions in the environment still matches the tool's receipt.
 #[test]
 fn tool_run_reuses_matching_package_restrictions() -> Result<()> {

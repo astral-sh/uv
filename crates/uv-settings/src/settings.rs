@@ -16,9 +16,9 @@ use uv_configuration::{
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
-    Index, IndexLocations, IndexUrl, IndexUrlError, MinimumLibcVersion, Origin,
-    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex, StaticMetadata,
-    SupportedVariantProperties,
+    Index, IndexLocations, IndexUrl, IndexUrlError, InstalledDist, MinimumLibcVersion, Name,
+    Origin, PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex,
+    StaticMetadata, SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
@@ -2786,14 +2786,14 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Compare package restrictions only for installed distributions. Resolving a
-    /// tool again for a package it does not use can select a registry package
-    /// with the same name as a locally installed wheel.
+    /// For prebuilt wheels, compare restrictions only for installed packages.
+    /// Resolving an unrelated change can select a registry package with the
+    /// same name as a locally installed wheel.
     pub fn matches_for_reuse<'a>(
         self,
         receipt: &Self,
         overrides: &BTreeSet<PackageName>,
-        mut installed: impl Iterator<Item = &'a PackageName>,
+        mut installed: impl Iterator<Item = &'a InstalledDist>,
     ) -> bool {
         if &self == receipt && overrides.is_empty() {
             return true;
@@ -2801,7 +2801,13 @@ impl ToolOptions {
         let (options, build) = self.split_package_options(&BTreeSet::new());
         let (saved, saved_build) = receipt.clone().split_package_options(overrides);
         options == saved
-            && installed.all(|name| {
+            && installed.all(|dist| {
+                // Isolated build dependencies are absent from the installed
+                // environment, so a source build needs the full set of rules.
+                if dist.build_info().is_some() {
+                    return build == saved_build;
+                }
+                let name = dist.name();
                 build.no_build_package(name) == saved_build.no_build_package(name)
                     && build.no_binary_package(name) == saved_build.no_binary_package(name)
             })
