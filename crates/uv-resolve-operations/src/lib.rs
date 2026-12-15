@@ -99,7 +99,7 @@ pub async fn resolve(
     excludes: Vec<ExcludeDependency>,
     source_trees: Vec<SourceTree>,
     mut project: Option<PackageName>,
-    workspace_members: BTreeMap<PackageName, RequirementSource>,
+    workspace_members: Option<BTreeMap<PackageName, RequirementSource>>,
     extras: &ExtrasSpecification,
     groups: &BTreeMap<PathBuf, DependencyGroups>,
     preferences: Vec<Preference>,
