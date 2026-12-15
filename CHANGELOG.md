@@ -6,40 +6,29 @@ Released on 2026-12-15.
 
 ### Enhancements
 
-- Add `--variants-target` to specify supported wheel variant properties ([#23527](https://github.com/astral-sh/uv/pull/23527))
-- Add `python-version` to `pyvenv.cfg` for PEP 838 ([#20569](https://github.com/astral-sh/uv/pull/20569))
-- Support installing wheels without a `RECORD` file ([#23634](https://github.com/astral-sh/uv/pull/23634))
+- Write the PEP 838 `python-version` key when creating virtual environments ([astral-sh/uv#20569](https://github.com/astral-sh/uv/pull/20569))
+- Install wheels that omit a `RECORD` file by generating one from their contents ([astral-sh/uv#23634](https://github.com/astral-sh/uv/pull/23634))
+
+### Preview features
+
+- Use `--variants-target` with `wheel-variants` to select variants for another machine from a TOML file of its supported properties ([astral-sh/uv#23527](https://github.com/astral-sh/uv/pull/23527))
+- Use host-compatible wheels for build requirements when installing tools with `tool-install-locks` ([astral-sh/uv#23742](https://github.com/astral-sh/uv/pull/23742))
 
 ### Performance
 
-- Reuse the resolved platform when installing binaries ([#23738](https://github.com/astral-sh/uv/pull/23738))
+- Speed up Ruff and ty binary installation by reusing the resolved platform ([astral-sh/uv#23738](https://github.com/astral-sh/uv/pull/23738))
 
 ### Bug fixes
 
-- Accept a trailing comma in `uv-pep440` version specifiers ([#23775](https://github.com/astral-sh/uv/pull/23775))
-- Fix reversed `~=` comparisons in version markers ([#23741](https://github.com/astral-sh/uv/pull/23741))
-- Isolate universal tool resolution from build requirements ([#23742](https://github.com/astral-sh/uv/pull/23742))
-- Use resolver markers when collecting build dependency hashes ([#23745](https://github.com/astral-sh/uv/pull/23745))
-- Wait on `uv run` child after a `SIGINT` if the child was already killed ([#23602](https://github.com/astral-sh/uv/pull/23602))
+- Reject mismatched URL hashes for build dependencies selected by version markers on prerelease Python versions ([astral-sh/uv#23745](https://github.com/astral-sh/uv/pull/23745))
+- Evaluate reversed `~=` comparisons in Python version markers correctly ([astral-sh/uv#23741](https://github.com/astral-sh/uv/pull/23741))
+- Wait for an `uv run` child after Ctrl-C has already terminated it instead of reporting a process lookup error on macOS and other Unix platforms ([astral-sh/uv#23602](https://github.com/astral-sh/uv/pull/23602))
+- Accept a single trailing comma in version specifiers, including `Requires-Python` metadata ([astral-sh/uv#23775](https://github.com/astral-sh/uv/pull/23775))
 
 ### Documentation
 
-- Clarify how `uv pip` treats the base Conda environment ([#23796](https://github.com/astral-sh/uv/pull/23796))
-- Document how uv combines `SSL_CERT_FILE` and `SSL_CERT_DIR` ([#23864](https://github.com/astral-sh/uv/pull/23864))
-
-### Other changes
-
-- Authenticate PR code quality review with OpenAI OIDC ([#23837](https://github.com/astral-sh/uv/pull/23837))
-- Authenticate bug reproduction and test creation with OpenAI OIDC ([#23851](https://github.com/astral-sh/uv/pull/23851))
-- Authenticate issue context updates with OpenAI OIDC ([#23850](https://github.com/astral-sh/uv/pull/23850))
-- Authenticate issue triage with OpenAI OIDC ([#23840](https://github.com/astral-sh/uv/pull/23840))
-- Authenticate pull request rebases with OpenAI OIDC ([#23863](https://github.com/astral-sh/uv/pull/23863))
-- Authenticate release preparation with OpenAI OIDC ([#23866](https://github.com/astral-sh/uv/pull/23866))
-- Authenticate the bug-fix job with OpenAI OIDC ([#23857](https://github.com/astral-sh/uv/pull/23857))
-- Authenticate workflow failure diagnosis with OpenAI OIDC ([#23820](https://github.com/astral-sh/uv/pull/23820))
-- Distinguish workspace locks from other resolutions in the resolver manifest ([#23830](https://github.com/astral-sh/uv/pull/23830))
-- Use checked-in Python download metadata for workflow failure diagnosis and CodSpeed imports ([#23708](https://github.com/astral-sh/uv/pull/23708))
-- Validate Codex results and reject embedded repositories in generated tests ([#23856](https://github.com/astral-sh/uv/pull/23856))
+- Clarify that `uv pip` treats Conda's base environment as a system installation and requires `--system` to modify it ([astral-sh/uv#23796](https://github.com/astral-sh/uv/pull/23796))
+- Document that uv combines `SSL_CERT_FILE` and `SSL_CERT_DIR`, while either non-empty variable replaces the default certificate roots ([astral-sh/uv#23864](https://github.com/astral-sh/uv/pull/23864))
 
 ## 0.13.15
 
