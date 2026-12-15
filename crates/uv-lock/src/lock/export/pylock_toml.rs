@@ -9,6 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
+use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use toml::Table as TomlTable;
 use toml_edit::{Array, ArrayOfTables, Item, Table, Value, value};
@@ -1193,6 +1194,7 @@ impl<'lock> PylockToml {
 
         // Add the root node.
         let root = graph.add_node(Node::Root);
+        let mut direct = FxHashSet::default();
         let mut active_packages = HashSet::new();
 
         for package in self.packages {
@@ -1377,9 +1379,10 @@ impl<'lock> PylockToml {
 
             let index = graph.add_node(dist);
             graph.add_edge(root, index, Edge::Prod);
+            direct.insert(index);
         }
 
-        Ok(Resolution::new(graph))
+        Ok(Resolution::new(graph, direct))
     }
 }
 
