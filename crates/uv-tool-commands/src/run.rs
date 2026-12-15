@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::path::Path;
@@ -43,7 +44,7 @@ use uv_requirements::{RequirementsSource, RequirementsSpecification};
 use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_shell::WindowsRunnable;
 use uv_static::EnvVars;
-use uv_tool::{InstalledTools, entrypoint_paths};
+use uv_tool::{InstalledTools, Tool, entrypoint_paths};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::WorkspaceCache;
 
@@ -746,6 +747,43 @@ impl std::fmt::Display for ToolRequirement {
     }
 }
 
+/// Read the installed packages only if the tool's settings permit reuse.
+/// A local tool resolved again by name can refer to a different distribution.
+fn reusable_site_packages(
+    environment: &PythonEnvironment,
+    receipt: &Tool,
+    options: ToolOptions,
+    spec: &RequirementsSpecification,
+) -> anyhow::Result<Option<SitePackages>> {
+    let (options, build) = options.split_package_options(&BTreeSet::new());
+    let (saved, saved_build) = receipt
+        .options()
+        .clone()
+        .split_package_options(&receipt.build_defaults().rules.overrides);
+    if options != saved {
+        return Ok(None);
+    }
+
+    // A less restrictive policy still permits every installed artifact,
+    // including dependencies that existed only during an isolated build.
+    if build.allows_all(&saved_build) {
+        return SitePackages::from_environment(environment).map(Some);
+    }
+
+    // Requirements from a project can select the tool itself or add build
+    // dependencies. They have not been resolved yet.
+    if !spec.source_trees.is_empty() {
+        return Ok(None);
+    }
+
+    let packages = SitePackages::from_environment(environment)?;
+    let compatible = packages.iter().all(|dist| {
+        let name = dist.name();
+        !build.no_binary_package(name) && dist.is_prebuilt_wheel()
+    });
+    Ok(compatible.then_some(packages))
+}
+
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.
 ///
 /// If the target tool is already installed in a compatible environment, returns that
@@ -1113,14 +1151,11 @@ async fn get_or_create_environment(
             if let Some(environment) = existing_environment
                 && let Ok(Some(receipt)) = installed_tools.get_tool_receipt(&requirement.name)
             {
-                let site_packages = SitePackages::from_environment(environment.environment())?;
                 let options =
                     ToolOptions::from_options(options, &settings.resolver.index_locations);
-                if options.matches_for_reuse(
-                    receipt.options(),
-                    &receipt.build_defaults().rules.overrides,
-                    site_packages.iter(),
-                ) {
+                if let Some(site_packages) =
+                    reusable_site_packages(environment.environment(), &receipt, options, &spec)?
+                {
                     let ResolverInstallerSettings {
                         resolver:
                             ResolverSettings {

@@ -16,9 +16,9 @@ use uv_configuration::{
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
-    Index, IndexLocations, IndexUrl, IndexUrlError, InstalledDist, MinimumLibcVersion, Name,
-    Origin, PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex,
-    StaticMetadata, SupportedVariantProperties,
+    Index, IndexLocations, IndexUrl, IndexUrlError, MinimumLibcVersion, Origin,
+    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex, StaticMetadata,
+    SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
@@ -2797,42 +2797,12 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Reuse a compatible tool when build restrictions change. Resolving a
-    /// local wheel by name can select a different tool from the registry.
-    pub fn matches_for_reuse<'a>(
-        self,
-        receipt: &Self,
+    /// Separate package restrictions from the settings that must match exactly
+    /// before `uvx` can reuse a tool environment.
+    pub fn split_package_options(
+        mut self,
         overrides: &BTreeSet<PackageName>,
-        mut installed: impl Iterator<Item = &'a InstalledDist>,
-    ) -> bool {
-        if &self == receipt && overrides.is_empty() {
-            return true;
-        }
-        let (options, build) = self.split_package_options(&BTreeSet::new());
-        let (saved, saved_build) = receipt.clone().split_package_options(overrides);
-        if options != saved {
-            return false;
-        }
-        if build == saved_build {
-            return true;
-        }
-
-        // A prebuilt wheel satisfies a ban on source builds. For source
-        // installations, a new rule may affect an isolated build dependency
-        // that is absent from the installed environment.
-        installed.all(|dist| !build.no_binary_package(dist.name()) && dist.is_prebuilt_wheel())
-    }
-
-    fn split_package_options(mut self, overrides: &BTreeSet<PackageName>) -> (Self, BuildOptions) {
-        // Only the comparison is order-independent. Older versions of `uvx`
-        // compare the lists in the receipt in their original order.
-        for names in [&mut self.no_binary_package, &mut self.no_build_package]
-            .into_iter()
-            .flatten()
-        {
-            names.sort_unstable();
-            names.dedup();
-        }
+    ) -> (Self, BuildOptions) {
         let mut options = ResolverInstallerOptions {
             no_build: self.no_build.take(),
             no_build_package: self.no_build_package.take(),

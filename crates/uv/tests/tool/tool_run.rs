@@ -17,7 +17,7 @@ use uv_cache::{Cache, CacheBucket, WheelCache};
 use uv_pep508::VerbatimUrl;
 use uv_static::EnvVars;
 use uv_test::packse::PackseServer;
-use uv_test::{copy_dir_ignore, uv_snapshot, venv_bin_path};
+use uv_test::{copy_dir_ignore, site_packages_path, uv_snapshot, venv_bin_path};
 
 #[test]
 fn tool_run_args() {
@@ -682,6 +682,47 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
+/// A different link mode already rules out reuse. Invalid metadata in the
+/// installed tool must not prevent running a fresh copy of the wheel.
+#[test]
+fn tool_run_ignores_incompatible_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    let site_packages = site_packages_path(
+        &context.temp_dir.join("tools/simple-launcher"),
+        "python3.12",
+    );
+    fs_err::write(
+        site_packages.join("simple_launcher-0.1.0.dist-info/uv_build.json"),
+        "invalid",
+    )?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--link-mode", "copy", "--from"])
+        .arg(wheel)
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
+    ");
+    Ok(())
+}
+
 /// `basic-package` is installed only in the isolated build environment. A
 /// restriction on it can change whether the tool can be built at all.
 #[test]
@@ -737,6 +778,14 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
     ----- stdout -----
     Hi from the simple launcher!
     ");
+
+    // Older installers record the source directory in `direct_url.json`
+    // without writing a build record.
+    let site_packages = site_packages_path(
+        &context.temp_dir.join("tools/simple-launcher"),
+        "python3.13",
+    );
+    fs_err::remove_file(site_packages.join("simple_launcher-0.1.0.dist-info/uv_build.json"))?;
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--from", "./tool"])

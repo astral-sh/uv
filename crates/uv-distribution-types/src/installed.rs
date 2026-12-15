@@ -364,13 +364,19 @@ impl InstalledDist {
         }
     }
 
-    /// uv records `uv_build.json` for source builds. With
-    /// `--no-installer-metadata`, both that file and `INSTALLER` are absent,
-    /// so a missing build record alone cannot identify a prebuilt wheel.
+    /// A direct wheel URL identifies a prebuilt wheel. For registry packages,
+    /// a missing `uv_build.json` is ambiguous since older installers can omit
+    /// it even when building from source.
     pub fn is_prebuilt_wheel(&self) -> bool {
-        self.build_info().is_none()
-            && fs::read_to_string(self.install_path().join("INSTALLER"))
-                .is_ok_and(|installer| installer.trim() == "uv")
+        if let InstalledDistKind::Url(dist) = &self.kind
+            && let DirectUrl::ArchiveUrl { url, .. } = dist.direct_url.as_ref()
+        {
+            return dist.build_info.is_none()
+                && Path::new(url.path())
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"));
+        }
+        false
     }
 
     /// Read the `direct_url.json` file from a `.dist-info` directory.
