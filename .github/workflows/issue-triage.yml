@@ -110,76 +110,15 @@ jobs:
   triage:
     needs: initialize-context
     if: github.repository == 'astral-sh/uv'
-    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment:
-      name: automations
-      deployment: false
-    timeout-minutes: 15
     permissions:
       contents: read
       issues: read
-    outputs:
+    uses: $/.github/workflows/codex-issue-triage.yml
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    with:
       issue-context: ${{ needs.initialize-context.outputs.issue-context }}
-      result: ${{ steps.triage.outputs.final-message }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: "Prepare issue triage"
-        run: |
-          printf '%s\n' "$ISSUE_CONTEXT" > .issue-triage-event.json
-
-          git init --quiet "$RUNNER_TEMP/issue-context"
-          git -C "$RUNNER_TEMP/issue-context" fetch --quiet --depth 1 \
-            https://github.com/astral-sh/uv-dev.git \
-            "refs/heads/issue/$ISSUE_NUMBER"
-          git -C "$RUNNER_TEMP/issue-context" checkout --quiet FETCH_HEAD
-
-          {
-            printf 'Issue triage for #%s: %s\n\n' "$ISSUE_NUMBER" "$PROMPT_TITLE"
-            cat agents/prompts/triage-issue.md
-          } > "$RUNNER_TEMP/triage-issue-prompt.md"
-        env:
-          ISSUE_CONTEXT: ${{ needs.initialize-context.outputs.issue-context }}
-          ISSUE_NUMBER: ${{ fromJSON(needs.initialize-context.outputs.issue-context).number }}
-          PROMPT_TITLE: ${{ needs.initialize-context.outputs.prompt-title }}
-
-      - name: "Triage issue"
-        id: triage
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TMPDIR: ${{ runner.temp }}
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          codex-home: "agents/codex"
-          model: gpt-6.2-sol
-          effort: high
-          permission-profile: "issue-triage"
-          safety-strategy: drop-sudo
-          allow-users: "*"
-          prompt-file: "${{ runner.temp }}/triage-issue-prompt.md"
-          output-schema-file: "agents/schemas/issue-triage.json"
-
-      - name: "Upload issue context"
-        if: steps.triage.outputs.final-message != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: issue-triage-context-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/issue-context/README.md
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: "Upload Codex thread"
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: codex-thread-issue-${{ fromJSON(needs.initialize-context.outputs.issue-context).number }}
-          path: agents/codex/sessions
-          if-no-files-found: warn
-          overwrite: true
+      prompt-title: ${{ needs.initialize-context.outputs.prompt-title }}
 
   context:
     needs: triage
