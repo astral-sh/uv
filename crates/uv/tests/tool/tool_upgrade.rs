@@ -1086,15 +1086,7 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
         .assert()
         .success();
 
-    let updated = PackseServer::from_inline_toml(indoc! {r#"
-        [packages.python-dotenv.versions."1.0.0"]
-        entry_points = ["dotenv"]
-        requires = ["a"]
-        sdist = false
-
-        [packages.a.versions."1.0.0"]
-        wheel = false
-    "#})?;
+    let updated = tool_index_with_source_dependency();
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("python-dotenv>=1")
         .arg("--index-url")
@@ -1117,6 +1109,88 @@ fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
     assert!(options.get("no-binary").is_none());
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
+
+    Ok(())
+}
+
+/// The upgrade requires a wheel for the tool and a source build for its new
+/// dependency. Both choices override configured restrictions at install time.
+#[test]
+fn tool_upgrade_retains_package_overrides() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    let bin_dir = context.temp_dir.child("bin");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-binary-package = ["python-dotenv"]
+        no-build-package = ["a"]
+    "#})?;
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .args(["--no-build-package", "python-dotenv"])
+        .args(["--no-binary-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.0
+     + a==1.0.0
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.0
+    Installed 1 executable: dotenv
+    ");
+
+    Ok(())
+}
+
+/// A source-only rule saved without a conflicting build ban must not authorize
+/// a source build after the user adds `UV_NO_BUILD_PACKAGE`.
+#[test]
+fn tool_upgrade_respects_new_build_restriction() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
 
     Ok(())
 }
@@ -2450,6 +2524,20 @@ fn old_tool_index() -> PackseServer {
         entry_points = ["dotenv"]
     "#})
     .expect("old tool scenario should parse")
+}
+
+/// The tool is available only as a wheel and its new dependency only as a source distribution.
+fn tool_index_with_source_dependency() -> PackseServer {
+    PackseServer::from_inline_toml(indoc! {r#"
+        [packages.python-dotenv.versions."1.0.0"]
+        entry_points = ["dotenv"]
+        requires = ["a"]
+        sdist = false
+
+        [packages.a.versions."1.0.0"]
+        wheel = false
+    "#})
+    .expect("source-only dependency scenario should parse")
 }
 
 /// Later synthetic releases change dependencies to exercise upgrade and removal behavior.

@@ -1,5 +1,6 @@
 //! Resolve command settings from CLI arguments, environment variables, and configuration files.
 
+use std::collections::BTreeSet;
 use std::env::{VarError, current_dir};
 use std::ffi::OsString;
 use std::fmt;
@@ -1039,6 +1040,7 @@ pub struct ToolInstallSettings {
     pub refresh: Refresh,
     pub options: ResolverInstallerOptions,
     pub settings: ResolverInstallerSettings,
+    pub build_overrides: BTreeSet<PackageName>,
     pub force: bool,
     pub editable: bool,
     pub install_mirrors: PythonInstallMirrors,
@@ -1079,11 +1081,13 @@ impl ToolInstallSettings {
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
-        let options = combine_resolver_installer_options(
+        let args = apply_resolver_installer_env_defaults(
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
-            filesystem,
             &environment,
         );
+        let defaults = configured_resolver_installer_options(filesystem, &environment);
+        let build_overrides = args.build_overrides(&defaults);
+        let options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
@@ -1124,6 +1128,7 @@ impl ToolInstallSettings {
             refresh: Refresh::try_from(refresh)?,
             options,
             settings,
+            build_overrides,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),

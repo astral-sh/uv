@@ -369,6 +369,30 @@ async fn upgrade_tool(
 
     let reset_no_build = saved.reset_no_build || receipt.no_build == Some(false);
     let reset_no_binary = saved.reset_no_binary || receipt.no_binary == Some(false);
+
+    // Only repeat overrides the user explicitly made. An inherited source-only
+    // rule must not silently override a new `UV_NO_BUILD_PACKAGE` restriction.
+    // A CLI reset or a switch to the opposite format cancels the saved override.
+    let saved_no_build = receipt.no_build_package.as_deref().unwrap_or_default();
+    let saved_no_binary = receipt.no_binary_package.as_deref().unwrap_or_default();
+    let cli_no_build = args.no_build_package.as_deref().unwrap_or_default();
+    let cli_no_binary = args.no_binary_package.as_deref().unwrap_or_default();
+    let mut build_overrides = saved.build_overrides.clone();
+    build_overrides.retain(|name| {
+        (args.no_build != Some(false)
+            && saved_no_build.contains(name)
+            && !cli_no_binary.contains(name))
+            || (args.no_binary != Some(false)
+                && saved_no_binary.contains(name)
+                && !cli_no_build.contains(name))
+    });
+    if let Some(packages) = &mut defaults.no_build_package {
+        packages.retain(|name| !build_overrides.contains(name));
+    }
+    if let Some(packages) = &mut defaults.no_binary_package {
+        packages.retain(|name| !build_overrides.contains(name));
+    }
+    build_overrides.extend(args.build_overrides(&defaults));
     let options = args
         .clone()
         .combine_with_defaults(receipt.combine(defaults));
@@ -378,6 +402,7 @@ async fn upgrade_tool(
     let build_defaults = ToolBuildDefaults {
         reset_no_build: reset_no_build && options.no_build.is_none(),
         reset_no_binary: reset_no_binary && options.no_binary.is_none(),
+        build_overrides,
     };
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
 

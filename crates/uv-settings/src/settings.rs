@@ -1,5 +1,6 @@
 #[cfg(feature = "schemars")]
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -757,6 +758,28 @@ fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<Pac
 }
 
 impl ResolverInstallerOptions {
+    /// Record where the CLI overrides a configured restriction for future tool upgrades.
+    /// Replacing a rule in the receipt alone doesn't override a new restriction
+    /// from the environment or configuration.
+    pub fn build_overrides(&self, defaults: &Self) -> BTreeSet<PackageName> {
+        let mut overrides = BTreeSet::new();
+        if self.no_build != Some(false)
+            && defaults.no_binary.is_none()
+            && let (Some(cli), Some(configured)) =
+                (&self.no_build_package, &defaults.no_binary_package)
+        {
+            overrides.extend(cli.iter().filter(|name| configured.contains(name)).cloned());
+        }
+        if self.no_binary != Some(false)
+            && defaults.no_build.is_none()
+            && let (Some(cli), Some(configured)) =
+                (&self.no_binary_package, &defaults.no_build_package)
+        {
+            overrides.extend(cli.iter().filter(|name| configured.contains(name)).cloned());
+        }
+        overrides
+    }
+
     /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.
     #[must_use]
     pub fn combine_with_defaults(self, mut defaults: Self) -> Self {

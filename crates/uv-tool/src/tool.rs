@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
@@ -8,6 +9,7 @@ use uv_configuration::ExcludeDependency;
 use uv_distribution_types::{NameRequirementSpecification, Requirement};
 use uv_fs::{PortablePath, Simplified};
 use uv_macros::DeserializeUntagged;
+use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::PythonRequest;
 use uv_settings::{ToolOptions, ToolOptionsWire};
@@ -38,14 +40,15 @@ pub struct Tool {
     build_defaults: ToolBuildDefaults,
 }
 
-/// A saved `--build` or `--binary` can clear configured package lists even after
-/// an upgrade adds named restrictions. Putting the reset in the effective
-/// [`ToolOptions`] would disable those restrictions too.
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+/// Defaults cleared by the user when installing or upgrading a tool. Store these
+/// separately from the effective [`ToolOptions`] used by `uvx` to match a tool.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ToolBuildDefaults {
     pub reset_no_build: bool,
     pub reset_no_binary: bool,
+    /// Packages for which an explicit CLI rule displaced an opposing restriction.
+    pub build_overrides: BTreeSet<PackageName>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -366,6 +369,17 @@ impl Tool {
         if self.build_defaults.reset_no_binary {
             table.insert("reset-no-binary", value(true));
         }
+        if !self.build_defaults.build_overrides.is_empty() {
+            table.insert(
+                "build-overrides",
+                value(Array::from_iter(
+                    self.build_defaults
+                        .build_overrides
+                        .iter()
+                        .map(PackageName::as_str),
+                )),
+            );
+        }
 
         if self.options != ToolOptions::default() {
             let serialized = serde::Serialize::serialize(
@@ -415,8 +429,8 @@ impl Tool {
         &self.options
     }
 
-    pub fn build_defaults(&self) -> ToolBuildDefaults {
-        self.build_defaults
+    pub fn build_defaults(&self) -> &ToolBuildDefaults {
+        &self.build_defaults
     }
 }
 
