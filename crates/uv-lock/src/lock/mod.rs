@@ -998,12 +998,15 @@ impl<'a> LockedDependencyBuilder<'a> {
                             .marker
                             .simplify_extras(expected.provides_extra)
                             .simplify_not_extras_with(|_| true);
-                        let conflicting_extra =
-                            selected_conflict.as_ref().and_then(ConflictItem::extra);
-                        let check_fallback = has_source_forks
-                            || (!joint_marker.is_false()
-                                && (joint_marker != requirement_marker
-                                    || conflicting_extra.is_some()));
+                        let check_fallback = if has_source_forks {
+                            true
+                        } else if joint_marker.is_false() {
+                            false
+                        } else {
+                            let conflicting_extra =
+                                selected_conflict.as_ref().and_then(ConflictItem::extra);
+                            joint_marker != requirement_marker || conflicting_extra.is_some()
+                        };
                         source_marker = source_marker.and(sources.indexes.marker(
                             &dependency.id,
                             requirement_marker,
@@ -5575,31 +5578,41 @@ impl Lock {
                     self.conflicts
                         .contains(item.package(), item.kind().as_ref())
                 });
-                let unscoped = group.is_none() && selector.is_none();
                 let environment = requirement.marker.without_extras();
                 // A workspace package's locked index can come from lookahead, which
                 // requests all of that package's extras together. Keep pins that apply
                 // to the joint request even if no individual extra selects them.
                 // Group lookahead requests no extras.
-                let joint_extra_pin = (unscoped
-                    || (!in_conflict && selector.as_ref().and_then(ConflictItem::extra).is_some()))
+                let check_joint_extras = match selector {
+                    None => group.is_none(),
+                    Some(item) => item.extra().is_some() && !in_conflict,
+                };
+                let joint_extra_pin = if check_joint_extras
                     && self.is_workspace_package(package)
                     && requirement.marker != environment
-                    && !self
+                {
+                    let joint_marker = self
                         .requires_python
                         .simplify_markers(requirement.marker)
                         .simplify_extras_with(|extra| {
                             package.optional_dependencies.contains_key(extra)
                         })
-                        .simplify_not_extras_with(|_| true)
-                        .is_false();
-                if joint_extra_pin
-                    || (!requirement_marker.is_false()
-                        && (selector.is_none()
-                            || pin_group.is_some()
-                            || (in_conflict && !environment.is_true())
-                            || Self::has_source_forks(candidates)))
-                {
+                        .simplify_not_extras_with(|_| true);
+                    !joint_marker.is_false()
+                } else {
+                    false
+                };
+                let keep_pin = if joint_extra_pin {
+                    true
+                } else if requirement_marker.is_false() {
+                    false
+                } else {
+                    selector.is_none()
+                        || pin_group.is_some()
+                        || (in_conflict && !environment.is_true())
+                        || Self::has_source_forks(candidates)
+                };
+                if keep_pin {
                     let mut source = None;
                     for candidate in candidates {
                         if candidate
