@@ -44990,6 +44990,51 @@ fn test_tilde_equals_python_version() -> Result<()> {
     Ok(())
 }
 
+/// Without an offset, uv falls back to parsing just the date. The hint must
+/// match the following local midnight that uv writes to the lockfile.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_exclude_newer_datetime_without_offset() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [tool.uv]
+        exclude-newer = "2024-01-01T12:34:56"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context
+        .lock()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env("TZ", "America/New_York"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: The `exclude-newer` value `2024-01-01T12:34:56` in your configuration has no UTC offset.
+      hint: Use `2024-01-02T05:00:00Z` to keep this cutoff.
+    Resolved 1 package in [TIME]
+    ");
+
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-01-02T05:00:00Z"
+
+    [[package]]
+    name = "project"
+    version = "0.1.0"
+    source = { virtual = "." }
+    "#);
+
+    Ok(())
+}
+
 /// Test that a configured exclude-newer value can be disabled via the CLI.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -45840,6 +45885,34 @@ async fn lock_exclude_newer_index_package_disable() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A package cutoff in the index configuration warns even if no dependencies use the index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_exclude_newer_index_package_date_without_offset() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple"
+        exclude-newer-package = { iniconfig = "2023-12-31" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock().env("TZ", "UTC"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: The `exclude-newer` value `2023-12-31` in your configuration has no UTC offset.
+      hint: Use `2024-01-01T00:00:00Z` to keep this cutoff.
+    Resolved 1 package in [TIME]
     ");
 
     Ok(())

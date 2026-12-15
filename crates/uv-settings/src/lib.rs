@@ -159,6 +159,38 @@ impl FilesystemOptions {
         self.0
     }
 
+    /// Validate the configured cutoffs before command-line and environment overrides are applied.
+    pub fn validate_exclude_newer(&mut self) {
+        let options = &mut self.0.top_level;
+        let top_level = (
+            &mut options.exclude_newer,
+            options.exclude_newer_package.as_deref_mut(),
+        );
+        let pip = self.0.pip.as_mut().map(|pip| {
+            (
+                &mut pip.exclude_newer,
+                pip.exclude_newer_package.as_deref_mut(),
+            )
+        });
+        let indexes = options.index.iter_mut().flatten().map(|index| {
+            (
+                &mut index.exclude_newer,
+                Some(&mut index.exclude_newer_package),
+            )
+        });
+
+        for (global, packages) in iter::once(top_level).chain(pip).chain(indexes) {
+            if let Some(global) = global {
+                global.validate_offset();
+            }
+            if let Some(packages) = packages {
+                for cutoff in packages.values_mut() {
+                    cutoff.validate_offset();
+                }
+            }
+        }
+    }
+
     /// Resolve the [`FilesystemOptions`] relative to the given root directory.
     pub fn relative_to(self, root_dir: &Path) -> Result<Self, IndexUrlError> {
         Ok(Self(self.0.relative_to(root_dir)?))

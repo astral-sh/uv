@@ -4,7 +4,9 @@ use std::str::FromStr;
 use jiff::{Span, Timestamp, ToSpan, Unit, tz::TimeZone};
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
+use uv_errors::{Hinted, Hints};
 use uv_macros::DeserializeUntagged;
+use uv_warnings::warn_user_once_with_chain;
 
 #[derive(Debug, Copy, Clone)]
 pub struct ExcludeNewerSpan(Span);
@@ -58,6 +60,19 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerSpan {
         let s = <Cow<'_, str>>::deserialize(deserializer)?;
         let span: Span = s.parse().map_err(serde::de::Error::custom)?;
         Ok(Self(span))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The `exclude-newer` value `{input}` in your configuration has no UTC offset.")]
+struct MissingExcludeNewerOffset {
+    input: Box<str>,
+    timestamp: Timestamp,
+}
+
+impl Hinted for MissingExcludeNewerOffset {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(format!("Use `{}` to keep this cutoff.", self.timestamp))
     }
 }
 
@@ -150,7 +165,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerValue {
         }
 
         match Cutoff::deserialize(deserializer)? {
-            Cutoff::String(value) => Self::from_str(&value).map_err(serde::de::Error::custom),
+            Cutoff::String(value) => Self::parse(&value).map_err(serde::de::Error::custom),
             Cutoff::Table { timestamp, span } => Ok(match span {
                 Some(span) => Self::relative(span),
                 None => Self::absolute(timestamp),
@@ -217,6 +232,7 @@ impl FromStr for ExcludeNewerValue {
     type Err = String;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        // CLI and environment values skip `validate_offset`, so normalize local dates here.
         // Lockfiles and tool receipts store these cutoffs as absolute timestamps. Derived
         // equality treats `LocalDate` and `Absolute` as distinct even when the timestamps match.
         let value = Self::parse(input)?;
@@ -331,6 +347,20 @@ pub enum ExcludeNewerOverride {
 }
 
 impl ExcludeNewerOverride {
+    /// Normalize accepted local dates to the absolute timestamps used in lockfiles and tool receipts.
+    pub fn validate_offset(&mut self) {
+        if let Self::Enabled(value) = self
+            && let ExcludeNewerValue::LocalDate { input, timestamp } = value.as_ref()
+        {
+            let err = MissingExcludeNewerOffset {
+                input: input.clone(),
+                timestamp: *timestamp,
+            };
+            warn_user_once_with_chain!(&err, err.hints());
+            **value = ExcludeNewerValue::absolute(*timestamp);
+        }
+    }
+
     /// Return the configured cutoff, or `None` if `exclude-newer` is disabled.
     pub fn into_value(self) -> Option<ExcludeNewerValue> {
         match self {
@@ -399,7 +429,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerOverride {
             where
                 E: serde::de::Error,
             {
-                ExcludeNewerValue::from_str(v)
+                ExcludeNewerValue::parse(v)
                     .map(ExcludeNewerOverride::from)
                     .map_err(E::custom)
             }

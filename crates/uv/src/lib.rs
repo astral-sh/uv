@@ -453,7 +453,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     } else {
         script_filesystem
     };
-    let filesystem = script_filesystem.combine(filesystem);
+    let mut filesystem = script_filesystem.combine(filesystem);
 
     let custom_certificate_file = match &*cli.command {
         Commands::Pip(PipNamespace { cert, .. }) => cert.as_deref(),
@@ -541,6 +541,10 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     }
 
     anstream::ColorChoice::write_global(globals.color.into());
+
+    if let Some(filesystem) = &mut filesystem {
+        filesystem.validate_exclude_newer();
+    }
 
     // Don't initialize the rayon threadpool yet, this is too costly when we're doing a noop sync.
     RAYON_PARALLELISM.store(globals.concurrency.installs, Ordering::Relaxed);
