@@ -1902,7 +1902,7 @@ wheels = [
 
 [[package]]
 name = "uv"
-version = "0.13.15"
+version = "0.13.999"
 source = { editable = "." }
 
 [package.dev-dependencies]
