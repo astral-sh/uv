@@ -452,6 +452,7 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
         }
 
         // Re-add the edges to the reduced graph.
+        let mut direct = FxHashSet::default();
         for edge in graph.edge_indices() {
             let (source, target) = graph.edge_endpoints(edge).unwrap();
 
@@ -459,6 +460,7 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
                 (ResolutionGraphNode::Root, ResolutionGraphNode::Dist(target_dist)) => {
                     let target = inverse[&target_dist.name()];
                     transformed.update_edge(root, target, Edge::Prod);
+                    direct.insert(target);
                 }
                 (
                     ResolutionGraphNode::Dist(source_dist),
@@ -483,6 +485,6 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
             }
         }
 
-        Self::new(transformed).with_diagnostics(diagnostics)
+        Self::new(transformed, direct).with_diagnostics(diagnostics)
     }
 }

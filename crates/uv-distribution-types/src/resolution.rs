@@ -1,3 +1,6 @@
+use petgraph::graph::{DiGraph, NodeIndex};
+use rustc_hash::FxHashSet;
+
 use uv_distribution_filename::DistExtension;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
@@ -14,21 +17,24 @@ use crate::{
 /// version of each package.
 #[derive(Debug, Default, Clone)]
 pub struct Resolution {
-    graph: petgraph::graph::DiGraph<Node, Edge>,
+    graph: DiGraph<Node, Edge>,
+    /// The nodes selected directly by the caller, including any selected projects.
+    direct: FxHashSet<NodeIndex>,
     diagnostics: Vec<ResolutionDiagnostic>,
 }
 
 impl Resolution {
-    /// Create a [`Resolution`] from the given pinned packages.
-    pub fn new(graph: petgraph::graph::DiGraph<Node, Edge>) -> Self {
+    /// Create a [`Resolution`] from the pinned packages and their direct dependency indices.
+    pub fn new(graph: DiGraph<Node, Edge>, direct: FxHashSet<NodeIndex>) -> Self {
         Self {
             graph,
+            direct,
             diagnostics: Vec::new(),
         }
     }
 
     /// Return the underlying graph of the resolution.
-    pub fn graph(&self) -> &petgraph::graph::DiGraph<Node, Edge> {
+    pub fn graph(&self) -> &DiGraph<Node, Edge> {
         &self.graph
     }
 
@@ -57,6 +63,21 @@ impl Resolution {
             .filter_map(|node| match &node.weight {
                 Node::Dist { dist, .. } => Some(dist),
                 _ => None,
+            })
+    }
+
+    /// Return whether the node was selected directly when building the resolution.
+    pub fn is_direct(&self, index: NodeIndex) -> bool {
+        self.direct.contains(&index)
+    }
+
+    /// Iterate over the direct dependencies that remain in the resolution after filtering.
+    pub fn direct_dependencies(&self) -> impl Iterator<Item = &ResolvedDist> {
+        self.direct
+            .iter()
+            .filter_map(|&index| match &self.graph[index] {
+                Node::Dist { dist, .. } => Some(dist),
+                Node::Root | Node::Excluded { .. } => None,
             })
     }
 

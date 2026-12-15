@@ -13,7 +13,7 @@ use uv_distribution_types::{Dist, Resolution, ResolvedDist, SourceDist};
 use uv_install_operations::editable::apply_editable_mode;
 use uv_install_operations::loggers::InstallLogger;
 use uv_install_operations::{BytecodeCompilation, Changelog, InstallationPlan};
-use uv_installer::{InstallationStrategy, SitePackages};
+use uv_installer::{InstallationStrategy, RequestedPackages, SitePackages};
 use uv_lock::Installable;
 use uv_pep508::{MarkerTree, VersionOrUrl};
 use uv_preview::Preview;
@@ -345,6 +345,14 @@ pub async fn sync_from_lock(
     )
     .await?;
 
+    // The root of a project lock points to workspace members, so its edges alone
+    // don't identify the dependencies requested by those projects.
+    let requested = if installer_metadata && !matches!(target, InstallTarget::Script { .. }) {
+        RequestedPackages::All
+    } else {
+        RequestedPackages::from_resolution(&resolution, installer_metadata)
+    };
+
     // Sync the environment.
     let changelog = installation_plan
         .execute(
@@ -362,7 +370,7 @@ pub async fn sync_from_lock(
             cache,
             venv,
             logger,
-            installer_metadata,
+            requested,
             dry_run,
             printer,
             preview,
