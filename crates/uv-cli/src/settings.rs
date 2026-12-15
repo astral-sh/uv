@@ -4465,10 +4465,10 @@ fn apply_resolver_installer_env_defaults(
         .or(environment.require_build_hashes);
     options.no_binary_package = options
         .no_binary_package
-        .or(environment.no_binary_package.clone());
+        .combine(environment.no_binary_package.clone());
     options.no_build_package = options
         .no_build_package
-        .or(environment.no_build_package.clone());
+        .combine(environment.no_build_package.clone());
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());

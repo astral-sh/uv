@@ -5571,6 +5571,25 @@ fn tls_ca_store_invalid_env_store() {
 }
 
 #[test]
+fn sync_build_packages_combine_cli_and_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "a", "--no-binary-package", "b"])
+            .args(["--no-build-package", "c", "--no-build-package", "d"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "a"])
+        .args(["--no-build-package", "c"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "d"), @"");
+}
+
+#[test]
 #[cfg_attr(
     windows,
     ignore = "Configuration tests are not yet supported on Windows"
