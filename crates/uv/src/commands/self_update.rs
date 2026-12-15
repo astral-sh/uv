@@ -547,10 +547,10 @@ impl WindowsExecutableBackup {
             return Err(err);
         }
 
-        if let Err(err) = fs_err::rename(&temp_path, original_path) {
+        if let Err(err) = temp_path.persist(original_path) {
             let _ = fs_err::rename(&previous_path, original_path);
-            let _ = temp_path.close();
-            return Err(err);
+            let _ = err.path.close();
+            return Err(err.error);
         }
 
         Ok(Self {
