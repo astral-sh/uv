@@ -1,9 +1,9 @@
 use rustc_hash::FxHashMap;
 
-use uv_distribution_types::{Requirement, RequirementSource};
+use uv_distribution_types::Requirement;
 use uv_normalize::PackageName;
 use uv_pep508::MarkerTree;
-use uv_pypi_types::{ConflictItem, ConflictItemRef, ConflictKind};
+use uv_pypi_types::ConflictItem;
 
 use crate::ResolverEnvironment;
 use crate::universal_marker::{ConflictMarker, UniversalMarker};
@@ -26,52 +26,40 @@ struct Entry<T> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ForkScope {
     marker: MarkerTree,
-    conflict: Option<ConflictItem>,
+    selector: Option<ConflictItem>,
 }
 
 impl ForkScope {
     /// Derive the scope under which a requirement should be visible in forked resolution.
     ///
-    /// Group conflicts are folded into the marker so group-scoped entries only appear in forks
+    /// Group selectors are folded into the marker so group-scoped entries only appear in forks
     /// where that group is active.
     fn from_requirement(requirement: &Requirement) -> Self {
-        let conflict = Self::conflict_for_requirement(requirement);
-        let marker = requirement.marker.resolve_variants_off();
-        let marker = conflict
-            .as_ref()
-            .filter(|conflict_item| matches!(conflict_item.kind(), ConflictKind::Group(_)))
-            .map_or(marker, |conflict_item| {
-                UniversalMarker::new(
-                    marker.without_extras(),
-                    ConflictMarker::from_conflict_item(conflict_item),
-                )
-                .combined()
-            });
-        Self { marker, conflict }
-    }
+        let selector = requirement
+            .source
+            .index_selector()
+            .cloned()
+            .or_else(|| requirement.scope.conflict_item());
 
-    fn conflict_for_requirement(requirement: &Requirement) -> Option<ConflictItem> {
-        let conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.clone(),
-            RequirementSource::Url { .. }
-            | RequirementSource::GitDirectory { .. }
-            | RequirementSource::GitPath { .. }
-            | RequirementSource::Path { .. }
-            | RequirementSource::Directory { .. } => None,
-        };
-        conflict.or_else(|| requirement.scope.conflict_item())
-    }
-
-    /// Return the conflict item that further restricts this scope, if any.
-    fn conflict(&self) -> Option<ConflictItemRef<'_>> {
-        self.conflict.as_ref().map(ConflictItem::as_ref)
+        let mut marker = requirement.marker.resolve_variants_off();
+        if let Some(item) = &selector
+            && item.group().is_some()
+        {
+            marker = UniversalMarker::new(
+                marker.without_extras(),
+                ConflictMarker::from_conflict_item(item),
+            )
+            .combined();
+        }
+        Self { marker, selector }
     }
 
     fn matches(&self, env: &ResolverEnvironment) -> bool {
         env.included_by_marker(self.marker)
             && self
-                .conflict()
-                .is_none_or(|conflict| env.included_by_group(conflict))
+                .selector
+                .as_ref()
+                .is_none_or(|item| env.included_by_group(item.as_ref()))
     }
 }
 
@@ -82,6 +70,19 @@ impl<T> Default for ForkMap<T> {
 }
 
 impl<T> ForkMap<T> {
+    fn matching_entries(
+        &self,
+        name: &PackageName,
+        env: &ResolverEnvironment,
+    ) -> impl Iterator<Item = (MarkerTree, &T)> {
+        self.0
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.scope.matches(env))
+            .map(|entry| (entry.scope.marker, &entry.value))
+    }
+
     /// Associate a value with the [`Requirement`] in a given fork.
     pub(crate) fn add(&mut self, requirement: &Requirement, value: T) {
         self.0
@@ -96,9 +97,7 @@ impl<T> ForkMap<T> {
     /// Returns `true` if the map contains any values for a package that are compatible with the
     /// given fork.
     pub(crate) fn contains(&self, package_name: &PackageName, env: &ResolverEnvironment) -> bool {
-        self.0
-            .get(package_name)
-            .is_some_and(|values| values.iter().any(|entry| entry.scope.matches(env)))
+        self.matching_entries(package_name, env).next().is_some()
     }
 
     /// Returns `true` if the map contains any values for a package.
@@ -112,13 +111,8 @@ impl<T> ForkMap<T> {
     /// are not disjoint with the given fork. Note that this does not imply that the requirement
     /// diverged in the given fork - values from overlapping forks may be combined.
     pub(crate) fn get(&self, package_name: &PackageName, env: &ResolverEnvironment) -> Vec<&T> {
-        let Some(values) = self.0.get(package_name) else {
-            return Vec::new();
-        };
-        values
-            .iter()
-            .filter(|entry| entry.scope.matches(env))
-            .map(|entry| &entry.value)
+        self.matching_entries(package_name, env)
+            .map(|(_, value)| value)
             .collect()
     }
 }

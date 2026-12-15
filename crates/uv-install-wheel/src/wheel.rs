@@ -1017,15 +1017,22 @@ pub(crate) fn write_record(
     Ok(())
 }
 
-/// Validate the RECORD and heal invalid RECORD files.
+/// Validate the RECORD and heal missing or invalid RECORD files.
 ///
-/// This ensures that all unpacked wheels have record that matches the contents, and uninstall can't
+/// The [wheel specification] (currently) requires `RECORD` in the `.dist-info` directory.
+/// uv accepts wheels that omit it because we can generate it from the list of unpacked files.
+/// See the [discussion on deprecating hashes and file sizes in `RECORD`][discussion].
+///
+/// This ensures that all unpacked wheels have a record that matches the contents, and uninstall can't
 /// remove files that don't belong to the wheel.
 ///
 /// This function is given both the location of the unpacked wheel and the list of files from the
 /// wheel that were unpacked to avoid a walkdir for this check.
 ///
-/// Returns the relative path to the `RECORD` file if it was rewritten.
+/// Returns the relative path to the `RECORD` file if it was created or rewritten.
+///
+/// [wheel specification]: https://packaging.python.org/en/latest/specifications/binary-distribution-format/#the-dist-info-directory
+/// [discussion]: https://discuss.python.org/t/deprecate-hashes-and-file-sizes-in-record/110533
 pub fn validate_and_heal_record<'a>(
     wheel_dir: &Path,
     unpacked_wheel: impl IntoIterator<Item = (&'a Path, u64)>,
@@ -1038,12 +1045,17 @@ pub fn validate_and_heal_record<'a>(
     let dist_info_prefix = find_dist_info(wheel_dir)?;
     let dist_info_dir = format!("{dist_info_prefix}.dist-info");
     let record_path = Path::new(&dist_info_dir).join("RECORD");
-    // A missing archive member is a format error. A failure to open an extracted file is I/O.
-    if !files.contains_key(record_path.as_path()) {
-        return Err(FormatError::MissingWheelRecord(dist_info_dir).into());
-    }
-    let mut record_file = File::open(wheel_dir.join(&record_path))?;
-    let mut record = read_record(&mut record_file)?;
+    // Generate a missing archive member, but propagate I/O errors opening an extracted file.
+    let has_record_file = files.contains_key(record_path.as_path());
+    let mut record = if has_record_file {
+        read_record(File::open(wheel_dir.join(&record_path))?)?
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(wheel_dir.join(&record_path))?;
+        Vec::new()
+    };
 
     // Remove matching files from both collections.
     let mut extra_record_entries = Vec::new();
@@ -1068,6 +1080,10 @@ pub fn validate_and_heal_record<'a>(
 
     // If the RECORD was correct, there were no extra entries in the record and no missing entries
     // that weren't removed from files.
+    if has_record_file && extra_record_entries.is_empty() && files.is_empty() {
+        return Ok(None);
+    }
+
     if !extra_record_entries.is_empty() {
         debug!(
             "Files `{}` are listed in `RECORD` but missing from the wheel archive for `{dist}`",
@@ -1077,36 +1093,41 @@ pub fn validate_and_heal_record<'a>(
                 .join("`, `")
         );
     }
-    if !files.is_empty() {
-        debug!(
-            "Files `{}` are in the wheel archive for `{dist}` but missing from `RECORD`",
-            files
-                .keys()
-                .map(Simplified::simplified_display)
-                .join("`, `")
-        );
-    }
-    let healed = !extra_record_entries.is_empty() || !files.is_empty();
-    if healed {
-        debug!("Rewriting `RECORD` to match actual wheel contents for {dist}");
-        // We already removed RECORD entries with no matching unpacked file, now add files that
-        // were unpacked but not listed in the archive.
-        for (path, size) in files {
-            record.push(RecordEntry {
-                // RECORD entries always use forward slashes, even on Windows.
-                path: PortablePath::from(path).to_string(),
-                // We don't heal the hash. It's not validated anyway (pip doesn't), and by rules of
-                // the spec the wheel would have been rejected anyway (if the spec would have been
-                // enforced).
-                hash: None,
-                size: Some(size),
-            });
+    if has_record_file {
+        if !files.is_empty() {
+            debug!(
+                "Files `{}` are in the wheel archive for `{dist}` but missing from `RECORD`",
+                files
+                    .keys()
+                    .map(Simplified::simplified_display)
+                    .join("`, `")
+            );
         }
-
-        write_record(wheel_dir, &dist_info_prefix, record)?;
+        debug!("Rewriting `RECORD` to match actual wheel contents for {dist}");
+    } else {
+        debug!("Creating missing `RECORD` for {dist}");
+        record.push(RecordEntry {
+            path: PortablePath::from(record_path.as_path()).to_string(),
+            hash: None,
+            size: None,
+        });
     }
 
-    Ok(healed.then_some(record_path))
+    // We already removed RECORD entries with no matching unpacked file, now add files that
+    // were unpacked but not listed in RECORD.
+    for (path, size) in files {
+        record.push(RecordEntry {
+            // RECORD entries always use forward slashes, even on Windows.
+            path: PortablePath::from(path).to_string(),
+            // We don't heal the hash. It's not validated anyway (pip doesn't), and by rules of
+            // the spec the wheel would have been rejected anyway (if the spec would have been
+            // enforced).
+            hash: None,
+            size: Some(size),
+        });
+    }
+    write_record(wheel_dir, &dist_info_prefix, record)?;
+    Ok(Some(record_path))
 }
 
 /// Parse a file with email message format such as WHEEL and METADATA

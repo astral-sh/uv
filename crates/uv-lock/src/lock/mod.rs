@@ -1618,6 +1618,33 @@ impl<'lock> PackageMarkers<'lock> {
         self.markers.get(&(package, Some(extra))).copied()
     }
 
+    /// Return the conditions under which this package's source requirement applies.
+    /// An extra can activate a requirement in `Requires-Dist`, but dependency groups
+    /// are evaluated without extras.
+    fn source_requirement_marker(
+        &self,
+        package: &Package,
+        package_marker: MarkerTree,
+        context: DependencyContext<'_>,
+        marker: MarkerTree,
+        conflicts: &Conflicts,
+    ) -> MarkerTree {
+        let mut requirement_marker = package_marker
+            .and(context.conflict_marker(&package.id.name, conflicts))
+            .and(context.requirement_marker(marker));
+        if let DependencyContext::Production = context {
+            for extra in package.optional_dependencies.keys() {
+                let Some(extra_marker) = self.get_extra(&package.id, extra) else {
+                    continue;
+                };
+                let extra_requirement = DependencyContext::Extra(extra).requirement_marker(marker);
+                requirement_marker =
+                    requirement_marker.or(extra_marker.only_extras().and(extra_requirement));
+            }
+        }
+        requirement_marker
+    }
+
     /// Merge a reachable environment, returning the combined marker only when it grows.
     fn merge(
         &mut self,
@@ -1904,10 +1931,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             return None;
         }
 
-        let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
-            _ => None,
-        };
+        let source_conflict = requirement.source.index_selector();
         let requested_conflicts = requirement
             .extras
             .iter()
@@ -2228,7 +2252,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         dependencies: &[Dependency],
         context: DependencyContext<'_>,
         activation: UniversalMarker,
-        conflicts: ConflictMarker,
     ) -> BTreeMap<(PackageId, BTreeSet<ExtraName>), DependencyMarkers> {
         let mut comparable: BTreeMap<_, DependencyMarkers> = BTreeMap::new();
         for dependency in dependencies {
@@ -2292,9 +2315,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             marker.and(UniversalMarker::from_combined(
                 self.lock.requires_python.to_marker_tree(),
             ));
-            if !conflicts.is_true() {
-                marker.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
-            }
             if matches!(context, DependencyContext::Extra(_))
                 && (self
                     .lock
@@ -2370,14 +2390,12 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         &self,
         generated: &[Dependency],
         actual: &[Dependency],
-        parent_marker: UniversalMarker,
+        activation: UniversalMarker,
         context: DependencyContext<'_>,
     ) -> bool {
         if generated.is_empty() && actual.is_empty() {
             return true;
         }
-
-        let activation = self.context_activation_marker(context, parent_marker);
 
         let conflicts = ConflictMarker::from_relevant_conflicts(
             &self.lock.conflicts,
@@ -2388,10 +2406,17 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                     .map(|dependency| dependency.complexified_marker),
             ),
         );
+        // Exclude invalid selections before normalization assumes an extra is active.
+        // Otherwise, assuming `a` turns `a and b` into `b` even when `a` and `b` conflict.
+        let mut restricted_activation = activation;
+        if !conflicts.is_true() {
+            restricted_activation.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
+        }
+
         let generated_comparable =
-            self.normalize_dependency_edges(generated, context, activation, conflicts);
+            self.normalize_dependency_edges(generated, context, restricted_activation);
         let actual_comparable =
-            self.normalize_dependency_edges(actual, context, activation, conflicts);
+            self.normalize_dependency_edges(actual, context, restricted_activation);
         if generated_comparable.len() != actual_comparable.len() {
             return false;
         }
@@ -4205,7 +4230,7 @@ impl Lock {
                 missing_metadata,
             );
             if let LockSatisfaction::Mismatch(mismatch) =
-                self.satisfied_no_metadata(package, activated_extras, missing_metadata, &expected)?
+                self.satisfied_no_metadata(activated_extras, missing_metadata, &expected)?
             {
                 return Ok(LockSatisfaction::Mismatch(mismatch));
             }
@@ -4225,11 +4250,11 @@ impl Lock {
 
     fn satisfied_no_metadata(
         &self,
-        package: &Package,
         activated_extras: &mut FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>>,
         missing_metadata: bool,
         expected: &ExpectedPackageDependencies<'_>,
     ) -> Result<LockSatisfaction, LockError> {
+        let package = expected.package;
         if missing_metadata && self.is_workspace_package(package) {
             let expected_extras = expected.provides_extra.iter().collect::<BTreeSet<_>>();
             if !expected_extras
@@ -4322,7 +4347,8 @@ impl Lock {
                 continue;
             }
             let actual = context.dependencies(package);
-            if !complete || !expected.dependencies_match(&generated, actual, parent_marker, context)
+            if !complete
+                || !expected.dependencies_match(&generated, actual, activation_marker, context)
             {
                 return Ok(LockSatisfaction::Mismatch(
                     LockSatisfactionError::MismatchedPackageDependencies(
@@ -5367,42 +5393,27 @@ impl Lock {
         // A reachable provider shares its sources across environments. Only its conflict
         // selections constrain where those sources can apply.
         let package_marker = package_marker.only_extras();
+        let context = if let Some(group) = group {
+            DependencyContext::Group(group)
+        } else {
+            DependencyContext::Production
+        };
         let requirements = Self::preprocess_requirements(
             &package.id.name,
             package_version,
             requirements,
-            group
-                .map(DependencyContext::Group)
-                .unwrap_or(DependencyContext::Production),
+            context,
             dependency_modifiers,
         );
 
         for requirement in requirements {
-            let requirement_marker = if let Some(group) = group {
-                let context = DependencyContext::Group(group);
-                package_marker
-                    .and(context.conflict_marker(&package.id.name, &self.conflicts))
-                    .and(context.requirement_marker(requirement.marker))
-            } else {
-                let production_marker =
-                    DependencyContext::Production.requirement_marker(requirement.marker);
-                let mut requirement_marker = package_marker
-                    .and(
-                        DependencyContext::Production
-                            .conflict_marker(&package.id.name, &self.conflicts),
-                    )
-                    .and(production_marker);
-                for extra in package.optional_dependencies.keys() {
-                    let Some(extra_marker) = package_markers.get_extra(&package.id, extra) else {
-                        continue;
-                    };
-                    let marker =
-                        DependencyContext::Extra(extra).requirement_marker(requirement.marker);
-                    requirement_marker =
-                        requirement_marker.or(extra_marker.only_extras().and(marker));
-                }
-                requirement_marker
-            };
+            let requirement_marker = package_markers.source_requirement_marker(
+                package,
+                package_marker,
+                context,
+                requirement.marker,
+                &self.conflicts,
+            );
 
             // Registry requirements do not select a reusable direct source.
             if requirement_marker.is_false()

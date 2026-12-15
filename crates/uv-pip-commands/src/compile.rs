@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::Path;
@@ -568,7 +567,7 @@ pub async fn pip_compile(
         excludes,
         source_trees,
         project,
-        BTreeMap::default(),
+        None,
         &extras,
         &groups,
         preferences,

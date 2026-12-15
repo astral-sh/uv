@@ -981,10 +981,15 @@ async fn do_lock(
                 .resolve(target.members_requirements())
                 .await
                 .map_err(ResolveError::from)?;
-            let workspace_members = member_requirements
-                .iter()
-                .map(|requirement| (requirement.name.clone(), requirement.source.clone()))
-                .collect();
+            let workspace_members = match target {
+                LockTarget::Workspace(_) => Some(
+                    member_requirements
+                        .iter()
+                        .map(|requirement| (requirement.name.clone(), requirement.source.clone()))
+                        .collect(),
+                ),
+                LockTarget::Script(_) => None,
+            };
 
             // Resolve the requirements.
             let (resolution, _) = uv_resolve_operations::resolve(
