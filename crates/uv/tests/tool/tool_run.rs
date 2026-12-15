@@ -994,6 +994,44 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     Ok(())
 }
 
+/// An older updater treats every named wheel ban as permission to build from
+/// source under `--no-build`. Only `approved` may appear in that list, while
+/// `uvx` must still see the restriction on both formats for `dep`.
+#[test]
+fn tool_run_reuses_saved_build_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "dep")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "dep")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["approved"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["dep"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build"])
+        .args(["--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "dep")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "dep")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// Naming a package in both lists closes an exception to the global build ban.
 /// A run with that restriction must resolve the tool again.
 #[test]

@@ -1269,10 +1269,14 @@ fn tool_install_baseline() {
             compile_bytecode: false,
             reinstall: None,
         },
-        build_rules: ToolBuildRules {
-            no_build_package: {},
-            no_binary_package: {},
-            overrides: {},
+        build_defaults: ToolBuildDefaults {
+            reset_no_build: false,
+            reset_no_binary: false,
+            rules: ToolBuildRules {
+                no_build_package: {},
+                no_binary_package: {},
+                overrides: {},
+            },
         },
         force: false,
         editable: false,

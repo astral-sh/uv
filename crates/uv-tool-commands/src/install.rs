@@ -32,7 +32,7 @@ use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
-use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolBuildRules, ToolOptions};
+use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::{warn_user, warn_user_once, warn_user_with_chain};
@@ -78,7 +78,7 @@ pub async fn install(
     force: bool,
     options: ResolverInstallerOptions,
     settings: ResolverInstallerSettings,
-    build_rules: ToolBuildRules,
+    build_defaults: ToolBuildDefaults,
     client_builder: BaseClientBuilder<'_>,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -468,10 +468,6 @@ pub async fn install(
 
     // Convert to tool options.
     let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
-    let build_defaults = ToolBuildDefaults {
-        rules: build_rules,
-        ..ToolBuildDefaults::default()
-    };
     let lock_overrides = receipt_overrides
         .iter()
         .cloned()

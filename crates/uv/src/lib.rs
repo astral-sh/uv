@@ -1696,7 +1696,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.force,
                 args.options,
                 args.settings,
-                args.build_rules,
+                args.build_defaults,
                 client_builder.subcommand(vec!["tool".to_owned(), "install".to_owned()]),
                 globals.python_preference,
                 globals.python_arch,

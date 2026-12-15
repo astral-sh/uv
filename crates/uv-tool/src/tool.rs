@@ -12,7 +12,7 @@ use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::PythonRequest;
-use uv_settings::{ToolBuildRules, ToolOptions, ToolOptionsWire};
+use uv_settings::{ToolBuildDefaults, ToolBuildRules, ToolOptions, ToolOptionsWire};
 
 /// A tool entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -38,42 +38,6 @@ pub struct Tool {
     /// The [`ToolOptions`] used to install this tool.
     options: ToolOptions,
     build_defaults: ToolBuildDefaults,
-}
-
-/// The resets and named CLI rules that apply to future upgrades. Only the
-/// effective restrictions in [`ToolOptions`] matter when `uvx` matches a tool.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolBuildDefaults {
-    pub reset_no_build: bool,
-    pub reset_no_binary: bool,
-    pub rules: ToolBuildRules,
-}
-
-impl ToolBuildDefaults {
-    /// Older updaters only see `[tool.options]`. Write the resets there too so
-    /// they can't re-enable configured exceptions when rewriting the receipt.
-    fn receipt_options(&self, options: ToolOptions) -> ToolOptionsWire {
-        let mut options = ToolOptionsWire::from(options);
-        if self.reset_no_build {
-            options.no_build = Some(false);
-        }
-        if self.reset_no_binary {
-            options.no_binary = Some(false);
-        }
-        options
-    }
-
-    /// A reset marked on `[tool]` applies only to inherited settings. Keep the
-    /// package rules in this receipt active for upgrades and `uvx` reuse.
-    fn effective_options(&self, mut options: ToolOptionsWire) -> ToolOptions {
-        if self.reset_no_build {
-            options.no_build = None;
-        }
-        if self.reset_no_binary {
-            options.no_binary = None;
-        }
-        options.into()
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +66,8 @@ struct ToolWire {
     #[serde(default)]
     explicit_no_binary_package: BTreeSet<PackageName>,
     build_overrides: Option<BTreeSet<PackageName>>,
+    #[serde(default)]
+    build_conflicts: BTreeSet<PackageName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -117,6 +83,7 @@ enum RequirementWire {
 
 impl From<Tool> for ToolWire {
     fn from(tool: Tool) -> Self {
+        let (options, build_conflicts) = tool.build_defaults.receipt_options(tool.options);
         Self {
             requirements: tool
                 .requirements
@@ -129,7 +96,8 @@ impl From<Tool> for ToolWire {
             build_constraint_dependencies: tool.build_constraints,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.build_defaults.receipt_options(tool.options),
+            options,
+            build_conflicts,
             reset_no_build: tool.build_defaults.reset_no_build,
             reset_no_binary: tool.build_defaults.reset_no_binary,
             explicit_no_build_package: tool.build_defaults.rules.no_build_package,
@@ -152,10 +120,11 @@ impl TryFrom<ToolWire> for Tool {
                 ..ToolBuildRules::default()
             },
         };
-        let options = build_defaults.effective_options(tool.options);
-        build_defaults.rules.overrides = tool
-            .build_overrides
-            .unwrap_or_else(|| options.legacy_build_overrides());
+        let options = build_defaults.effective_options(
+            tool.options,
+            &tool.build_conflicts,
+            tool.build_overrides,
+        );
 
         Ok(Self {
             requirements: tool
@@ -419,23 +388,15 @@ impl Tool {
         if self.build_defaults.reset_no_binary {
             table.insert("reset-no-binary", value(true));
         }
+        let (options, conflicts) = self.build_defaults.receipt_options(self.options.clone());
         let rules = &self.build_defaults.rules;
-        // An empty `build-overrides` distinguishes an explicit conflict from an
-        // older receipt where a global ban ignored its own list of names.
-        for (key, names, required) in [
-            ("explicit-no-build-package", &rules.no_build_package, false),
-            (
-                "explicit-no-binary-package",
-                &rules.no_binary_package,
-                false,
-            ),
-            (
-                "build-overrides",
-                &rules.overrides,
-                !self.options.legacy_build_overrides().is_empty(),
-            ),
+        for (key, names) in [
+            ("explicit-no-build-package", &rules.no_build_package),
+            ("explicit-no-binary-package", &rules.no_binary_package),
+            ("build-overrides", &rules.overrides),
+            ("build-conflicts", &conflicts),
         ] {
-            if required || !names.is_empty() {
+            if !names.is_empty() {
                 table.insert(
                     key,
                     value(Array::from_iter(names.iter().map(PackageName::as_str))),
@@ -447,10 +408,8 @@ impl Tool {
             || self.build_defaults.reset_no_build
             || self.build_defaults.reset_no_binary
         {
-            let serialized = serde::Serialize::serialize(
-                &self.build_defaults.receipt_options(self.options.clone()),
-                toml_edit::ser::ValueSerializer::new(),
-            )?;
+            let serialized =
+                serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
             let Value::InlineTable(serialized) = serialized else {
                 return Err(toml_edit::ser::Error::Custom(
                     "Expected an inline table".to_string(),

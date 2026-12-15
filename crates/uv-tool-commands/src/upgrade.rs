@@ -391,12 +391,23 @@ async fn upgrade_tool(
     );
     receipt.apply_receipt_overrides(&saved.rules.overrides);
 
+    // Resolve the booleans once. Reapplying a saved reset after adding the
+    // environment lists could erase a restriction under a new global ban.
+    let mut defaults = filesystem.clone();
+    defaults.no_build = args
+        .no_build
+        .or(receipt.no_build.take())
+        .or(defaults.no_build);
+    defaults.no_binary = args
+        .no_binary
+        .or(receipt.no_binary.take())
+        .or(defaults.no_binary);
+    let reset_no_build = saved.reset_no_build || defaults.no_build == Some(false);
+    let reset_no_binary = saved.reset_no_binary || defaults.no_binary == Some(false);
+
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
-    let mut defaults = filesystem.clone();
-    defaults.no_build = args.no_build.or(receipt.no_build).or(defaults.no_build);
-    defaults.no_binary = args.no_binary.or(receipt.no_binary).or(defaults.no_binary);
-    if saved.reset_no_build {
+    if saved.reset_no_build && args.no_build.is_none() {
         defaults.no_build = None;
         defaults.no_build_package = None;
     } else if defaults.no_build == Some(false) {
@@ -408,7 +419,7 @@ async fn upgrade_tool(
             }
         }
     }
-    if saved.reset_no_binary {
+    if saved.reset_no_binary && args.no_binary.is_none() {
         defaults.no_binary = None;
         defaults.no_binary_package = None;
     } else if defaults.no_binary == Some(false) {
@@ -421,9 +432,6 @@ async fn upgrade_tool(
         }
     }
     let mut defaults = defaults.with_build_environment(environment_options);
-
-    let reset_no_build = saved.reset_no_build || receipt.no_build == Some(false);
-    let reset_no_binary = saved.reset_no_binary || receipt.no_binary == Some(false);
 
     // Only repeat overrides the user explicitly made. An inherited source-only
     // rule must not silently override a new `UV_NO_BUILD_PACKAGE` restriction.

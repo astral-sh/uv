@@ -49,7 +49,7 @@ use uv_settings::{
     IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
     PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
     PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
-    ResolverInstallerSettings, ResolverSettings, TlsCaStore, ToolBuildRules,
+    ResolverInstallerSettings, ResolverSettings, TlsCaStore, ToolBuildDefaults,
     resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
@@ -1039,7 +1039,7 @@ pub struct ToolInstallSettings {
     pub refresh: Refresh,
     pub options: ResolverInstallerOptions,
     pub settings: ResolverInstallerSettings,
-    pub build_rules: ToolBuildRules,
+    pub build_defaults: ToolBuildDefaults,
     pub force: bool,
     pub editable: bool,
     pub install_mirrors: PythonInstallMirrors,
@@ -1102,11 +1102,18 @@ impl ToolInstallSettings {
         let mut defaults = filesystem_resolver_installer_options(filesystem, &environment);
         defaults.no_build = args.no_build.or(defaults.no_build);
         defaults.no_binary = args.no_binary.or(defaults.no_binary);
+        let reset_no_build = defaults.no_build == Some(false);
+        let reset_no_binary = defaults.no_binary == Some(false);
         let defaults = defaults.with_build_environment(&environment);
-        let build_rules = args.build_rules(&defaults);
+        let rules = args.build_rules(&defaults);
         let mut options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
-        options.retain_receipt_lists(no_build_package, no_binary_package, &build_rules.overrides);
+        options.retain_receipt_lists(no_build_package, no_binary_package, &rules.overrides);
+        let build_defaults = ToolBuildDefaults {
+            reset_no_build: reset_no_build && options.no_build.is_none(),
+            reset_no_binary: reset_no_binary && options.no_binary.is_none(),
+            rules,
+        };
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1146,7 +1153,7 @@ impl ToolInstallSettings {
             refresh: Refresh::try_from(refresh)?,
             options,
             settings,
-            build_rules,
+            build_defaults,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),

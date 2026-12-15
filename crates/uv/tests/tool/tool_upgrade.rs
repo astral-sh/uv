@@ -1324,8 +1324,47 @@ fn tool_upgrade_resets_inherited_wheel_ban() -> Result<()> {
     Ok(())
 }
 
-/// A package rule saved at install time still overrides the configured reset when
-/// the user upgrades without repeating the rule.
+/// An old `--build` must not clear the environment's build ban when an upgrade
+/// sets `--no-build`. Only `approved` can be built from source.
+#[test]
+fn tool_upgrade_replaces_saved_build_reset() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--build"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-build-package", "other"])
+        .args(["--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
+/// A named CLI rule can coexist with a file reset. Both must survive a later
+/// upgrade with different file settings.
 #[test]
 fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1348,6 +1387,10 @@ fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
         .arg(wheel)
         .assert()
         .success();
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["other"]
+        no-binary-package = ["other"]
+    "#})?;
     context
         .tool_upgrade()
         .args(["--offline", "simple-launcher"])
@@ -1357,8 +1400,10 @@ fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
     let receipt: toml::Value =
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     let options = &receipt["tool"]["options"];
-    assert!(options.get("no-build").is_none());
-    assert!(options.get("no-binary").is_none());
+    assert_eq!(receipt["tool"]["reset-no-build"].as_bool(), Some(true));
+    assert_eq!(receipt["tool"]["reset-no-binary"].as_bool(), Some(true));
+    assert_eq!(options["no-build"].as_bool(), Some(false));
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
     assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
     assert_snapshot!(options["no-binary-package"].to_string(), @r#"["dep"]"#);
 

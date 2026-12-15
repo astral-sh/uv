@@ -762,6 +762,15 @@ fn same_package_names(left: Option<&[PackageName]>, right: Option<&[PackageName]
         == right.unwrap_or_default().iter().collect::<BTreeSet<_>>()
 }
 
+/// The resets and named CLI rules that apply to future upgrades. Only the
+/// effective restrictions in [`ToolOptions`] matter when `uvx` matches a tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolBuildDefaults {
+    pub reset_no_build: bool,
+    pub reset_no_binary: bool,
+    pub rules: ToolBuildRules,
+}
+
 /// Named CLI restrictions saved for future tool upgrades. A configuration reset
 /// can clear inherited names. Only a rule that displaced an opposing restriction
 /// should override that restriction again on the next upgrade.
@@ -2689,6 +2698,74 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
+impl ToolBuildDefaults {
+    /// Older versions ignore a global ban's own package list. If both lists name
+    /// a package, the opposite list alone would allow the banned format. Keep
+    /// these conflicts outside `[tool.options]` so the global ban still applies.
+    pub fn receipt_options(
+        &self,
+        options: ToolOptions,
+    ) -> (ToolOptionsWire, BTreeSet<PackageName>) {
+        let mut conflicts = options.legacy_build_overrides();
+        conflicts.retain(|name| !self.rules.overrides.contains(name));
+        let mut options = ToolOptionsWire::from(options);
+        if !conflicts.is_empty() {
+            let exceptions = if options.no_build == Some(true) {
+                &mut options.no_binary_package
+            } else {
+                &mut options.no_build_package
+            };
+            if let Some(names) = exceptions {
+                names.retain(|name| !conflicts.contains(name));
+                if names.is_empty() {
+                    *exceptions = None;
+                }
+            }
+        }
+
+        // Older updaters only read resets from `[tool.options]`.
+        if self.reset_no_build {
+            options.no_build = Some(false);
+        }
+        if self.reset_no_binary {
+            options.no_binary = Some(false);
+        }
+        (options, conflicts)
+    }
+
+    /// Resets recorded on `[tool]` apply to inherited settings. The tool's own
+    /// named restrictions remain active for upgrades and `uvx`.
+    pub fn effective_options(
+        &mut self,
+        mut wire: ToolOptionsWire,
+        conflicts: &BTreeSet<PackageName>,
+        overrides: Option<BTreeSet<PackageName>>,
+    ) -> ToolOptions {
+        if self.reset_no_build {
+            wire.no_build = None;
+        }
+        if self.reset_no_binary {
+            wire.no_binary = None;
+        }
+        let mut options = ToolOptions::from(wire);
+        self.rules.overrides = overrides.unwrap_or_else(|| options.legacy_build_overrides());
+        if !conflicts.is_empty() {
+            for packages in [
+                &mut options.no_build_package,
+                &mut options.no_binary_package,
+            ] {
+                let packages = packages.get_or_insert_default();
+                for name in conflicts {
+                    if !packages.contains(name) {
+                        packages.push(name.clone());
+                    }
+                }
+            }
+        }
+        options
+    }
+}
+
 fn sorted_package_names(packages: Option<Vec<PackageName>>) -> Vec<PackageName> {
     let mut packages = packages.unwrap_or_default();
     packages.sort_unstable();
@@ -2699,7 +2776,7 @@ fn sorted_package_names(packages: Option<Vec<PackageName>>) -> Vec<PackageName> 
 impl ToolOptions {
     /// Before receipts recorded overrides, a global ban ignored its own package
     /// list. A name in both lists was an exception to that ban.
-    pub fn legacy_build_overrides(&self) -> BTreeSet<PackageName> {
+    fn legacy_build_overrides(&self) -> BTreeSet<PackageName> {
         if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package)
             && matches!(
                 (self.no_build, self.no_binary),
