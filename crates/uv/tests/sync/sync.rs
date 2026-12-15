@@ -19,7 +19,7 @@ use uv_static::EnvVars;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 
-use uv_test::{TestContext, download_to_disk, uv_snapshot, venv_bin_path};
+use uv_test::{TestContext, copy_dir_ignore, download_to_disk, uv_snapshot, venv_bin_path};
 
 #[test]
 fn sync() -> Result<()> {
@@ -3606,6 +3606,14 @@ fn sync_non_project_group_standard() -> Result<()> {
      + sniffio==1.3.1
     ");
 
+    let site_packages = context.site_packages();
+    let anyio = site_packages.join("anyio-4.3.0.dist-info");
+    let idna = site_packages.join("idna-3.6.dist-info");
+
+    assert!(anyio.join("REQUESTED").is_file());
+    assert!(idna.is_dir());
+    assert!(!idna.join("REQUESTED").exists());
+
     uv_snapshot!(context.filters(), context.sync().arg("--group").arg("bar"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -5268,6 +5276,14 @@ fn sync_dev() -> Result<()> {
      + sniffio==1.3.1
     ");
 
+    let site_packages = context.site_packages();
+    let anyio = site_packages.join("anyio-4.3.0.dist-info");
+    let idna = site_packages.join("idna-3.6.dist-info");
+
+    assert!(anyio.join("REQUESTED").is_file());
+    assert!(idna.is_dir());
+    assert!(!idna.join("REQUESTED").exists());
+
     uv_snapshot!(context.filters(), context.sync().arg("--no-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -5280,6 +5296,9 @@ fn sync_dev() -> Result<()> {
      - sniffio==1.3.1
      + typing-extensions==4.10.0
     ");
+
+    let typing_extensions = site_packages.join("typing_extensions-4.10.0.dist-info");
+    assert!(typing_extensions.join("REQUESTED").is_file());
 
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 0 (success)
@@ -6679,7 +6698,7 @@ fn sync_group_member() -> Result<()> {
     // Generate a lockfile.
     context.lock().assert().success();
 
-    uv_snapshot!(context.filters(), context.sync().arg("--only-group").arg("foo"), @"
+    uv_snapshot!(context.filters(), context.sync().args(["--all-packages", "--only-group", "foo"]), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -6689,6 +6708,15 @@ fn sync_group_member() -> Result<()> {
      + iniconfig==2.0.0
      + typing-extensions==4.10.0
     ");
+
+    // The group requests the member, but its production dependencies are transitive.
+    let site_packages = context.site_packages();
+    let child = site_packages.join("child-0.1.0.dist-info");
+    let iniconfig = site_packages.join("iniconfig-2.0.0.dist-info");
+
+    assert!(child.join("REQUESTED").is_file());
+    assert!(iniconfig.is_dir());
+    assert!(!iniconfig.join("REQUESTED").exists());
 
     Ok(())
 }
@@ -7205,6 +7233,78 @@ fn sync_ignore_extras_check_when_no_provides_extras() -> Result<()> {
     Ok(())
 }
 
+/// An extra enabled by another workspace member does not make its dependencies direct.
+#[test]
+fn sync_workspace_requested_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let wheels = context.temp_dir.child("wheels");
+    copy_dir_ignore(context.workspace_root.join("test/links"), &wheels)?;
+
+    let root = context.temp_dir.child("pyproject.toml");
+    root.write_str(indoc! {r#"
+        [project]
+        name = "root"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = ["member[feature]"]
+
+        [tool.uv]
+        package = false
+        no-index = true
+        find-links = ["wheels"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+    "#})?;
+
+    let member = context.temp_dir.child("member/pyproject.toml");
+    member.write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1"
+        dependencies = ["ok==1.0.0"]
+
+        [project.optional-dependencies]
+        feature = ["validation==1.0.0"]
+
+        [tool.uv]
+        package = false
+    "#})?;
+
+    context
+        .sync()
+        .args(["--package", "root"])
+        .assert()
+        .success();
+
+    let site_packages = context.site_packages();
+    let ok = site_packages.join("ok-1.0.0.dist-info");
+    let validation = site_packages.join("validation-1.0.0.dist-info");
+    let record = ok.join("RECORD");
+    let original = context.read(&record);
+
+    assert!(!ok.join("REQUESTED").exists());
+    assert!(!original.contains("/REQUESTED,"));
+
+    // Selecting `member` makes `ok` direct. Only `root` requests `member[feature]`.
+    context
+        .sync()
+        .args(["--all-packages", "--reinstall"])
+        .assert()
+        .success();
+
+    assert!(ok.join("REQUESTED").is_file());
+    assert!(context.read(&record).contains("/REQUESTED,"));
+    assert!(validation.is_dir());
+    assert!(!validation.join("REQUESTED").exists());
+
+    Ok(())
+}
+
 #[test]
 fn sync_workspace_members_with_transitive_dependencies() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -7591,6 +7691,14 @@ fn no_install_project() -> Result<()> {
      + sniffio==1.3.1
     ");
 
+    let site_packages = context.site_packages();
+    let anyio = site_packages.join("anyio-3.7.0.dist-info");
+    let idna = site_packages.join("idna-3.6.dist-info");
+
+    assert!(anyio.join("REQUESTED").is_file());
+    assert!(idna.is_dir());
+    assert!(!idna.join("REQUESTED").exists());
+
     fs_err::remove_dir_all(&context.venv)?;
 
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::UV_NO_INSTALL_PROJECT, "1"), @"
@@ -7617,6 +7725,9 @@ fn no_install_project() -> Result<()> {
      + project==0.1.0 (from file://[TEMP_DIR]/)
      - sniffio==1.3.1
     ");
+
+    let project = site_packages.join("project-0.1.0.dist-info");
+    assert!(project.join("REQUESTED").is_file());
 
     // However, we do require the `pyproject.toml`.
     fs_err::remove_file(pyproject_toml)?;
@@ -12157,6 +12268,13 @@ fn sync_all_extras() -> Result<()> {
      + sniffio==1.3.1
      + typing-extensions==4.10.0
     ");
+
+    let site_packages = context.site_packages();
+    let sniffio = site_packages.join("sniffio-1.3.1.dist-info");
+    let typing_extensions = site_packages.join("typing_extensions-4.10.0.dist-info");
+
+    assert!(sniffio.join("REQUESTED").is_file());
+    assert!(typing_extensions.join("REQUESTED").is_file());
 
     // Sync an extra that only exists in the child.
     uv_snapshot!(context.filters(), context.sync().arg("--all-packages").arg("--extra").arg("testing"), @"
