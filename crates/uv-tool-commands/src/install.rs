@@ -677,6 +677,7 @@ pub async fn install(
                     {
                         installed_tools.add_tool_receipt(
                             package_name,
+                            environment.environment(),
                             tool_receipt.clone().with_options(options, build_defaults),
                         )?;
                     }
@@ -825,6 +826,7 @@ pub async fn install(
                 ToolLock::write(&tool_dir, Some(&tool_lock))?;
                 installed_tools.add_tool_receipt(
                     package_name,
+                    &environment,
                     Tool::new(
                         requirements.clone(),
                         receipt_constraints.clone(),

@@ -1557,6 +1557,79 @@ fn tool_run_reuses_cli_build_default() -> Result<()> {
     Ok(())
 }
 
+/// Older versions of `uvx` expect the CLI list in `tool.options` even when
+/// the environment excludes other packages. Upgrades still need both lists.
+#[test]
+fn tool_run_reuses_additional_source_exclusions() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let tool = &receipt["tool"];
+    assert_snapshot!(tool["options"]["no-sources-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(tool["additional-source-exclusions"].to_string(), @r#"["b"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
+/// Older updaters read only `tool.options`, so an exclusion for the installed
+/// tool must be visible there even when it came from the environment.
+#[test]
+fn tool_run_reuses_installed_source_exclusion() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "simple-launcher")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-sources-package"].to_string(), @r#"["a", "simple-launcher"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "simple-launcher")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// An override can install a direct wheel even though the receipt lists
 /// the tool itself by name.
 #[test]

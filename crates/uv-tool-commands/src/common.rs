@@ -952,7 +952,7 @@ pub(super) fn finalize_tool_install(
         build_defaults,
     );
     ToolLock::write(&installed_tools.tool_dir(name), lock)?;
-    installed_tools.add_tool_receipt(name, tool)?;
+    installed_tools.add_tool_receipt(name, environment, tool)?;
 
     warn_out_of_path(&executable_directory);
 

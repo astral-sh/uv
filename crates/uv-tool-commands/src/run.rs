@@ -751,6 +751,7 @@ fn reusable_site_packages(
     receipt: &Tool,
     requirement: &Requirement,
     options: ToolOptions,
+    has_project: bool,
 ) -> anyhow::Result<Option<SitePackages>> {
     let (options, sources) = options.into_reuse_options();
     let (saved, saved_sources) = receipt.options().clone().into_reuse_options();
@@ -772,7 +773,8 @@ fn reusable_site_packages(
         return Ok(Some(packages));
     }
 
-    let direct = receipt.direct_archive_name();
+    // An input project can also select the tool by name.
+    let direct = receipt.direct_archive_name().filter(|_| !has_project);
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
         dist.is_prebuilt_wheel()
@@ -1142,6 +1144,7 @@ async fn get_or_create_environment(
 
     // Check reuse against the full specification, including script overrides.
     // The resolved requirements already include the source trees' dependencies.
+    let has_project = !spec.source_trees.is_empty();
     let spec = RequirementsSpecification {
         project: spec.project.or(resolved.project),
         requirements: tool
@@ -1189,6 +1192,7 @@ async fn get_or_create_environment(
                     &receipt,
                     requirement,
                     options,
+                    has_project,
                 )? {
                     let ResolverInstallerSettings {
                         resolver:

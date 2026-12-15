@@ -2718,15 +2718,6 @@ impl ToolReceiptLists {
             self.wheel_restrictions
                 .clone_from(&options.no_binary_package);
         }
-        if options.no_sources.is_none()
-            && !same_package_names(
-                options.no_sources_package.as_deref(),
-                effective.source_exclusions.as_deref(),
-            )
-        {
-            self.source_exclusions
-                .clone_from(&options.no_sources_package);
-        }
         self
     }
 
@@ -2805,6 +2796,25 @@ fn additional_packages(
 }
 
 impl ToolBuildDefaults {
+    /// Older versions of `uvx` ignore `UV_NO_SOURCES_PACKAGE` when the CLI
+    /// supplies a list. Store any additional names separately for upgrades.
+    pub fn additional_source_exclusions(&self, options: &ToolOptions) -> BTreeSet<PackageName> {
+        if options.no_sources.is_some() {
+            return BTreeSet::new();
+        }
+        additional_packages(
+            options.no_sources_package.as_deref(),
+            self.receipt_lists.source_exclusions.as_deref(),
+        )
+    }
+
+    /// An older updater also needs the exclusions that affect installed packages.
+    pub fn use_effective_source_exclusions(&mut self, options: &ToolOptions) {
+        self.receipt_lists
+            .source_exclusions
+            .clone_from(&options.no_sources_package);
+    }
+
     /// An inherited ban on wheels must not grant permission to build from source
     /// when an upgrade adds a global build ban, and vice versa. Keep both bans
     /// for names added only by merging the environment on a previous invocation.
@@ -2915,6 +2925,7 @@ impl ToolBuildDefaults {
         &mut self,
         mut wire: ToolOptionsWire,
         metadata: &ToolBuildMetadata,
+        additional_source_exclusions: BTreeSet<PackageName>,
     ) -> ToolOptions {
         let conflicts = &metadata.build_conflicts;
         if self.reset_no_build {
@@ -2947,6 +2958,12 @@ impl ToolBuildDefaults {
                     }
                 }
             }
+        }
+        if !additional_source_exclusions.is_empty() {
+            lists
+                .source_exclusions
+                .get_or_insert_default()
+                .extend(additional_source_exclusions);
         }
         let effective = lists.into_effective(options.no_build, options.no_binary, conflicts);
         options.no_build_package = effective.build_restrictions;

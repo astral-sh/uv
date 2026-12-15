@@ -222,7 +222,13 @@ impl InstalledTools {
     /// Any existing receipt will be replaced.
     ///
     /// Note it is generally incorrect to use this without [`Self::acquire_lock`].
-    pub fn add_tool_receipt(&self, name: &PackageName, tool: Tool) -> Result<(), Error> {
+    pub fn add_tool_receipt(
+        &self,
+        name: &PackageName,
+        environment: &PythonEnvironment,
+        mut tool: Tool,
+    ) -> Result<(), Error> {
+        tool.prepare_source_exclusions(environment)?;
         let tool_receipt = ToolReceipt::from(tool);
         let path = self.tool_dir(name).join("uv-receipt.toml");
 

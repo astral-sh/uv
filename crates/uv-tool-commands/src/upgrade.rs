@@ -701,6 +701,7 @@ async fn upgrade_tool(
         }
         installed_tools.add_tool_receipt(
             name,
+            &environment,
             existing_tool_receipt
                 .clone()
                 .with_options(options, build_defaults),
