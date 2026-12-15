@@ -11,110 +11,19 @@ on:
 
 permissions: {}
 
-env:
-  UV_LOCKED: 1
-  UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
-
 jobs:
   prepare-release:
     if: github.repository == 'astral-sh/uv'
-    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment:
-      name: automations
-      deployment: false
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       pull-requests: read
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      branch: ${{ steps.bundle.outputs.branch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: $/.github/actions/setup-uv-toolchain
-        with:
-          enable-cache: true
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false
-
-      - name: "Configure Git"
-        run: |
-          git config user.name "astral-automations-bot[bot]"
-          git config user.email "305554984+astral-automations-bot[bot]@users.noreply.github.com"
-
-      - name: "Bump version"
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            ./scripts/release.sh --version "$INPUT_VERSION"
-          else
-            ./scripts/release.sh
-          fi
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
-
-      - name: "Prepare Codex prompt"
-        run: |
-          {
-            printf 'Release preparation for %s: Rewrite changelog\n\n' "$(uv version --short)"
-            cat agents/prompts/editorialize-changelog.md
-          } > "$RUNNER_TEMP/editorialize-changelog-prompt.md"
-
-      - name: "Rewrite changelog"
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          model: gpt-5.6-sol
-          effort: high
-          permission-profile: ":read-only"
-          safety-strategy: drop-sudo
-          prompt-file: "${{ runner.temp }}/editorialize-changelog-prompt.md"
-          output-file: "${{ runner.temp }}/changelog-section.md"
-
-      - name: "Upload Codex thread"
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: codex-thread-release-prepare-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ~/.codex/sessions
-          if-no-files-found: warn
-
-      - name: "Apply changelog rewrite"
-        run: |
-          uv run scripts/update-latest-changelog-section.py \
-            CHANGELOG.md \
-            "$RUNNER_TEMP/changelog-section.md"
-
-      - name: "Commit changelog rewrite"
-        run: |
-          git diff --check -- CHANGELOG.md
-          if git diff --quiet -- CHANGELOG.md && git diff --cached --quiet -- CHANGELOG.md; then
-            echo "Codex left the generated changelog unchanged."
-          else
-            git -c core.hooksPath=/dev/null commit --only --message "Rewrite changelog" -- CHANGELOG.md
-          fi
-
-      - name: "Bundle release commits"
-        id: bundle
-        run: |
-          git bundle create "$RUNNER_TEMP/prepared-release.bundle" "$GITHUB_SHA..HEAD"
-          printf 'branch=%s\n' "$(git symbolic-ref --short HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: "Upload prepared release"
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prepared-release-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/prepared-release.bundle
-          retention-days: 1
-          compression-level: 0
-          if-no-files-found: error
+    uses: $/.github/workflows/codex-release-prepare.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      version: ${{ inputs.version }}
 
   push-release:
     needs: prepare-release
