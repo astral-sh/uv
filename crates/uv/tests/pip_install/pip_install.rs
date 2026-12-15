@@ -4648,6 +4648,40 @@ fn install_no_build_with_conflicting_configuration_sections() -> Result<()> {
     Ok(())
 }
 
+/// A wheel requirement in `requirements.txt` can conflict with a wheel ban in `uv.toml`.
+#[test]
+fn install_no_build_with_conflicting_requirements_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [pip]
+        no-binary = ["a"]
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str(indoc! {"
+        --only-binary a
+        a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--no-build", "-r", "requirements.txt"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for `a` (i.e., with `--no-binary-package a`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
 /// A global build ban cannot enable a wheel for a package explicitly denied both formats.
 #[test]
 fn install_no_build_with_conflicting_package_rules() -> Result<()> {
