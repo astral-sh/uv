@@ -555,6 +555,101 @@ fn published_wheel_wins_over_stale_source_build() -> Result<()> {
     Ok(())
 }
 
+/// A matching sdist hash lets uv reuse a cached build when only the published
+/// wheel has an advertised size.
+#[test]
+fn cached_source_build_with_only_wheel_size() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "ok".parse()?;
+    let version = "1.0.0".parse()?;
+    let sdist = generate_source_archive(&name, &version, "", None)?;
+    let sdist_hash = hex::encode(Sha256::digest(&sdist));
+    context
+        .temp_dir
+        .child("ok-1.0.0.tar.gz")
+        .write_binary(&sdist)?;
+
+    let (filename, wheel) = WheelBuilder::new(&name, &version)
+        .files(&[("ok/published.txt", "published")])
+        .build();
+    let wheel_hash = hex::encode(Sha256::digest(&wheel));
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    let index = context.temp_dir.child("index.html");
+    index.write_str(&formatdoc! {r#"
+        <a href="ok-1.0.0.tar.gz#sha256={sdist_hash}">ok</a>
+        <a href="{filename}#sha256={wheel_hash}" data-size="{}">ok</a>
+    "#, wheel.len()})?;
+
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .args(["--no-binary", "ok"])
+        .assert()
+        .success();
+    context.reset_venv();
+
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .assert()
+        .success();
+    assert!(!context.site_packages().join("ok/published.txt").exists());
+    Ok(())
+}
+
+/// The size recorded for a cached build belongs to the sdist, even when the index
+/// also offers a wheel with the same filename as the one we built.
+#[test]
+fn cached_index_source_size() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "ok".parse()?;
+    let version = "1.0.0".parse()?;
+    let sdist = generate_source_archive(&name, &version, "", None)?;
+    context
+        .temp_dir
+        .child("ok-1.0.0.tar.gz")
+        .write_binary(&sdist)?;
+    let index = context.temp_dir.child("index.html");
+    index.write_str(r#"<a href="ok-1.0.0.tar.gz">ok</a>"#)?;
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .assert()
+        .success();
+    context.reset_venv();
+
+    let (filename, wheel) = WheelBuilder::new(&name, &version)
+        .files(&[("ok/published.txt", "published")])
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    let wheel_link = format!(r#"<a href="{filename}" data-size="{}">ok</a>"#, wheel.len());
+    index.write_str(&formatdoc! {r#"
+        <a href="ok-1.0.0.tar.gz" data-size="{}">ok</a>
+        {wheel_link}
+    "#, sdist.len()})?;
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .assert()
+        .success();
+    let published_file = context.site_packages().join("ok/published.txt");
+    assert!(!published_file.exists());
+    context.reset_venv();
+
+    // Only the advertised sdist size changes. The published wheel is still usable.
+    index.write_str(&formatdoc! {r#"
+        <a href="ok-1.0.0.tar.gz" data-size="1">ok</a>
+        {wheel_link}
+    "#})?;
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "index.html", "ok==1.0.0"])
+        .assert()
+        .success();
+    assert_snapshot!(context.read(published_file), @"published");
+    Ok(())
+}
+
 /// The listing can change while the local wheel and its timestamp stay the same.
 #[test]
 fn cached_index_wheel_size() -> Result<()> {

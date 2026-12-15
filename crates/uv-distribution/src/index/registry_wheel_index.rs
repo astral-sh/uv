@@ -151,13 +151,17 @@ impl<'a> RegistryWheelIndex<'a> {
                 if wheel.size_is_authoritative && wheel_size.is_some() {
                     return false;
                 }
-                // Built wheels record the source archive's hashes. A hashed wheel can only be
-                // replaced by a source whose bytes we can verify.
+                // Cached builds record the hashes and size of the source archive. Compare
+                // them with the matching sdist, even if the index now offers a wheel.
                 let source = distribution
                     .sdist
                     .as_ref()
                     .filter(|source| entry.matches_source(source));
                 if is_proxy && source.is_none() {
+                    return false;
+                }
+                let source_size = source.and_then(|source| source.file.size);
+                if !entry.matches_size(source_size) {
                     return false;
                 }
                 let source_hashes = source.map_or(&[][..], |source| source.file.hashes.as_slice());
@@ -192,6 +196,7 @@ impl<'a> RegistryWheelIndex<'a> {
             return None;
         }
         let index_hashes = source.file.hashes.as_slice();
+        let expected_size = source.file.size;
         let is_proxy = self
             .index_locations
             .proxy_route_for(&source.index)
@@ -201,20 +206,9 @@ impl<'a> RegistryWheelIndex<'a> {
             .expected_for_package(&source.name, &source.version);
         let hashes = ArtifactHashPolicy::for_registry(required, is_proxy, index_hashes);
         self.matching(&source.name, |entry| {
-            if !entry.matches_source(source) {
-                return false;
-            }
-            if source.size_is_authoritative
-                && let Some(expected) = source.file.size
-                && entry.size != Some(expected)
-            {
-                debug!(
-                    "Skipping cached wheel `{}`: expected source archive size {expected}, cached archive size {:?}",
-                    entry.dist.filename, entry.size,
-                );
-                return false;
-            }
-            hashes.can_reuse(&entry.dist, index_hashes)
+            entry.matches_source(source)
+                && entry.matches_size(expected_size)
+                && hashes.can_reuse(&entry.dist, index_hashes)
         })
         .next()
         .map(IndexEntry::dist)

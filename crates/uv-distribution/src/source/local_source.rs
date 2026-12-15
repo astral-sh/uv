@@ -60,6 +60,7 @@ pub(super) struct LocalSourceArchive<'a> {
     path: &'a Path,
     ext: SourceDistExtension,
     timestamp: Timestamp,
+    size: u64,
 }
 
 impl<'a> LocalSourceArchive<'a> {
@@ -76,6 +77,7 @@ impl<'a> LocalSourceArchive<'a> {
             path,
             ext,
             timestamp: Timestamp::from_metadata(&metadata),
+            size: metadata.len(),
         })
     }
 
@@ -85,6 +87,10 @@ impl<'a> LocalSourceArchive<'a> {
 
     pub(super) fn ext(&self) -> SourceDistExtension {
         self.ext
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
     }
 
     pub(super) fn cache_info(&self) -> CacheInfo {

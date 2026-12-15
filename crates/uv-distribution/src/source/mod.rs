@@ -963,28 +963,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 CachedClientError::Client(err) => Error::Client(err),
             })?;
 
-        let expected_size = match source {
-            BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
-                dist.size()
-            }
-            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
-            _ => None,
-        };
-        if let (Some(expected), Some(actual)) = (expected_size, revision.size())
-            && expected != actual
-        {
-            return Err(Error::MismatchedSize {
-                distribution: source.to_string(),
-                expected,
-                actual,
-            });
-        }
-
         // Refresh if the cached revision fails verification or lacks a required size.
-        if hashes.can_reuse(&revision, source_index_hashes(source))
-            && revision.has_output_hash(self.output_hash)
-            && (expected_size.is_none() || revision.size().is_some())
-        {
+        if self.can_reuse_revision(source, &revision, &hashes)? {
             hashes.verify_required(source, revision.hashes())?;
             Ok(revision)
         } else {
@@ -1214,13 +1194,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         // Read the existing metadata from the cache.
         let revision_entry = cache_shard.entry(LOCAL_REVISION);
 
-        // If the revision already exists, return it. There's no need to check for freshness, since
-        // we use an exact timestamp.
+        // Reuse the revision if the file is unchanged and meets the current requirements.
         if let Some(pointer) = LocalRevisionPointer::read_from(&revision_entry)?
             && *pointer.cache_info() == cache_info
-            && ArtifactHashPolicy::required(hashes.clone())
-                .can_reuse(pointer.revision(), source_index_hashes(source))
-            && pointer.revision().has_output_hash(self.output_hash)
+            && self.can_reuse_revision(
+                source,
+                pointer.revision(),
+                &ArtifactHashPolicy::required(hashes.clone()),
+            )?
         {
             return Ok(pointer);
         }
@@ -1235,8 +1216,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .persist_archive(source, archive, entry.path(), hashes, &[])
             .await?;
 
-        // Include the hashes and cache info in the revision.
-        let revision = revision.with_hashes(HashDigests::from(hashes));
+        let revision = revision
+            .with_hashes(HashDigests::from(hashes))
+            .with_size(archive.size());
 
         // Persist the revision.
         let pointer = LocalRevisionPointer {
@@ -2554,6 +2536,34 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
     }
 
+    fn can_reuse_revision(
+        &self,
+        source: &BuildableSource<'_>,
+        revision: &Revision,
+        hashes: &ArtifactHashPolicy<'_>,
+    ) -> Result<bool, Error> {
+        if !hashes.can_reuse(revision, source_index_hashes(source))
+            || !revision.has_output_hash(self.output_hash)
+        {
+            return Ok(false);
+        }
+
+        if let Some(expected) = source.as_dist().and_then(RemoteSource::size) {
+            let Some(actual) = revision.size() else {
+                return Ok(false);
+            };
+            if expected != actual {
+                return Err(Error::MismatchedSize {
+                    distribution: source.to_string(),
+                    expected,
+                    actual,
+                });
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Download, extract, validate, and persist a source distribution into the cache.
     async fn download_archive(
         &self,
@@ -2568,13 +2578,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .bytes_stream()
             .map_err(std::io::Error::other)
             .into_async_read();
-        let expected_size = match source {
-            BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
-                dist.size()
-            }
-            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
-            _ => None,
-        };
 
         let archive = ValidatedSourceArchive::extract(
             reader.compat(),
@@ -2586,7 +2589,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 extra_algorithms: &HTTP_DEFAULT_HASH_ALGORITHMS,
                 hash_policy,
                 existing_hashes,
-                expected_size,
+                expected_size: source.as_dist().and_then(RemoteSource::size),
             },
         )
         .instrument(info_span!("download_source_dist", source_dist = %source))
@@ -2618,7 +2621,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 extra_algorithms: self.output_hash.as_slice(),
                 hash_policy: ArtifactHashPolicy::required(hash_policy),
                 existing_hashes,
-                expected_size: None,
+                expected_size: source.as_dist().and_then(RemoteSource::size),
             },
         )
         .await?;

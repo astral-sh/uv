@@ -9306,6 +9306,55 @@ async fn registry_wheel_size_mismatch() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn registry_sdist_size_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-999.0.0.tar.gz";
+    let sdist = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(filename, &sdist, None, json!({ "size": 2128 }))
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==999.0.0")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Size mismatch for `tqdm==999.0.0`: expected 2128 bytes, but downloaded 2127 bytes
+    ");
+    let files = context.cache_files(CacheBucket::SourceDistributions)?;
+    assert!(!files.iter().any(|path| path.ends_with("PKG-INFO")));
+
+    Ok(())
+}
+
+#[test]
+fn flat_index_sdist_size_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let filename = "tqdm-999.0.0.tar.gz";
+    fs::copy(
+        context.workspace_root.join("test/links").join(filename),
+        context.temp_dir.child(filename),
+    )?;
+    context.temp_dir.child("index.html").write_str(&format!(
+        r#"<a href="{filename}" data-size="2128">{filename}</a>"#
+    ))?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==999.0.0")
+        .arg("--no-index")
+        .arg("--find-links").arg("index.html"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Size mismatch for `tqdm==999.0.0`: expected 2128 bytes, but downloaded 2127 bytes
+    ");
+    Ok(())
+}
+
 /// A wheel without a RECORD must still track all installed files for uninstallation.
 #[test]
 fn install_without_record() -> Result<()> {
