@@ -278,7 +278,11 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             ),
             recorder: manifest.recorder.clone(),
             project: manifest.project,
-            workspace_members: manifest.workspace_members.into_keys().collect(),
+            workspace_members: manifest
+                .workspace_members
+                .unwrap_or_default()
+                .into_keys()
+                .collect(),
             requirements: manifest.requirements,
             constraints: manifest
                 .constraints

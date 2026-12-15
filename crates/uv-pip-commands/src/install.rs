@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use itertools::Itertools;
@@ -558,7 +557,7 @@ pub async fn pip_install(
             excludes,
             source_trees,
             project,
-            BTreeMap::default(),
+            None,
             extras,
             &groups,
             preferences,
