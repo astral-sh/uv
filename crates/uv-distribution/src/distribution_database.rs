@@ -69,7 +69,6 @@ use crate::{
 ///
 /// This struct also has the task of acquiring locks around source dist builds in general and git
 /// operation especially, as well as respecting concurrency limits.
-#[derive(Clone)]
 pub struct DistributionDatabase<'a, Context: BuildContext> {
     build_context: &'a Context,
     recorder: Option<ResolutionRecorder>,
@@ -1841,7 +1840,6 @@ impl<'index> RegistryArtifactRequest<'index> {
 }
 
 /// A wrapper around `RegistryClient` that manages a concurrency limit.
-#[derive(Clone)]
 pub struct ManagedClient<'a> {
     pub(super) unmanaged: &'a RegistryClient,
     control: Arc<Semaphore>,

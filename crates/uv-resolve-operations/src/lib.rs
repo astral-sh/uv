@@ -123,12 +123,6 @@ pub async fn resolve(
     printer: Printer,
 ) -> Result<(ResolverOutput, HashStrategy), Error> {
     let start = std::time::Instant::now();
-    let database = DistributionDatabase::new(
-        client,
-        build_dispatch,
-        concurrency.downloads_semaphore.clone(),
-    )
-    .with_recorder(recorder.clone());
 
     // Resolve the requirements from the provided sources.
     let requirements = {
@@ -138,19 +132,38 @@ pub async fn resolve(
         // Resolve any unnamed requirements.
         if !unnamed.is_empty() {
             requirements.extend(
-                NamedRequirementsResolver::new(hasher, index, database.clone())
-                    .with_reporter(Arc::new(ResolverReporter::from(printer)))
-                    .resolve(unnamed.into_iter())
-                    .await?,
+                NamedRequirementsResolver::new(
+                    hasher,
+                    index,
+                    DistributionDatabase::new(
+                        client,
+                        build_dispatch,
+                        concurrency.downloads_semaphore.clone(),
+                    )
+                    .with_recorder(recorder.clone()),
+                )
+                .with_reporter(Arc::new(ResolverReporter::from(printer)))
+                .resolve(unnamed.into_iter())
+                .await?,
             );
         }
 
         // Resolve any source trees into requirements.
         if !source_trees.is_empty() {
-            let resolutions = SourceTreeResolver::new(extras, hasher, index, database.clone())
-                .with_reporter(Arc::new(ResolverReporter::from(printer)))
-                .resolve(source_trees.iter())
-                .await?;
+            let resolutions = SourceTreeResolver::new(
+                extras,
+                hasher,
+                index,
+                DistributionDatabase::new(
+                    client,
+                    build_dispatch,
+                    concurrency.downloads_semaphore.clone(),
+                )
+                .with_recorder(recorder.clone()),
+            )
+            .with_reporter(Arc::new(ResolverReporter::from(printer)))
+            .resolve(source_trees.iter())
+            .await?;
 
             // If we resolved a single project, use it for the project name.
             project = project.or_else(|| {
@@ -253,10 +266,19 @@ pub async fn resolve(
         // Resolve any unnamed overrides.
         if !unnamed.is_empty() {
             overrides.extend(
-                NamedRequirementsResolver::new(&hasher, index, database.clone())
-                    .with_reporter(Arc::new(ResolverReporter::from(printer)))
-                    .resolve(unnamed.into_iter())
-                    .await?,
+                NamedRequirementsResolver::new(
+                    &hasher,
+                    index,
+                    DistributionDatabase::new(
+                        client,
+                        build_dispatch,
+                        concurrency.downloads_semaphore.clone(),
+                    )
+                    .with_recorder(recorder.clone()),
+                )
+                .with_reporter(Arc::new(ResolverReporter::from(printer)))
+                .resolve(unnamed.into_iter())
+                .await?,
             );
         }
 
@@ -291,7 +313,12 @@ pub async fn resolve(
                 &modifiers,
                 &hasher,
                 index,
-                database.clone(),
+                DistributionDatabase::new(
+                    client,
+                    build_dispatch,
+                    concurrency.downloads_semaphore.clone(),
+                )
+                .with_recorder(recorder.clone()),
             )
             .with_reporter(Arc::new(ResolverReporter::from(printer)))
             .resolve(&resolver_env)
@@ -341,7 +368,12 @@ pub async fn resolve(
             &hasher,
             build_dispatch,
             installed_packages,
-            database,
+            DistributionDatabase::new(
+                client,
+                build_dispatch,
+                concurrency.downloads_semaphore.clone(),
+            )
+            .with_recorder(recorder.clone()),
         )?
         .with_reporter(Arc::new(reporter));
 
