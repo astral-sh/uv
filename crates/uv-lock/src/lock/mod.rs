@@ -1737,9 +1737,10 @@ struct DependencyIndexes {
     /// An empty entry means a pin may apply but there are no conflict
     /// markers to check for this package.
     pins: FxHashMap<PackageName, Vec<ScopedIndexPin>>,
-    /// Lookahead can follow direct dependencies, including archives, to projects
-    /// that pin other packages. If a marker keeps a dependency or a requested
-    /// extra out of the lock, we can't rule out pins from that project.
+    /// When a marker excludes a dependency or requested extra from the lock,
+    /// we can't tell which index pins lookahead collected through it.
+    // TODO(konsti): Propagate parent markers in the lookahead resolver so
+    // unreachable dependencies can't supply index pins.
     missing_provider: bool,
 }
 
