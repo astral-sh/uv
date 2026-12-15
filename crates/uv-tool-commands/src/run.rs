@@ -19,8 +19,7 @@ use uv_cache::{Cache, Refresh};
 use uv_cache_info::Timestamp;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    Concurrency, Constraints, DependencyMode, DependencyModifiers, Excludes, GitLfsSetting,
-    Overrides, TargetTriple, ToolRunCommand,
+    Concurrency, Constraints, DependencyMode, GitLfsSetting, TargetTriple, ToolRunCommand,
 };
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::InstalledDist;
@@ -29,7 +28,7 @@ use uv_distribution_types::{
     RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
-use uv_installer::{BuildSettings, InstallationStrategy, SatisfiesResult, SitePackages};
+use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifier, VersionSpecifiers};
 use uv_pep508::MarkerTree;
@@ -54,7 +53,7 @@ use uv_command_support::{
 
 use crate::common::{ToolPython, matching_packages, refine_interpreter};
 use crate::error::ToolError;
-use crate::requirements::resolve_names;
+use crate::requirements::resolve_requirements;
 use crate::{Target, ToolRequest};
 use uv_environment_operations::{EnvironmentError, EnvironmentSpecification};
 use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger};
@@ -923,8 +922,9 @@ async fn get_or_create_environment(
                         UnresolvedRequirement::Unnamed(..) => None,
                     };
 
-                    let requirement = resolve_names(
+                    let requirement = resolve_requirements(
                         vec![spec],
+                        &[],
                         &interpreter,
                         &settings.resolver,
                         &build_constraints,
@@ -938,6 +938,7 @@ async fn get_or_create_environment(
                         lfs,
                     )
                     .await?
+                    .requirements
                     .pop()
                     .unwrap();
 
@@ -1078,46 +1079,11 @@ async fn get_or_create_environment(
         client_builder,
     )
     .await?;
-    let exclusions = Excludes::from_entries(spec.excludes.iter().cloned());
 
     // Resolve the `--from` and `--with` requirements.
-    let requirements = {
-        let mut requirements = Vec::with_capacity(1 + with.len());
-        match &from {
-            ToolRequirement::Python { .. } => {}
-            ToolRequirement::Package { requirement, .. } => requirements.push(requirement.clone()),
-        }
-        requirements.extend(
-            resolve_names(
-                spec.requirements.clone(),
-                &interpreter,
-                &settings.resolver,
-                &build_constraints,
-                client_builder,
-                &state,
-                concurrency,
-                cache,
-                workspace_cache,
-                printer,
-                preview,
-                lfs,
-            )
-            .await?,
-        );
-        requirements
-    };
-
-    // Resolve the constraints.
-    let constraints = spec
-        .constraints
-        .clone()
-        .into_iter()
-        .map(|constraint| constraint.requirement)
-        .collect::<Vec<_>>();
-
-    // Resolve the overrides.
-    let overrides = resolve_names(
-        spec.overrides.clone(),
+    let resolved = resolve_requirements(
+        spec.requirements,
+        &spec.source_trees,
         &interpreter,
         &settings.resolver,
         &build_constraints,
@@ -1131,10 +1097,53 @@ async fn get_or_create_environment(
         lfs,
     )
     .await?;
+    let tool = match &from {
+        ToolRequirement::Package { requirement, .. } => Some(requirement.clone()),
+        ToolRequirement::Python { .. } => None,
+    };
 
-    // A project passed with `--with-requirements` can add dependencies that
-    // are absent from the explicit requirements checked by `satisfies_requirements`.
-    if !isolated && !request.is_latest() && spec.source_trees.is_empty() {
+    // Resolve the overrides.
+    let overrides = resolve_requirements(
+        spec.overrides,
+        &[],
+        &interpreter,
+        &settings.resolver,
+        &build_constraints,
+        client_builder,
+        &state,
+        concurrency,
+        cache,
+        workspace_cache,
+        printer,
+        preview,
+        lfs,
+    )
+    .await?
+    .requirements;
+
+    // Check reuse against the full specification, including script overrides.
+    // The resolved requirements already include the source trees' dependencies.
+    let spec = RequirementsSpecification {
+        project: spec.project.or(resolved.project),
+        requirements: tool
+            .into_iter()
+            .chain(resolved.requirements)
+            .map(UnresolvedRequirementSpecification::from)
+            .collect(),
+        overrides: overrides
+            .into_iter()
+            .map(UnresolvedRequirementSpecification::from)
+            .collect(),
+        constraints: spec
+            .constraints
+            .into_iter()
+            .chain(latest.map(NameRequirementSpecification::from))
+            .collect(),
+        source_trees: Vec::new(),
+        ..spec
+    };
+
+    if !isolated && !request.is_latest() {
         let installed_tools = InstalledTools::from_settings()?.init()?;
         let _lock = installed_tools.lock().await?;
 
@@ -1184,24 +1193,21 @@ async fn get_or_create_environment(
 
                     // Check if the installed packages meet the requirements.
                     if matches!(
-                        site_packages.satisfies_requirements(
-                            requirements.iter(),
-                            constraints.iter().chain(latest.iter()),
-                            &DependencyModifiers::new(
-                                Overrides::from_requirements(overrides.clone()),
-                                exclusions,
-                            ),
+                        site_packages.satisfies_spec(
+                            &spec.requirements,
+                            &spec.constraints,
+                            &spec.overrides,
+                            &spec.override_dependencies,
+                            &spec.excludes,
                             dependency_metadata,
                             DependencyMode::Transitive,
                             InstallationStrategy::Permissive,
                             &markers,
                             &tags,
-                            Some(BuildSettings {
-                                config_settings: config_setting,
-                                config_settings_package,
-                                extra_build_requires: &extra_build_requires,
-                                extra_build_variables,
-                            }),
+                            config_setting,
+                            config_settings_package,
+                            &extra_build_requires,
+                            extra_build_variables,
                         ),
                         Ok(SatisfiesResult::Fresh(_))
                     ) {
@@ -1213,23 +1219,7 @@ async fn get_or_create_environment(
         }
     }
 
-    // Create a `RequirementsSpecification` from the resolved requirements, to avoid re-resolving.
-    let spec = EnvironmentSpecification::from(RequirementsSpecification {
-        requirements: requirements
-            .into_iter()
-            .map(UnresolvedRequirementSpecification::from)
-            .collect(),
-        constraints: constraints
-            .into_iter()
-            .chain(latest)
-            .map(NameRequirementSpecification::from)
-            .collect(),
-        overrides: overrides
-            .into_iter()
-            .map(UnresolvedRequirementSpecification::from)
-            .collect(),
-        ..spec
-    });
+    let spec = EnvironmentSpecification::from(spec);
 
     // TODO(zanieb): When implementing project-level tools, discover the project and check if it has the tool.
     // TODO(zanieb): Determine if we should layer on top of the project environment if it is present.

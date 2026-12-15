@@ -738,6 +738,75 @@ fn tool_run_ignores_incompatible_environment() -> Result<()> {
     Ok(())
 }
 
+/// Resolving a private tool by name can select a different distribution.
+/// A project whose dependencies are installed still permits reuse.
+#[test]
+fn tool_run_reuses_local_tool_with_project() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let links = context.workspace_root.join("test/links");
+    context
+        .tool_install()
+        .args(["--offline", "--with"])
+        .arg(links.join("basic_package-0.1.0-py3-none-any.whl"))
+        .arg(links.join("simple_launcher-0.1.0-py3-none-any.whl"))
+        .assert()
+        .success();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = ["basic-package"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--with-requirements", "pyproject.toml"])
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
+/// A script can override the tool itself even if it has no dependencies.
+#[test]
+fn tool_run_respects_script_overrides() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build-package", "unused"])
+        .arg(&wheel)
+        .assert()
+        .success();
+    context.temp_dir.child("script.py").write_str(indoc! {r#"
+        # /// script
+        # dependencies = []
+        # [tool.uv]
+        # override-dependencies = ["simple-launcher==99.0.0"]
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--with-requirements", "script.py"])
+        .arg("--from")
+        .arg(wheel)
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and you require simple-launcher==99.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
+    Ok(())
+}
+
 /// Relaxing a build restriction still requires resolving the dependencies
 /// of a project passed with `--with-requirements`.
 #[test]

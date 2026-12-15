@@ -45,7 +45,7 @@ use crate::common::{
     tool_environment_spec,
 };
 use crate::error::ToolLockError;
-use crate::requirements::resolve_names;
+use crate::requirements::resolve_requirements;
 use crate::{Target, ToolRequest};
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_environment_operations::{
@@ -197,8 +197,9 @@ pub async fn install(
                 None
             };
 
-            let requirement = resolve_names(
+            let requirement = resolve_requirements(
                 requirements,
+                &[],
                 &interpreter,
                 &settings.resolver,
                 &build_constraints,
@@ -212,6 +213,7 @@ pub async fn install(
                 lfs,
             )
             .await?
+            .requirements
             .pop()
             .unwrap();
 
@@ -390,8 +392,9 @@ pub async fn install(
         let mut requirements = Vec::with_capacity(1 + with.len());
         requirements.push(requirement.clone());
         requirements.extend(
-            resolve_names(
+            resolve_requirements(
                 spec.requirements.clone(),
+                &[],
                 &interpreter,
                 &settings.resolver,
                 &build_constraints,
@@ -404,7 +407,8 @@ pub async fn install(
                 preview,
                 lfs,
             )
-            .await?,
+            .await?
+            .requirements,
         );
         requirements
     };
@@ -447,8 +451,9 @@ pub async fn install(
         .collect::<Vec<_>>();
 
     // Resolve the overrides.
-    let receipt_overrides = resolve_names(
+    let receipt_overrides = resolve_requirements(
         spec.overrides,
+        &[],
         &interpreter,
         &settings.resolver,
         &build_constraints,
@@ -461,7 +466,8 @@ pub async fn install(
         preview,
         lfs,
     )
-    .await?;
+    .await?
+    .requirements;
 
     // Resolve the excludes.
     let receipt_excludes = spec.excludes.clone();
