@@ -1,9 +1,9 @@
 use rustc_hash::FxHashMap;
 
-use uv_distribution_types::{Requirement, RequirementSource};
+use uv_distribution_types::Requirement;
 use uv_normalize::PackageName;
 use uv_pep508::MarkerTree;
-use uv_pypi_types::{ConflictItem, ConflictItemRef, ConflictKind};
+use uv_pypi_types::ConflictItem;
 
 use crate::ResolverEnvironment;
 use crate::universal_marker::{ConflictMarker, UniversalMarker};
@@ -26,52 +26,40 @@ struct Entry<T> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ForkScope {
     marker: MarkerTree,
-    conflict: Option<ConflictItem>,
+    selector: Option<ConflictItem>,
 }
 
 impl ForkScope {
     /// Derive the scope under which a requirement should be visible in forked resolution.
     ///
-    /// Group conflicts are folded into the marker so group-scoped entries only appear in forks
+    /// Group selectors are folded into the marker so group-scoped entries only appear in forks
     /// where that group is active.
     fn from_requirement(requirement: &Requirement) -> Self {
-        let conflict = Self::conflict_for_requirement(requirement);
-        let marker = requirement.marker.resolve_variants_off();
-        let marker = conflict
-            .as_ref()
-            .filter(|conflict_item| matches!(conflict_item.kind(), ConflictKind::Group(_)))
-            .map_or(marker, |conflict_item| {
-                UniversalMarker::new(
-                    marker.without_extras(),
-                    ConflictMarker::from_conflict_item(conflict_item),
-                )
-                .combined()
-            });
-        Self { marker, conflict }
-    }
+        let selector = requirement
+            .source
+            .index_selector()
+            .cloned()
+            .or_else(|| requirement.scope.conflict_item());
 
-    fn conflict_for_requirement(requirement: &Requirement) -> Option<ConflictItem> {
-        let conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.clone(),
-            RequirementSource::Url { .. }
-            | RequirementSource::GitDirectory { .. }
-            | RequirementSource::GitPath { .. }
-            | RequirementSource::Path { .. }
-            | RequirementSource::Directory { .. } => None,
-        };
-        conflict.or_else(|| requirement.scope.conflict_item())
-    }
-
-    /// Return the conflict item that further restricts this scope, if any.
-    fn conflict(&self) -> Option<ConflictItemRef<'_>> {
-        self.conflict.as_ref().map(ConflictItem::as_ref)
+        let mut marker = requirement.marker.resolve_variants_off();
+        if let Some(item) = &selector
+            && item.group().is_some()
+        {
+            marker = UniversalMarker::new(
+                marker.without_extras(),
+                ConflictMarker::from_conflict_item(item),
+            )
+            .combined();
+        }
+        Self { marker, selector }
     }
 
     fn matches(&self, env: &ResolverEnvironment) -> bool {
         env.included_by_marker(self.marker)
             && self
-                .conflict()
-                .is_none_or(|conflict| env.included_by_group(conflict))
+                .selector
+                .as_ref()
+                .is_none_or(|item| env.included_by_group(item.as_ref()))
     }
 }
 

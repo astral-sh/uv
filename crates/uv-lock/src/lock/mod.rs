@@ -1904,10 +1904,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             return None;
         }
 
-        let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
-            _ => None,
-        };
+        let source_conflict = requirement.source.index_selector();
         let requested_conflicts = requirement
             .extras
             .iter()

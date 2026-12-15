@@ -399,7 +399,7 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
             }
             if requirement.name == *dependency {
                 let marker = context.requirement_marker(requirement.marker);
-                direct_marker = direct_marker.or(with_source_conflict(marker, &requirement.source));
+                direct_marker = direct_marker.or(with_index_selector(marker, &requirement.source));
             }
         }
         if has_recursive_extra {
@@ -433,7 +433,7 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
             return None;
         }
 
-        if !self.is_reachable(with_source_conflict(marker(), &requirement.source)) {
+        if !self.is_reachable(with_index_selector(marker(), &requirement.source)) {
             return None;
         }
 
@@ -663,7 +663,7 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
         }
         for (requirement, index, marker) in self.root_selections() {
             let package = self.lock.package(index);
-            let marker = with_source_conflict(marker, &requirement.source);
+            let marker = with_index_selector(marker, &requirement.source);
             let marker =
                 with_requested_extras(marker, &package.id.name, &requirement.extras, &referenced);
             queue.push_back((index, DependencyContext::Production, marker));
@@ -778,22 +778,11 @@ fn with_activation(
 }
 
 /// Restrict an index-scoped declaration to the extra or group that activates its source.
-fn with_source_conflict(marker: MarkerTree, source: &RequirementSource) -> MarkerTree {
-    if let RequirementSource::Registry {
-        conflict: Some(conflict),
-        ..
-    } = source
-    {
-        marker.and(
-            UniversalMarker::new(
-                MarkerTree::TRUE,
-                ConflictMarker::from_conflict_item(conflict),
-            )
-            .combined(),
-        )
-    } else {
-        marker
-    }
+fn with_index_selector(marker: MarkerTree, source: &RequirementSource) -> MarkerTree {
+    let Some(selector) = source.index_selector() else {
+        return marker;
+    };
+    UniversalMarker::new(marker, ConflictMarker::from_conflict_item(selector)).combined()
 }
 
 /// Resolve the `extra` conditions in `marker` for a dependency stored in `context`.
