@@ -2304,7 +2304,8 @@
             "wheel-variants",
             "http2-keep-alive",
             "proxy-index",
-            "pypi-attestations"
+            "pypi-attestations",
+            "local-date-exclude-newer"
           ]
         },
         {

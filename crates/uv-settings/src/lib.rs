@@ -16,11 +16,14 @@ use uv_configuration::{
     ProjectBuildBackend, RequiredVersion, RequirementsInput, RequirementsInputError,
 };
 use uv_dirs::{system_config_file, user_config_dir};
-use uv_distribution_types::{IndexUrlError, Origin, SupportedVariantProperties};
+use uv_distribution_types::{
+    IndexUrlError, MissingExcludeNewerOffset, Origin, SupportedVariantProperties,
+};
 use uv_flags::EnvironmentFlags;
 use uv_fs::Simplified;
 use uv_normalize::{GroupName, PackageName};
 use uv_pep440::Version;
+use uv_preview::{Preview, PreviewFeature};
 use uv_python_types::PythonArchitecture;
 use uv_redacted::SafeUrl;
 use uv_static::{EnvVars, InvalidEnvironmentVariable, parse_boolish_environment_variable};
@@ -160,7 +163,11 @@ impl FilesystemOptions {
     }
 
     /// Validate the configured cutoffs before command-line and environment overrides are applied.
-    pub fn validate_exclude_newer(&mut self) {
+    pub fn validate_exclude_newer(
+        &mut self,
+        preview: Preview,
+    ) -> Result<(), MissingExcludeNewerOffset> {
+        let require_offset = preview.is_enabled(PreviewFeature::LocalDateExcludeNewer);
         let options = &mut self.0.top_level;
         let top_level = (
             &mut options.exclude_newer,
@@ -181,14 +188,15 @@ impl FilesystemOptions {
 
         for (global, packages) in iter::once(top_level).chain(pip).chain(indexes) {
             if let Some(global) = global {
-                global.validate_offset();
+                global.validate_offset(require_offset)?;
             }
             if let Some(packages) = packages {
                 for cutoff in packages.values_mut() {
-                    cutoff.validate_offset();
+                    cutoff.validate_offset(require_offset)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Resolve the [`FilesystemOptions`] relative to the given root directory.

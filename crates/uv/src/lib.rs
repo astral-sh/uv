@@ -543,7 +543,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     anstream::ColorChoice::write_global(globals.color.into());
 
     if let Some(filesystem) = &mut filesystem {
-        filesystem.validate_exclude_newer();
+        filesystem.validate_exclude_newer(globals.preview)?;
     }
 
     // Don't initialize the rayon threadpool yet, this is too costly when we're doing a noop sync.

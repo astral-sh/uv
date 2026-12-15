@@ -481,6 +481,10 @@ pub enum PreviewFeature {
     /// Add support for publish attestations with `uv publish`. Generating attestations requires
     /// trusted publishing.
     PypiAttestations,
+    /// In configuration files, `exclude-newer` and `exclude-newer-package` reject dates and
+    /// datetimes without a UTC offset. The command line and `UV_EXCLUDE_NEWER` still accept
+    /// local dates and use the system time zone.
+    LocalDateExcludeNewer,
 }
 
 impl Display for PreviewFeature {

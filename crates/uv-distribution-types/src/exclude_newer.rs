@@ -65,7 +65,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerSpan {
 
 #[derive(Debug, thiserror::Error)]
 #[error("The `exclude-newer` value `{input}` in your configuration has no UTC offset.")]
-struct MissingExcludeNewerOffset {
+pub struct MissingExcludeNewerOffset {
     input: Box<str>,
     timestamp: Timestamp,
 }
@@ -81,6 +81,11 @@ pub enum ExcludeNewerValue {
     /// An absolute timestamp.
     Absolute(Timestamp),
     /// A date or datetime configured without a UTC offset.
+    ///
+    /// The same file can enable `local-date-exclude-newer`, so we wait until
+    /// settings are merged to decide whether to warn or reject the value.
+    /// Both diagnostics quote `input` and suggest `timestamp` as the UTC
+    /// equivalent of the cutoff calculated in the local time zone.
     LocalDate {
         input: Box<str>,
         timestamp: Timestamp,
@@ -348,7 +353,10 @@ pub enum ExcludeNewerOverride {
 
 impl ExcludeNewerOverride {
     /// Normalize accepted local dates to the absolute timestamps used in lockfiles and tool receipts.
-    pub fn validate_offset(&mut self) {
+    pub fn validate_offset(
+        &mut self,
+        require_offset: bool,
+    ) -> Result<(), MissingExcludeNewerOffset> {
         if let Self::Enabled(value) = self
             && let ExcludeNewerValue::LocalDate { input, timestamp } = value.as_ref()
         {
@@ -356,9 +364,17 @@ impl ExcludeNewerOverride {
                 input: input.clone(),
                 timestamp: *timestamp,
             };
-            warn_user_once_with_chain!(&err, err.hints());
+            if require_offset {
+                return Err(err);
+            }
+            let mut hints = err.hints();
+            hints.push(
+                "Pass `--preview-features local-date-exclude-newer` to turn this warning into an error.",
+            );
+            warn_user_once_with_chain!(&err, hints);
             **value = ExcludeNewerValue::absolute(*timestamp);
         }
+        Ok(())
     }
 
     /// Return the configured cutoff, or `None` if `exclude-newer` is disabled.
