@@ -75,7 +75,10 @@ jobs:
         needs.plan.outputs.run-checks == 'true'
       }}
     uses: $/.github/workflows/pull-request-code-quality-review.yml
-    secrets: inherit
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     permissions:
       contents: read
       id-token: write
