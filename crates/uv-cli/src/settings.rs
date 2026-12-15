@@ -4353,7 +4353,11 @@ fn resolve_pip_build_hash_checking(
     )
 }
 
-/// Both `:all:` and `:none:` set the global default. Only `:none:` resets package names.
+/// Return whether the CLI sets the default for packages it doesn't name.
+///
+/// For example, `--no-binary foo` leaves `UV_NO_BINARY` in effect for other packages.
+/// `--no-binary :all:` disables wheels by default and `--no-binary :none:` allows them
+/// by default. Only `:none:` also clears earlier entries in the list.
 fn overrides_pip_build_defaults(specifiers: &[PackageNameSpecifier]) -> bool {
     specifiers.iter().any(|specifier| match specifier {
         PackageNameSpecifier::All | PackageNameSpecifier::None => true,
@@ -4361,8 +4365,12 @@ fn overrides_pip_build_defaults(specifiers: &[PackageNameSpecifier]) -> bool {
     })
 }
 
-/// A CLI default overrides the environment boolean, even if it is invalid.
-/// An explicit `false` still clears the package names from the environment and configuration.
+/// Read `UV_NO_BUILD` or `UV_NO_BINARY` for `uv pip`.
+///
+/// For example, `--no-build` supplies the default, so `UV_NO_BUILD=invalid` can
+/// be ignored. But `UV_NO_BUILD=0` also clears the package names inherited from
+/// `UV_NO_BUILD_PACKAGE` and `no-build-package`. Return `Some(false)` so the caller
+/// applies that reset even when the CLI bans builds by default.
 fn pip_build_environment_default(name: &'static str, overridden: bool) -> Result<Option<bool>> {
     match parse_boolish_environment_variable(name) {
         Ok(Some(false)) => Ok(Some(false)),
