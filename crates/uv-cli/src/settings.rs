@@ -1097,11 +1097,7 @@ impl ToolInstallSettings {
             .clone()
             .or_else(|| environment.no_binary_package.clone())
             .combine(configured.and_then(|options| options.no_binary_package.clone()));
-        // A global CLI flag can supersede a file reset. Resolve it before the
-        // reset discards the configured names that the tool overrides.
-        let mut defaults = filesystem_resolver_installer_options(filesystem, &environment);
-        defaults.no_build = args.no_build.or(defaults.no_build);
-        defaults.no_binary = args.no_binary.or(defaults.no_binary);
+        let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
         let defaults = defaults.with_build_environment(&environment);
@@ -4463,10 +4459,21 @@ fn combine_resolver_installer_options(
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
-    args.combine_with_defaults(configured_resolver_installer_options(
-        filesystem,
-        environment,
-    ))
+    let defaults = resolver_installer_build_defaults(&args, filesystem, environment);
+    args.combine_with_defaults(defaults.with_build_environment(environment))
+}
+
+/// A global CLI flag can supersede a file reset. Resolve it before adding
+/// environment lists so the reset cannot discard a configured restriction.
+fn resolver_installer_build_defaults(
+    args: &ResolverInstallerOptions,
+    filesystem: Option<FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> ResolverInstallerOptions {
+    let mut defaults = filesystem_resolver_installer_options(filesystem, environment);
+    defaults.no_build = args.no_build.or(defaults.no_build);
+    defaults.no_binary = args.no_binary.or(defaults.no_binary);
+    defaults
 }
 
 fn configured_resolver_installer_options(

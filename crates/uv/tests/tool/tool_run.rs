@@ -994,6 +994,44 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     Ok(())
 }
 
+/// The CLI overrides the file's reset, so adding an environment restriction
+/// must leave both bans on `dep` in effect for installation and reuse.
+#[test]
+fn tool_run_reuses_cli_build_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "dep");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build = false
+        no-build-package = ["dep"]
+    "#})?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", "--no-binary-package", "approved"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["dep"]"#);
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build"])
+        .args(["--no-binary-package", "approved", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+
+    Ok(())
+}
+
 /// An older updater treats every named wheel ban as permission to build from
 /// source under `--no-build`. Only `approved` may appear in that list, while
 /// `uvx` must still see the restriction on both formats for `dep`.
