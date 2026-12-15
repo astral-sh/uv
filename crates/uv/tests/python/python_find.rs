@@ -1086,7 +1086,7 @@ fn python_find_ambiguous_environment_path() -> Result<()> {
     error: Failed to inspect Python interpreter from provided path at `link/../.venv/bin/python`
       cause: The path `link/../.venv/bin/python` is ambiguous: the filesystem resolves it to `other/.venv/bin/python`, but Python normalizes it to `.venv/bin/python`
 
-    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, replace `link/../.venv/bin/python` with `[TEMP_DIR]/other/.venv/bin/python` or `[VENV]/bin/python`
+    hint: uv found a different virtual environment at each path. The filesystem follows the symlink first, while Python resolves `..` first. To select the intended environment, replace `link/../.venv/bin/python` with `[TEMP_DIR]/other/.venv/bin/python` or `[VENV]/bin/python`
     ");
 
     uv_snapshot!(context.filters(), context.python_find()
@@ -1096,7 +1096,7 @@ fn python_find_ambiguous_environment_path() -> Result<()> {
     error: Failed to inspect Python interpreter from active virtual environment at `link/../.venv`
       cause: The path `link/../.venv` is ambiguous: the filesystem resolves it to `other/.venv`, but Python normalizes it to `.venv`
 
-    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, set `VIRTUAL_ENV` to `[TEMP_DIR]/other/.venv` or `[VENV]/`
+    hint: uv found a different virtual environment at each path. The filesystem follows the symlink first, while Python resolves `..` first. To select the intended environment, set `VIRTUAL_ENV` to `[TEMP_DIR]/other/.venv` or `[VENV]/`
     ");
     Ok(())
 }

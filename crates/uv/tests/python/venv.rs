@@ -2380,7 +2380,7 @@ fn create_venv_ambiguous_environment_path() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: The path `link/../env` is ambiguous: the filesystem resolves it to `other/env`, but Python normalizes it to `env`
 
-    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    hint: uv found a different virtual environment at each path. The filesystem follows the symlink first, while Python resolves `..` first. To select the intended environment, replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
     ");
 
     resolved_marker.assert(predicate::path::is_file());

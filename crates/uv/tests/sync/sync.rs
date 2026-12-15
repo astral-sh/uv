@@ -9431,7 +9431,7 @@ fn sync_ambiguous_environment_path_with_two_venvs() -> Result<()> {
     ----- stderr -----
     error: The path `link/../env` is ambiguous: the filesystem resolves it to `other/env`, but Python normalizes it to `env`
 
-    hint: Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    hint: uv found a different virtual environment at each path. The filesystem follows the symlink first, while Python resolves `..` first. To select the intended environment, set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
     ");
     Ok(())
 }

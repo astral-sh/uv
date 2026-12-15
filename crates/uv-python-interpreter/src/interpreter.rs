@@ -1076,7 +1076,7 @@ impl uv_errors::Hinted for Error {
                     None => format!("replace `{}` with", path.user_display()),
                 };
                 Hints::from(format!(
-                    "Resolving `..` before or after following the symlink selects different virtual environments. To choose one explicitly, {action} `{}` or `{}`",
+                    "uv found a different virtual environment at each path. The filesystem follows the symlink first, while Python resolves `..` first. To select the intended environment, {action} `{}` or `{}`",
                     resolved.display(),
                     normalized.display(),
                 ))
