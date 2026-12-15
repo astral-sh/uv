@@ -863,6 +863,62 @@ fn tool_run_resolves_project_dependencies() -> Result<()> {
     Ok(())
 }
 
+/// A requirements project can select the tool itself via `tool.uv.sources`.
+/// Excluding that source must prevent reuse of the wheel it supplied.
+#[test]
+fn tool_run_with_project_source_exclusion() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = "simple_launcher-0.1.0-py3-none-any.whl";
+    fs_err::copy(
+        context.workspace_root.join("test/links").join(wheel),
+        context.temp_dir.child(wheel),
+    )?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = ["simple-launcher"]
+
+        [tool.uv.sources]
+        simple-launcher = { path = "simple_launcher-0.1.0-py3-none-any.whl" }
+    "#})?;
+    context
+        .tool_install()
+        .args(["--offline", "--with-requirements", "pyproject.toml"])
+        // The marker excludes the explicit wheel, so the project supplies the tool.
+        .arg("simple-launcher @ https://example.com/simple_launcher-0.1.0-py3-none-any.whl ; python_version < '1'")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--with-requirements", "pyproject.toml"])
+        .args(["--no-sources-package", "simple-launcher"])
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and project depends on simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
+
+    // The receipt still lists the inactive URL when the project is omitted.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-sources-package", "simple-launcher"])
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
+    Ok(())
+}
+
 /// Editable installs are allowed under `--no-build`, so the same flag
 /// must allow `uvx` to run the installed tool offline.
 #[test]
@@ -1601,6 +1657,7 @@ fn tool_run_reuses_legacy_package_exclusions() {
     context
         .tool_install()
         .arg("--offline")
+        .args(["--no-sources-package", "a"])
         .args(["--no-build-package", "b"])
         .args(["--no-binary-package", "c"])
         .arg(wheel)
@@ -1609,8 +1666,10 @@ fn tool_run_reuses_legacy_package_exclusions() {
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache"])
+        .args(["--no-sources-package", "a"])
         .args(["--no-build-package", "b"])
         .args(["--no-binary-package", "c"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "d simple-launcher")
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "e simple-launcher")
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "f")
         .arg("simple_launcher"), @"

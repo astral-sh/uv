@@ -5643,6 +5643,22 @@ fn tls_ca_store_invalid_env_store() {
 }
 
 #[test]
+fn pip_no_sources_package_cli_and_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .args(["--show-settings", "a", "b"])
+            .args(["--no-sources-package", "a", "--no-sources-package", "b"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "a", "b"])
+        .args(["--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b"), @"");
+}
+
+#[test]
 fn sync_build_packages_combine_cli_and_environment() {
     let context = uv_test::test_context!("3.12");
     let baseline = capture_uv_snapshot!(

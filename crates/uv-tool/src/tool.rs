@@ -6,7 +6,7 @@ use serde::Deserialize;
 use toml_edit::{Array, Item, Table, Value, value};
 
 use uv_configuration::ExcludeDependency;
-use uv_distribution_types::{NameRequirementSpecification, Requirement};
+use uv_distribution_types::{NameRequirementSpecification, Requirement, RequirementSource};
 use uv_fs::{PortablePath, Simplified};
 use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
@@ -243,6 +243,22 @@ impl Tool {
             options,
             build_defaults,
             ..self
+        }
+    }
+
+    /// Only an unconditional archive requirement pins the tool directly.
+    /// A marker or override can leave the choice to a project's `tool.uv.sources`.
+    pub fn direct_archive_name(&self) -> Option<&PackageName> {
+        let tool = self.requirements.first()?;
+        if !tool.marker.is_true() || self.overrides.iter().any(|rule| rule.name == tool.name) {
+            return None;
+        }
+        match &tool.source {
+            RequirementSource::Path { .. } | RequirementSource::Url { .. } => Some(&tool.name),
+            RequirementSource::Registry { .. }
+            | RequirementSource::Directory { .. }
+            | RequirementSource::GitDirectory { .. }
+            | RequirementSource::GitPath { .. } => None,
         }
     }
 

@@ -10,9 +10,9 @@ use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
     CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
-    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
-    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
-    Upgrade, serialize_exclude_newer_package_with_spans,
+    KeyringProviderType, NoSources, PackageNameSpecifier, PrereleaseMode, PrereleasePackage,
+    ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost,
+    TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -751,7 +751,7 @@ pub struct ResolverInstallerOptions {
 
 /// Keep the first occurrence of each package. Older versions of `uvx` compare
 /// the order of the package names in the receipt with the command line.
-fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
+pub fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
     let mut packages = packages.filter(|names| !names.is_empty())?;
     let mut seen = BTreeSet::new();
     packages.retain(|name| seen.insert(name.clone()));
@@ -868,6 +868,7 @@ impl ResolverInstallerOptions {
         let mut options = self.combine(defaults);
         options.no_build_package = normalize_package_names(options.no_build_package);
         options.no_binary_package = normalize_package_names(options.no_binary_package);
+        options.no_sources_package = normalize_package_names(options.no_sources_package);
         options
     }
 
@@ -2950,15 +2951,24 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Return the settings that must match before `uvx` can reuse a tool environment.
-    #[must_use]
-    pub fn into_reuse_options(mut self) -> Self {
+    /// Separate source exclusions from the settings that must match exactly
+    /// before `uvx` can reuse a tool environment.
+    pub fn into_reuse_options(mut self) -> (Self, NoSources) {
+        // Compare exclusions by name without changing the order in the receipt.
+        if let Some(names) = &mut self.no_sources_package {
+            names.sort_unstable();
+            names.dedup();
+        }
         // Running an installed tool does not build or install distributions.
         self.no_build = None;
         self.no_build_package = None;
         self.no_binary = None;
         self.no_binary_package = None;
-        self
+        let sources = NoSources::from_args(
+            self.no_sources.take(),
+            self.no_sources_package.take().unwrap_or_default(),
+        );
+        (self, sources)
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
