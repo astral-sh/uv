@@ -9,7 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use uv_configuration::{
     DependencyMode, DependencyModifierScope, DependencyModifiers, ExcludeDependency, Excludes,
-    Override, Overrides,
+    Modifications, Override, Overrides,
 };
 use uv_distribution_filename::EggInfoFilename;
 use uv_distribution_types::{
@@ -18,6 +18,7 @@ use uv_distribution_types::{
     Requirement, RequiresPython, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_fs::Simplified;
+use uv_install_wheel::InstallerMetadata;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::VersionOrUrl;
@@ -668,10 +669,11 @@ impl SatisfiedRequirements {
         self.recursive.is_empty()
     }
 
-    /// Promote direct requirements that are already installed.
+    /// Promote direct requirements and, for exact installs, demote verified transitive dependencies.
     pub fn requested_marker_updates(
         &self,
         site_packages: &SitePackages,
+        modifications: Modifications,
         installer_metadata: bool,
     ) -> Result<Vec<RequestedMarkerUpdate>, PlanError> {
         if !installer_metadata {
@@ -681,7 +683,25 @@ impl SatisfiedRequirements {
         let mut updates = Vec::new();
         for name in &self.direct {
             for dist in site_packages.get_packages(name) {
-                updates.extend(RequestedMarkerUpdate::for_dist(dist)?);
+                updates.extend(RequestedMarkerUpdate::for_dist(
+                    dist,
+                    InstallerMetadata::Direct,
+                )?);
+            }
+        }
+        if matches!(modifications, Modifications::Exact) {
+            // Multiple requirements can refer to the same distribution with different extras.
+            let mut seen = FxHashSet::default();
+            for name in self.recursive.iter().map(|requirement| &requirement.name) {
+                if self.direct.contains(name) || !seen.insert(name) {
+                    continue;
+                }
+                for dist in site_packages.get_packages(name) {
+                    updates.extend(RequestedMarkerUpdate::for_dist(
+                        dist,
+                        InstallerMetadata::Transitive,
+                    )?);
+                }
             }
         }
         Ok(updates)

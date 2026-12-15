@@ -13,6 +13,8 @@ use fs_err as fs;
 use fs_err::File;
 #[cfg(unix)]
 use fs_err::os::unix::fs::symlink;
+#[cfg(windows)]
+use fs_err::os::windows::fs::OpenOptionsExt;
 use futures::executor::block_on;
 use indoc::{formatdoc, indoc};
 use insta::{allow_duplicates, assert_snapshot};
@@ -12842,7 +12844,7 @@ fn requested_metadata_with_new_package() -> Result<()> {
     Ok(())
 }
 
-/// `pip sync` can promote a dependency without reinstalling it.
+/// `pip sync` can promote a dependency that `pip install --exact` later demotes.
 #[test]
 fn exact_requested_metadata() -> Result<()> {
     let index = PackseServer::new("indexes/default.toml");
@@ -12889,6 +12891,94 @@ fn exact_requested_metadata() -> Result<()> {
     let entry = "pycparser-2.21.dist-info/REQUESTED,";
     assert!(marker.is_file());
     assert_eq!(promoted.matches(entry).count(), 1);
+
+    // `cffi` still requires `pycparser`, so only its metadata should change.
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "--dry-run", "cffi"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Would update installer metadata
+    ");
+
+    assert!(marker.is_file());
+    assert_eq!(context.read(&record), promoted);
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "cffi"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Checked 2 packages in [TIME]
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    Ok(())
+}
+
+/// Validate `pycparser`'s `RECORD` before installing `cffi`.
+#[test]
+fn exact_requested_metadata_invalid_record() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("pycparser").assert().success();
+
+    let site_packages = context.site_packages();
+    let pycparser = site_packages.join("pycparser-2.21.dist-info");
+    let record = pycparser.join("RECORD");
+    let malformed = "pycparser.py,,invalid\n";
+    fs::write(&record, malformed)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "cffi"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to update `REQUESTED` for pycparser==2.21
+      cause: `RECORD` file is invalid
+      cause: CSV deserialize error: record 0 (line: 1, byte: 0): field 2: invalid digit found in string
+    ");
+
+    assert!(!site_packages.join("cffi-1.15.1.dist-info").exists());
+    assert!(pycparser.join("REQUESTED").is_file());
+    assert_eq!(context.read(&record), malformed);
+
+    Ok(())
+}
+
+/// If Windows prevents removal of `REQUESTED`, uninstall must still find it in `RECORD`.
+#[cfg(windows)]
+#[test]
+fn locked_requested_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .pip_install()
+        .args(["anyio==4.3.0", "idna==3.6"])
+        .assert()
+        .success();
+
+    let idna = context.site_packages().join("idna-3.6.dist-info");
+    let record = context.read(idna.join("RECORD"));
+    let marker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ, without FILE_SHARE_DELETE.
+        .open(idna.join("REQUESTED"))?;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "anyio==4.3.0"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: Failed to update `REQUESTED` for idna==3.6
+      cause: failed to remove file `[SITE_PACKAGES]/idna-3.6.dist-info/REQUESTED`: The process cannot access the file because it is being used by another process. (os error 32)
+    ");
+
+    drop(marker);
+    assert_eq!(context.read(idna.join("RECORD")), record);
+
+    context.pip_uninstall().arg("idna").assert().success();
+    assert!(!idna.exists());
 
     Ok(())
 }
