@@ -476,9 +476,11 @@ mod test {
     use uv_pep440::Version;
 
     fn format_error_with_hints(err: &Error) -> String {
-        // These fixtures use the default exit status because `from_raw` is platform-specific.
-        // The snapshots show exit code 0 even for failed builds. The hints come from `stderr`.
-        // Normalize the Unix exit status label so Windows and Unix share the same snapshots.
+        // These fixtures use `ExitStatus::default()` because `from_raw` is platform-specific.
+        // That gives us exit code 0 even for a failed build. The hints come from `stderr`.
+        //
+        // Unix prints `exit status` and Windows prints `exit code`. Use the Windows spelling
+        // so both platforms can share the same snapshots.
         let formatted = std::error::Error::source(err)
             .unwrap()
             .to_string()
@@ -490,6 +492,7 @@ mod test {
     #[test]
     fn missing_header() {
         let output = PythonRunnerOutput {
+            // A placeholder status suffices because `stderr` identifies the missing header.
             status: ExitStatus::default(),
             stdout: indoc!(r"
                 running bdist_wheel
@@ -552,6 +555,7 @@ mod test {
     #[test]
     fn missing_linker_library() {
         let output = PythonRunnerOutput {
+            // A placeholder status suffices because `stderr` names the missing library.
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
@@ -594,6 +598,7 @@ mod test {
     #[test]
     fn missing_wheel_package() {
         let output = PythonRunnerOutput {
+            // Use a placeholder status. The `bdist_wheel` error in `stderr` triggers the hint.
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
@@ -643,6 +648,7 @@ mod test {
     #[test]
     fn missing_distutils() {
         let output = PythonRunnerOutput {
+            // Use a placeholder status. The import error in `stderr` triggers the hint.
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
