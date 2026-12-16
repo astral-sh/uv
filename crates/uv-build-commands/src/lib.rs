@@ -1062,7 +1062,7 @@ impl BuildDependencyCheck<'_> {
             )
             .map_err(Error::RequirementsCheck)?
         {
-            SatisfiesResult::Fresh { .. } => Ok(()),
+            SatisfiesResult::Fresh(_) => Ok(()),
             SatisfiesResult::Unsatisfied(requirement) => {
                 Err(Error::UnsatisfiedBuildRequirement(Box::new(requirement)))
             }

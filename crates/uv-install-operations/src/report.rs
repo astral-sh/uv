@@ -2,7 +2,7 @@ use serde::Serialize;
 use uv_distribution_types::Name;
 use uv_normalize::PackageName;
 
-use crate::{ChangedDist, Changelog};
+use crate::{ChangeEventKind, Changelog};
 
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "snake_case")]
@@ -23,24 +23,21 @@ pub struct SchemaReport {
 pub struct PackageChangesReport(Vec<PackageChangeReport>);
 
 impl PackageChangesReport {
-    /// Whether the report has no installations, uninstallations or reinstallations.
+    /// Return `true` if the report has no package changes.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     pub fn from_changelog(changelog: &Changelog) -> Self {
-        let mut changes: Vec<_> =
-            changelog
-                .uninstalled
-                .iter()
-                .map(|dist| PackageChangeReport::from_dist(dist, PackageChangeAction::Uninstalled))
-                .chain(changelog.installed.iter().map(|dist| {
-                    PackageChangeReport::from_dist(dist, PackageChangeAction::Installed)
-                }))
-                .chain(changelog.reinstalled.iter().map(|dist| {
-                    PackageChangeReport::from_dist(dist, PackageChangeAction::Reinstalled)
-                }))
-                .collect();
+        let mut changes: Vec<_> = changelog
+            .changes
+            .iter()
+            .map(|event| PackageChangeReport {
+                name: event.dist.name().clone(),
+                version: event.dist.version().cloned(),
+                action: event.kind,
+            })
+            .collect();
 
         changes.sort_by(|a, b| {
             a.name
@@ -61,24 +58,5 @@ struct PackageChangeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<uv_pep440::Version>,
     /// The action that was taken for the package.
-    action: PackageChangeAction,
-}
-
-impl PackageChangeReport {
-    fn from_dist(dist: &ChangedDist, action: PackageChangeAction) -> Self {
-        Self {
-            name: dist.name().clone(),
-            version: dist.version().cloned(),
-            action,
-        }
-    }
-}
-
-/// The action taken or planned for an individual package.
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-enum PackageChangeAction {
-    Uninstalled,
-    Installed,
-    Reinstalled,
+    action: ChangeEventKind,
 }

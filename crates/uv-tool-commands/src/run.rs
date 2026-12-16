@@ -1166,7 +1166,7 @@ async fn get_or_create_environment(
                                 extra_build_variables,
                             }),
                         ),
-                        Ok(SatisfiesResult::Fresh { .. })
+                        Ok(SatisfiesResult::Fresh(_))
                     ) {
                         debug!("Using existing tool `{}`", requirement.name);
                         return Ok((from, environment.into_environment()));
