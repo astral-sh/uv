@@ -318,11 +318,11 @@ async fn variant_metadata_hashes_are_verified() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/ok-1.0.0-variants.json`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
+           Computed:
+             sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
     ");
     uv_snapshot!(context.filters(), context.pip_compile()
         .arg("requirements.in")
@@ -336,11 +336,11 @@ async fn variant_metadata_hashes_are_verified() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/ok-1.0.0-variants.json`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
+           Computed:
+             sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
     ");
     Ok(())
 }
