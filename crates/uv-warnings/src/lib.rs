@@ -76,9 +76,37 @@ fn write_warning_chain_with_options<C, W: fmt::Write>(
     )
 }
 
+/// A formatted warning with no underlying cause.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Warning<'a>(pub fmt::Arguments<'a>);
+
+impl fmt::Display for Warning<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_fmt(self.0)
+    }
+}
+
+impl Error for Warning<'_> {}
+
 /// Warn a user, if warnings are enabled.
+///
+/// Use `; hint:` to attach a suggestion to the warning. The hint can be a string or [`Hints`].
+///
+/// ```
+/// # let path = "requirements.txt";
+/// uv_warnings::warn_user!("Ignoring an option in `{path}`"; hint: "Pass it on the command line.");
+/// ```
 #[macro_export]
 macro_rules! warn_user {
+    ($fmt:literal $(, $arg:expr)*; hint: $hint:expr $(,)?) => {{
+        use $crate::owo_colors::OwoColorize as _;
+
+        $crate::warn_user_with_chain!(
+            &$crate::Warning(format_args!($fmt $(, $arg)*)),
+            $crate::Hints::from($hint),
+        )
+    }};
     ($($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
@@ -122,9 +150,17 @@ macro_rules! warn_user_with_chain {
 pub static WARNINGS: LazyLock<Mutex<FxHashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// Warn a user once, if warnings are enabled, with uniqueness determined by the content of the
-/// message.
+/// message and any hints. Accepts the same arguments as [`warn_user!`].
 #[macro_export]
 macro_rules! warn_user_once {
+    ($fmt:literal $(, $arg:expr)*; hint: $hint:expr $(,)?) => {{
+        use $crate::owo_colors::OwoColorize as _;
+
+        $crate::warn_user_once_with_chain!(
+            &$crate::Warning(format_args!($fmt $(, $arg)*)),
+            $crate::Hints::from($hint),
+        )
+    }};
     ($($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
@@ -242,6 +278,21 @@ mod tests {
           hint: Try another backend.
         ");
         Ok(())
+    }
+
+    #[test]
+    fn warn_user_skips_disabled_arguments() {
+        disable();
+        let mut evaluations = 0;
+        let mut evaluate = || {
+            evaluations += 1;
+            "unused"
+        };
+
+        warn_user!("{}", evaluate().cyan(); hint: evaluate());
+        warn_user_once!("{}", evaluate().green(); hint: evaluate());
+
+        assert_eq!(evaluations, 0);
     }
 
     #[test]
