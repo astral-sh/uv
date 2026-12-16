@@ -967,15 +967,15 @@ fn warn_out_of_path(executable_directory: &Path) {
     {
         if shell.supports_update() {
             format!(
-                "To use installed tools, run `{}` or `{}`.",
+                "To use installed tools, run `{}` or `{}`",
                 command.green(),
                 "uv tool update-shell".green()
             )
         } else {
-            format!("To use installed tools, run `{}`.", command.green())
+            format!("To use installed tools, run `{}`", command.green())
         }
     } else {
-        "To use installed tools, add the directory to your PATH.".to_string()
+        "To use installed tools, add the directory to your PATH".to_string()
     };
     warn_user_once!("`{}` is not on your PATH", executable_directory.simplified_display().cyan(); hint: hint);
 }
