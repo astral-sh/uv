@@ -95,18 +95,15 @@ impl fmt::Display for Warning<'_> {
 
 impl Error for Warning<'_> {}
 
-// Match ordinary warnings in one step. Forward the original tokens because parsing
-// `name = value` as an expression hides the named argument from `format_args!`.
+// Split off the hint without parsing the format arguments as Rust expressions.
+// `format_args!` accepts named arguments like `type = "wheel"` that aren't expressions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __warn_user {
-    ($plain:ident, $chain:ident, [$($args:tt)*] $($arg:expr),* $(,)?) => {
+    ($plain:ident, $chain:ident, [$($args:tt)*]) => {
         $crate::$plain!(@plain $($args)*)
     };
-    ($plain:ident, $chain:ident, [$($args:tt)*] $($rest:tt)*) => {
-        $crate::__warn_user!(@hint $chain, [] $($args)*)
-    };
-    (@hint $chain:ident, [$($args:tt)*] ; hint: $hint:expr $(,)?) => {{
+    ($plain:ident, $chain:ident, [$($args:tt)*] ; hint: $hint:expr $(,)?) => {{
         use $crate::owo_colors::OwoColorize as _;
 
         $crate::$chain!(
@@ -114,8 +111,8 @@ macro_rules! __warn_user {
             $crate::Hints::from($hint),
         )
     }};
-    (@hint $chain:ident, [$($args:tt)*] $next:tt $($rest:tt)*) => {
-        $crate::__warn_user!(@hint $chain, [$($args)* $next] $($rest)*)
+    ($plain:ident, $chain:ident, [$($args:tt)*] $next:tt $($rest:tt)*) => {
+        $crate::__warn_user!($plain, $chain, [$($args)* $next] $($rest)*)
     };
 }
 
@@ -140,7 +137,7 @@ macro_rules! warn_user {
         }
     }};
     ($($arg:tt)*) => {
-        $crate::__warn_user!(warn_user, warn_user_with_chain, [$($arg)*] $($arg)*)
+        $crate::__warn_user!(warn_user, warn_user_with_chain, [] $($arg)*)
     };
 }
 
@@ -192,7 +189,7 @@ macro_rules! warn_user_once {
         }
     }};
     ($($arg:tt)*) => {
-        $crate::__warn_user!(warn_user_once, warn_user_once_with_chain, [$($arg)*] $($arg)*)
+        $crate::__warn_user!(warn_user_once, warn_user_once_with_chain, [] $($arg)*)
     };
 }
 
@@ -298,6 +295,12 @@ mod tests {
           hint: Try another backend.
         ");
         Ok(())
+    }
+
+    #[test]
+    fn warn_user_with_keyword_arguments() {
+        warn_user!("Ignoring `{type}`", type = "wheel");
+        warn_user_once!("Ignoring `{}` of type `{type}`", "demo", type = "wheel");
     }
 
     #[test]
