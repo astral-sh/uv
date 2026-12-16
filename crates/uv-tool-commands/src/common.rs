@@ -51,7 +51,7 @@ use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
 use uv_tool::{InstalledTools, Tool, ToolEntrypoint, entrypoint_paths};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
-use uv_warnings::warn_user_once;
+use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::WorkspaceCache;
 
 use uv_resolve_operations::{Error as ResolveError, resolution_markers, resolution_tags};
@@ -955,6 +955,13 @@ pub(super) fn finalize_tool_install(
     warn_out_of_path(&executable_directory);
 
     Ok(())
+}
+
+pub(crate) fn warn_malformed_tool(name: &PackageName) {
+    warn_user!(
+        "Ignoring malformed tool `{name}`";
+        hint: format!("Run `{}` to remove it.", format!("uv tool uninstall {name}").green()),
+    );
 }
 
 fn warn_out_of_path(executable_directory: &Path) {
