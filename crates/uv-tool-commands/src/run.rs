@@ -768,15 +768,31 @@ fn reusable_site_packages(
         Err(_) => return Ok(None),
     };
 
-    // A less restrictive policy still permits every installed artifact,
-    // including dependencies that existed only during an isolated build.
-    if build.allows_all(&saved_build) {
-        return Ok(Some(packages));
-    }
+    // An upgrade can update the receipt without replacing the installed packages.
+    // Check each artifact even if the saved rules are stricter than the request.
+    let can_reuse_builds = build.allows_all(&saved_build);
 
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
-        !build.no_binary_package(name) && dist.is_prebuilt_wheel()
+        if dist.is_prebuilt_wheel() {
+            return !build.no_binary_package(name);
+        }
+
+        // A different build policy can also affect isolated build dependencies
+        // that are absent from the installed environment.
+        if !can_reuse_builds {
+            return false;
+        }
+        if dist.build_info().is_some() {
+            return !build.no_build_package(name);
+        }
+
+        // If neither format was permitted, the receipt cannot tell us which
+        // artifact an older installer left in place.
+        if saved_build.no_build_package(name) && saved_build.no_binary_package(name) {
+            return !build.no_build_package(name) && !build.no_binary_package(name);
+        }
+        true
     });
     if compatible {
         return Ok(Some(packages));

@@ -1357,6 +1357,17 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
         toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
     assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["simple-launcher"]"#);
 
+    // The upgrade changed the saved rules but left the wheel installed.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--no-config", "--offline", "--no-cache", "--no-binary", "simple_launcher"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    ");
+
     Ok(())
 }
 
