@@ -1,7 +1,13 @@
+- Write issue and pull request references in GitHub-facing text as owner/repository#number, such as
+  astral-sh/uv#123 or astral-sh/uv-dev#123. Do not use bare numbers, repository-name shorthand,
+  Markdown links, or backticks around references. In `CHANGELOG.md`, keep the existing link format
+  and exact URLs.
 - Split distinct user-facing changes in a single pull request into separate bullets, even when they
   belong in different sections. Repeat the pull request number and exact URL in each bullet. Keep
   the implementation steps of a single change together.
-- Rewrite entries to improve clarity and precision. Avoid purely stylistic synonym changes.
+- Rewrite entries to improve clarity and precision. Add context only when supported by the local
+  changes. Preserve the original meaning and do not invent or broaden claims. Avoid purely stylistic
+  synonym changes.
 - Prefer one short sentence per bullet and keep introductory paragraphs brief. Omit exhaustive
   lists of affected flags or edge cases.
 - Treat placement under `Enhancements` and `Bug fixes` as repository metadata. Move entries between
