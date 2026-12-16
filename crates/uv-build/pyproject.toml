@@ -1,6 +1,6 @@
 [project]
 name = "uv-build"
-version = "0.13.16"
+version = "0.13.17"
 description = "The uv build backend"
 authors = [
   { name = "Astral Software Inc." },

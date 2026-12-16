@@ -175,7 +175,7 @@ impl EnvVars {
     ///
     /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
     /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.13.17")]
     pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
     /// Equivalent to the `--index-strategy` command-line argument.
