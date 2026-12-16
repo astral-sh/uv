@@ -18050,8 +18050,8 @@ fn overlapping_packages_warning() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `built_by_uv/__init__.py` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * also-built-by-uv (also_built_by_uv-0.1.0-py3-none-any.whl)
-    * built-by-uv (built_by_uv-0.1.0-py3-none-any.whl)
+    - also-built-by-uv (also_built_by_uv-0.1.0-py3-none-any.whl)
+    - built-by-uv (built_by_uv-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + also-built-by-uv==0.1.0 (from file://[TEMP_DIR]/also-built-by-uv)
      + built-by-uv==0.1.0 (from file://[WORKSPACE]/test/packages/built-by-uv)
@@ -18280,8 +18280,8 @@ fn overlapping_nested_files() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `gpu/accelerator/matrix/product.py` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * gpu-a (gpu_a-0.1.0-py3-none-any.whl)
-    * gpu-b (gpu_b-0.1.0-py3-none-any.whl)
+    - gpu-a (gpu_a-0.1.0-py3-none-any.whl)
+    - gpu-b (gpu_b-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + gpu-a==0.1.0 (from file://[TEMP_DIR]/gpu-a)
      + gpu-b==0.1.0 (from file://[TEMP_DIR]/gpu-b)
@@ -18353,8 +18353,8 @@ fn overlapping_file_without_enclosing_directory() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `gpu.abi3.so` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * gpu-a (gpu_a-0.1.0-py3-none-any.whl)
-    * gpu-b (gpu_b-0.1.0-py3-none-any.whl)
+    - gpu-a (gpu_a-0.1.0-py3-none-any.whl)
+    - gpu-b (gpu_b-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + gpu-a==0.1.0 (from file://[TEMP_DIR]/gpu-a)
      + gpu-b==0.1.0 (from file://[TEMP_DIR]/gpu-b)
