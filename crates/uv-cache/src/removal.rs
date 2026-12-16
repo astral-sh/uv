@@ -8,6 +8,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+#[cfg(not(windows))]
+use fs_err::remove_file;
 use tracing::debug;
 use uv_fs::PhysicalSpaceError;
 use uv_fs::cachedir::has_cachedir_tag;
@@ -308,14 +310,14 @@ fn set_readable(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// If the file is readonly, change the permissions to make it _not_ readonly.
+/// Clear the Windows read-only attribute if set.
+#[cfg(windows)]
 fn set_not_readonly(path: &Path) -> io::Result<bool> {
     let mut perms = fs_err::metadata(path)?.permissions();
     if !perms.readonly() {
         return Ok(false);
     }
 
-    // We're about to delete the file, so it's fine to set the permissions to world-writable.
     #[expect(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
 
@@ -324,8 +326,9 @@ fn set_not_readonly(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Like [`fs_err::remove_file`], but attempts to change the permissions to force the file to be
-/// deleted (if it is readonly).
+/// Windows can deny deletion of a read-only file. On Unix, changing the file's permissions
+/// cannot grant permission to unlink it and can affect files outside the cache through links.
+#[cfg(windows)]
 fn remove_file(path: &Path) -> io::Result<()> {
     match fs_err::remove_file(path) {
         Ok(()) => Ok(()),

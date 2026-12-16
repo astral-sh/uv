@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
-use std::fs::Metadata;
+use std::fs::{Metadata, Permissions};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use fs_err::{File, OpenOptions};
@@ -86,6 +86,37 @@ fn remove_path_retained_hardlink() -> Result<(), Error> {
     assert_eq!(summary.coarse_bytes, 0);
     assert!(!cached.exists());
     assert!(retained.is_file());
+
+    Ok(())
+}
+
+/// Failed unlinks must leave files outside the cache read-only, even through links.
+#[test]
+fn remove_path_preserves_linked_file_permissions() -> Result<(), Error> {
+    let root = tempfile::tempdir()?;
+    let cache = Cache::temp()?.into_cleanup(false)?;
+    let retained = root.path().join("retained.bin");
+    File::create(&retained)?;
+    let symlink = cache.root().join("symlink");
+    let hardlink = cache.root().join("hardlink");
+    fs_err::os::unix::fs::symlink(&retained, &symlink)?;
+    fs_err::hard_link(&retained, &hardlink)?;
+    fs_err::set_permissions(&retained, Permissions::from_mode(0o400))?;
+
+    let permissions = fs_err::metadata(cache.root())?.permissions();
+    fs_err::set_permissions(cache.root(), Permissions::from_mode(0o500))?;
+    let remove_symlink = cache.remove_path(&symlink);
+    let remove_hardlink = cache.remove_path(&hardlink);
+    fs_err::set_permissions(cache.root(), permissions)?;
+
+    // Privileged users can unlink both entries even in a read-only directory.
+    if let Err(err) = remove_symlink {
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+    if let Err(err) = remove_hardlink {
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+    assert_eq!(fs_err::metadata(&retained)?.mode() & 0o777, 0o400);
 
     Ok(())
 }
