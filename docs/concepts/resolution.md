@@ -840,11 +840,18 @@ This option is also supported in the `pyproject.toml`, e.g.:
 exclude-newer = "2006-12-02T02:07:43Z"
 ```
 
+In configuration files, uv warns when a date or datetime in `exclude-newer` or
+`exclude-newer-package` has no UTC offset. The cutoff depends on the system time zone, so uv
+suggests an equivalent UTC timestamp you can use to keep the cutoff consistent across machines.
+Enabling the [`local-date-exclude-newer` preview feature](./preview.md#local-date-exclude-newer)
+turns this warning into an error.
+
+On the command line and in `UV_EXCLUDE_NEWER`, uv accepts local dates without warning and uses
+the system time zone, even with the preview feature enabled.
+
 To disable a global cutoff from a lower-priority configuration source, pass `--exclude-newer false`,
 set `UV_EXCLUDE_NEWER=false`, or set `exclude-newer = false` in a higher-priority configuration
 file.
-
-When specified in persistent configuration, local date times are not allowed.
 
 Values may also be specified for specific packages, e.g.,
 `--exclude-newer-package setuptools=2006-12-02`, or:

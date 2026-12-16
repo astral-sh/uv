@@ -337,7 +337,11 @@ impl schemars::JsonSchema for ExcludeNewerValue {
     fn json_schema(_generator: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "Exclude distributions uploaded after the given timestamp.\n\nAccepts both RFC 3339 timestamps (e.g., `2006-12-02T02:07:43Z`) and local dates in the same format (e.g., `2006-12-02`), as well as relative durations (e.g., `1 week`, `30 days`, `6 months`). Relative durations are resolved to a timestamp at lock time.",
+            "description": "Exclude distributions uploaded after the given timestamp.\n\n\
+                Accepts RFC 3339 timestamps (e.g., `2006-12-02T02:07:43Z`) and relative durations \
+                (e.g., `1 week`, `30 days`). Relative durations are resolved to a timestamp at lock time.\n\n\
+                uv warns about dates and datetimes without a UTC offset (e.g., `2006-12-02`). \
+                Enabling the `local-date-exclude-newer` preview feature turns this warning into an error.",
         })
     }
 }
