@@ -2889,16 +2889,10 @@ impl ToolBuildDefaults {
             wire.no_binary = None;
         }
         let mut options = ToolOptions::from_wire(wire);
-        // Infer an override from overlapping lists only when the receipt
-        // records neither explicit CLI restrictions nor a conflict.
-        if let Some(overrides) = overrides {
-            self.rules.overrides = overrides;
-        } else if conflicts.is_empty()
-            && self.rules.no_build_package.is_empty()
-            && self.rules.no_binary_package.is_empty()
-        {
-            self.rules.overrides = options.overlapping_build_rules();
-        }
+        // Older upgraders can leave a package on both lists. The overlap
+        // determines the saved format, but only an explicit override can
+        // take precedence over a new restriction.
+        self.rules.overrides = overrides.unwrap_or_default();
         self.receipt_lists = ToolReceiptLists {
             build_restrictions: options.no_build_package.take(),
             wheel_restrictions: options.no_binary_package.take(),

@@ -1344,6 +1344,19 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     Hi from the simple launcher!
     ");
 
+    // The old receipt can select a wheel without granting an exception to
+    // a new restriction from the environment.
+    context
+        .tool_upgrade()
+        .args(["--no-config", "--offline", "simple-launcher"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "simple-launcher")
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["simple-launcher"]"#);
+
     Ok(())
 }
 
