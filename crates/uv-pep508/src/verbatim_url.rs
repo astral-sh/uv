@@ -155,26 +155,22 @@ impl VerbatimUrl {
     ) -> Result<Self, VerbatimUrlError> {
         let url = match split_scheme(input) {
             Some((scheme, ..)) => {
-                match Scheme::parse(scheme) {
-                    Some(_) => {
-                        // Ex) `https://pypi.org/simple`
-                        Self::parse_url(input)?
-                    }
-                    None => {
-                        // On Windows, the drive prefix in `C:simple` makes `Path::join` discard
-                        // the root, leaving the path relative. Let `std::path::absolute` resolve
-                        // it against the working directory on drive C.
-                        #[cfg(windows)]
-                        let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
+                if Scheme::parse(scheme).is_some() {
+                    // Ex) `https://pypi.org/simple`
+                    Self::parse_url(input)?
+                } else {
+                    // On Windows, the drive prefix in `C:simple` makes `Path::join` discard
+                    // the root, leaving the path relative. Let `std::path::absolute` resolve
+                    // it against the working directory on drive C.
+                    #[cfg(windows)]
+                    let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
 
-                        if let Some(root_dir) = root_dir {
-                            Self::from_path_with_fragment(input, Some(root_dir))?
-                        } else {
-                            let absolute_path = std::path::absolute(input).map_err(|err| {
-                                VerbatimUrlError::Absolute(input.to_string(), err)
-                            })?;
-                            Self::from_path_with_fragment(absolute_path, None)?
-                        }
+                    if let Some(root_dir) = root_dir {
+                        Self::from_path_with_fragment(input, Some(root_dir))?
+                    } else {
+                        let absolute_path = std::path::absolute(input)
+                            .map_err(|err| VerbatimUrlError::Absolute(input.to_string(), err))?;
+                        Self::from_path_with_fragment(absolute_path, None)?
                     }
                 }
             }
