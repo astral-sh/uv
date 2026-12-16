@@ -1832,7 +1832,9 @@ pub async fn sync_environment(
         reinstall,
         build_options,
         link_mode,
-        compile_bytecode.then_some(uv_install_operations::BytecodeCompilation::All),
+        compile_bytecode
+            .is_enabled()
+            .then_some(uv_install_operations::BytecodeCompilation::All),
         &hasher,
         tags,
         &client,
@@ -2122,7 +2124,9 @@ pub async fn update_environment(
         reinstall,
         build_options,
         *link_mode,
-        (*compile_bytecode).then_some(uv_install_operations::BytecodeCompilation::All),
+        compile_bytecode
+            .is_enabled()
+            .then_some(uv_install_operations::BytecodeCompilation::All),
         &hasher,
         &tags,
         &client,

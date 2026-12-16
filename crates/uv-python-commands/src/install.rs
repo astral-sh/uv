@@ -15,7 +15,7 @@ use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_configuration::{Concurrency, PythonUpgrade, PythonUpgradeSource};
+use uv_configuration::{CompileBytecodeRequest, Concurrency, PythonUpgrade, PythonUpgradeSource};
 use uv_errors::{Hint, Hints};
 use uv_fs::Simplified;
 use uv_platform::{Arch, Libc};
@@ -242,7 +242,6 @@ impl uv_errors::Hinted for InvalidUpgradeRequestError {
 }
 
 /// Download and install Python versions.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn install(
     project_dir: &Path,
     install_dir: Option<PathBuf>,
@@ -258,7 +257,7 @@ pub async fn install(
     python_arch: Option<PythonArchitecture>,
     python_downloads: PythonDownloads,
     config_discovery: ConfigDiscovery,
-    compile_bytecode: bool,
+    compile_bytecode: CompileBytecodeRequest,
     concurrency: &Concurrency,
     cache: &Cache,
     preview: Preview,
@@ -308,7 +307,7 @@ pub async fn install(
         python_arch,
         python_downloads,
         config_discovery,
-        compile_bytecode.then_some(sender),
+        compile_bytecode.is_enabled().then_some(sender),
         concurrency,
         preview,
         printer,

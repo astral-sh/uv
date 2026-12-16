@@ -6,7 +6,8 @@ use anyhow::bail;
 
 use uv_cache::Refresh;
 use uv_configuration::{
-    BuildIsolation, ExcludeNewerPackage, PrereleaseMode, PrereleasePackage, Reinstall, Upgrade,
+    BuildIsolation, CompileBytecodeRequest, ExcludeNewerPackage, PrereleaseMode, PrereleasePackage,
+    Reinstall, Upgrade,
 };
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
 use uv_normalize::PackageName;
@@ -596,12 +597,13 @@ impl BuildIsolationArgs {
 }
 
 impl CompileBytecodeArgs {
-    fn resolve(self) -> anyhow::Result<Option<bool>> {
-        flag(
+    pub(crate) fn resolve(self) -> anyhow::Result<Option<CompileBytecodeRequest>> {
+        let enabled = flag(
             self.compile_bytecode,
             self.no_compile_bytecode,
             "compile-bytecode",
-        )
+        )?;
+        Ok(enabled.map(CompileBytecodeRequest::from))
     }
 }
 

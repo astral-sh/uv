@@ -18,14 +18,15 @@ use uv_cache::{CacheArgs, Refresh};
 use uv_client::{Certificates, Connectivity, MetadataRangeRequest};
 use uv_configuration::{
     ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest,
-    BuildIsolation, BuildOptions, Concurrency, DependencyGroups, DependencyMode, DevMode, DryRun,
-    EditableMode, EnvFile, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat,
-    ExtrasSpecification, ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind,
-    InitProjectKind, InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications,
-    NoBinary, NoBuild, NoSources, Override, PackageOverride, PipCompileFormat, Prerelease,
-    ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
-    RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
-    TrustedPublishing, Upgrade, VersionControlSystem,
+    BuildIsolation, BuildOptions, CompileBytecodeRequest, Concurrency, DependencyGroups,
+    DependencyMode, DevMode, DryRun, EditableMode, EnvFile, ExcludeDependency, ExcludeNewer,
+    ExcludeNewerPackage, ExportFormat, ExtrasSpecification, ForkStrategy, GitLfsSetting,
+    HashCheckingMode, IndexStrategy, InitKind, InitProjectKind, InstallOptions,
+    KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild, NoSources,
+    Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend, ProxyUrl,
+    PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
+    ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
+    VersionControlSystem,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
@@ -58,10 +59,10 @@ use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDe
 use crate::comma::CommaSeparatedRequirements;
 use crate::{
     AddArgs, AuditArgs, AuditCommonArgs, AuditOutputFormat, AuthLoginArgs, AuthLogoutArgs,
-    AuthTokenArgs, ColorChoice, DependencyConstraintsArgs, ExternalCommand, GlobalArgs, InitArgs,
-    ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs, PipFreezeArgs,
-    PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs, PipTreeArgs,
-    PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
+    AuthTokenArgs, ColorChoice, CompileBytecodeArgs, DependencyConstraintsArgs, ExternalCommand,
+    GlobalArgs, InitArgs, ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs,
+    PipFreezeArgs, PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs,
+    PipTreeArgs, PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
     PythonListArgs, PythonListFormat, PythonPinArgs, PythonUninstallArgs, PythonUpgradeArgs,
     RemoveArgs, RunArgs, SyncArgs, SyncFormat, ToolAuditArgs, ToolDirArgs, ToolInstallArgs,
     ToolListArgs, ToolRunArgs, ToolUninstallArgs, TreeArgs, TreeFormat, UpgradeArgs, VenvArgs,
@@ -1479,7 +1480,7 @@ pub struct PythonInstallSettings {
     pub registry: Option<bool>,
     pub install_mirrors: PythonInstallMirrors,
     pub default: bool,
-    pub compile_bytecode: bool,
+    pub compile_bytecode: CompileBytecodeRequest,
 }
 
 impl PythonInstallSettings {
@@ -1538,18 +1539,14 @@ impl PythonInstallSettings {
             },
             install_mirrors,
             default,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .unwrap_or_default(),
         })
     }
 }
 
 /// The resolved settings to use for a `python upgrade` invocation.
-#[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct PythonUpgradeSettings {
     pub install_dir: Option<PathBuf>,
@@ -1560,7 +1557,7 @@ pub struct PythonUpgradeSettings {
     pub reinstall: bool,
     pub default: bool,
     pub bin: Option<bool>,
-    pub compile_bytecode: bool,
+    pub compile_bytecode: CompileBytecodeRequest,
 }
 
 impl PythonUpgradeSettings {
@@ -1609,12 +1606,9 @@ impl PythonUpgradeSettings {
             reinstall,
             default,
             bin,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -4530,7 +4524,7 @@ pub struct PipSettings {
     pub emit_index_annotation: bool,
     pub annotation_style: AnnotationStyle,
     pub link_mode: LinkMode,
-    pub compile_bytecode: bool,
+    pub compile_bytecode: CompileBytecodeRequest,
     pub sources: NoSources,
     pub hash_checking: Option<HashCheckingMode>,
     pub upgrade: Upgrade,

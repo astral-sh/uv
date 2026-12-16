@@ -225,7 +225,9 @@ pub async fn sync_from_lock(
     // Populate credentials from the target.
     store_credentials_from_target(target, &client_builder)?;
 
-    let bytecode_compilation = compile_bytecode.then_some(BytecodeCompilation::All);
+    let bytecode_compilation = compile_bytecode
+        .is_enabled()
+        .then_some(BytecodeCompilation::All);
     let site_packages = SitePackages::from_environment(venv)?;
     let installation_plan = InstallationPlan::build(
         &resolution,
