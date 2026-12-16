@@ -972,7 +972,8 @@ async fn proxy_no_proxy_in_uv_toml() {
     let target_uri = target_server.uri();
     let proxy_uri = proxy_server.uri();
 
-    // Note: reqwest's NoProxy matches on host only, not host:port
+    // Use just the target host in `no-proxy` because reqwest matches the host without the
+    // server's port.
     let target_url = SafeUrl::parse(&target_uri).unwrap();
     let target_host = target_url.host_str().unwrap();
 
