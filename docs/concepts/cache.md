@@ -129,6 +129,11 @@ It's safe to run multiple uv commands concurrently, even against the same virtua
 cache supports multiple concurrent readers and writers. uv applies a file-based lock to the target
 virtual environment when installing, to avoid concurrent modifications across processes.
 
+!!! note
+
+    If you share a cache across breaking releases of uv, avoid cleaning or pruning the cache
+    while another version is using it. See [Cache versioning](#cache-versioning) for details.
+
 Interrupted or overlapping HTTP cache refreshes can invalidate individual cache entries. uv detects
 incomplete policy updates and downloads the response again instead of using the invalid entry. With
 `--offline`, an affected entry is unavailable until it can be refreshed online.
@@ -227,3 +232,9 @@ underlying cache entries.
 
 For example, it's safe to use a single shared cache for uv 0.4.12 and uv 0.4.13, though the cache
 itself may contain duplicate entries in the core metadata bucket due to the change in cache version.
+
+Across [breaking releases of uv](../reference/policies/versioning.md), cache maintenance operations
+such as `uv cache clean` and `uv cache prune` are not guaranteed to be race-free.
+
+For example, if a breaking release changes how uv locks the cache, running `uv cache clean` with an
+older version of uv could remove files that a newer version is still using.
