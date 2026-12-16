@@ -3,10 +3,8 @@ use std::{env, io};
 
 use fs_err as fs;
 use uv_fs::read_venv_redirect;
-use uv_preview::PreviewFeature;
 use uv_python_interpreter::VirtualEnvError as Error;
 use uv_static::EnvVars;
-use uv_warnings::warn_user_once;
 
 /// Locate an active virtual environment by inspecting environment variables.
 ///
@@ -110,15 +108,14 @@ pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
             return Ok(Some(dir.to_path_buf()));
         }
 
-        // Otherwise, search for a `.venv` directory.
+        // Otherwise, search for a `.venv` directory or redirect file.
         let dot_venv = dir.join(".venv");
         let metadata = match fs::symlink_metadata(&dot_venv) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        let redirect = dot_venv.is_file();
-        let root = if redirect {
+        let root = if dot_venv.is_file() {
             read_venv_redirect(&dot_venv)?
         } else if metadata.is_dir() || metadata.is_symlink() {
             dot_venv
@@ -127,11 +124,6 @@ pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
         };
         if !uv_fs::is_virtualenv_base(&root) {
             return Err(Error::MissingPyVenvCfg(root));
-        }
-        if redirect && !uv_preview::is_enabled(PreviewFeature::VenvRedirectFiles) {
-            warn_user_once!(
-                "Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning."
-            );
         }
         return Ok(Some(root));
     }

@@ -655,7 +655,6 @@ fn sync_replaces_cached_venv_redirect_without_removing_target() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
     Removed link to project environment at: .venv
     Creating virtual environment at: .venv
@@ -693,7 +692,6 @@ fn sync_venv_redirect_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
@@ -704,7 +702,6 @@ fn sync_venv_redirect_file() -> Result<()> {
 
     // Activation of the selected environment does not produce a mismatch warning.
     uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
         .env(EnvVars::VIRTUAL_ENV, context.temp_dir.child("external").path()), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -713,9 +710,7 @@ fn sync_venv_redirect_file() -> Result<()> {
     ");
 
     // Changing interpreter rebuilds the target without replacing the redirect file.
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
-        .arg("--python").arg("3.11"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
@@ -767,9 +762,7 @@ fn sync_symlinked_venv_redirect_file() -> Result<()> {
         .child(".venv")
         .symlink_to_file("shared/redirect")?;
 
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
-        .arg("--python").arg("3.11"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
@@ -803,7 +796,6 @@ fn sync_venv_redirect_file_override() -> Result<()> {
         .env(EnvVars::VIRTUAL_ENV, context.temp_dir.child("environments/external").path()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
@@ -811,7 +803,7 @@ fn sync_venv_redirect_file_override() -> Result<()> {
     // An explicit override rebuilds its target even when centralized environments are enabled.
     uv_snapshot!(context.filters(), context.sync()
         .env(EnvVars::UV_PROJECT_ENVIRONMENT, "environments/redirect")
-        .arg("--preview-features").arg("venv-redirect-files,centralized-project-envs")
+        .arg("--preview-features").arg("centralized-project-envs")
         .arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -844,8 +836,7 @@ fn sync_invalid_venv_redirect_file() -> Result<()> {
     Resolved 1 package in [TIME]
     ");
 
-    uv_snapshot!(context.filters(), context.sync().arg("--preview-features")
-        .arg("venv-redirect-files"), @"
+    uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: Project virtual environment directory `[TEMP_DIR]/missing` cannot be used because no `pyvenv.cfg` file was found
