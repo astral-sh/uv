@@ -77,6 +77,7 @@ use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requir
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
+pub(crate) use crate::resolver::index::ResolverIndex;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
 pub use crate::resolver::provider::{
@@ -150,7 +151,7 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     conflicts: Conflicts,
     workspace_members: BTreeSet<PackageName>,
     selector: CandidateSelector,
-    index: InMemoryIndex,
+    index: Arc<ResolverIndex>,
     installed_packages: InstalledPackages,
     // Papaya's maps are large on Windows, so box them to keep resolver futures small.
     /// Incompatibilities for packages that are entirely unavailable.
@@ -264,7 +265,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         installed_packages: InstalledPackages,
     ) -> Self {
         let state = ResolverState {
-            index: index.clone(),
+            index: Arc::new(ResolverIndex::new(index)),
             git: git.clone(),
             capabilities: capabilities.clone(),
             selector: CandidateSelector::for_resolution(&options, &manifest, &env),
@@ -1914,26 +1915,22 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             && self.dependency_mode.is_transitive()
         {
             Some(|| {
-                requests.request_metadata(
-                    MetadataRequest::Resolved(dist.for_resolution()),
-                    |request| {
-                        if name != request.name() {
-                            return Err(ResolveError::MismatchedPackageName {
-                                request: "distribution",
-                                expected: name.clone(),
-                                actual: request.name().clone(),
-                            });
-                        }
-                        // Verify that the package is allowed under the hash-checking policy.
-                        if !self
-                            .hasher
-                            .allows_package(candidate.name(), candidate.version())
-                        {
-                            return Err(ResolveError::UnhashedPackage(candidate.name().clone()));
-                        }
-                        Ok(())
-                    },
-                )
+                let request = MetadataRequest::Resolved(dist.for_resolution());
+                if name != request.name() {
+                    return Err(ResolveError::MismatchedPackageName {
+                        request: "distribution",
+                        expected: name.clone(),
+                        actual: request.name().clone(),
+                    });
+                }
+                // Metadata from a previous request cannot authorize this package.
+                if !self
+                    .hasher
+                    .allows_package(candidate.name(), candidate.version())
+                {
+                    return Err(ResolveError::UnhashedPackage(candidate.name().clone()));
+                }
+                requests.request_metadata(request)
             })
         } else {
             None
@@ -2345,6 +2342,58 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         Ok::<(), ResolveError>(())
     }
 
+    /// Fetch metadata under this resolver's hash policy, including for speculative requests.
+    async fn fetch_metadata<Provider: ResolverProvider>(
+        &self,
+        provider: &Provider,
+        dist: &Dist,
+    ) -> Result<MetadataResponse, ResolveError> {
+        let response = if let Some(metadata) = self.registry_metadata(dist) {
+            debug!("Found registry-provided metadata for: {dist}");
+            MetadataResponse::Found(metadata)
+        } else {
+            provider
+                .get_or_build_wheel_metadata(dist)
+                .boxed_local()
+                .await?
+        };
+        if let MetadataResponse::Found(metadata) = &response
+            && &metadata.metadata.name != dist.name()
+        {
+            return Err(ResolveError::MismatchedPackageName {
+                request: "distribution metadata",
+                expected: dist.name().clone(),
+                actual: metadata.metadata.name.clone(),
+            });
+        }
+        Ok(response)
+    }
+
+    /// Look for metadata supplied with the package listing for the selected index.
+    fn registry_metadata(&self, dist: &Dist) -> Option<ArchiveMetadata> {
+        let version = dist.version()?;
+        let index = dist.index()?;
+        let find = |response: Arc<VersionsResponse>| {
+            let VersionsResponse::Found(maps) = response.as_ref() else {
+                return None;
+            };
+            maps.iter()
+                .filter(|map| map.index() == Some(index))
+                .find_map(|map| map.get_metadata(version))
+        };
+        self.index
+            .implicit()
+            .get(dist.name())
+            .and_then(find)
+            .or_else(|| {
+                self.index
+                    .explicit()
+                    .get(&(dist.name().clone(), index.clone()))
+                    .and_then(find)
+            })
+            .map(ArchiveMetadata::from_metadata23)
+    }
+
     #[instrument(skip_all, fields(%request))]
     async fn process_request<Provider: ResolverProvider>(
         &self,
@@ -2426,68 +2475,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
             // Fetch distribution metadata from the distribution database.
             Request::Dist(dist) => {
-                if let Some(version) = dist.version() {
-                    if let Some(index) = dist.index() {
-                        // Check the implicit indexes for pre-provided metadata.
-                        let versions_response = self.index.implicit().get(dist.name());
-                        if let Some(VersionsResponse::Found(version_maps)) =
-                            versions_response.as_deref()
-                        {
-                            for version_map in version_maps {
-                                if version_map.index() == Some(index) {
-                                    let Some(metadata) = version_map.get_metadata(version) else {
-                                        continue;
-                                    };
-                                    debug!("Found registry-provided metadata for: {dist}");
-                                    return Ok(Some(Response::Dist {
-                                        dist,
-                                        metadata: MetadataResponse::Found(
-                                            ArchiveMetadata::from_metadata23(metadata),
-                                        ),
-                                    }));
-                                }
-                            }
-                        }
-
-                        // Check the explicit indexes for pre-provided metadata.
-                        let versions_response = self
-                            .index
-                            .explicit()
-                            .get(&(dist.name().clone(), index.clone()));
-                        if let Some(VersionsResponse::Found(version_maps)) =
-                            versions_response.as_deref()
-                        {
-                            for version_map in version_maps {
-                                let Some(metadata) = version_map.get_metadata(version) else {
-                                    continue;
-                                };
-                                debug!("Found registry-provided metadata for: {dist}");
-                                return Ok(Some(Response::Dist {
-                                    dist,
-                                    metadata: MetadataResponse::Found(
-                                        ArchiveMetadata::from_metadata23(metadata),
-                                    ),
-                                }));
-                            }
-                        }
-                    }
-                }
-
-                let metadata = provider
-                    .get_or_build_wheel_metadata(&dist)
-                    .boxed_local()
-                    .await?;
-
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "distribution metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
+                let metadata = self.fetch_metadata(provider, &dist).await?;
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
@@ -2571,41 +2559,6 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Ok(None);
                 };
 
-                // If the registry provided metadata for this distribution, use it.
-                for version_map in version_map {
-                    if let Some(metadata) = version_map.get_metadata(candidate.version()) {
-                        let dist = dist.for_resolution();
-                        if version_map.index() == dist.index() {
-                            debug!("Found registry-provided metadata for: {dist}");
-
-                            let metadata =
-                                MetadataResponse::Found(ArchiveMetadata::from_metadata23(metadata));
-
-                            let dist = dist.to_owned();
-                            if &package_name != dist.name() {
-                                return Err(ResolveError::MismatchedPackageName {
-                                    request: "distribution",
-                                    expected: package_name,
-                                    actual: dist.name().clone(),
-                                });
-                            }
-
-                            let response = match dist {
-                                ResolvedDist::Installable { dist, .. } => Response::Dist {
-                                    dist: (*dist).clone(),
-                                    metadata,
-                                },
-                                ResolvedDist::Installed { dist } => Response::Installed {
-                                    dist: (*dist).clone(),
-                                    metadata,
-                                },
-                            };
-
-                            return Ok(Some(response));
-                        }
-                    }
-                }
-
                 // Avoid prefetching source distributions with unbounded lower-bound ranges. This
                 // often leads to failed attempts to build legacy versions of packages that are
                 // incompatible with modern build tools.
@@ -2651,10 +2604,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                     let response = match dist {
                         ResolvedDist::Installable { dist, .. } => {
-                            let metadata = provider
-                                .get_or_build_wheel_metadata(&dist)
-                                .boxed_local()
-                                .await?;
+                            let metadata = self.fetch_metadata(provider, &dist).await?;
 
                             Response::Dist {
                                 dist: (*dist).clone(),
@@ -2883,7 +2833,7 @@ impl KnownVersions {
     /// package is not a registry package.
     fn get_or_update<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a mut self,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
         source: PackageSource<'_>,
         package: &PubGrubPackage,
@@ -3165,7 +3115,7 @@ impl<'index> ForkState<'index> {
         for_package: Id<PubGrubPackage>,
         for_version: &Version,
         dependencies: Vec<PubGrubDependency>,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) {
         for dependency in &dependencies {
@@ -3220,7 +3170,7 @@ impl<'index> ForkState<'index> {
     fn widen_version_to_gap<InstalledPackages: InstalledPackagesProvider>(
         &mut self,
         version: &Version,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) -> Range<Version> {
         widen_to_gap(
@@ -3358,7 +3308,7 @@ impl<'index> ForkState<'index> {
         &mut self,
         version: Version,
         reason: UnavailableVersion,
-        index: &InMemoryIndex,
+        index: &ResolverIndex,
         installed_packages: &InstalledPackages,
     ) {
         let versions = self.widen_version_to_gap(&version, index, installed_packages);

@@ -33,7 +33,7 @@ use uv_python_interpreter::Interpreter;
 use uv_python_types::{PythonArchitecture, PythonDownloads, PythonPreference};
 use uv_redacted::SafeUrl;
 use uv_resolve_operations::loggers::DefaultResolveLogger;
-use uv_resolver::MetadataResponse;
+use uv_resolver::{InMemoryIndex, MetadataResponse};
 use uv_settings::{PythonInstallMirrors, ResolverSettings};
 use uv_workspace::pyproject::{DependencyType, Source};
 use uv_workspace::{
@@ -399,7 +399,8 @@ pub async fn upgrade(
     let distribution_id = SafeUrl::from_file_path(project.project_root())
         .map_err(|()| anyhow!("Project root is not a valid file URL"))?
         .distribution_id();
-    state.index().distributions().done(
+    let index = InMemoryIndex::default();
+    index.distributions().done(
         distribution_id,
         Arc::new(MetadataResponse::Found(ArchiveMetadata::from(metadata))),
     );
@@ -417,6 +418,7 @@ pub async fn upgrade(
             printer,
             preview,
         )
+        .with_index(index)
         .with_refresh(&refresh)
         .execute(LockTarget::Workspace(project.workspace())),
     )

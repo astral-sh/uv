@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{basic_auth, method, path},
 };
 
 #[cfg(feature = "test-universal")]
@@ -15966,6 +15966,125 @@ async fn lock_redact_url_sources() -> Result<()> {
      + iniconfig==2.0.0 (from http://public:****@[LOCALHOST]/basic-auth/files/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl)
     ");
 
+    Ok(())
+}
+
+/// A transitive build requirement fetches `shared` anonymously. Lowering the
+/// project's runtime dependency then loads credentials for the same index.
+/// The authenticated listing has the same wheel, but its metadata adds `hidden`.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_index_credentials_after_build() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let response = ResponseTemplate::new(200)
+        .insert_header("Cache-Control", "max-age=3600")
+        .insert_header("Vary", "Authorization");
+    let (filename, wheel) = WheelBuilder::new(&"shared".parse()?, &"1.0".parse()?).build();
+    Mock::given(method("GET"))
+        .and(path(format!("/simple/{filename}")))
+        .respond_with(response.clone().set_body_bytes(wheel))
+        .mount(&server)
+        .await;
+    // Wiremock uses the first matching response, so register the private view first.
+    for authenticated in [true, false] {
+        let mut listing = Mock::given(method("GET")).and(path("/simple/shared/"));
+        let mut metadata =
+            Mock::given(method("GET")).and(path(format!("/simple/{filename}.metadata")));
+        let mut body = "Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n".to_string();
+        if authenticated {
+            listing = listing.and(basic_auth("user", "password"));
+            metadata = metadata.and(basic_auth("user", "password"));
+            body.push_str("Requires-Dist: hidden\n");
+        }
+        listing
+            .respond_with(response.clone().set_body_raw(
+                format!(r#"<a href="/simple/{filename}" data-core-metadata="true">{filename}</a>"#),
+                "text/html",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        metadata
+            .respond_with(response.clone().set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    for (name, dependencies) in [
+        ("companion", vec!["shared==1.0".parse()?]),
+        ("hidden", vec![]),
+    ] {
+        let (filename, wheel) = WheelBuilder::new(&name.parse()?, &"1.0".parse()?)
+            .requires(&dependencies)
+            .build();
+        let hash = hex::encode(Sha256::digest(&wheel));
+        Mock::given(method("GET"))
+            .and(path(format!("/simple/{name}/")))
+            .respond_with(response.clone().set_body_raw(
+                format!(r#"<a href="/{filename}#sha256={hash}">{filename}</a>"#),
+                "text/html",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}")))
+            .respond_with(response.clone().set_body_bytes(wheel))
+            .mount(&server)
+            .await;
+    }
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo"]
+
+        [tool.uv.sources]
+        demo = { path = "demo" }
+    "#})?;
+    let demo = context.temp_dir.child("demo");
+    demo.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "demo"
+        dynamic = ["version"]
+        dependencies = ["shared"]
+
+        [build-system]
+        requires = ["companion"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [tool.uv.sources]
+        shared = {{ index = "private" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}/simple"
+    "#, server.uri()})?;
+    demo.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "demo-1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text("Metadata-Version: 2.3\nName: demo\nVersion: 1.0\nRequires-Dist: shared\n")
+            return info.name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env(EnvVars::index_username("PRIVATE"), "user")
+        .env(EnvVars::index_password("PRIVATE"), "password")
+        .arg("--default-index").arg(format!("{}/simple", server.uri())), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
     Ok(())
 }
 

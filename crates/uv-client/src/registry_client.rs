@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
 
 use uv_auth::{CredentialsCache, Indexes};
@@ -261,6 +261,7 @@ impl<'a> RegistryClientBuilder<'a> {
             client,
             read_timeout,
             flat_indexes: Arc::default(),
+            metadata_locks: Arc::default(),
             parse_concurrency: Arc::new(Semaphore::new(
                 thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4)),
             )),
@@ -289,6 +290,8 @@ pub struct RegistryClient {
     read_timeout: Duration,
     /// The flat index entries for each `--find-links`-style index URL, with one slot per index.
     flat_indexes: Arc<Mutex<FlatIndexCache>>,
+    /// Serialize lookups for the same HTTP cache entry across concurrent resolutions.
+    metadata_locks: Arc<Mutex<MetadataLocks>>,
     /// Bound CPU work for large remote index responses independently of network requests.
     parse_concurrency: Arc<Semaphore>,
     /// Limit decoded input bytes held by offloaded parsers, independently of parsed output size.
@@ -326,7 +329,22 @@ pub enum MetadataFormat {
     Flat(Vec<FlatIndexEntry>),
 }
 
+type MetadataLocks = FxHashMap<PathBuf, Arc<Mutex<()>>>;
+
 impl RegistryClient {
+    /// Wait for a concurrent writer before checking freshness. Each caller still
+    /// applies the HTTP cache policy and sends its own request when required.
+    async fn lock_metadata(&self, entry: &CacheEntry) -> OwnedMutexGuard<()> {
+        let lock = self
+            .metadata_locks
+            .lock()
+            .await
+            .entry(entry.path().to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     /// Return the configured package index locations.
     pub fn index_locations(&self) -> &IndexLocations {
         &self.indexes
@@ -620,6 +638,7 @@ impl RegistryClient {
             WheelCache::Index(index).root(),
             format!("{package_name}.rkyv"),
         );
+        let _guard = self.lock_metadata(&cache_entry).await;
         let cache_control = match self.connectivity {
             Connectivity::Online
                 if let Some(header) = self
@@ -1023,6 +1042,7 @@ impl RegistryClient {
             WheelCache::Index(self.indexes.effective_url(index)).wheel_dir(package_name.as_ref()),
             format!("{cache_key}.msgpack"),
         );
+        let _guard = self.lock_metadata(&cache_entry).await;
         // TODO(konsti): Revisit cache freshness once variant metadata mutability is specified.
         let cache_control = match self.connectivity {
             Connectivity::Online
@@ -1200,6 +1220,7 @@ impl RegistryClient {
                 WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
                 format!("{}.msgpack", filename.cache_key()),
             );
+            let _guard = self.lock_metadata(&cache_entry).await;
             // Select the sidecar policy through the original index, even if another index shares
             // the proxy's URL. The cache entry itself belongs to the effective endpoint.
             let cache_control = self.wheel_metadata_cache_control(
@@ -1342,6 +1363,7 @@ impl RegistryClient {
                 .map_err(|err| Error::from(ErrorKind::Metadata(url.to_string(), err)))
         };
 
+        let _guard = self.lock_metadata(&cache_entry).await;
         let cache_control =
             self.wheel_metadata_cache_control(&cache_entry, &filename.name, effective_index)?;
 

@@ -549,7 +549,6 @@ impl ToolLock {
             Some(refresh),
             &options,
             &hasher,
-            state.index(),
             &database,
             preview,
             printer,

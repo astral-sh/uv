@@ -14,13 +14,13 @@ use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
 use crate::resolved::ResolvedDistRef;
 use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
-use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
+use crate::resolver::{MetadataResponse, Request, ResolverIndex, VersionsResponse};
 use crate::{PythonRequirement, ResolveError};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
 #[derive(Clone)]
 pub(crate) struct MetadataRequests {
-    index: InMemoryIndex,
+    index: Arc<ResolverIndex>,
     sender: Sender<Request>,
     recorder: Option<ResolutionRecorder>,
 }
@@ -103,7 +103,7 @@ impl RegisteredVariantsJson<'_> {
 
 impl MetadataRequests {
     pub(crate) fn new(
-        index: InMemoryIndex,
+        index: Arc<ResolverIndex>,
         sender: Sender<Request>,
         recorder: Option<ResolutionRecorder>,
     ) -> Self {
@@ -187,20 +187,16 @@ impl MetadataRequests {
         Ok(())
     }
 
-    /// Request distribution metadata once, validating and constructing only new requests.
-    ///
-    /// Metadata already fetched or scheduled by another path does not need a new request.
+    /// Reuse a pending or completed request for the same distribution.
     pub(crate) fn request_metadata(
         &self,
         request: MetadataRequest<'_>,
-        validate: impl FnOnce(&MetadataRequest<'_>) -> Result<(), ResolveError>,
     ) -> Result<RegisteredMetadata<'_>, ResolveError> {
         if let Some(recorder) = &self.recorder {
             recorder.dependency_metadata(request.name());
         }
         let entry = match self.index.distributions().register_entry(request.id()) {
             Registration::New(entry) => {
-                validate(&request)?;
                 self.sender.blocking_send(request.into_request())?;
                 entry
             }

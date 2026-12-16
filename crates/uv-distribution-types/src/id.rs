@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use uv_cache_key::{CanonicalUrl, GitUpstreamUrl};
 use uv_fs::normalize_path;
 use uv_git_types::GitUrl;
-
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_pypi_types::{HashDigest, ParsedUrl};
+use uv_pypi_types::{HashDigest, HashDigests, ParsedUrl};
 use uv_redacted::SafeUrl;
+
+use crate::IndexUrl;
 
 /// A unique identifier for a package. A package can either be identified by a name (e.g., `black`)
 /// or a URL (e.g., `git+https://github.com/psf/black`).
@@ -206,6 +207,8 @@ impl Display for VersionId {
 /// the URL would also be sufficient).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DistributionId {
+    /// Two indexes can serve different PEP 658 sidecars for the same wheel digest.
+    RegistryWheel(IndexUrl, Box<Self>, Option<HashDigests>),
     Url(CanonicalUrl),
     /// A source tree at the Git repository root (`None`) or in a subdirectory (`Some`).
     GitDirectory(GitDistributionUrl, Option<PathBuf>),

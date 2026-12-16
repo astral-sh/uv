@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use owo_colors::OwoColorize;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::{debug, warn};
@@ -21,8 +21,8 @@ use uv_configuration::{
 use uv_dispatch::{BuildDispatch, PlatformState, UniversalState};
 use uv_distribution::{DistributionDatabase, LoweredExtraBuildDependencies};
 use uv_distribution_types::{
-    Identifier, Index, IndexLocations, IndexName, IndexUrl, NameRequirementSpecification,
-    Requirement, RequirementSource,
+    Index, IndexLocations, IndexName, IndexUrl, NameRequirementSpecification, Requirement,
+    RequirementSource,
 };
 use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::malware::MalwareCheckContext;
@@ -46,7 +46,6 @@ use uv_python_discovery::ScriptInterpreter;
 use uv_python_discovery::init_script_python_requirement;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest};
-use uv_redacted::SafeUrl;
 use uv_redacted::policy::Raw;
 use uv_requirements::{
     NamedRequirementsResolver, RequirementsSource, RequirementsSpecification,
@@ -54,7 +53,7 @@ use uv_requirements::{
 };
 use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
-use uv_resolver::FlatIndex;
+use uv_resolver::{FlatIndex, InMemoryIndex};
 use uv_scripts::Pep723Script;
 use uv_settings::{
     FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
@@ -521,7 +520,7 @@ pub async fn add(
             requirements.extend(
                 NamedRequirementsResolver::new(
                     &hasher,
-                    state.index(),
+                    &InMemoryIndex::default(),
                     DistributionDatabase::new(
                         &client,
                         &build_dispatch,
@@ -1084,7 +1083,7 @@ async fn lock_and_sync(
     python_target: &PythonTarget,
     toml: &mut PyProjectTomlMut,
     edits: &[DependencyEdit],
-    mut lock_state: UniversalState,
+    lock_state: UniversalState,
     sync_state: PlatformState,
     lock_check: LockCheck,
     no_install_project: bool,
@@ -1244,19 +1243,6 @@ async fn lock_and_sync(
 
             // Reparse the updated metadata so the second lock includes the new version bounds.
             target = target.update(&content, &WorkspaceCache::default())?;
-
-            // Invalidate any cached project metadata. Reusing a metadata-free lock may not
-            // populate the in-memory index.
-            if let EditTarget::Project(VirtualProject::Project(ref project)) = target {
-                let url = SafeUrl::from_file_path(project.project_root())
-                    .expect("project root is a valid URL");
-                let distribution_id = url.distribution_id();
-                lock_state
-                    .index_mut()
-                    .distributions_mut()
-                    .context("Cannot invalidate project metadata while the cache is in use")?
-                    .remove(&distribution_id);
-            }
 
             // If the file was modified, we have to lock again, though the only expected change is
             // the addition of the minimum version specifiers.

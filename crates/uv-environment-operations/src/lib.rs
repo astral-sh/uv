@@ -35,8 +35,8 @@ use uv_python_types::{
 };
 use uv_requirements::RequirementsSpecification;
 use uv_resolver::{
-    DependencyMode, FlatIndex, OptionsBuilder, Preference, PythonRequirement, ResolverEnvironment,
-    ResolverOutput,
+    DependencyMode, FlatIndex, InMemoryIndex, OptionsBuilder, Preference, PythonRequirement,
+    ResolverEnvironment, ResolverOutput,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
@@ -1672,13 +1672,6 @@ pub async fn resolve_environment(
         preview,
     );
 
-    // The index caches wheel compatibility. Universal resolution ignores platform tags,
-    // so keep its index separate from the one used to resolve build requirements.
-    let resolution_state: &SharedState = match resolution_scope {
-        EnvironmentResolution::Specific => state,
-        EnvironmentResolution::Universal => &state.fork(),
-    };
-
     // Resolve the requirements.
     Ok(uv_resolve_operations::resolve(
         requirements,
@@ -1703,7 +1696,7 @@ pub async fn resolve_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        resolution_state.index(),
+        &InMemoryIndex::default(),
         &resolve_dispatch,
         concurrency,
         options,
@@ -2100,7 +2093,7 @@ pub async fn update_environment(
         Conflicts::empty(),
         &client,
         &flat_index,
-        state.index(),
+        &InMemoryIndex::default(),
         &build_dispatch,
         concurrency,
         options,

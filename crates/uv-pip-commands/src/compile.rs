@@ -358,14 +358,7 @@ pub async fn pip_compile(
 
     // Create the shared state.
     let state = SharedState::default();
-
-    // Universal or cross-version resolution ranks artifacts differently from build dependencies,
-    // which use the installed interpreter. Keep their policy-dependent version maps separate.
-    let top_level_index = if universal || python_version.is_some() {
-        InMemoryIndex::default()
-    } else {
-        state.index().clone()
-    };
+    let index = InMemoryIndex::default();
 
     // Determine the Python requirement, if the user requested a specific version.
     let python_requirement = if universal {
@@ -582,7 +575,7 @@ pub async fn pip_compile(
         Conflicts::empty(),
         &client,
         &flat_index,
-        &top_level_index,
+        &index,
         &build_dispatch,
         &concurrency,
         options,
@@ -635,7 +628,7 @@ pub async fn pip_compile(
             if include_marker_expression {
                 if let Some(marker_env) = resolver_env.marker_environment() {
                     let relevant_markers =
-                        resolution.marker_tree(top_level_index.distributions(), marker_env)?;
+                        resolution.marker_tree(index.distributions(), marker_env)?;
                     if let Some(relevant_markers) = relevant_markers.contents() {
                         writeln!(
                             writer,

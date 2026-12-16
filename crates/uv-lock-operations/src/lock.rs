@@ -28,7 +28,8 @@ use uv_resolve_operations::locked_requirements::{LockedRequirements, read_lock_r
 use uv_resolve_operations::loggers::{ResolveLogger, SummaryResolveLogger};
 use uv_resolve_operations::reporters::ResolverReporter;
 use uv_resolver::{
-    FlatIndex, OptionsBuilder, PythonRequirement, ResolverEnvironment, UniversalMarker,
+    FlatIndex, InMemoryIndex, OptionsBuilder, PythonRequirement, ResolverEnvironment,
+    UniversalMarker,
 };
 use uv_settings::{LockedSource, ResolverSettings};
 use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
@@ -116,6 +117,7 @@ pub struct LockOperation<'env> {
     settings: &'env ResolverSettings,
     client_builder: &'env BaseClientBuilder<'env>,
     state: &'env UniversalState,
+    index: InMemoryIndex,
     logger: Box<dyn ResolveLogger>,
     concurrency: &'env Concurrency,
     cache: &'env Cache,
@@ -148,6 +150,7 @@ impl<'env> LockOperation<'env> {
             settings,
             client_builder,
             state,
+            index: InMemoryIndex::default(),
             logger,
             concurrency,
             cache,
@@ -155,6 +158,13 @@ impl<'env> LockOperation<'env> {
             printer,
             preview,
         }
+    }
+
+    /// Seed the resolution with metadata for an in-memory project.
+    #[must_use]
+    pub fn with_index(mut self, index: InMemoryIndex) -> Self {
+        self.index = index;
+        self
     }
 
     /// Set the external constraints for the [`LockOperation`].
@@ -239,6 +249,7 @@ impl<'env> LockOperation<'env> {
                     self.settings,
                     self.client_builder,
                     self.state,
+                    self.index,
                     self.logger,
                     self.concurrency,
                     self.cache,
@@ -305,6 +316,7 @@ impl<'env> LockOperation<'env> {
                     self.settings,
                     self.client_builder,
                     self.state,
+                    self.index,
                     self.logger,
                     self.concurrency,
                     self.cache,
@@ -340,6 +352,7 @@ async fn do_lock(
     settings: &ResolverSettings,
     client_builder: &BaseClientBuilder<'_>,
     state: &UniversalState,
+    index: InMemoryIndex,
     logger: Box<dyn ResolveLogger>,
     concurrency: &Concurrency,
     cache: &Cache,
@@ -855,7 +868,6 @@ async fn do_lock(
             refresh,
             &options,
             &hasher,
-            state.index(),
             &database,
             preview,
             printer,
@@ -992,7 +1004,7 @@ async fn do_lock(
             );
 
             // Expand the available extras for each workspace member.
-            let member_requirements = ExtrasResolver::new(&hasher, state.index(), database)
+            let member_requirements = ExtrasResolver::new(&hasher, &index, database)
                 .with_reporter(Arc::new(ResolverReporter::from(printer)))
                 .resolve(target.members_requirements())
                 .await
@@ -1047,7 +1059,7 @@ async fn do_lock(
                 conflicts.clone(),
                 &client,
                 &flat_index,
-                state.index(),
+                &index,
                 &build_dispatch,
                 concurrency,
                 options,
