@@ -895,6 +895,33 @@ fn tool_run_reuses_editable_with_no_build() {
     ");
 }
 
+/// `--no-build` allows wheels built from an sdist on an earlier invocation.
+/// The build record alone must not prevent reuse once the wheel is installed.
+#[test]
+fn tool_run_reuses_cached_build_with_no_build() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context
+        .build()
+        .args(["--sdist", "--python", "3.12", "--out-dir", "."])
+        .arg(context.workspace_root.join("test/packages/flit_editable"))
+        .assert()
+        .success();
+    let archive = "flit_editable-0.1.0.tar.gz";
+    context.pip_install().arg(archive).assert().success();
+    context
+        .tool_install()
+        .args(["--offline", "--no-build", archive])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build", "flit-editable"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello world!
+    ");
+}
+
 /// `basic-package` is installed only in the isolated build environment. A
 /// restriction on it can change whether the tool can be built at all.
 #[test]

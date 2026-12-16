@@ -787,14 +787,13 @@ fn reusable_site_packages(
         if !can_reuse_builds {
             return false;
         }
-        if dist.build_info().is_some() {
-            // The installer allows editable builds under `--no-build`.
-            return dist.is_editable() || !build.no_build_package(name);
-        }
-
-        // If neither format was permitted, the receipt cannot tell us which
-        // artifact an older installer left in place.
-        if saved_build.no_build_package(name) && saved_build.no_binary_package(name) {
+        // `--no-build` permits editable installs and cached wheels built from source.
+        // Without a build record, a receipt that forbids both formats can't tell
+        // us which artifact an older installer left in place.
+        if dist.build_info().is_none()
+            && saved_build.no_build_package(name)
+            && saved_build.no_binary_package(name)
+        {
             return !build.no_build_package(name) && !build.no_binary_package(name);
         }
         true
