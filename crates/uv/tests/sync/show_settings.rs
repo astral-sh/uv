@@ -5106,6 +5106,44 @@ fn lock_ignores_compile_bytecode() {
 }
 
 #[test]
+fn compile_bytecode_env_false_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("compile-bytecode = true")?;
+
+    let mut command = add_shared_args(context.sync());
+    command.arg("--show-settings");
+    let configured = capture_uv_snapshot!(context.filters(), &mut command);
+    diff_uv_snapshot!(context.filters(), &configured, command.env(EnvVars::UV_COMPILE_BYTECODE, "false"), @"
+    ...
+                     constraints: {},
+                 },
+             },
+    -        compile_bytecode: true,
+    +        compile_bytecode: false,
+             reinstall: None,
+         },
+         output_format: Text,
+    ...
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn no_compile_overrides_invalid_env() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .sync()
+        .args(["--no-compile", "--show-settings"])
+        .env(EnvVars::UV_COMPILE_BYTECODE, "invalid")
+        .assert()
+        .success();
+}
+
+#[test]
 fn system_certs_cli_overrides_env() {
     let context = uv_test::test_context_with_versions!(&[]);
 

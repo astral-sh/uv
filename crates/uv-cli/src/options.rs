@@ -12,7 +12,7 @@ use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requir
 use uv_normalize::PackageName;
 use uv_python_types::SystemPythonRequest;
 use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
-use uv_static::parse_boolish_environment_variable;
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_warnings::owo_colors::OwoColorize;
 
 use crate::{
@@ -607,10 +607,11 @@ pub(crate) fn resolver_installer_options(
 
 impl CompileBytecodeArgs {
     fn resolve(self) -> anyhow::Result<Option<bool>> {
-        flag(
+        flag_with_env(
             self.compile_bytecode,
             self.no_compile_bytecode,
             "compile-bytecode",
+            EnvVars::UV_COMPILE_BYTECODE,
         )
     }
 }

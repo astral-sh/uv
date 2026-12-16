@@ -1482,10 +1482,11 @@ impl PythonInstallSettings {
             },
             install_mirrors,
             default,
-            compile_bytecode: flag(
+            compile_bytecode: flag_with_env(
                 compile_bytecode.compile_bytecode,
                 compile_bytecode.no_compile_bytecode,
                 "compile-bytecode",
+                EnvVars::UV_COMPILE_BYTECODE,
             )?
             .unwrap_or_default(),
         })
@@ -1553,10 +1554,11 @@ impl PythonUpgradeSettings {
             reinstall,
             default,
             bin,
-            compile_bytecode: flag(
+            compile_bytecode: flag_with_env(
                 compile_bytecode.compile_bytecode,
                 compile_bytecode.no_compile_bytecode,
                 "compile-bytecode",
+                EnvVars::UV_COMPILE_BYTECODE,
             )?
             .unwrap_or_default(),
         })

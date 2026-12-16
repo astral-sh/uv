@@ -5721,7 +5721,7 @@ pub struct PythonDirArgs {
 
 #[derive(Args)]
 pub struct PythonInstallCompileBytecodeArgs {
-    /// Compile Python's standard library to bytecode after installation.
+    /// Compile Python's standard library to bytecode after installation [env: UV_COMPILE_BYTECODE=]
     ///
     /// By default, uv does not compile Python (`.py`) files to bytecode (`__pycache__/*.pyc`);
     /// instead, compilation is performed lazily the first time a module is imported. For use-cases
@@ -5731,13 +5731,7 @@ pub struct PythonInstallCompileBytecodeArgs {
     ///
     /// When enabled, uv will process the Python version's `stdlib` directory. It will ignore any
     /// compilation errors.
-    #[arg(
-        long,
-        alias = "compile",
-        overrides_with("no_compile_bytecode"),
-        env = EnvVars::UV_COMPILE_BYTECODE,
-        value_parser = clap::builder::BoolishValueParser::new(),
-    )]
+    #[arg(long, alias = "compile", overrides_with("no_compile_bytecode"))]
     compile_bytecode: bool,
 
     #[arg(
@@ -6907,7 +6901,7 @@ pub struct ReinstallArgs {
 #[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
-    /// Compile Python files to bytecode after installation.
+    /// Compile Python files to bytecode after installation [env: UV_COMPILE_BYTECODE=]
     ///
     /// By default, uv does not compile Python (`.py`) files to bytecode (`__pycache__/*.pyc`);
     /// instead, compilation is performed lazily the first time a module is imported. For use-cases
@@ -6922,9 +6916,7 @@ pub struct CompileBytecodeArgs {
         long,
         alias = "compile",
         overrides_with("no_compile_bytecode"),
-        help_heading = "Installer options",
-        env = EnvVars::UV_COMPILE_BYTECODE,
-        value_parser = clap::builder::BoolishValueParser::new(),
+        help_heading = "Installer options"
     )]
     compile_bytecode: bool,
 

@@ -14,6 +14,7 @@ doc-valid-idents = [
   "SemVer",
   "AArch64",
   "UV_BREAK_SYSTEM_PACKAGES",
+  "UV_COMPILE_BYTECODE",
   "UV_DEV",
   "UV_FROZEN",
   "UV_INIT_BUILD_BACKEND",
