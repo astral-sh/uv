@@ -4,14 +4,12 @@ use std::fmt::Write;
 
 use itertools::Itertools;
 use owo_colors::OwoColorize;
-use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use uv_configuration::DryRun;
 use uv_distribution_types::Name;
 use uv_normalize::PackageName;
 
-use crate::{ChangeEvent, ChangeEventKind};
-use crate::{Changelog, ShortSpecifier};
+use crate::{ChangeEventKind, Changelog};
 use uv_command_support::Printer;
 use uv_command_support::elapsed;
 
@@ -181,36 +179,15 @@ impl InstallLogger for DefaultInstallLogger {
         printer: Printer,
         _dry_run: DryRun,
     ) -> fmt::Result {
-        for event in changelog
-            .uninstalled
-            .iter()
-            .map(|distribution| ChangeEvent {
-                dist: distribution,
-                kind: ChangeEventKind::Removed,
-            })
-            .chain(changelog.installed.iter().map(|distribution| ChangeEvent {
-                dist: distribution,
-                kind: ChangeEventKind::Added,
-            }))
-            .chain(
-                changelog
-                    .reinstalled
-                    .iter()
-                    .map(|distribution| ChangeEvent {
-                        dist: distribution,
-                        kind: ChangeEventKind::Reinstalled,
-                    }),
-            )
-            .sorted_unstable_by(|a, b| {
-                a.dist
-                    .name()
-                    .cmp(b.dist.name())
-                    .then_with(|| a.kind.cmp(&b.kind))
-                    .then_with(|| a.dist.long_specifier().cmp(&b.dist.long_specifier()))
-            })
-        {
+        for event in changelog.changes.iter().sorted_unstable_by(|a, b| {
+            a.dist
+                .name()
+                .cmp(b.dist.name())
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.dist.long_specifier().cmp(&b.dist.long_specifier()))
+        }) {
             match event.kind {
-                ChangeEventKind::Added => {
+                ChangeEventKind::Installed => {
                     writeln!(
                         printer.stderr(),
                         " {} {}{}",
@@ -219,7 +196,7 @@ impl InstallLogger for DefaultInstallLogger {
                         event.dist.long_specifier().dimmed()
                     )?;
                 }
-                ChangeEventKind::Removed => {
+                ChangeEventKind::Uninstalled => {
                     writeln!(
                         printer.stderr(),
                         " {} {}{}",
@@ -362,32 +339,21 @@ impl InstallLogger for UpgradeInstallLogger {
         // TODO(tk): Adjust format for dry_run
         _dry_run: DryRun,
     ) -> fmt::Result {
-        // Index the removals by package name.
-        let removals: FxHashMap<&PackageName, BTreeSet<ShortSpecifier>> =
-            changelog.uninstalled.iter().fold(
-                FxHashMap::with_capacity_and_hasher(changelog.uninstalled.len(), FxBuildHasher),
-                |mut acc, distribution| {
-                    acc.entry(distribution.name())
-                        .or_default()
-                        .insert(distribution.short_specifier());
-                    acc
-                },
-            );
-
-        // Index the additions by package name.
-        let additions: FxHashMap<&PackageName, BTreeSet<ShortSpecifier>> =
-            changelog.installed.iter().fold(
-                FxHashMap::with_capacity_and_hasher(changelog.installed.len(), FxBuildHasher),
-                |mut acc, distribution| {
-                    acc.entry(distribution.name())
-                        .or_default()
-                        .insert(distribution.short_specifier());
-                    acc
-                },
-            );
+        let versions = |kind| {
+            let versions = changelog
+                .changes
+                .iter()
+                .filter(|event| event.kind == kind && event.dist.name() == &self.target)
+                .map(|event| event.dist.short_specifier())
+                .collect::<BTreeSet<_>>();
+            (!versions.is_empty()).then_some(versions)
+        };
 
         // Summarize the change for the target.
-        match (removals.get(&self.target), additions.get(&self.target)) {
+        match (
+            versions(ChangeEventKind::Uninstalled),
+            versions(ChangeEventKind::Installed),
+        ) {
             (Some(removals), Some(additions)) => {
                 if removals == additions {
                     let reinstalls = additions
