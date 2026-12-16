@@ -1283,7 +1283,7 @@ fn lock_exclude_newer_package_relative_no_timestamp_in_lockfile() -> Result<()> 
     Ok(())
 }
 
-/// Lock with various relative exclude newer value formats in a `pyproject.toml`.
+/// Invalid `exclude-newer` values in `pyproject.toml` must prevent locking without a cutoff.
 #[test]
 fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -1303,16 +1303,14 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .lock(), @r#"
-    exit_code: 0 (success)
+    exit_code: 2 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 9, column 25
-        |
-      9 |         exclude-newer = "invalid span"
-        |                         ^^^^^^^^^^^^^^
-      `invalid span` could not be parsed as a valid exclude-newer value (expected a date like `2024-01-01`, a timestamp like `2024-01-01T00:00:00Z`, or a duration like `3 days` or `P3D`)
-
-    Resolved 2 packages in [TIME]
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 9, column 25
+               |
+             9 |         exclude-newer = "invalid span"
+               |                         ^^^^^^^^^^^^^^
+             `invalid span` could not be parsed as a valid exclude-newer value (expected a date like `2024-01-01`, a timestamp like `2024-01-01T00:00:00Z`, or a duration like `3 days` or `P3D`)
     "#);
 
     pyproject_toml.write_str(
@@ -1330,16 +1328,14 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .lock(), @r#"
-    exit_code: 0 (success)
+    exit_code: 2 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 9, column 25
-        |
-      9 |         exclude-newer = "2 foos"
-        |                         ^^^^^^^^
-      `2 foos` could not be parsed as a duration: failed to parse input in the "friendly" duration format: expected to find unit designator suffix (e.g., `years` or `secs`) after parsing integer
-
-    Resolved 2 packages in [TIME]
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 9, column 25
+               |
+             9 |         exclude-newer = "2 foos"
+               |                         ^^^^^^^^
+             `2 foos` could not be parsed as a duration: failed to parse input in the "friendly" duration format: expected to find unit designator suffix (e.g., `years` or `secs`) after parsing integer
     "#);
 
     pyproject_toml.write_str(
@@ -1357,16 +1353,14 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .lock(), @r#"
-    exit_code: 0 (success)
+    exit_code: 2 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 9, column 25
-        |
-      9 |         exclude-newer = "P4Z"
-        |                         ^^^^^
-      `P4Z` could not be parsed as an ISO 8601 duration: expected to find date unit designator suffix (`Y`, `M`, `W` or `D`), but found `Z` instead
-
-    Resolved 2 packages in [TIME]
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 9, column 25
+               |
+             9 |         exclude-newer = "P4Z"
+               |                         ^^^^^
+             `P4Z` could not be parsed as an ISO 8601 duration: expected to find date unit designator suffix (`Y`, `M`, `W` or `D`), but found `Z` instead
     "#);
 
     pyproject_toml.write_str(
@@ -1384,17 +1378,17 @@ fn lock_exclude_newer_relative_values_pyproject() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .lock(), @r#"
-    exit_code: 0 (success)
+    exit_code: 2 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 9, column 25
-        |
-      9 |         exclude-newer = "10"
-        |                         ^^^^
-      `10` could not be parsed as a valid exclude-newer value (expected a date like `2024-01-01`, a timestamp like `2024-01-01T00:00:00Z`, or a duration like `3 days` or `P3D`)
-
-    Resolved 2 packages in [TIME]
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 9, column 25
+               |
+             9 |         exclude-newer = "10"
+               |                         ^^^^
+             `10` could not be parsed as a valid exclude-newer value (expected a date like `2024-01-01`, a timestamp like `2024-01-01T00:00:00Z`, or a duration like `3 days` or `P3D`)
     "#);
+
+    assert!(!context.temp_dir.child("uv.lock").exists());
 
     Ok(())
 }

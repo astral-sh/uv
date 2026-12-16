@@ -877,6 +877,62 @@ fn invalid_pyproject_toml_option_schema() -> Result<()> {
     Ok(())
 }
 
+/// Report the invalid package cutoff even when another setting fails to parse first.
+#[test]
+fn invalid_pyproject_toml_exclude_newer_package() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv.pip]
+        index-url = true
+        exclude-newer-package = { iniconfig = "7 dayz" }
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 3, column 39
+               |
+             3 | exclude-newer-package = { iniconfig = "7 dayz" }
+               |                                       ^^^^^^^^
+             `7 dayz` could not be parsed as a duration: failed to parse input in the "friendly" duration format: parsed value 'P7D', but unparsed input "z" remains (expected no unparsed input)
+    "#);
+
+    Ok(())
+}
+
+/// An invalid cutoff on a later index must stop settings discovery.
+#[test]
+fn invalid_pyproject_toml_exclude_newer_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [[tool.uv.index]]
+        url = "https://pypi.org/simple"
+        exclude-newer = false
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple"
+        exclude-newer = "7 dayz"
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 17
+               |
+             7 | exclude-newer = "7 dayz"
+               |                 ^^^^^^^^
+             `7 dayz` could not be parsed as a duration: failed to parse input in the "friendly" duration format: parsed value 'P7D', but unparsed input "z" remains (expected no unparsed input)
+    "#);
+
+    Ok(())
+}
+
 #[test]
 fn pyproject_toml_unknown_setting() -> Result<()> {
     let context = uv_test::test_context!("3.12");
