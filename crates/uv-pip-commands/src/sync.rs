@@ -17,7 +17,6 @@ use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, Name, PackageConfigSettings,
-    Resolution,
 };
 use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
@@ -466,7 +465,7 @@ pub async fn pip_sync(
         )
         .await
         {
-            Ok((resolution, hasher)) => (Resolution::from(resolution), hasher),
+            Ok((resolution, hasher)) => (resolution.into_resolution(&marker_env), hasher),
             Err(err) => {
                 return Err(UvError::from(err).into());
             }

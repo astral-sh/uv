@@ -1,6 +1,7 @@
 use uv_distribution_filename::DistExtension;
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::Version;
+use uv_pep508::MarkerEnvironment;
 use uv_pypi_types::{HashDigest, HashDigests};
 use uv_redacted::policy::Raw;
 
@@ -16,6 +17,14 @@ use crate::{
 pub struct Resolution {
     graph: petgraph::graph::DiGraph<Node, Edge>,
     diagnostics: Vec<ResolutionDiagnostic>,
+    unresolved: Option<Box<UnresolvedDependencies>>,
+}
+
+/// The context for evaluating wheel requirements when the resolution only lists packages.
+#[derive(Debug, Clone)]
+pub struct UnresolvedDependencies {
+    pub markers: MarkerEnvironment,
+    pub extras: Vec<(PackageName, ExtraName)>,
 }
 
 impl Resolution {
@@ -24,12 +33,25 @@ impl Resolution {
         Self {
             graph,
             diagnostics: Vec::new(),
+            unresolved: None,
         }
     }
 
     /// Return the underlying graph of the resolution.
     pub fn graph(&self) -> &petgraph::graph::DiGraph<Node, Edge> {
         &self.graph
+    }
+
+    /// Record that the resolver skipped dependencies between the selected packages.
+    #[must_use]
+    pub fn with_unresolved_dependencies(mut self, dependencies: UnresolvedDependencies) -> Self {
+        self.unresolved = Some(Box::new(dependencies));
+        self
+    }
+
+    /// Return the marker context if dependencies need to be read from the wheels.
+    pub fn unresolved_dependencies(&self) -> Option<&UnresolvedDependencies> {
+        self.unresolved.as_deref()
     }
 
     /// Add [`ResolutionDiagnostic`]s to the resolution.

@@ -26,7 +26,11 @@ another package. To warn about overlapping modules, enable the
 When packages form a cycle, uv installs their dependencies outside the cycle first, then installs
 the packages in the cycle in alphabetical order by normalized name.
 
-uv can only order packages by the dependencies recorded in the resolution. Those relationships may
-be missing with `uv pip sync` from a requirements file, `uv pip install --no-deps`, or
-`pylock.toml`. When you disable build isolation for specific packages with
-`--no-build-isolation-package`, uv installs them in a separate batch after the other packages.
+For `uv pip sync`, `uv pip install --no-deps`, and installs from `pylock.toml`, uv uses the
+`Requires-Dist` entries in each wheel's metadata to order the wheels in the batch. For example,
+if `requirements.txt` lists both `app` and `lib`, `uv pip sync` installs `lib` first. If it lists
+only `app`, uv installs only `app`. If uv can't read a wheel's requirements, it can't use them
+to determine the installation order.
+
+When you disable build isolation for specific packages with `--no-build-isolation-package`, uv
+installs them in a separate batch after the other packages.

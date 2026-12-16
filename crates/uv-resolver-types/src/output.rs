@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use uv_configuration::{BuildOptions, Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution_types::{
-    BuiltDist, Dist, Edge, Identifier, Name, Node, Requirement, RequiresPython,
-    ResolutionDiagnostic, ResolvedDist, SourceDist,
+    BuiltDist, Dist, Edge, Identifier, Name, Node, Requirement, RequiresPython, Resolution,
+    ResolutionDiagnostic, ResolvedDist, SourceDist, UnresolvedDependencies,
 };
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifier};
@@ -93,6 +93,25 @@ impl Display for ResolutionGraphNode {
 }
 
 impl ResolverOutput {
+    /// Convert a resolution for a specific environment, retaining the requested extras when
+    /// the installer needs to evaluate wheel requirements itself.
+    pub fn into_resolution(self, markers: &MarkerEnvironment) -> Resolution {
+        if self.options.dependency_mode.is_transitive() {
+            return self.into();
+        }
+
+        let extras = self
+            .graph
+            .node_weights()
+            .filter_map(ResolutionGraphNode::package_extra_names)
+            .map(|(name, extra)| (name.clone(), extra.clone()))
+            .collect();
+        Resolution::from(self).with_unresolved_dependencies(UnresolvedDependencies {
+            markers: markers.clone(),
+            extras,
+        })
+    }
+
     /// Returns an iterator over the distinct packages in the graph.
     fn dists(&self) -> impl Iterator<Item = &AnnotatedDist> {
         self.graph
