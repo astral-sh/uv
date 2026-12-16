@@ -26,7 +26,7 @@ use uv_resolve_operations::reporters::LatestVersionReporter;
 
 fn reinstall_hint(name: &PackageName) -> String {
     format!(
-        "Run `{}` to reinstall it.",
+        "Run `{}` to reinstall it",
         format!("uv tool install {name} --reinstall").green()
     )
 }

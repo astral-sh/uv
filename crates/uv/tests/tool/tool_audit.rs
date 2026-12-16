@@ -241,7 +241,7 @@ fn tool_audit_invalid_receipt() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: Ignoring malformed tool `simple-launcher`
-      hint: Run `uv tool uninstall simple-launcher` to remove it.
+      hint: Run `uv tool uninstall simple-launcher` to remove it
     No auditable tools installed
     ");
 

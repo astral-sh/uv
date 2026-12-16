@@ -960,7 +960,7 @@ pub(super) fn finalize_tool_install(
 pub(crate) fn warn_malformed_tool(name: &PackageName) {
     warn_user!(
         "Ignoring malformed tool `{name}`";
-        hint: format!("Run `{}` to remove it.", format!("uv tool uninstall {name}").green()),
+        hint: format!("Run `{}` to remove it", format!("uv tool uninstall {name}").green()),
     );
 }
 

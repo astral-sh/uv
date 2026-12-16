@@ -332,7 +332,7 @@ fn tool_list_missing_receipt() {
     exit_code: 0 (success)
     ----- stderr -----
     warning: Ignoring malformed tool `black`
-      hint: Run `uv tool uninstall black` to remove it.
+      hint: Run `uv tool uninstall black` to remove it
     ");
 }
 
@@ -373,7 +373,7 @@ fn tool_list_bad_environment() -> Result<()> {
 
     ----- stderr -----
     warning: Invalid environment at `tools/black`: missing Python executable at `tools/black/[BIN]/[PYTHON]`
-      hint: Run `uv tool install black --reinstall` to reinstall it.
+      hint: Run `uv tool install black --reinstall` to reinstall it
     "
     );
 
@@ -451,7 +451,7 @@ fn tool_list_deprecated() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: Ignoring malformed tool `black`
-      hint: Run `uv tool uninstall black` to remove it.
+      hint: Run `uv tool uninstall black` to remove it
     ");
 
     Ok(())
