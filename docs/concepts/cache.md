@@ -128,8 +128,11 @@ package's `pyproject.toml`, `setup.py`, or `setup.cfg` file has changed.
 It's safe to run multiple uv commands concurrently, even against the same virtual environment. uv's
 cache supports multiple concurrent readers and writers. uv applies a file-based lock to the target
 virtual environment when installing, to avoid concurrent modifications across processes.
-See [Cache versioning](#cache-versioning) for limitations on concurrent cache cleanup across uv
-versions.
+
+!!! note
+
+    If you share a cache across breaking releases of uv, avoid cleaning or pruning the cache
+    while another version is using it. See [Cache versioning](#cache-versioning) for details.
 
 Interrupted or overlapping HTTP cache refreshes can invalidate individual cache entries. uv detects
 incomplete policy updates and downloads the response again instead of using the invalid entry. With
