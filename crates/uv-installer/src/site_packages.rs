@@ -461,11 +461,7 @@ impl SitePackages {
                 extra_build_variables,
             }),
         )? {
-            SatisfiesResult::Fresh {
-                recursive_requirements,
-            } => Ok(SatisfiesResult::Fresh {
-                recursive_requirements,
-            }),
+            SatisfiesResult::Fresh(satisfied) => Ok(SatisfiesResult::Fresh(satisfied)),
             SatisfiesResult::Unsatisfied(requirement) => Ok(SatisfiesResult::Unsatisfied(
                 UnresolvedRequirement::Named(requirement),
             )),
@@ -606,9 +602,9 @@ impl SitePackages {
             }
         }
 
-        Ok(SatisfiesResult::Fresh {
-            recursive_requirements: seen,
-        })
+        Ok(SatisfiesResult::Fresh(SatisfiedRequirements {
+            recursive: seen,
+        }))
     }
 }
 
@@ -637,13 +633,29 @@ pub enum InstallationStrategy {
 #[derive(Debug)]
 pub enum SatisfiesResult<T> {
     /// All requirements are satisfied, including transitive dependencies when requested.
-    Fresh {
-        /// The set of all requirements checked, including the transitive closure when requested.
-        recursive_requirements: FxHashSet<Requirement>,
-    },
+    Fresh(SatisfiedRequirements),
     /// We found an unsatisfied requirement. Since we exit early, we only know about the first
     /// unsatisfied requirement.
     Unsatisfied(T),
+}
+
+/// The requirements verified against an existing environment.
+#[derive(Debug)]
+pub struct SatisfiedRequirements {
+    /// All checked requirements, including transitive dependencies when requested.
+    recursive: FxHashSet<Requirement>,
+}
+
+impl SatisfiedRequirements {
+    /// Iterate over all checked requirements.
+    pub fn iter(&self) -> impl Iterator<Item = &Requirement> {
+        self.recursive.iter()
+    }
+
+    /// Return `true` if no requirements were checked.
+    pub fn is_empty(&self) -> bool {
+        self.recursive.is_empty()
+    }
 }
 
 /// Infer the package name from an installed distribution path without reading its metadata.
