@@ -27,7 +27,8 @@ To choose which stores uv trusts, use
 
 Use `system` to trust the operating system's store, `bundled` to trust Mozilla's roots, or
 `system,bundled` to trust both. In `uv.toml`, use a string for one store (`tls-ca-store = "system"`)
-or a list for both (`tls-ca-store = ["system", "bundled"]`). The order of the stores does not matter.
+or a list for both (`tls-ca-store = ["system", "bundled"]`). The order of the stores does not
+matter.
 
 For example, if your organization installs a private CA in the system store for a corporate
 proxy, run `uv sync --tls-ca-store system`. You can also select the system store with
