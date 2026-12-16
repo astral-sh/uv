@@ -58,7 +58,8 @@ fn install_stub(dylib: &Path, stub: &Path, template: &str) -> Result<(), Error> 
         .find(|line| line.starts_with("install-name:"))
         .ok_or_else(|| Error::MissingInstallName(dylib.with_extension("tbd.in")))?;
 
-    // JSON strings are valid YAML scalars, including paths with quotes and backslashes.
+    // JSON strings are valid YAML scalars, so we use `serde_json` to quote the dylib path
+    // and escape quotes and backslashes in the stub's `install-name` field.
     let path = serde_json::to_string(dylib).map_err(io::Error::other)?;
     let contents = template.replacen(install_name, &format!("install-name: {path}"), 1);
     if fs::read_to_string(stub).is_ok_and(|current| current == contents) {
