@@ -1140,7 +1140,7 @@ fn init_script_shebang() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: If you execute script.py directly, it might ignore its inline metadata.
-    Consider replacing its shebang with: #!/usr/bin/env -S uv run --script
+      hint: Consider replacing its shebang with `#!/usr/bin/env -S uv run --script`.
     Initialized script at `script.py`
     ");
     let resulting_script = context.read("script.py");
