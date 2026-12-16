@@ -1569,7 +1569,8 @@ fn install_unsupported_flag() -> Result<()> {
         .arg("--strict"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring unsupported option in `requirements.txt`: `--pre` (hint: pass `--pre` on the command line instead)
+    warning: Ignoring unsupported option in `requirements.txt`: `--pre`
+      hint: Pass `--pre` on the command line instead
     warning: Ignoring unsupported option in `requirements.txt`: `--prefer-binary`
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
