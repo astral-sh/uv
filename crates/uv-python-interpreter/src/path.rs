@@ -15,8 +15,9 @@ use crate::InterpreterError;
 /// packages into `env` based on the interpreter's `sys.prefix`.
 ///
 /// Environment creation and interpreter queries require this type so uv resolves the
-/// ambiguity before either operation. If uv creates `other/env`, it invokes
-/// `other/env/bin/python`, so CPython finds `other/env/pyvenv.cfg`.
+/// ambiguity before either operation. If uv creates `other/env`, it invokes the interpreter
+/// using the resolved path `other/env/bin/python`. With no `..` left to collapse, CPython
+/// finds the environment's configuration at `other/env/pyvenv.cfg`.
 #[derive(Debug, Clone)]
 pub struct PythonEnvironmentPath(PathBuf);
 
