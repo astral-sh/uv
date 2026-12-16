@@ -518,7 +518,7 @@ pub async fn sync(
             {
                 warn_user!(
                     "Skipping installation of entry points (`project.scripts`) for package `{name}` because this project is not packaged";
-                    hint: "To install entry points, set `tool.uv.package = true` or define a `build-system`.",
+                    hint: "To install entry points, set `tool.uv.package = true` or define a `build-system`",
                 );
             }
         }
