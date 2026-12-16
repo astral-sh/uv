@@ -161,7 +161,12 @@ impl VerbatimUrl {
                         Self::parse_url(input)?
                     }
                     None => {
-                        // Ex) `C:\Users\user\index`
+                        // On Windows, the drive prefix in `C:simple` makes `Path::join` discard
+                        // the root, leaving the path relative. Let `std::path::absolute` resolve
+                        // it against the working directory on drive C.
+                        #[cfg(windows)]
+                        let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
+
                         if let Some(root_dir) = root_dir {
                             Self::from_path_with_fragment(input, Some(root_dir))?
                         } else {

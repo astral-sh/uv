@@ -1,6 +1,8 @@
 use std::fmt::Write;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11689,6 +11691,43 @@ fn local_index_relative() -> Result<()> {
         .arg("tqdm")
         .arg("--index-url")
         .arg("./simple-html"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    "
+    );
+
+    Ok(())
+}
+
+/// Resolve a drive-relative index against the working directory selected by `--directory`.
+#[cfg(windows)]
+#[test]
+fn local_index_drive_relative() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let root = context.temp_dir.child("simple-html");
+    create_local_index_with_tqdm(&context, root.path())?;
+
+    let drive = match context.temp_dir.path().components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => char::from(drive),
+            prefix => anyhow::bail!("expected a disk path, found {prefix:?}"),
+        },
+        component => anyhow::bail!("expected a Windows path prefix, found {component:?}"),
+    };
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .current_dir(root.path())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("tqdm")
+        .arg("--directory")
+        .arg("..")
+        .arg("--index-url")
+        .arg(format!("{drive}:simple-html")), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
