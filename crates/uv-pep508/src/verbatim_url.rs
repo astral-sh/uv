@@ -159,9 +159,11 @@ impl VerbatimUrl {
                     // Ex) `https://pypi.org/simple`
                     Self::parse_url(input)?
                 } else {
-                    // On Windows, the drive prefix in `C:simple` makes `Path::join` discard
-                    // the root, leaving the path relative. Let `std::path::absolute` resolve
-                    // it against the working directory on drive C.
+                    // The drive prefix in `C:simple` makes `Path::join` discard the base,
+                    // leaving the path relative. Let `std::path::absolute` resolve it against
+                    // the working directory on `C:`, even when uv's working directory is on
+                    // `D:`. Windows uses `C:\` if no working directory is set for `C:`.
+                    // See <https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#traditional-dos-paths>.
                     #[cfg(windows)]
                     let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
 
