@@ -5276,6 +5276,65 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let webpki = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).arg("--show-settings")
+    );
+
+    let project = context.temp_dir.child("uv.toml");
+    let user = context.user_config_dir.child("uv").child("uv.toml");
+    let system_dir = context.root.child("system");
+    let system = system_dir.child("uv").child("uv.toml");
+    project.write_str("native-tls = true")?;
+    user.write_str(r#"tls-ca-store = "webpki""#)?;
+
+    let project_selection = diff_uv_snapshot!(context.filters(), &webpki, add_shared_args(context.version())
+        .arg("--show-settings"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        tls_ca_stores: WebPki,
+    +        tls_ca_stores: System,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+             malware_check_url: None,
+         },
+     }
+    +
+    +----- stderr -----
+    +warning: The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead.
+    ...
+    ");
+
+    system.write_str("system-certs = false")?;
+    let mut command = add_shared_args(context.version());
+    command
+        .arg("--show-settings")
+        .env(EnvVars::XDG_CONFIG_DIRS, system_dir.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
+
+    // With only legacy settings, `system-certs` wins even in a lower-priority file.
+    user.write_str("system-certs = false")?;
+    diff_uv_snapshot!(context.filters(), &webpki, &mut command, @"");
+
+    // The project must still win if the last file is the first to set `tls-ca-store`.
+    system.write_str(r#"tls-ca-store = "webpki""#)?;
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
+
+    Ok(())
+}
+
+#[test]
 fn tls_ca_store_empty_config_list() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
     context

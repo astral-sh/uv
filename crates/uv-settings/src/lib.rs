@@ -523,6 +523,7 @@ fn warn_uv_toml_masked_fields(options: &Options) {
                 required_version,
                 tls:
                     TlsOptions {
+                        first: _,
                         tls_ca_store,
                         system_certs,
                         native_tls,

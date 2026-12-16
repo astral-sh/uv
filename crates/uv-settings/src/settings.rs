@@ -257,7 +257,15 @@ impl Options {
     }
 }
 
-/// The CA stores selected by a configuration file.
+/// The setting selected within a single file, in order of precedence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TlsSetting {
+    TlsCaStore,
+    SystemCerts,
+    NativeTls,
+}
+
+/// The CA stores selected by configuration files.
 #[derive(Debug, Clone, Default, OptionsMetadata)]
 #[cfg_attr(
     feature = "schemars",
@@ -265,6 +273,9 @@ impl Options {
     schemars(rename_all = "kebab-case")
 )]
 pub struct TlsOptions {
+    /// The winning key in the highest-priority file that configures TLS.
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub(crate) first: Option<TlsSetting>,
     /// The certificate authority (CA) stores to trust when verifying TLS certificates.
     ///
     /// Use `"system"` for the operating system's certificate store or `"webpki"` for
@@ -341,7 +352,14 @@ impl TlsOptions {
             }
             None => None,
         };
+        let first = match (tls_ca_store, system_certs, native_tls) {
+            (Some(_), _, _) => Some(TlsSetting::TlsCaStore),
+            (None, Some(_), _) => Some(TlsSetting::SystemCerts),
+            (None, None, Some(_)) => Some(TlsSetting::NativeTls),
+            (None, None, None) => None,
+        };
         Ok(Self {
+            first,
             tls_ca_store,
             system_certs,
             native_tls,
@@ -351,17 +369,23 @@ impl TlsOptions {
     /// Resolve the configured stores, warning when the deprecated setting is used.
     #[expect(deprecated)]
     pub fn resolve(&self) -> Option<TlsCaStores> {
-        if let Some(stores) = self.tls_ca_store {
-            return Some(stores);
+        // With only legacy settings, `system-certs` takes precedence over `native-tls`
+        // even when it comes from a lower-priority file.
+        let setting = if self.tls_ca_store.is_none() && self.system_certs.is_some() {
+            TlsSetting::SystemCerts
+        } else {
+            self.first?
+        };
+        match setting {
+            TlsSetting::TlsCaStore => self.tls_ca_store,
+            TlsSetting::SystemCerts => self.system_certs.map(TlsCaStores::from_system_certs),
+            TlsSetting::NativeTls => {
+                warn_user_once!(
+                    "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
+                );
+                self.native_tls.map(TlsCaStores::from_system_certs)
+            }
         }
-        if let Some(system) = self.system_certs {
-            return Some(TlsCaStores::from_system_certs(system));
-        }
-        let native = self.native_tls?;
-        warn_user_once!(
-            "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
-        );
-        Some(TlsCaStores::from_system_certs(native))
     }
 }
 

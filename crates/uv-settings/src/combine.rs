@@ -62,20 +62,13 @@ impl Combine for Option<Options> {
 impl Combine for TlsOptions {
     #[expect(deprecated)]
     fn combine(self, other: Self) -> Self {
-        // For the legacy flags, `system-certs` takes precedence over `native-tls` across files.
-        if self.tls_ca_store.is_none() && other.tls_ca_store.is_none() {
-            return Self {
-                tls_ca_store: None,
-                system_certs: self.system_certs.or(other.system_certs),
-                native_tls: self.native_tls.or(other.native_tls),
-            };
-        }
-
-        // Never expand the set of trusted roots by merging stores across files.
-        if self.tls_ca_store.is_some() || self.system_certs.is_some() || self.native_tls.is_some() {
-            self
-        } else {
-            other
+        // Any file can set `tls-ca-store` and change which precedence rule applies.
+        // Keep the first file's choice and the first value of each key until resolution.
+        Self {
+            first: self.first.or(other.first),
+            tls_ca_store: self.tls_ca_store.or(other.tls_ca_store),
+            system_certs: self.system_certs.or(other.system_certs),
+            native_tls: self.native_tls.or(other.native_tls),
         }
     }
 }
