@@ -12,8 +12,8 @@ use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::{ExitStatus, Printer};
 use uv_configuration::{
-    ActiveEnvironment, BuildOptions, Concurrency, Constraints, DependencyGroups, DryRun,
-    IndexStrategy, KeyringProviderType, NoBinary, NoBuild, NoSources,
+    BuildOptions, Concurrency, Constraints, DependencyGroups, DryRun, IndexStrategy,
+    KeyringProviderType, NoBinary, NoBuild, NoSources,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution_types::{
@@ -130,12 +130,7 @@ pub(crate) async fn venv(
         .as_ref()
         .map(VirtualProject::workspace)
         .filter(|workspace| path.is_none() && workspace.install_path() == project_dir)
-        .map(|workspace| {
-            (
-                workspace,
-                workspace.environment_selection(ActiveEnvironment::Ignore),
-            )
-        });
+        .map(|workspace| (workspace, workspace.environment_selection()));
 
     let centralized_workspace = project_environment
         .as_ref()
@@ -196,11 +191,9 @@ pub(crate) async fn venv(
         )
     } else {
         path.or_else(|| {
-            project_environment.as_ref().map(|(_, selection)| {
-                selection
-                    .explicit_path()
-                    .map_or_else(|| project_dir.join(".venv"), Path::to_path_buf)
-            })
+            project_environment
+                .as_ref()
+                .map(|(_, selection)| selection.path(project_dir))
         })
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
