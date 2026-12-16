@@ -197,9 +197,8 @@ impl DirectoryWriter for ListWriter<'_> {
     }
 }
 
-/// PEP 517 requires that the metadata directory from the prepare metadata call is identical to the
-/// build wheel call. This method performs a prudence check that `METADATA` and `entry_points.txt`
-/// match.
+/// PEP 517 requires the wheel to match the prepared metadata when the frontend supplies
+/// it. Compare `METADATA` and `entry_points.txt` to catch changes between the two hooks.
 fn check_metadata_directory(
     source_tree: &Path,
     metadata_directory: Option<&Path>,
@@ -223,7 +222,8 @@ fn check_metadata_directory(
         return Err(Error::InconsistentSteps("METADATA"));
     }
 
-    // `entry_points.txt` is not written if it would be empty.
+    // We omit `entry_points.txt` when there are no entry points, so a leftover file in the
+    // prepared directory also indicates a mismatch.
     let entrypoints_path = metadata_directory.join("entry_points.txt");
     match pyproject_toml.to_entry_points()? {
         None => {
