@@ -390,6 +390,29 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let mut preferences = self.preferences.clone();
         let mut forked_states = self.env.initial_forked_states(state)?;
 
+        // Fork before choosing an index, but only if the unpinned requirement spans
+        // both sides of the pin in this environment. The lock can supply initial
+        // forks from a previous resolution even after the pin changes.
+        //
+        // As with dependency forks, marker overlap can overestimate reachability.
+        // For example, `sys_platform == 'linux'` and `sys_platform not in 'linux,darwin'`
+        // can appear compatible. A parent and its dependency can also each overlap
+        // the fork without overlapping each other. Either can cause a default-index
+        // lookup for a package that's only needed on a different index.
+        for &(marker, requested) in &self.indexes.fork_markers {
+            for state in std::mem::take(&mut forked_states) {
+                if let Some((with, without)) = fork_by_marker(&state.env, marker)
+                    && with.included_by_marker(requested)
+                    && without.included_by_marker(requested)
+                {
+                    forked_states.push(state.clone().with_env(without));
+                    forked_states.push(state.with_env(with));
+                } else {
+                    forked_states.push(state);
+                }
+            }
+        }
+
         // Apply the same Python-bound scheduling used for dependency-created forks. Since states
         // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
         // higher Python bounds last for `requires-python`. There's no `cmp_upper_bounds` tiebreak
@@ -2054,7 +2077,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .metadata(name, version)
                     .ok_or_else(|| ResolveError::UnregisteredTask(format!("{name}=={version}")))?;
 
-                // If the package does not exist in the registry or locally, we cannot fetch its dependencies
+                // If the package does not exist in the registry or locally, we cannot fetch its dependencies.
+                // A miss is recorded by name, so it can mask a successful lookup
+                // on another index in a different fork.
                 if self.dependency_mode.is_transitive()
                     && self.unavailable_packages.pin().contains_key(name)
                     && self.installed_packages.get_packages(name).is_empty()
