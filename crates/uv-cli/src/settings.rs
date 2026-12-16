@@ -68,9 +68,9 @@ use crate::{
     VersionArgs, VersionBumpSpec, VersionFormat,
 };
 use crate::{
-    AuthorFrom, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs, ExportArgs, FormatArgs,
-    HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs, RegistryClientArgs,
-    ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
+    AuthorFrom, BreakSystemPackagesArgs, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs,
+    ExportArgs, FormatArgs, HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs,
+    RegistryClientArgs, ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
         Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
         resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
@@ -3546,18 +3546,11 @@ impl PipSyncSettings {
             group,
             installer,
             refresh,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             allow_empty_requirements,
@@ -3601,15 +3594,11 @@ impl PipSyncSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: SystemPythonArgs { system, no_system }.resolve()?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     allow_empty_requirements: flag(
                         allow_empty_requirements,
                         no_allow_empty_requirements,
@@ -3685,18 +3674,11 @@ impl PipInstallSettings {
             no_deps,
             deps,
             group,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             build,
@@ -3806,11 +3788,7 @@ impl PipInstallSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: SystemPythonArgs { system, no_system }.resolve()?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
                     strict: flag(strict, no_strict, "strict")?,
@@ -3820,8 +3798,8 @@ impl PipInstallSettings {
                     no_deps: flag(no_deps, deps, "deps")?,
                     python_version,
                     python_platform,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
@@ -3857,7 +3835,6 @@ impl PipUninstallSettings {
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             dry_run,
@@ -3872,11 +3849,7 @@ impl PipUninstallSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: SystemPythonArgs { system, no_system }.resolve()?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
                     keyring_provider,
@@ -4176,13 +4149,7 @@ impl BuildSettings {
             force_pep517,
             clear,
             build_constraints,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             build_logs,
             no_build_logs,
             create_gitignore,
@@ -4236,8 +4203,8 @@ impl BuildSettings {
             ),
             build_constraints_from_workspace,
             hash_checking: HashCheckingMode::from_args(
-                flag(require_hashes, no_require_hashes, "require-hashes")?,
-                flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                hash_checking.require_hashes()?,
+                hash_checking.verify_hashes()?,
             ),
             python: python.and_then(Maybe::into_option),
             refresh: Refresh::try_from(refresh)?,
@@ -4366,6 +4333,30 @@ impl VenvSettings {
                 environment,
             )?,
         })
+    }
+}
+
+impl HashCheckingArgs {
+    fn require_hashes(&self) -> Result<Option<bool>> {
+        flag(
+            self.require_hashes,
+            self.no_require_hashes,
+            "require-hashes",
+        )
+    }
+
+    fn verify_hashes(&self) -> Result<Option<bool>> {
+        flag(self.verify_hashes, self.no_verify_hashes, "verify-hashes")
+    }
+}
+
+impl BreakSystemPackagesArgs {
+    fn resolve(self) -> Result<Option<bool>> {
+        flag(
+            self.break_system_packages,
+            self.no_break_system_packages,
+            "break-system-packages",
+        )
     }
 }
 
