@@ -35931,12 +35931,11 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
 /// Linux pin must still leave the base dependency on the default index elsewhere.
 #[cfg(feature = "test-universal")]
 #[test]
-fn lock_metadata_free_group_index_platform() -> Result<()> {
+fn lock_group_index_platform() -> Result<()> {
     let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
     let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
-    let context = uv_test::test_context!("3.13")
-        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
-        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
 
     context
         .temp_dir
@@ -35985,12 +35984,11 @@ fn lock_metadata_free_group_index_platform() -> Result<()> {
 /// a local dependency must still leave the group's macOS request on the default index.
 #[cfg(feature = "test-universal")]
 #[test]
-fn lock_metadata_free_index_without_workspace_members() -> Result<()> {
+fn lock_index_without_workspace_members() -> Result<()> {
     let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
     let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
-    let context = uv_test::test_context!("3.13")
-        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
-        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    let context =
+        uv_test::test_context!("3.13").with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url());
 
     context
         .temp_dir
