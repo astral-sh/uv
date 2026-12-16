@@ -223,7 +223,7 @@ impl Default for BaseClientBuilder<'_> {
             keyring: KeyringProviderType::default(),
             preview: Preview::default(),
             allow_insecure_host: vec![],
-            tls_ca_stores: TlsCaStores::WebPki,
+            tls_ca_stores: TlsCaStores::Bundled,
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
@@ -656,9 +656,9 @@ impl<'a> BaseClientBuilder<'a> {
             } else {
                 match self.tls_ca_stores {
                     TlsCaStores::System => client_builder,
-                    TlsCaStores::WebPki => client_builder
+                    TlsCaStores::Bundled => client_builder
                         .tls_certs_only(Certificates::webpki_roots().to_reqwest_certs()),
-                    TlsCaStores::SystemAndWebPki => client_builder
+                    TlsCaStores::SystemAndBundled => client_builder
                         .tls_certs_merge(Certificates::webpki_roots().to_reqwest_certs()),
                 }
             };
@@ -800,8 +800,8 @@ pub struct BaseClient {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum TlsCaStores {
     System,
-    WebPki,
-    SystemAndWebPki,
+    Bundled,
+    SystemAndBundled,
 }
 
 impl TlsCaStores {
@@ -810,7 +810,7 @@ impl TlsCaStores {
         if system_certs {
             Self::System
         } else {
-            Self::WebPki
+            Self::Bundled
         }
     }
 }

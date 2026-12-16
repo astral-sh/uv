@@ -52,7 +52,7 @@ fn show_settings_returns_before_running_commands() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -189,7 +189,7 @@ fn pip_compile_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -404,7 +404,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -599,7 +599,7 @@ fn pip_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -795,7 +795,7 @@ fn lock_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -927,7 +927,7 @@ fn version_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -1074,7 +1074,7 @@ fn tool_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: WebPki,
+            tls_ca_stores: Bundled,
             custom_certificates: [CERTIFICATES],
             http_proxy: None,
             https_proxy: None,
@@ -5043,7 +5043,7 @@ fn system_certs_cli_aliases_override_env() {
      }
     +
     +----- stderr -----
-    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store webpki` instead.
+    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store bundled` instead.
     ...
     "
     );
@@ -5110,7 +5110,7 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
          network_settings: NetworkSettings {
              connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: WebPki,
+    -        tls_ca_stores: Bundled,
     +        tls_ca_stores: System,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
@@ -5138,7 +5138,7 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
      }
     +
     +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=webpki` instead.
+    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=bundled` instead.
     ...
     ");
 
@@ -5164,13 +5164,13 @@ fn tls_ca_store() {
 
     let both = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
-        .args(["--tls-ca-store", "system,webpki"]), @"
+        .args(["--tls-ca-store", "system,bundled"]), @"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: WebPki,
-    +        tls_ca_stores: SystemAndWebPki,
+    -        tls_ca_stores: Bundled,
+    +        tls_ca_stores: SystemAndBundled,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5179,7 +5179,7 @@ fn tls_ca_store() {
 
     diff_uv_snapshot!(context.filters(), &both, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
-        .env(EnvVars::UV_TLS_CA_STORE, "bundled,system")
+        .env(EnvVars::UV_TLS_CA_STORE, "webpki,system")
         .env(EnvVars::UV_SYSTEM_CERTS, "1"), @"");
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
@@ -5198,7 +5198,7 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
 
     let config = context.temp_dir.child("uv.toml");
     config.write_str(indoc::indoc! {r#"
-        tls-ca-store = ["system", "webpki"]
+        tls-ca-store = ["system", "bundled"]
         system-certs = true
         native-tls = false
     "#})?;
@@ -5209,8 +5209,8 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
          network_settings: NetworkSettings {
              connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: WebPki,
-    +        tls_ca_stores: SystemAndWebPki,
+    -        tls_ca_stores: Bundled,
+    +        tls_ca_stores: SystemAndBundled,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5223,7 +5223,7 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
         .arg("--show-settings")
-        .args(["--tls-ca-store", "webpki"]), @"");
+        .args(["--tls-ca-store", "bundled"]), @"");
 
     Ok(())
 }
@@ -5242,7 +5242,7 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
     );
 
     let user_config = context.user_config_dir.child("uv").child("uv.toml");
-    user_config.write_str(r#"tls-ca-store = ["webpki", "system"]"#)?;
+    user_config.write_str(r#"tls-ca-store = ["mozilla", "system"]"#)?;
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
         .arg("--show-settings"), @"
     ...
@@ -5250,7 +5250,7 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
              connectivity: Online,
              offline: Disabled,
     -        tls_ca_stores: System,
-    +        tls_ca_stores: SystemAndWebPki,
+    +        tls_ca_stores: SystemAndBundled,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
              https_proxy: None,
@@ -5282,7 +5282,7 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
 )]
 fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
-    let webpki = capture_uv_snapshot!(
+    let bundled = capture_uv_snapshot!(
         context.filters(),
         add_shared_args(context.version()).arg("--show-settings")
     );
@@ -5294,13 +5294,13 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     project.write_str("native-tls = true")?;
     user.write_str(r#"tls-ca-store = "webpki""#)?;
 
-    let project_selection = diff_uv_snapshot!(context.filters(), &webpki, add_shared_args(context.version())
+    let project_selection = diff_uv_snapshot!(context.filters(), &bundled, add_shared_args(context.version())
         .arg("--show-settings"), @r#"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: WebPki,
+    -        tls_ca_stores: Bundled,
     +        tls_ca_stores: System,
              custom_certificates: [CERTIFICATES],
              http_proxy: None,
@@ -5325,10 +5325,10 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
 
     // With only legacy settings, `system-certs` wins even in a lower-priority file.
     user.write_str("system-certs = false")?;
-    diff_uv_snapshot!(context.filters(), &webpki, &mut command, @"");
+    diff_uv_snapshot!(context.filters(), &bundled, &mut command, @"");
 
     // The project must still win if the last file is the first to set `tls-ca-store`.
-    system.write_str(r#"tls-ca-store = "webpki""#)?;
+    system.write_str(r#"tls-ca-store = "bundled""#)?;
     diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
 
     Ok(())
@@ -5365,12 +5365,12 @@ fn tls_ca_store_cli_overrides_environment() {
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
         .args(["--tls-ca-store", "system"])
-        .env(EnvVars::UV_TLS_CA_STORE, "system,webpki"), @"");
+        .env(EnvVars::UV_TLS_CA_STORE, "system,bundled"), @"");
 
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
         .arg("--system-certs")
-        .env(EnvVars::UV_TLS_CA_STORE, "webpki"), @"");
+        .env(EnvVars::UV_TLS_CA_STORE, "bundled"), @"");
 
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
@@ -5399,7 +5399,7 @@ fn tls_ca_store_invalid_env_store() {
         .env(EnvVars::UV_TLS_CA_STORE, "system,unknown"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse environment variable `UV_TLS_CA_STORE` with invalid value `system,unknown`: unknown CA store `unknown`, expected `system` or `webpki` (aliases `mozilla` and `bundled`)
+    error: Failed to parse environment variable `UV_TLS_CA_STORE` with invalid value `system,unknown`: unknown CA store `unknown`, expected `system` or `bundled` (aliases `webpki` and `mozilla`)
     ");
 }
 

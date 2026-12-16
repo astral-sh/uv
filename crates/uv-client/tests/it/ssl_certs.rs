@@ -281,9 +281,6 @@ impl TestClient {
                 expected_hint,
                 "unexpected system certificate hint in {rendered:?} for {error:?}"
             );
-            if expected_hint {
-                assert!(rendered.contains("--no-native-tls"), "{rendered}");
-            }
             let _ = server_task.await;
         })
         .await;
@@ -623,7 +620,7 @@ async fn test_non_certificate_tls_errors_are_retried() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_tls_failure_suggests_system_certs_only_for_webpki_roots() -> Result<()> {
+async fn test_tls_failure_suggests_system_certs_only_for_bundled_roots() -> Result<()> {
     let cert = TestCertificate::new()?;
     let custom_cert = TestCertificate::new()?;
     client()
@@ -1028,7 +1025,7 @@ async fn test_system_and_bundled_certs() -> Result<()> {
         assert_fatal_reqwest_error(&system.for_host(&pypi).get(pypi.clone()).send().await);
 
         let client = builder
-            .with_tls_ca_stores(TlsCaStores::SystemAndWebPki)
+            .with_tls_ca_stores(TlsCaStores::SystemAndBundled)
             .build()?;
         let (server_task, addr) = start_https_user_agent_server(&cert.server).await?;
         let url = SafeUrl::from_str(&format!("https://{addr}"))?;
@@ -1047,7 +1044,7 @@ async fn test_system_and_bundled_certs() -> Result<()> {
 async fn test_custom_certs_replace_system_and_bundled_certs() -> Result<()> {
     let cert = TestCertificate::new()?;
     let client = BaseClientBuilder::default()
-        .with_tls_ca_stores(TlsCaStores::SystemAndWebPki)
+        .with_tls_ca_stores(TlsCaStores::SystemAndBundled)
         .custom_certificates(Certificates::from_file(&cert.trust_path)?)
         .build()?;
     let url = SafeUrl::from_str("https://pypi.org/")?;

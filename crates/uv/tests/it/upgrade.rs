@@ -114,7 +114,7 @@ fn upgrade_help() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

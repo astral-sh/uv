@@ -402,11 +402,11 @@ fn resolve_tls_ca_stores(
     }
     if args.no_native_tls {
         warn_user_once!(
-            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store webpki` instead."
+            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store bundled` instead."
         );
     }
     if let Some(native_tls) = environment.native_tls {
-        let store = if native_tls { "system" } else { "webpki" };
+        let store = if native_tls { "system" } else { "bundled" };
         warn_user_once!(
             "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE={store}` instead."
         );
@@ -438,7 +438,7 @@ fn resolve_tls_ca_stores(
     Ok(environment
         .tls_ca_stores()?
         .or(configured)
-        .unwrap_or(TlsCaStores::WebPki))
+        .unwrap_or(TlsCaStores::Bundled))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.

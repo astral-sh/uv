@@ -278,26 +278,26 @@ pub struct TlsOptions {
     pub(crate) first: Option<TlsSetting>,
     /// The certificate authority (CA) stores to trust when verifying TLS certificates.
     ///
-    /// Use `"system"` for the operating system's certificate store or `"webpki"` for
+    /// Use `"system"` for the operating system's certificate store or `"bundled"` for
     /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
-    /// `"webpki"` can restore trust in roots removed from the system store.
+    /// `"bundled"` can restore trust in roots removed from the system store.
     ///
     /// Within a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)
     /// and `system-certs` over the deprecated [`native-tls`](#native-tls).
     ///
     /// If any file sets `tls-ca-store`, the highest-priority file that sets any of these
     /// three options determines the entire selection. For example, `system-certs = true`
-    /// or `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = "webpki"`
+    /// or `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = "bundled"`
     /// in the user's `uv.toml`.
     ///
     /// If no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`
     /// even when `system-certs` comes from a lower-priority file.
     #[option(
-        default = "\"webpki\"",
+        default = "\"bundled\"",
         value_type = "str | list[str]",
         uv_toml_only = true,
         example = r#"
-            tls-ca-store = ["system", "webpki"]
+            tls-ca-store = ["system", "bundled"]
         "#
     )]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<TlsCaStoreOption>"))]
@@ -305,7 +305,7 @@ pub struct TlsOptions {
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
     /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
-    /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"webpki"`).
+    /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"bundled"`).
     #[option(
         default = "false",
         value_type = "bool",
@@ -318,7 +318,7 @@ pub struct TlsOptions {
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
     /// Set [`tls-ca-store`](#tls-ca-store) to `"system"` in place of `native-tls = true`
-    /// or `"webpki"` in place of `native-tls = false`.
+    /// or `"bundled"` in place of `native-tls = false`.
     #[deprecated(note = "Use `tls-ca-store` instead.")]
     #[option(
         default = "false",
@@ -387,7 +387,7 @@ impl TlsOptions {
             TlsSetting::SystemCerts => self.system_certs.map(TlsCaStores::from_system_certs),
             TlsSetting::NativeTls => {
                 let native_tls = self.native_tls?;
-                let store = if native_tls { "system" } else { "webpki" };
+                let store = if native_tls { "system" } else { "bundled" };
                 warn_user_once!(
                     r#"The `native-tls` setting is deprecated and will be removed in a future release. Use `tls-ca-store = "{store}"` instead."#
                 );

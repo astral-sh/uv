@@ -13,7 +13,6 @@ doc-valid-idents = [
   "CycloneDX",
   "SemVer",
   "AArch64",
-  "WebPKI",
   "UV_DEV",
   "UV_FROZEN",
   "UV_INIT_BUILD_BACKEND",

@@ -215,14 +215,14 @@ pub struct GlobalArgs {
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub native_tls: bool,
 
-    /// (Deprecated: use `--tls-ca-store webpki` instead.) Use bundled Mozilla root certificates.
+    /// (Deprecated: use `--tls-ca-store bundled` instead.) Use bundled Mozilla root certificates.
     #[arg(global = true, long, overrides_with_all = ["native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub no_native_tls: bool,
 
     /// Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
     ///
-    /// Equivalent to `--tls-ca-store system`. Use `--tls-ca-store webpki` to use bundled WebPKI
-    /// root certificates instead.
+    /// Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+    /// certificates included with uv.
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_system_certs", "native_tls", "no_native_tls"])]
     pub system_certs: bool,
 
@@ -231,13 +231,13 @@ pub struct GlobalArgs {
 
     /// Choose CA stores for TLS [env: UV_TLS_CA_STORE=]
     ///
-    /// By default, uv uses bundled Mozilla root certificates (`webpki`). These let uv verify
+    /// By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
     /// HTTPS connections even in minimal containers without a system CA store.
     ///
     /// Use `system` to trust root certificates in the system store, such as those installed by
     /// your organization for a corporate proxy.
     ///
-    /// To trust both stores, separate them with a comma (`--tls-ca-store system,webpki`).
+    /// To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`).
     /// Use this combination with caution, as it can restore trust in roots removed from the
     /// system store.
     ///

@@ -81,7 +81,7 @@ fn help() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -162,7 +162,7 @@ fn help_flag() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -243,7 +243,7 @@ fn help_short_flag() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -304,7 +304,7 @@ fn help_flag_workspace() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -451,21 +451,21 @@ fn help_subcommand() {
           --system-certs
               Load TLS certificates from the system store.
 
-              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store webpki` to use bundled WebPKI
-              root certificates instead.
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
               [env: UV_SYSTEM_CERTS=]
 
           --tls-ca-store <STORE>
               Choose CA stores for TLS.
 
-              By default, uv uses bundled Mozilla root certificates (`webpki`). These let uv verify
+              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
               HTTPS connections even in minimal containers without a system CA store.
 
               Use `system` to trust root certificates in the system store, such as those installed by
               your organization for a corporate proxy.
 
-              To trust both stores, separate them with a comma (`--tls-ca-store system,webpki`). Use
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
               this combination with caution, as it can restore trust in roots removed from the system
               store.
 
@@ -474,8 +474,8 @@ fn help_subcommand() {
               override the selected stores.
 
               Possible values:
-              - system: The operating system's certificate store
-              - webpki: Mozilla roots bundled with uv
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
 
               [env: UV_TLS_CA_STORE=]
 
@@ -772,21 +772,21 @@ fn help_subsubcommand() {
           --system-certs
               Load TLS certificates from the system store.
 
-              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store webpki` to use bundled WebPKI
-              root certificates instead.
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
               [env: UV_SYSTEM_CERTS=]
 
           --tls-ca-store <STORE>
               Choose CA stores for TLS.
 
-              By default, uv uses bundled Mozilla root certificates (`webpki`). These let uv verify
+              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
               HTTPS connections even in minimal containers without a system CA store.
 
               Use `system` to trust root certificates in the system store, such as those installed by
               your organization for a corporate proxy.
 
-              To trust both stores, separate them with a comma (`--tls-ca-store system,webpki`). Use
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
               this combination with caution, as it can restore trust in roots removed from the system
               store.
 
@@ -795,8 +795,8 @@ fn help_subsubcommand() {
               override the selected stores.
 
               Possible values:
-              - system: The operating system's certificate store
-              - webpki: Mozilla roots bundled with uv
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
 
               [env: UV_TLS_CA_STORE=]
 
@@ -916,7 +916,7 @@ fn help_flag_subcommand() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1002,7 +1002,7 @@ fn help_flag_subsubcommand() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1162,7 +1162,7 @@ fn help_with_global_option() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1279,7 +1279,7 @@ fn help_with_no_pager() {
           --system-certs
               Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
           --tls-ca-store <STORE>
-              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, webpki]
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

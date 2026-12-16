@@ -452,8 +452,7 @@ impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         if self.suggests_system_certs() {
             Hints::from(format!(
-                "To use the system CA store, replace any `--no-system-certs`, `--no-native-tls`, \
-                 or `--tls-ca-store` flags with `{}`.",
+                "Consider enabling use of system TLS certificates with the `{}` command-line flag",
                 "--tls-ca-store system".green()
             ))
         } else {
@@ -682,7 +681,7 @@ impl WrappedReqwestError {
         matches!(
             self.context.as_deref(),
             Some(WrappedReqwestErrorContext::TlsCertificateSource(
-                CertificateSource::Stores(TlsCaStores::WebPki)
+                CertificateSource::Stores(TlsCaStores::Bundled)
             ))
         )
     }

@@ -896,9 +896,9 @@ pub enum TlsCaStore {
     /// The operating system's certificate store.
     System,
     /// Mozilla roots bundled with uv.
-    #[serde(alias = "mozilla", alias = "bundled")]
-    #[value(name = "webpki", alias = "mozilla", alias = "bundled")]
-    WebPki,
+    #[serde(alias = "webpki", alias = "mozilla")]
+    #[value(alias = "webpki", alias = "mozilla")]
+    Bundled,
 }
 
 impl TlsCaStore {
@@ -906,11 +906,11 @@ impl TlsCaStore {
     pub fn resolve(stores: &[Self]) -> TlsCaStores {
         match (
             stores.contains(&Self::System),
-            stores.contains(&Self::WebPki),
+            stores.contains(&Self::Bundled),
         ) {
-            (true, true) => TlsCaStores::SystemAndWebPki,
+            (true, true) => TlsCaStores::SystemAndBundled,
             (true, false) => TlsCaStores::System,
-            (false, _) => TlsCaStores::WebPki,
+            (false, _) => TlsCaStores::Bundled,
         }
     }
 }
@@ -1200,8 +1200,8 @@ impl EnvironmentOptions {
                     name: EnvVars::UV_TLS_CA_STORE.to_string(),
                     value: value.clone(),
                     err: format!(
-                        "unknown CA store `{store}`, expected `system` or `webpki` \
-                         (aliases `mozilla` and `bundled`)"
+                        "unknown CA store `{store}`, expected `system` or `bundled` \
+                         (aliases `webpki` and `mozilla`)"
                     ),
                 })
             })

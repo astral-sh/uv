@@ -412,7 +412,7 @@
       ]
     },
     "native-tls": {
-      "description": "Whether to load TLS certificates from the platform's native certificate store.\n\nSet [`tls-ca-store`](#tls-ca-store) to `\"system\"` in place of `native-tls = true`\nor `\"webpki\"` in place of `native-tls = false`.",
+      "description": "Whether to load TLS certificates from the platform's native certificate store.\n\nSet [`tls-ca-store`](#tls-ca-store) to `\"system\"` in place of `native-tls = true`\nor `\"bundled\"` in place of `native-tls = false`.",
       "type": [
         "boolean",
         "null"
@@ -725,14 +725,14 @@
       ]
     },
     "system-certs": {
-      "description": "Whether to load TLS certificates from the platform's native certificate store.\n\nEnabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)\nto `\"system\"`. When disabled, uv uses the bundled Mozilla roots (`\"webpki\"`).",
+      "description": "Whether to load TLS certificates from the platform's native certificate store.\n\nEnabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)\nto `\"system\"`. When disabled, uv uses the bundled Mozilla roots (`\"bundled\"`).",
       "type": [
         "boolean",
         "null"
       ]
     },
     "tls-ca-store": {
-      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"webpki\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"webpki\"` can restore trust in roots removed from the system store.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)\nand `system-certs` over the deprecated [`native-tls`](#native-tls).\n\nIf any file sets `tls-ca-store`, the highest-priority file that sets any of these\nthree options determines the entire selection. For example, `system-certs = true`\nor `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = \"webpki\"`\nin the user's `uv.toml`.\n\nIf no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`\neven when `system-certs` comes from a lower-priority file.",
+      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"bundled\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"bundled\"` can restore trust in roots removed from the system store.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)\nand `system-certs` over the deprecated [`native-tls`](#native-tls).\n\nIf any file sets `tls-ca-store`, the highest-priority file that sets any of these\nthree options determines the entire selection. For example, `system-certs = true`\nor `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = \"bundled\"`\nin the user's `uv.toml`.\n\nIf no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`\neven when `system-certs` comes from a lower-priority file.",
       "anyOf": [
         {
           "$ref": "#/definitions/TlsCaStoreOption"
@@ -3316,7 +3316,7 @@
         {
           "description": "Mozilla roots bundled with uv.",
           "type": "string",
-          "const": "webpki"
+          "const": "bundled"
         }
       ]
     },
