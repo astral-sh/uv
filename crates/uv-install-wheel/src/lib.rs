@@ -17,7 +17,7 @@ use uv_pypi_types::{MetadataError, Scheme};
 pub use install::{InstallerMetadata, install_wheel, installed_dist_info_path};
 pub use linker::{InstallState, LinkMode};
 pub use record::{RecordEntry, read_record, read_record_into_iter};
-pub use requested::PreparedRequestedUpdate;
+pub use requested::{PreparedRequestedUpdate, needs_requested_update};
 pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninstall_wheel};
 pub use wheel::{WheelFile, reserved_script_name, validate_and_heal_record};
 

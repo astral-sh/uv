@@ -249,7 +249,7 @@ pub async fn sync_from_lock(
         variants_target,
     )?;
 
-    // Avoid loading package sources when the environment already satisfies the resolution.
+    // Retained packages can be checked and updated even if the original sources are unavailable.
     if installation_plan.can_finish_locally(bytecode_compilation, dry_run) {
         maybe_check_malware(
             &target,

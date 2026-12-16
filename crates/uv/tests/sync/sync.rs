@@ -7280,16 +7280,26 @@ fn sync_workspace_requested_metadata() -> Result<()> {
     assert!(!original.contains("/REQUESTED,"));
 
     // Selecting `member` makes `ok` direct. Only `root` requests `member[feature]`.
-    context
-        .sync()
-        .args(["--all-packages", "--reinstall"])
-        .assert()
-        .success();
+    context.sync().arg("--all-packages").assert().success();
 
     assert!(ok.join("REQUESTED").is_file());
     assert!(context.read(&record).contains("/REQUESTED,"));
     assert!(validation.is_dir());
     assert!(!validation.join("REQUESTED").exists());
+
+    // Both packages are still required. Updating their markers shouldn't need the wheels.
+    fs_err::remove_dir_all(&wheels)?;
+
+    context
+        .run()
+        .args(["--frozen", "--offline"])
+        .args(["--all-packages", "--extra", "feature"])
+        .args(["python", "-c", "pass"])
+        .assert()
+        .success();
+
+    assert!(ok.join("REQUESTED").is_file());
+    assert!(validation.join("REQUESTED").is_file());
 
     Ok(())
 }
