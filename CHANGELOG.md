@@ -7,7 +7,7 @@ Released on 2026-12-16.
 ### Enhancements
 
 - Allow selection of bundled TLS roots, system TLS roots, or both with `--tls-ca-store` ([astral-sh/uv#23895](https://github.com/astral-sh/uv/pull/23895))
-- Use PEP 832 `.venv` redirect files without enabling a preview feature ([astral-sh/uv#23814](https://github.com/astral-sh/uv/pull/23814))
+- Follow PEP 832 `.venv` redirect files, including when creating environments with `uv venv`, without enabling a preview feature ([astral-sh/uv#23813](https://github.com/astral-sh/uv/pull/23813), [astral-sh/uv#23814](https://github.com/astral-sh/uv/pull/23814))
 - Show shell setup commands as hints when installed Python or tool executables are missing from `PATH` ([astral-sh/uv#23913](https://github.com/astral-sh/uv/pull/23913), [astral-sh/uv#23914](https://github.com/astral-sh/uv/pull/23914))
 - Suggest `--active` when the active virtual environment does not match the project environment ([astral-sh/uv#23910](https://github.com/astral-sh/uv/pull/23910))
 - Suggest passing unsupported requirements-file options on the command line ([astral-sh/uv#23906](https://github.com/astral-sh/uv/pull/23906))
@@ -20,7 +20,6 @@ Released on 2026-12-16.
 ### Preview features
 
 - Select the correct index across platforms when explicit index pins use markers in metadata-free locks ([astral-sh/uv#23782](https://github.com/astral-sh/uv/pull/23782))
-- Follow PEP 832 redirect files when creating environments with `uv venv` ([astral-sh/uv#23813](https://github.com/astral-sh/uv/pull/23813))
 - Reuse centralized project environments even when `.venv` is missing, invalid, or cannot be created ([astral-sh/uv#22901](https://github.com/astral-sh/uv/pull/22901))
 - Find interpreters in centralized project environments with `uv python find` ([astral-sh/uv#23701](https://github.com/astral-sh/uv/pull/23701))
 
