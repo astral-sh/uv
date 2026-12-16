@@ -235,3 +235,6 @@ itself may contain duplicate entries in the core metadata bucket due to the chan
 
 Across [breaking releases of uv](../reference/policies/versioning.md), cache maintenance operations
 such as `uv cache clean` and `uv cache prune` are not guaranteed to be race-free.
+
+For example, if a breaking release changes how uv locks the cache, running `uv cache clean` with an
+older version of uv could remove files that a newer version is still using.
