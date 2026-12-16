@@ -410,7 +410,7 @@ fn request_error_url<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a SafeUrl> 
 ///
 /// Inspired by <https://github.com/seanmonstar/reqwest/issues/1602#issuecomment-1220996681>
 /// See <https://github.com/hyperium/h2/issues/862>
-fn find_source<E: Error + 'static>(orig: &dyn Error) -> Option<&E> {
+pub(crate) fn find_source<E: Error + 'static>(orig: &dyn Error) -> Option<&E> {
     let mut cause = orig.source();
     while let Some(err) = cause {
         if let Some(concrete_err) = err.downcast_ref() {

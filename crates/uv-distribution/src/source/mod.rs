@@ -24,8 +24,8 @@ use uv_auth::CredentialsCache;
 use uv_cache::{Cache, CacheBucket, CacheEntry, CacheShard, Removal, WheelCache};
 use uv_cache_info::CacheInfo;
 use uv_client::{
-    BaseClientBuilder, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
-    RegistryClient, RetryState,
+    BaseClientBuilder, BoundedDownload, CacheControl, CachedClientError, Connectivity,
+    DataWithCachePolicy, DownloadTooLarge, RegistryClient, RetryState,
 };
 use uv_configuration::{BuildKind, BuildOutput, NoSources};
 use uv_distribution_filename::{SourceDistExtension, WheelFilename};
@@ -2576,6 +2576,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             _ => None,
         };
 
+        let reader = BoundedDownload::new(reader, expected_size);
         let archive = ValidatedSourceArchive::extract(
             reader.compat(),
             source,
@@ -2590,7 +2591,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             },
         )
         .instrument(info_span!("download_source_dist", source_dist = %source))
-        .await?;
+        .await
+        .map_err(|err| DownloadTooLarge::from_error(&err).map_or(err, Error::DownloadTooLarge))?;
         let metadata = archive.persist(target).await?;
         Ok((metadata.hashes, metadata.size))
     }
