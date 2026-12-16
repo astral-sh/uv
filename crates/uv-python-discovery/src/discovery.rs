@@ -27,9 +27,10 @@ use crate::installation::PythonInstallation;
 #[cfg(windows)]
 use crate::microsoft_store::find_microsoft_store_pythons;
 use crate::virtualenv_discovery::CondaEnvironmentKind;
+use crate::virtualenv_discovery::ProjectEnvironmentDiscovery;
 use crate::virtualenv_discovery::conda_environment_from_env;
 use crate::virtualenv_discovery::virtualenv_from_env;
-use crate::virtualenv_discovery::virtualenv_from_working_dir;
+use crate::virtualenv_discovery::virtualenv_from_project_or_working_dir;
 #[cfg(windows)]
 use crate::windows_registry::{WindowsPython, registry_pythons};
 use uv_python_interpreter::{
@@ -148,11 +149,13 @@ impl uv_errors::Hinted for Error {
 /// The following sources are supported:
 ///
 /// - Active virtual environment (via `VIRTUAL_ENV`)
+/// - Discovered project environment in the centralized store
 /// - Discovered virtual environment (e.g. `.venv` in a parent directory)
 ///
 /// Notably, "system" environments are excluded. See [`python_executables_from_installed`].
-fn python_executables_from_virtual_environments<'a>()
--> impl Iterator<Item = Result<(PythonSource, PathBuf), Error>> + 'a {
+fn python_executables_from_virtual_environments(
+    project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
+) -> impl Iterator<Item = Result<(PythonSource, PathBuf), Error>> {
     let from_active_environment = iter::once_with(|| {
         virtualenv_from_env()
             .into_iter()
@@ -170,8 +173,8 @@ fn python_executables_from_virtual_environments<'a>()
     })
     .flatten();
 
-    let from_discovered_environment = iter::once_with(|| {
-        virtualenv_from_working_dir()
+    let from_discovered_environment = iter::once_with(move || {
+        virtualenv_from_project_or_working_dir(project_environment)
             .map(|path| {
                 path.map(virtualenv_python_executable)
                     .map(|path| (PythonSource::DiscoveredEnvironment, path))
@@ -386,6 +389,7 @@ fn python_executables<'a>(
     platform: PlatformRequest,
     environments: EnvironmentPreference,
     preference: PythonPreference,
+    project_environment: Option<ProjectEnvironmentDiscovery<'a>>,
 ) -> Box<dyn Iterator<Item = Result<PythonExecutableGroup, Error>> + 'a> {
     // Always read from `UV_INTERNAL__PARENT_INTERPRETER` — it could be a system interpreter
     let from_parent_interpreter = iter::once_with(|| {
@@ -414,8 +418,9 @@ fn python_executables<'a>(
     })
     .flatten();
 
-    let from_virtual_environments = python_executables_from_virtual_environments()
-        .map_ok(|executable| PythonExecutableGroup(vec![executable]));
+    let from_virtual_environments =
+        python_executables_from_virtual_environments(project_environment)
+            .map_ok(|executable| PythonExecutableGroup(vec![executable]));
     let from_installed =
         python_executables_from_installed(version, implementation, platform, preference);
 
@@ -656,21 +661,29 @@ fn python_installations<'a>(
     preference: PythonPreference,
     cache: &'a Cache,
     strategy: QueryStrategy,
+    project_environment: Option<ProjectEnvironmentDiscovery<'a>>,
 ) -> Box<dyn Iterator<Item = Result<PythonInstallation, Error>> + 'a> {
     Box::new(
         python_installations_from_executables(
             // Perform filtering on the discovered executables based on their source. This avoids
             // unnecessary interpreter queries, which are generally expensive. We'll filter again
             // with `PythonInstallation::satisfies_preferences` after querying.
-            python_executables(version, implementation, platform, environments, preference)
-                .filter_map(move |result| match result {
-                    Ok(group) => group
-                        .filter(|source, path| {
-                            source_satisfies_environment_preference(source, path, environments)
-                        })
-                        .map(Ok),
-                    Err(error) => Some(Err(error)),
-                }),
+            python_executables(
+                version,
+                implementation,
+                platform,
+                environments,
+                preference,
+                project_environment,
+            )
+            .filter_map(move |result| match result {
+                Ok(group) => group
+                    .filter(|source, path| {
+                        source_satisfies_environment_preference(source, path, environments)
+                    })
+                    .map(Ok),
+                Err(error) => Some(Err(error)),
+            }),
             cache,
             strategy,
         )
@@ -925,6 +938,7 @@ pub(crate) fn find_python_installations<'a>(
     environments: EnvironmentPreference,
     preference: PythonPreference,
     arch: Option<PythonArchitecture>,
+    project_environment: Option<ProjectEnvironmentDiscovery<'a>>,
     cache: &'a Cache,
 ) -> Box<dyn Iterator<Item = Result<FindPythonResult, Error>> + 'a> {
     find_python_installations_with_strategy(
@@ -934,6 +948,7 @@ pub(crate) fn find_python_installations<'a>(
         arch,
         cache,
         QueryStrategy::Sequential,
+        project_environment,
     )
 }
 
@@ -946,6 +961,7 @@ fn find_python_installations_with_strategy<'a>(
     arch: Option<PythonArchitecture>,
     cache: &'a Cache,
     strategy: QueryStrategy,
+    project_environment: Option<ProjectEnvironmentDiscovery<'a>>,
 ) -> Box<dyn Iterator<Item = Result<FindPythonResult, Error>> + 'a> {
     let arch = arch.map(|arch| {
         PythonDownloadRequest::from_request(request)
@@ -1043,6 +1059,7 @@ fn find_python_installations_with_strategy<'a>(
                 preference,
                 cache,
                 strategy,
+                project_environment,
             )
             .map_ok(Ok)
         }),
@@ -1056,6 +1073,7 @@ fn find_python_installations_with_strategy<'a>(
                 preference,
                 cache,
                 strategy,
+                project_environment,
             )
             .map_ok(Ok)
         }),
@@ -1073,6 +1091,7 @@ fn find_python_installations_with_strategy<'a>(
                     preference,
                     cache,
                     strategy,
+                    project_environment,
                 )
                 .map_ok(Ok)
             })
@@ -1087,6 +1106,7 @@ fn find_python_installations_with_strategy<'a>(
                 preference,
                 cache,
                 strategy,
+                project_environment,
             )
             .filter_ok(move |installation| {
                 installation
@@ -1109,6 +1129,7 @@ fn find_python_installations_with_strategy<'a>(
                     preference,
                     cache,
                     strategy,
+                    project_environment,
                 )
                 .filter_ok(move |installation| {
                     installation
@@ -1135,6 +1156,7 @@ fn find_python_installations_with_strategy<'a>(
                     preference,
                     cache,
                     strategy,
+                    project_environment,
                 )
                 .filter_ok(move |installation| {
                     installation.interpreter.matches_download_request(request)
@@ -1165,6 +1187,7 @@ pub fn find_all_python_installations(
         arch,
         cache,
         QueryStrategy::Parallel,
+        None,
     );
     let mut installations = Vec::new();
     for result in results {
@@ -1192,7 +1215,35 @@ pub(crate) fn find_python_installation(
     arch: Option<PythonArchitecture>,
     cache: &Cache,
 ) -> Result<FindPythonResult, Error> {
-    let installations = find_python_installations(request, environments, preference, arch, cache);
+    find_python_installation_with_project_environment(
+        request,
+        environments,
+        preference,
+        arch,
+        None,
+        cache,
+    )
+}
+
+/// Like [`find_python_installation`], but lets `uv python find` pass in a workspace it has
+/// already discovered. The workspace's centralized environment takes the place of a local
+/// `.venv` in discovery order and is subject to the same interpreter filters.
+pub(crate) fn find_python_installation_with_project_environment(
+    request: &PythonRequest,
+    environments: EnvironmentPreference,
+    preference: PythonPreference,
+    arch: Option<PythonArchitecture>,
+    project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
+    cache: &Cache,
+) -> Result<FindPythonResult, Error> {
+    let installations = find_python_installations(
+        request,
+        environments,
+        preference,
+        arch,
+        project_environment,
+        cache,
+    );
     let mut first_prerelease = None;
     let mut first_debug = None;
     let mut first_managed = None;
