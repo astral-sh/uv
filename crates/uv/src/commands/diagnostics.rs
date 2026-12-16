@@ -91,6 +91,7 @@ pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
         collect_hint::<uv_installer::IncompatibleWheelError>(cause, &mut hints);
         collect_hint::<uv_installer::PlanError>(cause, &mut hints);
         collect_hint::<uv_distribution::Error>(cause, &mut hints);
+        collect_hint::<uv_distribution_types::MissingExcludeNewerOffset>(cause, &mut hints);
         collect_hint::<uv_python_interpreter::BrokenLink>(cause, &mut hints);
         collect_hint::<uv_lock::PylockTomlError>(cause, &mut hints);
         collect_hint::<uv_pip_commands::PylockResolutionError>(cause, &mut hints);

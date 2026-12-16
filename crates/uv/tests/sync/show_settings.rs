@@ -4145,6 +4145,7 @@ fn preview_features() {
     +            Http2KeepAlive,
     +            ProxyIndex,
     +            PypiAttestations,
+    +            LocalDateExcludeNewer,
     +        ],
          },
          python_preference: Managed,
