@@ -768,9 +768,15 @@ fn reusable_site_packages(
         Err(_) => return Ok(None),
     };
 
-    // An upgrade can update the receipt without replacing the installed packages.
-    // Check each artifact even if the saved rules are stricter than the request.
-    let can_reuse_builds = build.allows_all(&saved_build);
+    // A no-op upgrade can turn an exception to a global ban into a conflict.
+    // We can't inspect isolated build dependencies after installation, so
+    // only reuse the build if the request allows both formats for those names.
+    let unresolved_conflict = receipt
+        .options()
+        .overlapping_build_rules()
+        .iter()
+        .any(|name| build.no_build_package(name) || build.no_binary_package(name));
+    let can_reuse_builds = !unresolved_conflict && build.allows_all(&saved_build);
 
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
@@ -778,13 +784,12 @@ fn reusable_site_packages(
             return !build.no_binary_package(name);
         }
 
-        // A different build policy can also affect isolated build dependencies
-        // that are absent from the installed environment.
         if !can_reuse_builds {
             return false;
         }
         if dist.build_info().is_some() {
-            return !build.no_build_package(name);
+            // The installer allows editable builds under `--no-build`.
+            return dist.is_editable() || !build.no_build_package(name);
         }
 
         // If neither format was permitted, the receipt cannot tell us which

@@ -2921,7 +2921,7 @@ impl ToolBuildDefaults {
 impl ToolOptions {
     /// Packages on both lists under a single global ban. Older versions
     /// ignore the global ban's own list and treat these names as exceptions.
-    fn overlapping_build_rules(&self) -> BTreeSet<PackageName> {
+    pub fn overlapping_build_rules(&self) -> BTreeSet<PackageName> {
         if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package)
             && matches!(
                 (self.no_build, self.no_binary),
