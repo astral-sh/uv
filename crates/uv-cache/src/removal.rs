@@ -230,8 +230,9 @@ impl Removal {
                 if entry.file_name() == ".lock" {
                     continue;
                 }
-                // Cache initialization only creates missing tags. Remove invalid tags so they
-                // can be recreated, but keep unreadable tags since they may still be valid.
+                // Cache initialization only creates a cache directory tag if it's missing,
+                // so we have to remove invalid tags. On I/O errors, leave the tag in place
+                // since we can't tell whether it's valid.
                 if entry.file_name() == "CACHEDIR.TAG" && has_cachedir_tag(&path).unwrap_or(true) {
                     continue;
                 }
