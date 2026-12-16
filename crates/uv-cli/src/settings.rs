@@ -17,15 +17,15 @@ use uv_auth::Service;
 use uv_cache::{CacheArgs, Refresh};
 use uv_client::{Certificates, Connectivity, MetadataRangeRequest};
 use uv_configuration::{
-    ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BuildIsolation, BuildOptions,
-    Concurrency, DependencyGroups, DependencyMode, DevMode, DryRun, EditableMode, EnvFile,
-    ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification,
-    ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind,
-    InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild,
-    NoSources, Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend,
-    ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
-    ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
-    VersionControlSystem,
+    ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest,
+    BuildIsolation, BuildOptions, Concurrency, DependencyGroups, DependencyMode, DevMode, DryRun,
+    EditableMode, EnvFile, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat,
+    ExtrasSpecification, ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind,
+    InitProjectKind, InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications,
+    NoBinary, NoBuild, NoSources, Override, PackageOverride, PipCompileFormat, Prerelease,
+    ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
+    RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
+    TrustedPublishing, Upgrade, VersionControlSystem,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
@@ -4351,12 +4351,13 @@ impl HashCheckingArgs {
 }
 
 impl BreakSystemPackagesArgs {
-    fn resolve(self) -> Result<Option<bool>> {
-        flag(
+    fn resolve(self) -> Result<Option<BreakSystemPackagesRequest>> {
+        let enabled = flag(
             self.break_system_packages,
             self.no_break_system_packages,
             "break-system-packages",
-        )
+        )?;
+        Ok(enabled.map(BreakSystemPackagesRequest::from))
     }
 }
 
@@ -4488,7 +4489,7 @@ pub struct PipSettings {
     pub system: SystemPythonRequest,
     pub extras: ExtrasSpecification,
     pub groups: Vec<PipGroupName>,
-    pub break_system_packages: bool,
+    pub break_system_packages: BreakSystemPackagesRequest,
     pub target: Option<Target>,
     pub prefix: Option<Prefix>,
     pub index_strategy: IndexStrategy,

@@ -10,9 +10,10 @@ use uv_errors::{Hinted, Hints};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun, EditableMode,
-    ExcludeDependency, ExtrasSpecification, HashCheckingMode, IndexStrategy, KeyringProviderType,
-    Modifications, NoSources, Override, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
+    BreakSystemPackagesRequest, BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun,
+    EditableMode, ExcludeDependency, ExtrasSpecification, HashCheckingMode, IndexStrategy,
+    KeyringProviderType, Modifications, NoSources, Override, PipInstallFormat, Reinstall,
+    TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
@@ -128,7 +129,7 @@ pub async fn pip_install(
     sources: NoSources,
     python: Option<String>,
     system: SystemPythonRequest,
-    break_system_packages: bool,
+    break_system_packages: BreakSystemPackagesRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     python_preference: PythonPreference,
@@ -272,7 +273,7 @@ pub async fn pip_install(
 
     // If the environment is externally managed, abort.
     if let Some(externally_managed) = environment.interpreter().is_externally_managed() {
-        if break_system_packages {
+        if break_system_packages.is_enabled() {
             debug!("Ignoring externally managed environment due to `--break-system-packages`");
         } else {
             let managed_message = match externally_managed.into_error() {
