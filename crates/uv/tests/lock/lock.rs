@@ -8533,7 +8533,6 @@ fn lock_requires_python() -> Result<()> {
              And because your project depends on pygls>=1.1.0, we can conclude that your project's requirements are unsatisfiable.
 
     hint: While the active Python version is 3.12, the resolution failed for other Python versions supported by your project. Consider limiting your project's supported Python versions using `requires-python`.
-
     hint: The `requires-python` value (>=3.7) includes Python versions that are not supported by your dependencies (e.g., pygls>=1.1.0,<=1.2.1 only supports >=3.7.9, <4). Consider using a more restrictive `requires-python` value (like >=3.7.9, <4).
     ");
 
@@ -9656,7 +9655,6 @@ fn lock_requires_python_fork_wheels() -> Result<()> {
              And because your project depends on a>=2, we can conclude that your project's requirements are unsatisfiable.
 
     hint: Wheels are available for `a` (v2.0.0) with the following Python ABI tag: `cp313`
-
     hint: The `requires-python` value (>=3.12) includes Python versions that are not supported by your dependencies (e.g., a==3.0.0 only supports >=3.13). Consider using a more restrictive `requires-python` value (like >=3.13).
     ");
 
@@ -39034,7 +39032,6 @@ fn lock_derivation_chain_prod() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project` (v0.1.0) depends on `wsgiref==0.1.2`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -39084,7 +39081,6 @@ fn lock_derivation_chain_extra() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project[wsgi]` (v0.1.0) depends on `wsgiref>=0.1`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -39136,7 +39132,6 @@ fn lock_derivation_chain_group() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project:wsgi` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -39199,7 +39194,6 @@ fn lock_derivation_chain_extended() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project` (v0.1.0) depends on `child` (v0.1.0) which depends on `wsgiref>=0.1, <0.2`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -47714,7 +47708,7 @@ fn lock_supported_environment_wheel_only_package_requires_compatible_wheels() ->
         .into_iter()
         .chain([(
             // This hint is only shown when the current platform doesn't match the target.
-            r"\nhint: The resolution failed for an environment that is not the current one[^\n]*\n",
+            r"\nhint: The resolution failed for an environment that is not the current one[^\n]*",
             "",
         )])
         .collect();

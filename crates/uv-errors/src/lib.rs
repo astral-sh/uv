@@ -405,13 +405,13 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
         }
     }
 
-    for hint in hints {
-        if nested_hints {
+    if nested_hints {
+        for hint in hints {
             let wrapped = wrap_text(hint, width, "  hint: ".len());
             writeln!(&mut stream, "  {HintPrefix} {}", wrapped.trim())?;
-        } else {
-            writeln!(&mut stream, "\n{HintPrefix} {hint}")?;
         }
+    } else if !hints.is_empty() {
+        writeln!(&mut stream, "{hints}")?;
     }
 
     Ok(())
@@ -890,7 +890,6 @@ mod tests {
           cause: Permission denied
 
         hint: Try running with `--verbose` for more information.
-
         hint: Try running without --offline.
         ");
     }

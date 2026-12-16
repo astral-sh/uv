@@ -190,14 +190,16 @@ mod tests {
         let error = anyhow!("Permission denied")
             .context("Failed to write registry entry")
             .context("Failed to install Python");
+        let mut hints = Hints::from("Check the registry permissions.");
+        hints.push("Retry the installation.");
         let mut output = String::new();
         write_warning_chain_with_options(
             error.as_ref(),
-            &Hints::from("Check the registry permissions."),
+            &hints,
             ErrorOptions::default().with_stream(&mut output),
         )
         .unwrap();
-        assert_snapshot!(format!("{output:?}"), @r#""\u{1b}[1m\u{1b}[33mwarning\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Failed to install Python\n  \u{1b}[1m\u{1b}[33mcause\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Failed to write registry entry\n  \u{1b}[1m\u{1b}[33mcause\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Permission denied\n  \u{1b}[36m\u{1b}[1mhint\u{1b}[0m\u{1b}[39m\u{1b}[1m:\u{1b}[0m Check the registry permissions.\n""#);
+        assert_snapshot!(format!("{output:?}"), @r#""\u{1b}[1m\u{1b}[33mwarning\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Failed to install Python\n  \u{1b}[1m\u{1b}[33mcause\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Failed to write registry entry\n  \u{1b}[1m\u{1b}[33mcause\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m Permission denied\n  \u{1b}[36m\u{1b}[1mhint\u{1b}[0m\u{1b}[39m\u{1b}[1m:\u{1b}[0m Check the registry permissions.\n  \u{1b}[36m\u{1b}[1mhint\u{1b}[0m\u{1b}[39m\u{1b}[1m:\u{1b}[0m Retry the installation.\n""#);
         let output = anstream::adapter::strip_str(&output);
 
         assert_snapshot!(output, @"
@@ -205,6 +207,7 @@ mod tests {
           cause: Failed to write registry entry
           cause: Permission denied
           hint: Check the registry permissions.
+          hint: Retry the installation.
         ");
     }
 

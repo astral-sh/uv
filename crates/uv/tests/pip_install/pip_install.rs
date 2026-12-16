@@ -12655,7 +12655,6 @@ fn sklearn() {
              https://github.com/scikit-learn/sklearn-pypi-package
 
     hint: `sklearn` is often confused for `scikit-learn`. Did you mean to install `scikit-learn` instead?
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "
     );
@@ -12703,7 +12702,6 @@ fn resolve_derivation_chain() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#
     );
@@ -17908,7 +17906,6 @@ fn pip_install_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.1 but got 0.3.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -17968,7 +17965,6 @@ fn pip_install_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.2 but got 0.1.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
