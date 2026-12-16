@@ -408,9 +408,9 @@ fn run_pep723_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `--locked` was provided.
+    error: Unable to find lockfile for Python script, but `--locked` was provided
 
-    hint: To create a lockfile, run `uv lock --script`.
+    hint: To create a lockfile, run `uv lock --script main.py`
     ");
 
     uv_snapshot!(context.filters(), context.run()
@@ -419,9 +419,9 @@ fn run_pep723_script() -> Result<()> {
         .env(EnvVars::UV_LOCKED, "1"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `UV_LOCKED=1` was provided.
+    error: Unable to find lockfile for Python script, but `UV_LOCKED=1` was provided
 
-    hint: To create a lockfile, run `uv lock --script`.
+    hint: To create a lockfile, run `uv lock --script main.py`
     ");
 
     uv_snapshot!(context.filters(), context.run()
@@ -430,9 +430,9 @@ fn run_pep723_script() -> Result<()> {
         .env(EnvVars::UV_FROZEN, "1"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `UV_FROZEN=1` was provided.
+    error: Unable to find lockfile for Python script, but `UV_FROZEN=1` was provided
 
-    hint: To create a lockfile, run `uv lock --script`.
+    hint: To create a lockfile, run `uv lock --script main.py`
     ");
 
     // If the script can't be resolved, we should reference the script.
@@ -1202,17 +1202,17 @@ fn run_pep723_script_lock() -> Result<()> {
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `--locked` was provided.
+    error: Unable to find lockfile for Python script, but `--locked` was provided
 
-    hint: To create a lockfile, run `uv lock --script`.
+    hint: To create a lockfile, run `uv lock --script main.py`
     ");
 
     uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("main.py"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: Unable to find lockfile for Python script, but `--frozen` was provided.
+    error: Unable to find lockfile for Python script, but `--frozen` was provided
 
-    hint: To create a lockfile, run `uv lock --script`.
+    hint: To create a lockfile, run `uv lock --script main.py`
     ");
 
     // Explicitly lock the script.
