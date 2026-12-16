@@ -30,7 +30,7 @@ use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifier, VersionSpecifiers};
-use uv_pep508::MarkerTree;
+use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
@@ -751,7 +751,7 @@ fn reusable_site_packages(
     receipt: &Tool,
     requirement: &Requirement,
     options: ToolOptions,
-    has_project: bool,
+    project_requires_tool: bool,
 ) -> anyhow::Result<Option<SitePackages>> {
     let (options, sources) = options.into_reuse_options();
     let (saved, saved_sources) = receipt.options().clone().into_reuse_options();
@@ -773,8 +773,10 @@ fn reusable_site_packages(
         return Ok(Some(packages));
     }
 
-    // An input project can also select the tool by name.
-    let direct = receipt.direct_archive_name().filter(|_| !has_project);
+    // A project dependency on the tool can select a different source.
+    let direct = receipt
+        .direct_archive_name()
+        .filter(|_| !project_requires_tool);
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
         dist.is_prebuilt_wheel()
@@ -1142,9 +1144,17 @@ async fn get_or_create_environment(
     .await?
     .requirements;
 
+    let markers = resolution_markers(None, python_platform.as_ref(), &interpreter);
+    let project_requires_tool = resolved.requirements.iter().any(|dependency| {
+        matches!(dependency.origin, Some(RequirementOrigin::Project(..)))
+            && tool
+                .as_ref()
+                .is_some_and(|tool| dependency.name == tool.name)
+            && dependency.evaluate_markers(Some(&markers), &[])
+    });
+
     // Check reuse against the full specification, including script overrides.
     // The resolved requirements already include the source trees' dependencies.
-    let has_project = !spec.source_trees.is_empty();
     let spec = RequirementsSpecification {
         project: spec.project.or(resolved.project),
         requirements: tool
@@ -1192,7 +1202,7 @@ async fn get_or_create_environment(
                     &receipt,
                     requirement,
                     options,
-                    has_project,
+                    project_requires_tool,
                 )? {
                     let ResolverInstallerSettings {
                         resolver:
@@ -1213,8 +1223,6 @@ async fn get_or_create_environment(
                     )
                     .into_inner();
 
-                    // Determine the markers and tags to use for the resolution.
-                    let markers = resolution_markers(None, python_platform.as_ref(), &interpreter);
                     let tags = resolution_tags(None, python_platform.as_ref(), &interpreter)?;
 
                     // Check if the installed packages meet the requirements.

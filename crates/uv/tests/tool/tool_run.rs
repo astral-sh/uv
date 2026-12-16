@@ -863,10 +863,86 @@ fn tool_run_resolves_project_dependencies() -> Result<()> {
     Ok(())
 }
 
+/// An empty project cannot change the source of a directly installed wheel.
+/// Resolving its name again would require an index.
+#[test]
+fn tool_run_reuses_direct_wheel_with_empty_project() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-sources-package", "other"])
+        .arg(wheel)
+        .assert()
+        .success();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = []
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--with-requirements", "pyproject.toml"])
+        .args(["--no-sources-package", "other"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "simple-launcher")
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
 /// A project passed with `--with-requirements` can select the tool via `tool.uv.sources`.
-/// Excluding that source must prevent reuse of the wheel it supplied.
+/// The original direct URL does not pin a later request by name through the project.
 #[test]
 fn tool_run_with_project_source_exclusion() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = "simple_launcher-0.1.0-py3-none-any.whl";
+    fs_err::copy(
+        context.workspace_root.join("test/links").join(wheel),
+        context.temp_dir.child(wheel),
+    )?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = ["simple-launcher"]
+
+        [tool.uv.sources]
+        simple-launcher = { path = "simple_launcher-0.1.0-py3-none-any.whl" }
+    "#})?;
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--with-requirements", "pyproject.toml"])
+        .args(["--no-sources-package", "simple-launcher"])
+        .arg("simple_launcher"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    ");
+    Ok(())
+}
+
+/// The inactive URL remains in the receipt even though the project supplied
+/// the wheel. It cannot justify reuse when the project is omitted.
+#[test]
+fn tool_run_ignores_inactive_archive() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let wheel = "simple_launcher-0.1.0-py3-none-any.whl";
     fs_err::copy(
@@ -894,27 +970,11 @@ fn tool_run_with_project_source_exclusion() -> Result<()> {
         .success();
 
     uv_snapshot!(context.filters(), context.tool_run()
-        .args(["--offline", "--no-cache", "--with-requirements", "pyproject.toml"])
-        .args(["--no-sources-package", "simple-launcher"])
-        .arg("simple_launcher"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    error: No solution found when resolving tool dependencies
-      cause: Because simple-launcher was not found in the cache and project depends on simple-launcher, we can conclude that your requirements are unsatisfiable.
-
-    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
-    ");
-
-    // The receipt still lists the inactive URL when the project is omitted.
-    uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-sources-package", "simple-launcher"])
         .arg("simple_launcher"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
-    error: No solution found when resolving tool dependencies
-      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
-
-    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
     Ok(())
 }
