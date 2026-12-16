@@ -63,12 +63,6 @@ impl IndexUrl {
         if let Self::Path(ref url) = self
             && let Some(given) = url.given()
         {
-            // On Windows, the drive prefix in `C:simple` makes `Path::join` discard `root_dir`,
-            // leaving the path relative. Parse without an explicit root so `std::path::absolute`
-            // resolves it against the working directory on drive C.
-            if cfg!(windows) && root_dir.join(given).is_relative() {
-                return Self::from_str(given);
-            }
             return Self::parse(given, Some(root_dir));
         }
         Ok(self)

@@ -1715,25 +1715,6 @@ fn relative_check_url_with_directory() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A drive-relative path needs Windows to resolve it against the drive's working directory.
-#[cfg(windows)]
-#[test]
-fn drive_relative_check_url() {
-    let context = uv_test::test_context_with_versions!(&[]).with_filtered_sizes();
-    uv_snapshot!(context.filters(), context.publish()
-        .arg("--dry-run")
-        .arg("--check-url")
-        .arg("C:missing-index")
-        .arg("--token")
-        .arg("dummy")
-        .arg(dummy_wheel()), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Checking 1 file against https://upload.pypi.org/legacy/
-    Checking ok-1.0.0-py3-none-any.whl ([SIZE]B)
-    ");
-}
-
 /// An unavailable check URL takes precedence over a later invalid distribution.
 #[tokio::test]
 async fn dry_run_mixed_failures() -> anyhow::Result<()> {
