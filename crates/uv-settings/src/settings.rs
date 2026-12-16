@@ -2648,22 +2648,29 @@ impl ToolReceiptLists {
         args: &ResolverInstallerOptions,
         environment: &PackageEnvironment,
         saved: Option<&Self>,
-        filesystem: &ResolverInstallerOptions,
+        defaults: &ResolverInstallerOptions,
     ) -> Self {
+        // A file reset clears its list before the environment adds any names.
+        // Counting a cleared name as a file rule would let an environment-only
+        // restriction become an exception to a later global ban.
         Self {
             build_restrictions: receipt_package_list(
                 args.no_build_package
                     .clone()
                     .or_else(|| environment.no_build_package.clone()),
                 saved.and_then(|lists| lists.build_restrictions.clone()),
-                filesystem.no_build_package.clone(),
+                defaults.no_build_package.clone().filter(|_| {
+                    defaults.no_build != Some(false) || environment.no_build_package.is_none()
+                }),
             ),
             wheel_restrictions: receipt_package_list(
                 args.no_binary_package
                     .clone()
                     .or_else(|| environment.no_binary_package.clone()),
                 saved.and_then(|lists| lists.wheel_restrictions.clone()),
-                filesystem.no_binary_package.clone(),
+                defaults.no_binary_package.clone().filter(|_| {
+                    defaults.no_binary != Some(false) || environment.no_binary_package.is_none()
+                }),
             ),
         }
     }

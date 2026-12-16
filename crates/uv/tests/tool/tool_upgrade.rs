@@ -1323,6 +1323,93 @@ fn tool_upgrade_keeps_environment_restriction() -> Result<()> {
     Ok(())
 }
 
+/// The file's reset disables its list. Only the environment forbids wheels
+/// for `a`, so a later `--no-build` must not let the installer build it.
+#[test]
+fn tool_upgrade_inactive_wheel_ban_is_not_a_build_exception() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context
+        .temp_dir
+        .child("install.toml")
+        .write_str(indoc! {r#"
+        no-binary = false
+        no-binary-package = ["a"]
+    "#})?;
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_CONFIG_FILE, "install.toml")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .args(["python-dotenv>=1", "--no-build"])
+        .arg("--index-url")
+        .arg(updated.index_url()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+    Ok(())
+}
+
+/// An upgrade can introduce an environment-only build ban. An inactive
+/// file entry for the same name must not turn it into a wheel exception.
+#[test]
+fn tool_upgrade_inactive_build_ban_is_not_a_wheel_exception() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context
+        .tool_install()
+        .arg("babel")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .assert()
+        .success();
+
+    context
+        .temp_dir
+        .child("upgrade.toml")
+        .write_str(indoc! {r#"
+        no-build = false
+        no-build-package = ["setuptools"]
+    "#})?;
+    context
+        .tool_upgrade()
+        .args(["babel", "--no-build-package", "approved"])
+        .env(EnvVars::UV_CONFIG_FILE, "upgrade.toml")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "setuptools")
+        .assert()
+        .success();
+
+    let updated = new_tool_index();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .args(["babel==2.13.1", "--no-binary"])
+        .args(["--no-build-package", "babel", "--no-build-package", "pytz"])
+        .arg("--index-url")
+        .arg(updated.index_url()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade babel
+      cause: No solution found when resolving dependencies
+      cause: Because all versions of setuptools have no source distribution and babel==2.13.1 depends on setuptools, we can conclude that babel==2.13.1 cannot be used.
+             And because you require babel==2.13.1, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `setuptools` because using pre-built wheels is disabled for all packages (i.e., with `--no-binary`)
+    ");
+    Ok(())
+}
+
 /// An environment-only wheel ban is visible to older upgraders. When a later
 /// upgrade adds a conflicting build ban, only the original CLI exception can
 /// grant permission to build from source.

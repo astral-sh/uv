@@ -356,12 +356,6 @@ async fn upgrade_tool(
     }
 
     let saved = existing_tool_receipt.build_defaults();
-    let receipt_lists = ToolReceiptLists::from_inputs(
-        args,
-        environment_options,
-        Some(&saved.receipt_lists),
-        filesystem,
-    );
 
     // A reset in the receipt outranks the environment, which outranks file resets.
     // Apply current flags to the receipt so an explicit global ban replaces
@@ -371,6 +365,13 @@ async fn upgrade_tool(
     let mut defaults = filesystem.clone();
     defaults.no_build = receipt.no_build.or(defaults.no_build);
     defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
+
+    let receipt_lists = ToolReceiptLists::from_inputs(
+        args,
+        environment_options,
+        Some(&saved.receipt_lists),
+        &defaults,
+    );
 
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
