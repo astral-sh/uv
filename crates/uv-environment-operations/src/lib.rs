@@ -2001,7 +2001,7 @@ pub async fn update_environment(
                     );
                 }
                 let updates = satisfied
-                    .requested_marker_updates(&site_packages, installer_metadata)
+                    .requested_marker_updates(&site_packages, modifications, installer_metadata)
                     .map_err(uv_install_operations::Error::Plan)?;
                 let changelog = if updates.is_empty() {
                     Changelog::default()

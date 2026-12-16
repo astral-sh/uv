@@ -7287,8 +7287,56 @@ fn sync_workspace_requested_metadata() -> Result<()> {
     assert!(validation.is_dir());
     assert!(!validation.join("REQUESTED").exists());
 
+    context
+        .sync()
+        .args(["--all-packages", "--extra", "feature"])
+        .assert()
+        .success();
+    assert!(validation.join("REQUESTED").is_file());
+
+    context
+        .sync()
+        .args(["--inexact", "--package", "root"])
+        .assert()
+        .success();
+
+    assert!(ok.join("REQUESTED").is_file());
+    assert!(validation.join("REQUESTED").is_file());
+
     // Both packages are still required. Updating their markers shouldn't need the wheels.
     fs_err::remove_dir_all(&wheels)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--offline", "--package", "root", "--check"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would update installer metadata
+    ");
+
+    assert!(ok.join("REQUESTED").is_file());
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--offline", "--package", "root", "--dry-run"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would update installer metadata
+    ");
+
+    assert!(ok.join("REQUESTED").is_file());
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--offline", "--package", "root"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 2 packages in [TIME]
+    ");
+
+    assert!(!ok.join("REQUESTED").exists());
+    assert_eq!(context.read(&record), original);
+    assert!(validation.is_dir());
+    assert!(!validation.join("REQUESTED").exists());
 
     context
         .run()
@@ -12321,6 +12369,10 @@ fn sync_all_extras() -> Result<()> {
     Uninstalled 1 package in [TIME]
      - typing-extensions==4.10.0
     ");
+
+    // Without `types`, only `anyio` requires `sniffio`.
+    assert!(sniffio.is_dir());
+    assert!(!sniffio.join("REQUESTED").exists());
 
     // Sync an extra that doesn't exist.
     uv_snapshot!(context.filters(), context.sync().arg("--all-packages").arg("--extra").arg("foo"), @"
