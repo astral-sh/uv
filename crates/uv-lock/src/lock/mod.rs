@@ -66,7 +66,7 @@ use uv_resolver_types::{
     ResolutionGraphNode, ResolverOutput, UniversalMarker,
 };
 use uv_small_str::SmallString;
-use uv_types::{BuildContext, HashStrategy};
+use uv_types::{BuildContext, HashPin, HashStrategy};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::dependency_groups::{DependencyGroupError, FlatDependencyGroups};
 use uv_workspace::{Editability, WorkspaceMember};
@@ -3156,7 +3156,7 @@ impl Lock {
         root: &Path,
         excluded_packages: &FxHashSet<PackageName>,
     ) -> Result<HashStrategy, LockError> {
-        let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
+        let mut hashes: FxHashMap<VersionId, HashPin> = FxHashMap::default();
 
         for package in &self.packages {
             if excluded_packages.contains(package.name()) {
@@ -3191,7 +3191,7 @@ impl Lock {
             if package_hashes.is_empty() {
                 continue;
             }
-            let digests = hashes.entry(id).or_default();
+            let digests = &mut hashes.entry(id).or_insert_with_key(HashPin::locked).digests;
             for hash in package_hashes {
                 if !digests.contains(&hash) {
                     digests.push(hash);
