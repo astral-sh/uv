@@ -1808,22 +1808,8 @@ pub struct PipSyncArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Install packages into the specified directory, rather than into the virtual or system Python
     /// environment. The packages will be installed at the top-level of the directory.
@@ -2069,22 +2055,8 @@ pub struct PipInstallArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Install packages into the specified directory, rather than into the virtual or system Python
     /// environment. The packages will be installed at the top-level of the directory.
@@ -2261,22 +2233,8 @@ pub struct PipUninstallArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Uninstall packages from the specified `--target` directory.
     #[arg(short = 't', long, conflicts_with = "prefix", value_hint = ValueHint::DirPath)]
@@ -6756,6 +6714,28 @@ pub struct HashCheckingArgs {
         overrides_with("verify_hashes"),
     )]
     no_verify_hashes: bool,
+}
+
+/// Arguments that control whether uv can modify an externally managed Python installation.
+#[derive(Args)]
+#[group(skip)]
+pub struct BreakSystemPackagesArgs {
+    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
+    ///
+    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
+    /// environments, when installing into Python installations that are managed by an external
+    /// package manager, like `apt`. It should be used with caution, as such Python installations
+    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
+    #[arg(
+        long,
+        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        overrides_with("no_break_system_packages")
+    )]
+    break_system_packages: bool,
+
+    #[arg(long, overrides_with("break_system_packages"))]
+    no_break_system_packages: bool,
 }
 
 /// Arguments that filter packages by upload date.
