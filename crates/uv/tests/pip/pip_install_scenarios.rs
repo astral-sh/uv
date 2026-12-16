@@ -4973,6 +4973,43 @@ fn package_only_yanked() {
     context.assert_not_installed("a");
 }
 
+/// The user requires a package where every version, including a yanked one, requires a newer Python than the current version.
+///
+/// ```text
+/// package-yanked-incompatible-python
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires a
+/// │       ├── satisfied by a-1.0.0
+/// │       └── satisfied by a-1.2.0
+/// └── a
+///     ├── a-1.0.0
+///     │   └── requires python>=3.13 (incompatible with environment)
+///     ├── a-1.1.0 (yanked)
+///     │   └── requires python>=3.13 (incompatible with environment)
+///     └── a-1.2.0
+///         └── requires python>=3.13 (incompatible with environment)
+/// ```
+#[test]
+fn package_yanked_incompatible_python() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("yanked/package-yanked-incompatible-python.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("a")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because the current Python version (3.12.[X]) does not satisfy Python>=3.13 and all versions of a depend on Python>=3.13, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+    ");
+
+    // The yanked version could not be used even if it were not yanked, so the error should only explain the Python requirement.
+    context.assert_not_installed("a");
+}
+
 /// The user requires any version of `a` and both yanked and unyanked releases are available.
 ///
 /// ```text
