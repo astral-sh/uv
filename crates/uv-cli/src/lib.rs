@@ -6568,7 +6568,7 @@ pub type ConflictCheckedDependencyGroupsArgs = ProjectDependencyGroupsArgs<true>
 #[derive(Args)]
 #[group(skip)]
 pub struct HashCheckingArgs {
-    /// Require a matching hash for each requirement.
+    /// Require a matching hash for each requirement [env: UV_REQUIRE_HASHES=]
     ///
     /// By default, uv will verify any available hashes in the requirements file, but will not
     /// require that all requirements have an associated hash.
@@ -6585,12 +6585,7 @@ pub struct HashCheckingArgs {
     /// - Editable installations are not supported.
     /// - Local dependencies are not supported, unless they point to a specific wheel (`.whl`) or
     ///   source archive (`.zip`, `.tar.gz`), as opposed to a directory.
-    #[arg(
-        long,
-        env = EnvVars::UV_REQUIRE_HASHES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_require_hashes"),
-    )]
+    #[arg(long, overrides_with("no_require_hashes"))]
     require_hashes: bool,
 
     #[arg(long, overrides_with("require_hashes"), hide = true)]
@@ -6599,17 +6594,12 @@ pub struct HashCheckingArgs {
     #[arg(long, overrides_with("no_verify_hashes"), hide = true)]
     verify_hashes: bool,
 
-    /// Disable validation of hashes in the requirements file.
+    /// Disable validation of hashes in the requirements file [env: UV_NO_VERIFY_HASHES=]
     ///
     /// By default, uv will verify any available hashes in the requirements file, but will not
     /// require that all requirements have an associated hash. To enforce hash validation, use
     /// `--require-hashes`.
-    #[arg(
-        long,
-        env = EnvVars::UV_NO_VERIFY_HASHES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("verify_hashes"),
-    )]
+    #[arg(long, overrides_with("verify_hashes"))]
     no_verify_hashes: bool,
 }
 

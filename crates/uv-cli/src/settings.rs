@@ -4289,15 +4289,22 @@ fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<SystemP
 
 impl HashCheckingArgs {
     fn require_hashes(&self) -> Result<Option<bool>> {
-        flag(
+        flag_with_env(
             self.require_hashes,
             self.no_require_hashes,
             "require-hashes",
+            EnvVars::UV_REQUIRE_HASHES,
         )
     }
 
     fn verify_hashes(&self) -> Result<Option<bool>> {
-        flag(self.verify_hashes, self.no_verify_hashes, "verify-hashes")
+        let disabled = flag_with_env(
+            self.no_verify_hashes,
+            self.verify_hashes,
+            "verify-hashes",
+            EnvVars::UV_NO_VERIFY_HASHES,
+        )?;
+        Ok(disabled.map(|value| !value))
     }
 }
 

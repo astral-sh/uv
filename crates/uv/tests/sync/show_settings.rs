@@ -4096,6 +4096,39 @@ fn verify_hashes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `UV_NO_VERIFY_HASHES` has the opposite polarity to the `verify-hashes` setting.
+#[test]
+fn hash_checking_env_false_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r"
+            [pip]
+            require-hashes = true
+            verify-hashes = false
+        "})?;
+
+    let mut command = add_shared_args(context.pip_install());
+    command.args(["--show-settings", "anyio"]);
+    let configured = capture_uv_snapshot!(context.filters(), &mut command);
+    diff_uv_snapshot!(context.filters(), &configured, command
+        .env(EnvVars::UV_REQUIRE_HASHES, "false")
+        .env(EnvVars::UV_NO_VERIFY_HASHES, "false"), @"
+    ...
+             compile_bytecode: false,
+             sources: None,
+             hash_checking: Some(
+    -            Require,
+    +            Verify,
+             ),
+             upgrade: Upgrade {
+                 strategy: None,
+    ...
+    ");
+    Ok(())
+}
+
 /// Test preview feature flagging.
 #[test]
 #[cfg_attr(
