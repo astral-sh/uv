@@ -6163,20 +6163,20 @@ pub struct PythonFindArgs {
     )]
     pub no_project: bool,
 
-    /// Only find system Python interpreters.
+    /// Only find Python interpreters in virtual environments.
     ///
-    /// By default, uv will report the first Python interpreter it would use, including those in an
-    /// active virtual environment or a virtual environment in the current working directory or any
-    /// parent directory.
+    /// This also applies to an interpreter or environment requested by path.
     ///
-    /// The `--system` option instructs uv to skip virtual environment Python interpreters and
-    /// restrict its search to the system path.
-    #[arg(
-        long,
-        env = EnvVars::UV_SYSTEM_PYTHON,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_system")
-    )]
+    /// By default, uv falls back to installed Python interpreters if no virtual environment
+    /// matches the request.
+    #[arg(long, overrides_with = "system")]
+    pub r#virtual: bool,
+
+    /// Ignore virtual environments when finding a Python interpreter [env: UV_SYSTEM_PYTHON=]
+    ///
+    /// This can still find uv-managed Python installations. Use `--no-managed-python` to exclude
+    /// them.
+    #[arg(long, visible_alias = "no-virtual", overrides_with_all = ["no_system", "virtual"])]
     pub system: bool,
 
     #[arg(long, overrides_with("system"), hide = true)]
@@ -6187,6 +6187,7 @@ pub struct PythonFindArgs {
         long,
         conflicts_with = "request",
         conflicts_with = "no_project",
+        conflicts_with = "virtual",
         conflicts_with = "system",
         conflicts_with = "no_system",
         value_hint = ValueHint::FilePath,

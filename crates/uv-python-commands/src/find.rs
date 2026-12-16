@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -6,8 +6,10 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
 use uv_fs::Simplified;
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_python_discovery::{
+    ConfigDiscovery, ProjectPythonRequest, PythonInstallation, PythonRequestSource,
+    ScriptInterpreter,
+};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -18,18 +20,15 @@ use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceEr
 
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
-use uv_python_discovery::ProjectPythonRequest;
-use uv_python_discovery::ScriptInterpreter;
 
 /// Find a Python interpreter.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn find(
     project_dir: &Path,
     request: Option<String>,
     show_version: bool,
     resolve_links: bool,
     no_project: bool,
-    system: bool,
+    environment_preference: EnvironmentPreference,
     config_discovery: ConfigDiscovery,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -39,12 +38,6 @@ pub async fn find(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
 ) -> Result<ExitStatus> {
-    let environment_preference = if system {
-        EnvironmentPreference::OnlySystem
-    } else {
-        EnvironmentPreference::Any
-    };
-
     let project = if no_project {
         None
     } else {
@@ -94,6 +87,34 @@ pub async fn find(
         python_arch,
         cache,
     )?;
+
+    // Path requests bypass discovery filters, so check the interpreter itself for `--virtual`.
+    // For compatibility, `--system` allows an explicit path to a virtual environment.
+    if python_request.is_explicit_system() {
+        let is_virtual = python.interpreter().is_virtualenv();
+        if environment_preference == EnvironmentPreference::OnlyVirtual && !is_virtual {
+            if let PythonRequestSource::DotPythonVersion(file) = project_python.source() {
+                bail!(
+                    "The interpreter pinned by `{}` is not in a virtual environment",
+                    file.path().user_display()
+                );
+            }
+            bail!(
+                "The interpreter at `{}` is not in a virtual environment",
+                python.interpreter().sys_executable().user_display()
+            );
+        }
+        if environment_preference == EnvironmentPreference::OnlySystem
+            && is_virtual
+            && let PythonRequestSource::DotPythonVersion(file) = project_python.source()
+        {
+            bail!(
+                "The interpreter pinned by `{}` is in a virtual environment",
+                file.path().user_display()
+            );
+        }
+    }
+
     python
         .download_and_warn_if_outdated_prerelease(
             python_request,

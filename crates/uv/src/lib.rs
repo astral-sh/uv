@@ -2005,7 +2005,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     args.show_version,
                     args.resolve_links,
                     args.no_project,
-                    args.system,
+                    args.environment_preference,
                     config_discovery,
                     globals.python_preference,
                     globals.python_arch,

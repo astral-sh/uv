@@ -414,6 +414,50 @@ fn python_find_pin() {
 }
 
 #[test]
+fn python_find_virtual_explicit_path() {
+    let context = uv_test::test_context!("3.12");
+    let python = &context.python_versions[0].1;
+
+    // The requested interpreter must qualify even when a local `.venv` is available.
+    uv_snapshot!(context.filters(), context.python_find().arg("--virtual").arg(python), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter at `[PYTHON-3.12]` is not in a virtual environment
+    ");
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--virtual", "--show-version"])
+        .arg(context.interpreter()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+}
+
+#[test]
+fn python_find_virtual_pinned_path() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let python = &context.python_versions[0].1;
+    let pin = context.temp_dir.child(".python-version");
+    pin.write_str(&python.to_string_lossy())?;
+
+    uv_snapshot!(context.filters(), context.python_find().arg("--virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter pinned by `.python-version` is not in a virtual environment
+    ");
+
+    pin.write_str(".venv")?;
+    uv_snapshot!(context.filters(), context.python_find().arg("--no-virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The interpreter pinned by `.python-version` is in a virtual environment
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn python_find_pin_arbitrary_name() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
 
@@ -744,16 +788,33 @@ fn python_find_venv() {
     [PYTHON-3.11]
     ");
 
-    // Unless, `--no-system` is included
-    // TODO(zanieb): Report this as a bug upstream — this should be allowed.
-    uv_snapshot!(context.filters(), context.python_find().arg("--no-system").env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--no-system", "--show-version"])
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--virtual", "--show-version"])
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.12.[X]
+    ");
+
+    // Python 3.11 is installed, but the virtual environment uses 3.12.
+    uv_snapshot!(context.filters(), context.python_find().args(["--virtual", "3.11"]), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: the argument '--no-system' cannot be used with '--system'
+    error: No interpreter found for Python 3.11 in virtual environments
+    ");
 
-    Usage: uv python find --cache-dir [CACHE_DIR] [REQUEST]
-
-    For more information, try '--help'.
+    uv_snapshot!(context.filters(), context.python_find().args(["--virtual", "--no-virtual"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
     ");
 
     // We should find virtual environments from a child directory
@@ -825,6 +886,14 @@ fn python_find_venv() {
         ----- stdout -----
         [TEMP_DIR]/child/.venv/[BIN]/[PYTHON]
         ");
+
+        uv_snapshot!(context.filters(), context.python_find()
+            .arg("--virtual")
+            .env(EnvVars::UV_PYTHON_SEARCH_PATH, &path), @"
+        exit_code: 0 (success)
+        ----- stdout -----
+        [TEMP_DIR]/child/.venv/[BIN]/[PYTHON]
+        ");
     }
 
     // But, if there's an executable _before_ the virtual environment — we prefer that
@@ -840,6 +909,14 @@ fn python_find_venv() {
         exit_code: 0 (success)
         ----- stdout -----
         [PYTHON-3.11]
+        ");
+
+        uv_snapshot!(context.filters(), context.python_find()
+            .arg("--virtual")
+            .env(EnvVars::UV_PYTHON_SEARCH_PATH, &path), @"
+        exit_code: 2 (failure)
+        ----- stderr -----
+        error: No interpreter found in virtual environments
         ");
     }
 }
@@ -1194,7 +1271,8 @@ fn python_find_script() {
     Checked in [TIME]
     ");
 
-    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
+    uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py")
+        .env(EnvVars::UV_SYSTEM_PYTHON, "1"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [CACHE_DIR]/environments-[VERSION]/foo-[HASH]/[BIN]/[PYTHON]

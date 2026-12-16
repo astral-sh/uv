@@ -424,7 +424,23 @@ fn python_executables<'a>(
     // `source_satisfies_environment_preference` and `EnvironmentPreference::allows_installation`.
     match environments {
         EnvironmentPreference::OnlyVirtual => {
-            Box::new(from_parent_interpreter.chain(from_virtual_environments))
+            // A virtual environment can be activated by prepending its executables to `PATH`
+            // without setting `VIRTUAL_ENV`. Only the first Python executable qualifies.
+            let first_on_path = iter::once_with(move || {
+                if !preference.allows_source(PythonSource::SearchPath) {
+                    return None;
+                }
+                let path = python_executables_from_search_path(version, implementation)
+                    .flatten()
+                    .next()?;
+                let executable = (PythonSource::SearchPathFirst, path);
+                Some(Ok(PythonExecutableGroup(vec![executable])))
+            });
+            Box::new(
+                from_parent_interpreter
+                    .chain(from_virtual_environments)
+                    .chain(first_on_path.flatten()),
+            )
         }
         EnvironmentPreference::ExplicitSystem | EnvironmentPreference::Any => Box::new(
             from_parent_interpreter

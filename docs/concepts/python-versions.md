@@ -285,11 +285,23 @@ By default, `uv python find` will include Python versions from virtual environme
 directory is found in the working directory or any of the parent directories or the `VIRTUAL_ENV`
 environment variable is set, it will take precedence over any Python executables on the `PATH`.
 
-To ignore virtual environments, use the `--system` flag:
+Use `--virtual` to search only virtual environments. If none match the request, uv exits with an
+error. If you activate an environment by prepending its executables to `PATH` without setting
+`VIRTUAL_ENV`, only the first Python executable on `PATH` is considered.
 
 ```console
-$ uv python find --system
+$ uv python find --virtual
 ```
+
+Use `--no-virtual` (also available as `--system`) to skip virtual environments.
+
+```console
+$ uv python find --no-virtual
+```
+
+With `--virtual`, a path passed on the command line must also point to a virtual environment or its
+interpreter. With `--no-virtual` or `--system`, an explicit path takes precedence. A path pinned in
+`.python-version` must match the requested environment type in either case.
 
 ## Discovery of Python versions
 
