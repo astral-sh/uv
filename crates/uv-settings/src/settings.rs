@@ -5,6 +5,7 @@ use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
 use serde::{Deserialize, Serialize};
 
 use uv_cache_info::CacheKey;
+use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
     CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
@@ -29,12 +30,13 @@ use uv_python_types::{
 };
 use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
+use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
 use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
-use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions};
+use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -257,6 +259,146 @@ impl Options {
     }
 }
 
+/// The setting selected within a single file, in order of precedence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TlsSetting {
+    TlsCaStore,
+    SystemCerts,
+    NativeTls,
+}
+
+/// The CA stores selected by configuration files.
+#[derive(Debug, Clone, Default, OptionsMetadata)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "kebab-case")
+)]
+pub struct TlsOptions {
+    /// The winning key in the highest-priority file that configures TLS.
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub(crate) first: Option<TlsSetting>,
+    /// The certificate authority (CA) stores to trust when verifying TLS certificates.
+    ///
+    /// Use `"system"` for the operating system's certificate store or `"bundled"` for
+    /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
+    /// `"bundled"` can restore trust in roots removed from the system store.
+    ///
+    /// Within a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)
+    /// and `system-certs` over the deprecated [`native-tls`](#native-tls).
+    ///
+    /// If any file sets `tls-ca-store`, the highest-priority file that sets any of these
+    /// three options determines the entire selection. For example, `system-certs = true`
+    /// or `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = "bundled"`
+    /// in the user's `uv.toml`.
+    ///
+    /// If no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`
+    /// even when `system-certs` comes from a lower-priority file.
+    #[option(
+        default = "\"bundled\"",
+        value_type = "str | list[str]",
+        uv_toml_only = true,
+        example = r#"
+            tls-ca-store = ["system", "bundled"]
+        "#
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<TlsCaStoreOption>"))]
+    pub(crate) tls_ca_store: Option<TlsCaStores>,
+    /// Whether to load TLS certificates from the platform's native certificate store.
+    ///
+    /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
+    /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"bundled"`).
+    #[option(
+        default = "false",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            system-certs = true
+        "#
+    )]
+    pub(crate) system_certs: Option<bool>,
+    /// Whether to load TLS certificates from the platform's native certificate store.
+    ///
+    /// Set [`tls-ca-store`](#tls-ca-store) to `"system"` in place of `native-tls = true`
+    /// or `"bundled"` in place of `native-tls = false`.
+    #[deprecated(note = "Use `tls-ca-store` instead.")]
+    #[option(
+        default = "false",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            native-tls = true
+        "#
+    )]
+    pub(crate) native_tls: Option<bool>,
+}
+
+#[derive(Debug, Clone, DeserializeUntagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(untagged))]
+#[serde(expecting = "a CA store name or a non-empty list of CA store names")]
+enum TlsCaStoreOption {
+    #[untagged(string)]
+    Store(TlsCaStore),
+    #[untagged(seq)]
+    Stores(#[cfg_attr(feature = "schemars", schemars(length(min = 1)))] Vec<TlsCaStore>),
+}
+
+impl TlsOptions {
+    #[expect(deprecated)]
+    fn new(
+        tls_ca_store: Option<TlsCaStoreOption>,
+        system_certs: Option<bool>,
+        native_tls: Option<bool>,
+    ) -> Result<Self, &'static str> {
+        let tls_ca_store = match tls_ca_store {
+            Some(TlsCaStoreOption::Store(store)) => Some(TlsCaStore::resolve(&[store])),
+            Some(TlsCaStoreOption::Stores(stores)) => {
+                if stores.is_empty() {
+                    return Err("`tls-ca-store` must contain at least one CA store");
+                }
+                Some(TlsCaStore::resolve(&stores))
+            }
+            None => None,
+        };
+        let first = match (tls_ca_store, system_certs, native_tls) {
+            (Some(_), _, _) => Some(TlsSetting::TlsCaStore),
+            (None, Some(_), _) => Some(TlsSetting::SystemCerts),
+            (None, None, Some(_)) => Some(TlsSetting::NativeTls),
+            (None, None, None) => None,
+        };
+        Ok(Self {
+            first,
+            tls_ca_store,
+            system_certs,
+            native_tls,
+        })
+    }
+
+    /// Resolve the configured stores, warning when the deprecated setting is used.
+    #[expect(deprecated)]
+    pub fn resolve(&self) -> Option<TlsCaStores> {
+        // With only legacy settings, `system-certs` takes precedence over `native-tls`
+        // even when it comes from a lower-priority file.
+        let setting = if self.tls_ca_store.is_none() && self.system_certs.is_some() {
+            TlsSetting::SystemCerts
+        } else {
+            self.first?
+        };
+        match setting {
+            TlsSetting::TlsCaStore => self.tls_ca_store,
+            TlsSetting::SystemCerts => self.system_certs.map(TlsCaStores::from_system_certs),
+            TlsSetting::NativeTls => {
+                let native_tls = self.native_tls?;
+                let store = if native_tls { "system" } else { "bundled" };
+                warn_user_once!(
+                    r#"The `native-tls` setting is deprecated and will be removed in a future release. Use `tls-ca-store = "{store}"` instead."#
+                );
+                Some(TlsCaStores::from_system_certs(native_tls))
+            }
+        }
+    }
+}
+
 /// Global settings, relevant to all invocations.
 #[derive(Debug, Clone, Default, Deserialize, CombineOptions, OptionsMetadata)]
 #[serde(try_from = "GlobalOptionsWire", rename_all = "kebab-case")]
@@ -277,35 +419,8 @@ pub struct GlobalOptions {
         "#
     )]
     pub required_version: Option<RequiredVersion>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            system-certs = true
-        "#
-    )]
-    pub system_certs: Option<bool>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// (Deprecated: use `system-certs` instead.)
-    #[deprecated(note = "use `system-certs` instead")]
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            native-tls = true
-        "#
-    )]
-    pub native_tls: Option<bool>,
+    #[serde(flatten)]
+    pub tls: TlsOptions,
     /// Disable network access, relying only on locally cached data and locally available files.
     #[option(
         default = "false",
@@ -451,6 +566,7 @@ pub struct GlobalOptions {
 #[serde(rename_all = "kebab-case")]
 struct GlobalOptionsWire {
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
     native_tls: Option<bool>,
     offline: Option<bool>,
@@ -474,10 +590,10 @@ struct GlobalOptionsWire {
 impl TryFrom<GlobalOptionsWire> for GlobalOptions {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: GlobalOptionsWire) -> Result<Self, Self::Error> {
         let GlobalOptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
             native_tls,
             offline,
@@ -498,8 +614,7 @@ impl TryFrom<GlobalOptionsWire> for GlobalOptions {
 
         Ok(Self {
             required_version,
-            system_certs,
-            native_tls,
+            tls: TlsOptions::new(tls_ca_store, system_certs, native_tls)?,
             offline,
             no_cache,
             cache_dir,
@@ -2641,6 +2756,7 @@ struct OptionsWire {
     // #[serde(flatten)]
     // globals: GlobalOptions
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
     native_tls: Option<bool>,
     offline: Option<bool>,
@@ -2749,10 +2865,10 @@ struct OptionsWire {
 impl TryFrom<OptionsWire> for Options {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: OptionsWire) -> Result<Self, Self::Error> {
         let OptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
             native_tls,
             offline,
@@ -2839,8 +2955,7 @@ impl TryFrom<OptionsWire> for Options {
         Ok(Self {
             globals: GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls: TlsOptions::new(tls_ca_store, system_certs, native_tls)?,
                 offline,
                 no_cache,
                 cache_dir,

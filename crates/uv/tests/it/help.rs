@@ -79,8 +79,9 @@ fn help() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -159,8 +160,9 @@ fn help_flag() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -239,8 +241,9 @@ fn help_short_flag() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -299,8 +302,9 @@ fn help_flag_workspace() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -445,15 +449,35 @@ fn help_subcommand() {
               - never:  Disables colored output
 
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store.
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              [env: UV_SYSTEM_CERTS=]
+
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS.
+
+              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
+              HTTPS connections even in minimal containers without a system CA store.
+
+              Use `system` to trust root certificates in the system store, such as those installed by
+              your organization for a corporate proxy.
+
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
+              this combination with caution, as it can restore trust in roots removed from the system
+              store.
+
+              This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+              `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or `SSL_CERT_DIR`
+              override the selected stores.
+
+              Possible values:
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
+
+              [env: UV_TLS_CA_STORE=]
 
           --offline
               Disable network access.
@@ -746,15 +770,35 @@ fn help_subsubcommand() {
               - never:  Disables colored output
 
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store.
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              [env: UV_SYSTEM_CERTS=]
+
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS.
+
+              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
+              HTTPS connections even in minimal containers without a system CA store.
+
+              Use `system` to trust root certificates in the system store, such as those installed by
+              your organization for a corporate proxy.
+
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
+              this combination with caution, as it can restore trust in roots removed from the system
+              store.
+
+              This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+              `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or `SSL_CERT_DIR`
+              override the selected stores.
+
+              Possible values:
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
+
+              [env: UV_TLS_CA_STORE=]
 
           --offline
               Disable network access.
@@ -870,8 +914,9 @@ fn help_flag_subcommand() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -955,8 +1000,9 @@ fn help_flag_subsubcommand() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1114,8 +1160,9 @@ fn help_with_global_option() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1230,8 +1277,9 @@ fn help_with_no_pager() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

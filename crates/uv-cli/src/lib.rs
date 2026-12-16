@@ -32,7 +32,7 @@ use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PythonInstallMirrors, TlsCaStore};
 use uv_static::EnvVars;
 use uv_torch::TorchMode;
 use uv_warnings::warn_user_once;
@@ -210,32 +210,48 @@ pub struct GlobalArgs {
     )]
     pub color: Option<ColorChoice>,
 
-    /// (Deprecated: use `--system-certs` instead.) Whether to load TLS certificates from the
-    /// platform's native certificate store [env: UV_NATIVE_TLS=]
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this flag loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// This is equivalent to `--system-certs`.
+    /// (Deprecated: use `--tls-ca-store system` instead.) Load TLS certificates from the
+    /// system store [env: UV_NATIVE_TLS=]
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub native_tls: bool,
 
+    /// (Deprecated: use `--tls-ca-store bundled` instead.) Use bundled Mozilla root certificates.
     #[arg(global = true, long, overrides_with_all = ["native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub no_native_tls: bool,
 
-    /// Whether to load TLS certificates from the platform's native certificate store [env: UV_SYSTEM_CERTS=]
+    /// Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
     ///
-    /// By default, uv uses bundled Mozilla root certificates, which improves portability and
-    /// performance (especially on macOS).
-    ///
-    /// However, in some cases, you may want to use the platform's native certificate store,
-    /// especially if you're relying on a corporate trust root (e.g., for a mandatory proxy) that's
-    /// included in your system's certificate store.
+    /// Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+    /// certificates included with uv.
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_system_certs", "native_tls", "no_native_tls"])]
     pub system_certs: bool,
 
     #[arg(global = true, long, overrides_with_all = ["system_certs", "native_tls", "no_native_tls"], hide = true)]
     pub no_system_certs: bool,
+
+    /// Choose CA stores for TLS [env: UV_TLS_CA_STORE=]
+    ///
+    /// By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
+    /// HTTPS connections even in minimal containers without a system CA store.
+    ///
+    /// Use `system` to trust root certificates in the system store, such as those installed by
+    /// your organization for a corporate proxy.
+    ///
+    /// To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`).
+    /// Use this combination with caution, as it can restore trust in roots removed from the
+    /// system store.
+    ///
+    /// This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+    /// `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or
+    /// `SSL_CERT_DIR` override the selected stores.
+    #[arg(
+        global = true,
+        long,
+        value_enum,
+        value_delimiter = ',',
+        value_name = "STORE"
+    )]
+    pub tls_ca_store: Option<Vec<TlsCaStore>>,
 
     /// Disable network access [env: UV_OFFLINE=]
     ///

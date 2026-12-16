@@ -4940,7 +4940,8 @@ fn run_remote_pep723_script_with_nonexistent_ssl_cert_file() {
         .env(EnvVars::UV_HTTP_RETRIES, "0")
         .env_remove(EnvVars::SSL_CERT_DIR)
         .env_remove(EnvVars::UV_NATIVE_TLS)
-        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
     exit_code: 2 (failure)
     ----- stderr -----
     warning: Invalid `SSL_CERT_FILE`. Path does not exist: [TEMP_DIR]/missing.pem. No default certificates will be trusted.

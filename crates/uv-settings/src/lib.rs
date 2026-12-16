@@ -11,7 +11,9 @@ use serde::{Deserialize, Deserializer};
 use serde_ignored::Path as IgnoredPath;
 use toml_writer::{TomlKeyBuilder, TomlWrite};
 use tracing::info_span;
-use uv_client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD};
+use uv_client::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD, TlsCaStores,
+};
 use uv_configuration::{
     ProjectBuildBackend, RequiredVersion, RequirementsInput, RequirementsInputError,
 };
@@ -519,8 +521,13 @@ fn warn_uv_toml_masked_fields(options: &Options) {
         globals:
             GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls:
+                    TlsOptions {
+                        first: _,
+                        tls_ca_store,
+                        system_certs,
+                        native_tls,
+                    },
                 offline,
                 no_cache,
                 cache_dir,
@@ -614,6 +621,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
 
     if required_version.is_some() {
         masked_fields.push("required-version");
+    }
+    if tls_ca_store.is_some() {
+        masked_fields.push("tls-ca-store");
     }
     if system_certs.is_some() {
         masked_fields.push("system-certs");
@@ -878,6 +888,33 @@ impl EnvFlag {
     }
 }
 
+/// A CA store used to verify TLS certificates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TlsCaStore {
+    /// The operating system's certificate store.
+    System,
+    /// Mozilla roots bundled with uv.
+    #[serde(alias = "webpki", alias = "mozilla")]
+    #[value(alias = "webpki", alias = "mozilla")]
+    Bundled,
+}
+
+impl TlsCaStore {
+    /// Store order and repeated entries have no effect on which roots are trusted.
+    pub fn resolve(stores: &[Self]) -> TlsCaStores {
+        match (
+            stores.contains(&Self::System),
+            stores.contains(&Self::Bundled),
+        ) {
+            (true, true) => TlsCaStores::SystemAndBundled,
+            (true, false) => TlsCaStores::System,
+            (false, _) => TlsCaStores::Bundled,
+        }
+    }
+}
+
 /// Options loaded from environment variables.
 ///
 /// This is currently a subset of all respected environment variables, most are parsed via Clap at
@@ -917,8 +954,9 @@ pub struct EnvironmentOptions {
     pub no_sync: EnvFlag,
     pub managed_python: EnvFlag,
     pub no_managed_python: EnvFlag,
-    pub native_tls: EnvFlag,
-    pub system_certs: EnvFlag,
+    pub native_tls: Option<bool>,
+    pub system_certs: Option<bool>,
+    pub tls_ca_store: Option<String>,
     pub preview: EnvFlag,
     pub isolated: EnvFlag,
     pub no_progress: EnvFlag,
@@ -973,15 +1011,18 @@ impl EnvironmentOptions {
         )?)
         .map(Duration::from_secs);
 
-        // Ignore the deprecated `UV_NATIVE_TLS` variable when its replacement is set.
-        let system_certs = EnvFlag::new(EnvVars::UV_SYSTEM_CERTS)?;
-        let native_tls = if system_certs.value.is_some() {
-            EnvFlag {
-                value: None,
-                env_var: EnvVars::UV_NATIVE_TLS,
-            }
+        // Skip lower-priority variables so a malformed value in e.g. `UV_NATIVE_TLS`
+        // cannot prevent a higher-priority setting from taking effect.
+        let tls_ca_store = parse_string_environment_variable(EnvVars::UV_TLS_CA_STORE)?;
+        let system_certs = if tls_ca_store.is_none() {
+            parse_boolish_environment_variable(EnvVars::UV_SYSTEM_CERTS)?
         } else {
-            EnvFlag::new(EnvVars::UV_NATIVE_TLS)?
+            None
+        };
+        let native_tls = if tls_ca_store.is_none() && system_certs.is_none() {
+            parse_boolish_environment_variable(EnvVars::UV_NATIVE_TLS)?
+        } else {
+            None
         };
 
         Ok(Self {
@@ -1079,6 +1120,7 @@ impl EnvironmentOptions {
             no_managed_python: EnvFlag::new(EnvVars::UV_NO_MANAGED_PYTHON)?,
             native_tls,
             system_certs,
+            tls_ca_store,
             preview: EnvFlag::new(EnvVars::UV_PREVIEW)?,
             isolated: EnvFlag::new(EnvVars::UV_ISOLATED)?,
             no_progress: EnvFlag::new(EnvVars::UV_NO_PROGRESS)?,
@@ -1141,6 +1183,30 @@ impl EnvironmentOptions {
                 None,
             )?,
         })
+    }
+
+    /// Resolve the environment's CA stores only when the command line does not select a store.
+    pub fn tls_ca_stores(&self) -> Result<Option<TlsCaStores>, Error> {
+        let Some(value) = &self.tls_ca_store else {
+            return Ok(self
+                .system_certs
+                .or(self.native_tls)
+                .map(TlsCaStores::from_system_certs));
+        };
+        let stores = value
+            .split(',')
+            .map(|store| {
+                TlsCaStore::from_str(store, false).map_err(|_| InvalidEnvironmentVariable {
+                    name: EnvVars::UV_TLS_CA_STORE.to_string(),
+                    value: value.clone(),
+                    err: format!(
+                        "unknown CA store `{store}`, expected `system` or `bundled` \
+                         (aliases `webpki` and `mozilla`)"
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(TlsCaStore::resolve(&stores)))
     }
 }
 

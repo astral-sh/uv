@@ -154,7 +154,9 @@ impl EnvVars {
     /// Equivalent to the `--native-tls` command-line argument. If set to `true`, uv will
     /// load TLS certificates from the platform's native certificate store instead of the
     /// bundled Mozilla root certificates.
-    /// (Deprecated: use `UV_SYSTEM_CERTS` instead.)
+    ///
+    /// This variable is deprecated. Replace `UV_NATIVE_TLS=true` with `UV_TLS_CA_STORE=system`
+    /// and `UV_NATIVE_TLS=false` with `UV_TLS_CA_STORE=bundled`.
     #[attr_added_in("0.1.19")]
     pub const UV_NATIVE_TLS: &'static str = "UV_NATIVE_TLS";
 
@@ -163,6 +165,18 @@ impl EnvVars {
     /// bundled Mozilla root certificates.
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
+
+    /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
+    /// system store or `bundled` to use the bundled Mozilla roots. Both `webpki` and `mozilla`
+    /// are aliases for `bundled`.
+    ///
+    /// To trust both stores, set `UV_TLS_CA_STORE=system,bundled`. Use this combination with
+    /// caution, as it can restore trust in roots removed from the system store.
+    ///
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
+    /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
+    #[attr_added_in("next release")]
+    pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
     /// Equivalent to the `--index-strategy` command-line argument.
     ///

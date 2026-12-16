@@ -21,6 +21,7 @@ doc-valid-idents = [
   "UV_MANAGED_PYTHON",
   "UV_NATIVE_TLS",
   "UV_SYSTEM_CERTS",
+  "UV_TLS_CA_STORE",
   "UV_NO_DEV",
   "UV_NO_EDITABLE",
   "UV_NO_ENV_FILE",

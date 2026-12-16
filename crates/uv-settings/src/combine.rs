@@ -19,7 +19,7 @@ use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
-use crate::{AuditOptions, FilesystemOptions, Options, PipOptions, PreviewOption};
+use crate::{AuditOptions, FilesystemOptions, Options, PipOptions, PreviewOption, TlsOptions};
 
 pub trait Combine {
     /// Combine two values, preferring the values in `self`.
@@ -55,6 +55,20 @@ impl Combine for Option<Options> {
         match (self, other) {
             (Some(a), Some(b)) => Some(a.combine(b)),
             (a, b) => a.or(b),
+        }
+    }
+}
+
+impl Combine for TlsOptions {
+    #[expect(deprecated)]
+    fn combine(self, other: Self) -> Self {
+        // Any file can set `tls-ca-store` and change which precedence rule applies.
+        // Keep the first file's choice and the first value of each key until resolution.
+        Self {
+            first: self.first.or(other.first),
+            tls_ca_store: self.tls_ca_store.or(other.tls_ca_store),
+            system_certs: self.system_certs.or(other.system_certs),
+            native_tls: self.native_tls.or(other.native_tls),
         }
     }
 }
