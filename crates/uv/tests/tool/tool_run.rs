@@ -360,7 +360,8 @@ fn tool_run_warn_executable_not_in_from() {
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
-    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`. Consider using `uv tool run --from fastapi-cli fastapi` instead.
+    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`.
+      hint: Consider using `uv tool run --from fastapi-cli fastapi` instead.
     ");
 }
 
@@ -399,9 +400,9 @@ fn tool_run_warn_multiple_executable_providers() -> Result<()> {
      + provider-a==1.0.0
      + provider-b==1.0.0
     warning: An executable named `shared` is not provided by package `demo` but is available via the following dependencies:
-    - provider-a
-    - provider-b
-    Consider using `uv tool run --from PKG shared` instead.
+             - provider-a
+             - provider-b
+      hint: Consider using `uv tool run --from PKG shared` instead.
     ");
 
     Ok(())
