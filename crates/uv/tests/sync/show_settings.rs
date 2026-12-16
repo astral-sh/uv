@@ -5189,6 +5189,111 @@ fn tls_ca_store() {
 }
 
 #[test]
+fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).arg("--show-settings")
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        tls-ca-store = ["system", "webpki"]
+        system-certs = true
+        native-tls = false
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        tls_ca_stores: WebPki,
+    +        tls_ca_stores: SystemAndWebPki,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env(EnvVars::UV_SYSTEM_CERTS, "0"), @"");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .args(["--tls-ca-store", "webpki"]), @"");
+
+    Ok(())
+}
+
+/// A project selecting a single store must not inherit additional roots from the user.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let system = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).args(["--show-settings", "--system-certs"])
+    );
+
+    let user_config = context.user_config_dir.child("uv").child("uv.toml");
+    user_config.write_str(r#"tls-ca-store = ["webpki", "system"]"#)?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        tls_ca_stores: System,
+    +        tls_ca_stores: SystemAndWebPki,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    let project_config = context.temp_dir.child("pyproject.toml");
+    project_config.write_str(indoc::indoc! {r#"
+        [tool.uv]
+        tls-ca-store = "system"
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings"), @"");
+
+    project_config.write_str(indoc::indoc! {r"
+        [tool.uv]
+        system-certs = true
+    "})?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings"), @"");
+
+    Ok(())
+}
+
+#[test]
+fn tls_ca_store_empty_config_list() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("tls-ca-store = []")?;
+
+    uv_snapshot!(context.filters(), add_shared_args(context.version()).arg("--show-settings"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: `tls-ca-store` must contain at least one CA store
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn tls_ca_store_cli_overrides_environment() {
     let context = uv_test::test_context_with_versions!(&[]);
     let system = capture_uv_snapshot!(

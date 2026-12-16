@@ -731,6 +731,17 @@
         "null"
       ]
     },
+    "tls-ca-store": {
+      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"webpki\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"webpki\"` can restore trust in roots removed from the system store.\n\nThis setting takes precedence over `system-certs` in the same file. A higher-priority\nconfiguration file replaces the entire selection.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TlsCaStoreOption"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "torch-backend": {
       "description": "The backend to use when fetching packages in the PyTorch ecosystem.\n\nWhen set, uv will ignore the configured index URLs for packages in the PyTorch ecosystem,\nand will instead use the defined backend.\n\nFor example, when set to `cpu`, uv will use the CPU-only PyTorch index; when set to `cu126`,\nuv will use the PyTorch index for CUDA 12.6.\n\nThe `auto` mode will attempt to detect the appropriate PyTorch index based on the currently\ninstalled CUDA drivers.\n\nThis setting is only respected by `uv pip` commands.\n\nThis option is in preview and may change in any future release.",
       "anyOf": [
@@ -3291,6 +3302,35 @@
           "description": "An `x86_64` target for iOS simulator\n\nBy default, iOS 13.0 is used, but respects the `IPHONEOS_DEPLOYMENT_TARGET`\nenvironment variable if set.",
           "type": "string",
           "const": "x86_64-apple-ios-simulator"
+        }
+      ]
+    },
+    "TlsCaStore": {
+      "description": "A CA store used to verify TLS certificates.",
+      "oneOf": [
+        {
+          "description": "The operating system's certificate store.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "Mozilla roots bundled with uv.",
+          "type": "string",
+          "const": "webpki"
+        }
+      ]
+    },
+    "TlsCaStoreOption": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TlsCaStore"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TlsCaStore"
+          },
+          "minItems": 1
         }
       ]
     },

@@ -390,7 +390,6 @@ impl NetworkSettings {
     }
 }
 
-#[expect(deprecated)]
 fn resolve_tls_ca_stores(
     args: &GlobalArgs,
     workspace: Option<&FilesystemOptions>,
@@ -411,14 +410,7 @@ fn resolve_tls_ca_stores(
             "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
         );
     }
-    if let Some(workspace) = workspace
-        && workspace.globals.native_tls.is_some()
-        && workspace.globals.system_certs.is_none()
-    {
-        warn_user_once!(
-            "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
-        );
-    }
+    let configured = workspace.and_then(|workspace| workspace.globals.tls.resolve());
 
     // Global flags can appear on either side of a subcommand. Clap only checks
     // conflicts between arguments at the same level.
@@ -442,23 +434,10 @@ fn resolve_tls_ca_stores(
     if let Some(system) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
         return Ok(TlsCaStores::from_system_certs(system));
     }
-    if let Some(stores) = environment.tls_ca_stores()? {
-        return Ok(stores);
-    }
-
-    let system = environment
-        .system_certs
-        .or(environment.native_tls)
-        .or_else(|| {
-            workspace.and_then(|workspace| {
-                workspace
-                    .globals
-                    .system_certs
-                    .or(workspace.globals.native_tls)
-            })
-        })
-        .unwrap_or(false);
-    Ok(TlsCaStores::from_system_certs(system))
+    Ok(environment
+        .tls_ca_stores()?
+        .or(configured)
+        .unwrap_or(TlsCaStores::WebPki))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.

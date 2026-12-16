@@ -20,15 +20,16 @@ uv supports the following X.509 certificate signature algorithms:
 A certificate authority (CA) store contains the root certificates that uv trusts when verifying
 a server's TLS certificate. By default, uv uses a bundled set of Mozilla root certificates.
 
-Use [`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store) or set
-[`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store) to choose which stores uv
-trusts.
+To choose which stores uv trusts, use
+[`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store), set
+[`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store), or configure
+[`tls-ca-store`](../../reference/settings.md#tls-ca-store) in `uv.toml`.
 
-| Value                             | Trusted roots                                    |
-| --------------------------------- | ------------------------------------------------ |
-| `webpki`, `mozilla`, or `bundled` | Mozilla roots bundled with uv (default)          |
-| `system`                          | Roots in the operating system's certificate store |
-| `system,webpki`                   | Roots from both stores                           |
+| CLI or environment | `uv.toml`              | Trusted roots                                    |
+| ------------------ | ---------------------- | ------------------------------------------------ |
+| `webpki`           | `"webpki"`             | Mozilla roots bundled with uv (default)          |
+| `system`           | `"system"`             | Roots in the operating system's certificate store |
+| `system,webpki`    | `["system", "webpki"]` | Roots from both stores                           |
 
 For example, if your organization installs a private CA in the system store for a corporate
 proxy, run `uv sync --tls-ca-store system`. You can also select the system store with
@@ -44,10 +45,12 @@ To trust both the private CA and the bundled Mozilla roots, use
     If your organization has removed a root from the system store, including `webpki` can
     cause uv to trust it again.
 
-The command line takes precedence over the environment. For example, if
+Command-line options take precedence over environment variables, which take precedence over
+configuration files. Each selection replaces the entire list of stores. For example, if
 `UV_TLS_CA_STORE=system,webpki`, passing `--tls-ca-store webpki` selects only the bundled roots.
 You cannot combine `--tls-ca-store` with `--system-certs` or `--no-system-certs`.
-In the environment, `UV_TLS_CA_STORE` takes precedence over `UV_SYSTEM_CERTS`.
+In the environment, `UV_TLS_CA_STORE` takes precedence over `UV_SYSTEM_CERTS`. Within a
+configuration file, `tls-ca-store` takes precedence over `system-certs`.
 [Custom certificates](#custom-certificates) override the selected stores.
 
 When using the system store, uv relies on

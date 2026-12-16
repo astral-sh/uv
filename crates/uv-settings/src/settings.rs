@@ -5,6 +5,7 @@ use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
 use serde::{Deserialize, Serialize};
 
 use uv_cache_info::CacheKey;
+use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BuildIsolation, ExcludeDependency,
     ExcludeNewerPackage, ForkStrategy, IndexStrategy, KeyringProviderType, PackageNameSpecifier,
@@ -27,12 +28,13 @@ use uv_pypi_types::{SupportedEnvironments, VerbatimParsedUrl};
 use uv_python_types::{PythonDownloadMirrors, PythonDownloads, PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
+use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
 use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
-use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions};
+use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -255,6 +257,114 @@ impl Options {
     }
 }
 
+/// The CA stores selected by a configuration file.
+#[derive(Debug, Clone, Default, OptionsMetadata)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "kebab-case")
+)]
+pub struct TlsOptions {
+    /// The certificate authority (CA) stores to trust when verifying TLS certificates.
+    ///
+    /// Use `"system"` for the operating system's certificate store or `"webpki"` for
+    /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
+    /// `"webpki"` can restore trust in roots removed from the system store.
+    ///
+    /// This setting takes precedence over `system-certs` in the same file. A higher-priority
+    /// configuration file replaces the entire selection.
+    #[option(
+        default = "\"webpki\"",
+        value_type = "str | list[str]",
+        uv_toml_only = true,
+        example = r#"
+            tls-ca-store = ["system", "webpki"]
+        "#
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<TlsCaStoreOption>"))]
+    pub(crate) tls_ca_store: Option<TlsCaStores>,
+    /// Whether to load TLS certificates from the platform's native certificate store.
+    ///
+    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
+    /// certificates from the platform's native certificate store instead.
+    #[option(
+        default = "false",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            system-certs = true
+        "#
+    )]
+    pub(crate) system_certs: Option<bool>,
+    /// Whether to load TLS certificates from the platform's native certificate store.
+    ///
+    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
+    /// certificates from the platform's native certificate store instead.
+    ///
+    /// (Deprecated: use `system-certs` instead.)
+    #[deprecated(note = "use `system-certs` instead")]
+    #[option(
+        default = "false",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            native-tls = true
+        "#
+    )]
+    pub(crate) native_tls: Option<bool>,
+}
+
+#[derive(Debug, Clone, DeserializeUntagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(untagged))]
+#[serde(expecting = "a CA store name or a non-empty list of CA store names")]
+enum TlsCaStoreOption {
+    #[untagged(string)]
+    Store(TlsCaStore),
+    #[untagged(seq)]
+    Stores(#[cfg_attr(feature = "schemars", schemars(length(min = 1)))] Vec<TlsCaStore>),
+}
+
+impl TlsOptions {
+    #[expect(deprecated)]
+    fn new(
+        tls_ca_store: Option<TlsCaStoreOption>,
+        system_certs: Option<bool>,
+        native_tls: Option<bool>,
+    ) -> Result<Self, &'static str> {
+        let tls_ca_store = match tls_ca_store {
+            Some(TlsCaStoreOption::Store(store)) => Some(TlsCaStore::resolve(&[store])),
+            Some(TlsCaStoreOption::Stores(stores)) => {
+                if stores.is_empty() {
+                    return Err("`tls-ca-store` must contain at least one CA store");
+                }
+                Some(TlsCaStore::resolve(&stores))
+            }
+            None => None,
+        };
+        Ok(Self {
+            tls_ca_store,
+            system_certs,
+            native_tls,
+        })
+    }
+
+    /// Resolve the configured stores, warning when the deprecated setting is used.
+    #[expect(deprecated)]
+    pub fn resolve(&self) -> Option<TlsCaStores> {
+        if let Some(stores) = self.tls_ca_store {
+            return Some(stores);
+        }
+        if let Some(system) = self.system_certs {
+            return Some(TlsCaStores::from_system_certs(system));
+        }
+        let native = self.native_tls?;
+        warn_user_once!(
+            "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
+        );
+        Some(TlsCaStores::from_system_certs(native))
+    }
+}
+
 /// Global settings, relevant to all invocations.
 #[derive(Debug, Clone, Default, Deserialize, CombineOptions, OptionsMetadata)]
 #[serde(try_from = "GlobalOptionsWire", rename_all = "kebab-case")]
@@ -275,35 +385,8 @@ pub struct GlobalOptions {
         "#
     )]
     pub required_version: Option<RequiredVersion>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            system-certs = true
-        "#
-    )]
-    pub system_certs: Option<bool>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// (Deprecated: use `system-certs` instead.)
-    #[deprecated(note = "use `system-certs` instead")]
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            native-tls = true
-        "#
-    )]
-    pub native_tls: Option<bool>,
+    #[serde(flatten)]
+    pub tls: TlsOptions,
     /// Disable network access, relying only on locally cached data and locally available files.
     #[option(
         default = "false",
@@ -449,6 +532,7 @@ pub struct GlobalOptions {
 #[serde(rename_all = "kebab-case")]
 struct GlobalOptionsWire {
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
     native_tls: Option<bool>,
     offline: Option<bool>,
@@ -472,10 +556,10 @@ struct GlobalOptionsWire {
 impl TryFrom<GlobalOptionsWire> for GlobalOptions {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: GlobalOptionsWire) -> Result<Self, Self::Error> {
         let GlobalOptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
             native_tls,
             offline,
@@ -496,8 +580,7 @@ impl TryFrom<GlobalOptionsWire> for GlobalOptions {
 
         Ok(Self {
             required_version,
-            system_certs,
-            native_tls,
+            tls: TlsOptions::new(tls_ca_store, system_certs, native_tls)?,
             offline,
             no_cache,
             cache_dir,
@@ -2634,6 +2717,7 @@ struct OptionsWire {
     // #[serde(flatten)]
     // globals: GlobalOptions
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
     native_tls: Option<bool>,
     offline: Option<bool>,
@@ -2742,10 +2826,10 @@ struct OptionsWire {
 impl TryFrom<OptionsWire> for Options {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: OptionsWire) -> Result<Self, Self::Error> {
         let OptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
             native_tls,
             offline,
@@ -2832,8 +2916,7 @@ impl TryFrom<OptionsWire> for Options {
         Ok(Self {
             globals: GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls: TlsOptions::new(tls_ca_store, system_certs, native_tls)?,
                 offline,
                 no_cache,
                 cache_dir,

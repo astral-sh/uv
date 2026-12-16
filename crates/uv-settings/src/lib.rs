@@ -521,8 +521,12 @@ fn warn_uv_toml_masked_fields(options: &Options) {
         globals:
             GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls:
+                    TlsOptions {
+                        tls_ca_store,
+                        system_certs,
+                        native_tls,
+                    },
                 offline,
                 no_cache,
                 cache_dir,
@@ -616,6 +620,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
 
     if required_version.is_some() {
         masked_fields.push("required-version");
+    }
+    if tls_ca_store.is_some() {
+        masked_fields.push("tls-ca-store");
     }
     if system_certs.is_some() {
         masked_fields.push("system-certs");
@@ -881,11 +888,14 @@ impl EnvFlag {
 }
 
 /// A CA store used to verify TLS certificates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
 pub enum TlsCaStore {
     /// The operating system's certificate store.
     System,
-    /// Mozilla roots bundled with uv (aliases `mozilla` and `bundled`).
+    /// Mozilla roots bundled with uv.
+    #[serde(alias = "mozilla", alias = "bundled")]
     #[value(name = "webpki", alias = "mozilla", alias = "bundled")]
     WebPki,
 }
@@ -1174,10 +1184,13 @@ impl EnvironmentOptions {
         })
     }
 
-    /// Parse `UV_TLS_CA_STORE` only when the command line does not select a store.
+    /// Resolve the environment's CA stores only when the command line does not select a store.
     pub fn tls_ca_stores(&self) -> Result<Option<TlsCaStores>, Error> {
         let Some(value) = &self.tls_ca_store else {
-            return Ok(None);
+            return Ok(self
+                .system_certs
+                .or(self.native_tls)
+                .map(TlsCaStores::from_system_certs));
         };
         let stores = value
             .split(',')

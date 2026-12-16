@@ -19,7 +19,7 @@ use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
-use crate::{AuditOptions, FilesystemOptions, Options, PipOptions, PreviewOption};
+use crate::{AuditOptions, FilesystemOptions, Options, PipOptions, PreviewOption, TlsOptions};
 
 pub trait Combine {
     /// Combine two values, preferring the values in `self`.
@@ -55,6 +55,27 @@ impl Combine for Option<Options> {
         match (self, other) {
             (Some(a), Some(b)) => Some(a.combine(b)),
             (a, b) => a.or(b),
+        }
+    }
+}
+
+impl Combine for TlsOptions {
+    #[expect(deprecated)]
+    fn combine(self, other: Self) -> Self {
+        // For the legacy flags, `system-certs` takes precedence over `native-tls` across files.
+        if self.tls_ca_store.is_none() && other.tls_ca_store.is_none() {
+            return Self {
+                tls_ca_store: None,
+                system_certs: self.system_certs.or(other.system_certs),
+                native_tls: self.native_tls.or(other.native_tls),
+            };
+        }
+
+        // Never expand the set of trusted roots by merging stores across files.
+        if self.tls_ca_store.is_some() || self.system_certs.is_some() || self.native_tls.is_some() {
+            self
+        } else {
+            other
         }
     }
 }
