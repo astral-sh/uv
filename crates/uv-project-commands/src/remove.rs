@@ -227,7 +227,7 @@ pub async fn remove(
         }
     }
 
-    // Update the `pypackage.toml` in-memory.
+    // Reparse the project or script metadata so locking sees the remaining requirements.
     let target = target.update(&content, &WorkspaceCache::default())?;
 
     // Determine enabled groups and extras
