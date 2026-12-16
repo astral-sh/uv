@@ -85,7 +85,9 @@ impl ProjectEnvironmentSelection {
             .explicit_path()
             .map_or_else(|| install_path.join(".venv"), Path::to_path_buf);
 
-        if let Some(from_virtual_env) = from_virtual_env_variable() {
+        if active != ActiveEnvironment::Ignore
+            && let Some(from_virtual_env) = from_virtual_env_variable()
+        {
             let matches_project =
                 uv_fs::is_same_file_allow_missing(&from_virtual_env, &project_environment_path)
                     .unwrap_or(false)
