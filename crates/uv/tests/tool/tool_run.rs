@@ -723,6 +723,40 @@ fn tool_run_reuses_migrated_proxy_default() -> Result<()> {
     Ok(())
 }
 
+/// A local date in a tool receipt must compare equal to the corresponding UTC cutoff.
+#[test]
+fn tool_run_reuses_local_date_receipt() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_exclude_newer("2024-01-02T00:00:00Z");
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // uv writes absolute timestamps, so supply the equivalent local date in the receipt.
+    let receipt_file = context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml");
+    let mut receipt: toml::Value = toml::from_str(&context.read(&receipt_file))?;
+    receipt["tool"]["options"]["exclude-newer"] = "2024-01-01".into();
+    receipt_file.write_str(&toml::to_string(&receipt)?)?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .env("TZ", "UTC")
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
 /// Concurrent runs of the same tool should build and use a single cached environment.
 #[tokio::test]
 async fn tool_run_concurrent_cache_miss() -> Result<()> {
