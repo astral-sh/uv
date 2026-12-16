@@ -9245,7 +9245,7 @@ fn sync_active_project_environment() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
     Creating virtual environment at: .venv
     Resolved 2 packages in [TIME]
@@ -9419,7 +9419,7 @@ fn sync_active_script_environment() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
@@ -9583,7 +9583,7 @@ fn sync_active_script_environment_json() -> Result<()> {
     ----- stderr -----
     warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -9940,7 +9940,7 @@ fn sync_virtual_env_warning() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");
@@ -9950,7 +9950,7 @@ fn sync_virtual_env_warning() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");
@@ -9971,7 +9971,7 @@ fn sync_virtual_env_warning() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the project environment path `bar` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: bar
     Resolved 2 packages in [TIME]
@@ -9988,7 +9988,7 @@ fn sync_virtual_env_warning() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     warning: `VIRTUAL_ENV=foo` does not match the project environment path `[TEMP_DIR]/foo` and will be ignored
-      hint: Use `--active` to target the active environment instead.
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");

@@ -194,7 +194,7 @@ impl ScriptInterpreter {
                             "`VIRTUAL_ENV={}` does not match the script environment path `{}` and will be ignored",
                             from_virtual_env.user_display(),
                             cache_env.user_display();
-                            hint: "Use `--active` to target the active environment instead.",
+                            hint: "Use `--active` to target the active environment instead",
                         );
                     }
                 }
