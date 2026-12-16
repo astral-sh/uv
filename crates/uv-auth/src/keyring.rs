@@ -343,7 +343,8 @@ impl KeyringProvider {
                 // N.B. We do not show the `service_name` here because we'll show the warning twice
                 //      otherwise, once for the URL and once for the realm.
                 warn_user_once!(
-                    "Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`; upgrade to `keyring>=v25.2.1` or provide a username"
+                    "Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`";
+                    hint: "Upgrade to `keyring>=v25.2.1` or provide a username",
                 );
             } else if username.is_none() {
                 // If we captured stderr, display it in case it's helpful to the user
