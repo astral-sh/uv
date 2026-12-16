@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{Concurrency, PythonUpgrade, PythonUpgradeSource};
-use uv_errors::Hints;
+use uv_errors::{Hint, Hints};
 use uv_fs::Simplified;
 use uv_platform::{Arch, Libc};
 use uv_preview::{Preview, PreviewFeature};
@@ -1301,7 +1301,7 @@ fn warn_if_not_on_path(bin: &Path) {
     let hint = if let Some(shell) = Shell::from_env()
         && let Some(command) = shell.prepend_path(bin)
     {
-        if shell.supports_update() {
+        let message = if shell.supports_update() {
             format!(
                 "To use installed Python executables, run `{}` or `{}`",
                 command.green(),
@@ -1312,9 +1312,10 @@ fn warn_if_not_on_path(bin: &Path) {
                 "To use installed Python executables, run `{}`",
                 command.green()
             )
-        }
+        };
+        Hint::new(message).with_wrapping(!command.contains('`'))
     } else {
-        "To use installed Python executables, add the directory to your PATH".to_string()
+        Hint::new("To use installed Python executables, add the directory to your PATH")
     };
     warn_user!("`{}` is not on your PATH", bin.simplified_display().cyan(); hint: hint);
 }

@@ -25,7 +25,7 @@ use uv_distribution_types::{
     DependencyMetadata, HashOutput, IndexLocations, InstalledDist, Name,
     NameRequirementSpecification, Requirement, RequiresPython, Resolution, UnresolvedRequirement,
 };
-use uv_errors::{ErrorWithHints, Hinted, Hints};
+use uv_errors::{ErrorWithHints, Hint, Hinted, Hints};
 #[cfg(unix)]
 use uv_fs::replace_symlink;
 use uv_fs::{CWD, Simplified};
@@ -972,7 +972,7 @@ fn warn_out_of_path(executable_directory: &Path) {
     let hint = if let Some(shell) = Shell::from_env()
         && let Some(command) = shell.prepend_path(executable_directory)
     {
-        if shell.supports_update() {
+        let message = if shell.supports_update() {
             format!(
                 "To use installed tools, run `{}` or `{}`",
                 command.green(),
@@ -980,9 +980,10 @@ fn warn_out_of_path(executable_directory: &Path) {
             )
         } else {
             format!("To use installed tools, run `{}`", command.green())
-        }
+        };
+        Hint::new(message).with_wrapping(!command.contains('`'))
     } else {
-        "To use installed tools, add the directory to your PATH".to_string()
+        Hint::new("To use installed tools, add the directory to your PATH")
     };
     warn_user_once!("`{}` is not on your PATH", executable_directory.simplified_display().cyan(); hint: hint);
 }
