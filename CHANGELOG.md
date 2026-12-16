@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.13.16
+
+Released on 2026-12-16.
+
+### Enhancements
+
+- Add `--variants-target` to specify supported wheel variant properties ([#23527](https://github.com/astral-sh/uv/pull/23527))
+- Add `python-version` to `pyvenv.cfg` for PEP 838 ([#20569](https://github.com/astral-sh/uv/pull/20569))
+- Support installing wheels without a `RECORD` file ([#23634](https://github.com/astral-sh/uv/pull/23634))
+
+### Performance
+
+- Reuse the resolved platform when installing binaries ([#23738](https://github.com/astral-sh/uv/pull/23738))
+
+### Bug fixes
+
+- Accept a trailing comma in `uv-pep440` version specifiers ([#23775](https://github.com/astral-sh/uv/pull/23775))
+- Fix reversed `~=` comparisons in version markers ([#23741](https://github.com/astral-sh/uv/pull/23741))
+- Isolate universal tool resolution from build requirements ([#23742](https://github.com/astral-sh/uv/pull/23742))
+- Use resolver markers when collecting build dependency hashes ([#23745](https://github.com/astral-sh/uv/pull/23745))
+- Wait on `uv run` child after a `SIGINT` if the child was already killed ([#23602](https://github.com/astral-sh/uv/pull/23602))
+
+### Documentation
+
+- Clarify how `uv pip` treats the base Conda environment ([#23796](https://github.com/astral-sh/uv/pull/23796))
+- Document how uv combines `SSL_CERT_FILE` and `SSL_CERT_DIR` ([#23864](https://github.com/astral-sh/uv/pull/23864))
+
+### Other changes
+
+- Authenticate PR code quality review with OpenAI OIDC ([#23837](https://github.com/astral-sh/uv/pull/23837))
+- Authenticate bug reproduction and test creation with OpenAI OIDC ([#23851](https://github.com/astral-sh/uv/pull/23851))
+- Authenticate issue context updates with OpenAI OIDC ([#23850](https://github.com/astral-sh/uv/pull/23850))
+- Authenticate issue triage with OpenAI OIDC ([#23840](https://github.com/astral-sh/uv/pull/23840))
+- Authenticate pull request rebases with OpenAI OIDC ([#23863](https://github.com/astral-sh/uv/pull/23863))
+- Authenticate release preparation with OpenAI OIDC ([#23866](https://github.com/astral-sh/uv/pull/23866))
+- Authenticate the bug-fix job with OpenAI OIDC ([#23857](https://github.com/astral-sh/uv/pull/23857))
+- Authenticate workflow failure diagnosis with OpenAI OIDC ([#23820](https://github.com/astral-sh/uv/pull/23820))
+- Avoid blocking Tokio when persisting temporary files on Windows ([#23871](https://github.com/astral-sh/uv/pull/23871))
+- Distinguish workspace locks from other resolutions in the resolver manifest ([#23830](https://github.com/astral-sh/uv/pull/23830))
+- Indent explicit newlines in top-level diagnostics ([#22084](https://github.com/astral-sh/uv/pull/22084))
+- Nest hints beneath warning chains ([#22087](https://github.com/astral-sh/uv/pull/22087))
+- Remove blank lines between consecutive hints in errors and warnings ([#23894](https://github.com/astral-sh/uv/pull/23894))
+- Remove the duplicate bullet in `uv tool run` provider lists ([#23898](https://github.com/astral-sh/uv/pull/23898))
+- Render Python pin advice as a hint ([#22085](https://github.com/astral-sh/uv/pull/22085))
+- Show `--from` suggestions as hints in `uv tool run` provider warnings ([#23899](https://github.com/astral-sh/uv/pull/23899))
+- Simplify temporary file persistence retries on Windows ([#23862](https://github.com/astral-sh/uv/pull/23862))
+- Sync latest Python releases, CPython 3.16.0a3 ([#23883](https://github.com/astral-sh/uv/pull/23883))
+- Use checked-in Python download metadata for workflow failure diagnosis and CodSpeed imports ([#23708](https://github.com/astral-sh/uv/pull/23708))
+- Use hyphens for package lists in file conflict warnings ([#23896](https://github.com/astral-sh/uv/pull/23896))
+- Validate Codex results and reject embedded repositories in generated tests ([#23856](https://github.com/astral-sh/uv/pull/23856))
+- Wait for the child on Ctrl+Break in `uv run` on Windows ([#23734](https://github.com/astral-sh/uv/pull/23734))
+
 ## 0.13.15
 
 Released on 2026-12-12.
