@@ -3546,13 +3546,7 @@ impl PipSyncSettings {
             group,
             installer,
             refresh,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
@@ -3608,8 +3602,8 @@ impl PipSyncSettings {
                     )?,
                     target,
                     prefix,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     allow_empty_requirements: flag(
                         allow_empty_requirements,
                         no_allow_empty_requirements,
@@ -3685,13 +3679,7 @@ impl PipInstallSettings {
             no_deps,
             deps,
             group,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
@@ -3820,8 +3808,8 @@ impl PipInstallSettings {
                     no_deps: flag(no_deps, deps, "deps")?,
                     python_version,
                     python_platform,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
@@ -4176,13 +4164,7 @@ impl BuildSettings {
             force_pep517,
             clear,
             build_constraints,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             build_logs,
             no_build_logs,
             create_gitignore,
@@ -4236,8 +4218,8 @@ impl BuildSettings {
             ),
             build_constraints_from_workspace,
             hash_checking: HashCheckingMode::from_args(
-                flag(require_hashes, no_require_hashes, "require-hashes")?,
-                flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                hash_checking.require_hashes()?,
+                hash_checking.verify_hashes()?,
             ),
             python: python.and_then(Maybe::into_option),
             refresh: Refresh::try_from(refresh)?,
@@ -4366,6 +4348,20 @@ impl VenvSettings {
                 environment,
             )?,
         })
+    }
+}
+
+impl HashCheckingArgs {
+    fn require_hashes(&self) -> Result<Option<bool>> {
+        flag(
+            self.require_hashes,
+            self.no_require_hashes,
+            "require-hashes",
+        )
+    }
+
+    fn verify_hashes(&self) -> Result<Option<bool>> {
+        flag(self.verify_hashes, self.no_verify_hashes, "verify-hashes")
     }
 }
 
