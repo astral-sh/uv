@@ -317,8 +317,8 @@ pub async fn pip_install(
         interpreter,
     )?;
 
-    // With sufficient modifications, installation only needs installed distributions selected by
-    // the resolution. A `pylock.toml` resolution never consults the environment, while reinstalling
+    // An additive install only needs installed distributions selected by the resolution.
+    // A `pylock.toml` resolution never consults the environment, while reinstalling
     // every package excludes all installed distributions from candidate selection, including for
     // transitive dependencies. Delay the environment scan in either case, then restrict it to the
     // resolved package names.
@@ -358,26 +358,18 @@ pub async fn pip_install(
             &extra_build_requires,
             extra_build_variables,
         )? {
-            // If the requirements are already satisfied, we're done.
-            SatisfiesResult::Fresh {
-                recursive_requirements,
-            } => {
+            SatisfiesResult::Fresh(satisfied) => {
                 if enabled!(Level::DEBUG) {
-                    for requirement in recursive_requirements
-                        .iter()
-                        .map(ToString::to_string)
-                        .sorted()
-                    {
+                    for requirement in satisfied.iter().map(ToString::to_string).sorted() {
                         debug!("Requirement satisfied: {requirement}");
                     }
                 }
+
                 DefaultInstallLogger.on_check(requirements.len(), start, printer, dry_run)?;
 
                 if strict && !dry_run.enabled() {
                     uv_install_operations::diagnose_site_packages(
-                        recursive_requirements
-                            .iter()
-                            .map(|requirement| &requirement.name),
+                        satisfied.iter().map(|requirement| &requirement.name),
                         site_packages,
                         &marker_env,
                         &tags,

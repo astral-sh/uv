@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use uv_cache::{Cache, CacheBucket, WheelCache};
 use uv_cache_info::Timestamp;
-use uv_configuration::{BuildOptions, Reinstall};
+use uv_configuration::{BuildOptions, Modifications, Reinstall};
 use uv_distribution::{
     BuiltWheelIndex, HttpArchivePointer, PathArchivePointer, RegistryWheelIndex,
     check_supported_wheel_variant, check_wheel_variant_compatibility,
@@ -265,16 +265,19 @@ impl uv_errors::Hinted for IncompatibleWheelError {
     }
 }
 
-/// A planner to generate an [`Plan`] based on a set of requirements.
+/// Determine how to update an environment to satisfy a resolution.
 #[derive(Debug)]
 pub struct Planner<'a> {
     resolution: &'a Resolution,
+    modifications: Modifications,
 }
 
 impl<'a> Planner<'a> {
-    /// Set the requirements use in the [`Plan`].
-    pub fn new(resolution: &'a Resolution) -> Self {
-        Self { resolution }
+    pub fn new(resolution: &'a Resolution, modifications: Modifications) -> Self {
+        Self {
+            resolution,
+            modifications,
+        }
     }
 
     /// Partition a set of requirements into those that should be linked from the cache, those that
@@ -304,7 +307,7 @@ impl<'a> Planner<'a> {
         venv: &PythonEnvironment,
         tags: &Tags,
         variants_target: Option<&SupportedVariantProperties>,
-    ) -> Result<Plan, PlanError> {
+    ) -> Result<PackageChanges, PlanError> {
         // Index all the already-downloaded wheels in the cache.
         let mut registry_index = RegistryWheelIndex::new(
             cache,
@@ -808,7 +811,7 @@ impl<'a> Planner<'a> {
         }
 
         // Remove any unnecessary packages.
-        if site_packages.any() {
+        if matches!(self.modifications, Modifications::Exact) && site_packages.any() {
             // Retain seed packages unless: (1) the virtual environment was created by uv and
             // (2) the `--seed` argument was not passed to `uv venv`.
             let seed_packages = !venv.cfg().is_ok_and(|cfg| cfg.is_uv() && !cfg.is_seed());
@@ -823,7 +826,7 @@ impl<'a> Planner<'a> {
             }
         }
 
-        Ok(Plan {
+        Ok(PackageChanges {
             cached,
             remote,
             reinstalls,
@@ -875,8 +878,9 @@ fn generate_wheel_compatibility_hint(
     }
 }
 
+/// Package operations that can be split into separate installation phases.
 #[derive(Debug, Default)]
-pub struct Plan {
+pub struct PackageChanges {
     /// The distributions that are not already installed in the current environment, but are
     /// available in the local cache.
     pub cached: Vec<CachedDist>,
@@ -894,7 +898,7 @@ pub struct Plan {
     pub extraneous: Vec<InstalledDist>,
 }
 
-impl Plan {
+impl PackageChanges {
     /// Returns `true` if the plan is empty.
     pub fn is_empty(&self) -> bool {
         self.cached.is_empty()
@@ -905,8 +909,8 @@ impl Plan {
 
     /// Partition the remote distributions based on a predicate function.
     ///
-    /// Returns a tuple of plans, where the first plan contains the remote distributions that match
-    /// the predicate, and the second plan contains those that do not.
+    /// The first plan contains the remote distributions that match the predicate, and the
+    /// second contains those that do not.
     ///
     /// Any extraneous and cached distributions will be returned in the first plan, while the second
     /// plan will contain any `false` matches from the remote distributions, along with any
