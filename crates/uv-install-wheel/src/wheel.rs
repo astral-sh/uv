@@ -498,7 +498,6 @@ fn move_folder_recorded(
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     let mut rename_or_copy = RenameOrCopy::default();
-    fs::create_dir_all(dest_dir)?;
     for entry in WalkDir::new(src_dir) {
         let entry = entry?;
         let src = entry.path();
@@ -515,6 +514,13 @@ fn move_folder_recorded(
         let target = dest_dir.join(relative_to_data);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
+        } else if entry.depth() == 0 {
+            // The root maps to the destination directory itself. Copying a file there would
+            // stage it in the destination's parent, potentially outside the environment.
+            return Err(FormatError::WheelDataNotDirectory(
+                relative_to_site_packages.to_path_buf(),
+            )
+            .into());
         } else {
             validate_data_script_destination(&target, scripts)?;
             rename_or_copy.rename_or_copy(src, &target)?;
@@ -1005,15 +1011,22 @@ pub(crate) fn write_record(
     dist_info_prefix: &str,
     mut record: Vec<RecordEntry>,
 ) -> Result<(), Error> {
-    let record_file = site_packages.join(format!("{dist_info_prefix}.dist-info/RECORD"));
+    // A file relocated from `.data` can link the installed RECORD back to the wheel cache.
+    // Write a new file in the same directory so we can replace the link atomically.
+    let dist_info = site_packages.join(format!("{dist_info_prefix}.dist-info"));
+    let temp_file = uv_fs::tempfile_in(&dist_info)?;
     let mut record_writer = csv::WriterBuilder::new()
         .has_headers(false)
         .escape(b'"')
-        .from_path(record_file)?;
+        .from_writer(temp_file);
     record.sort();
     for entry in record {
         record_writer.serialize(entry)?;
     }
+    let temp_file = record_writer
+        .into_inner()
+        .map_err(csv::IntoInnerError::into_error)?;
+    persist_with_retry_sync(temp_file, dist_info.join("RECORD"))?;
     Ok(())
 }
 
@@ -1240,20 +1253,17 @@ impl RenameOrCopy {
     /// Usually, source and target are on the same device, so we can rename, but if that fails, we
     /// have to copy. If renaming failed once, we switch to copy permanently.
     fn rename_or_copy(&mut self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-        match self {
-            Self::Rename => match fs_err::rename(from.as_ref(), to.as_ref()) {
-                Ok(()) => {}
+        if let Self::Rename = self {
+            match fs_err::rename(from.as_ref(), to.as_ref()) {
+                Ok(()) => return Ok(()),
                 Err(err) => {
                     *self = Self::Copy;
                     debug!("Failed to rename, falling back to copy: {err}");
-                    fs_err::copy(from.as_ref(), to.as_ref())?;
                 }
-            },
-            Self::Copy => {
-                fs_err::copy(from.as_ref(), to.as_ref())?;
             }
         }
-        Ok(())
+        // Like rename, replace the destination even if it links to a cached file.
+        uv_fs::copy_atomic_sync(from, to)
     }
 }
 
@@ -1267,11 +1277,50 @@ mod test {
     use assert_fs::prelude::*;
     use indoc::{formatdoc, indoc};
 
+    #[cfg(unix)]
+    use super::RenameOrCopy;
     use super::{
         Error, RecordEntry, Script, WheelFile, find_script_encoding, format_shebang,
         get_script_executable, parse_email_message_file, parse_scripts, read_record,
-        write_installer_metadata,
+        write_installer_metadata, write_record,
     };
+
+    #[test]
+    fn test_write_record_replaces_hardlink() -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let cached = dir.child("cached");
+        cached.write_str("original")?;
+        let dist_info = dir.child("foo-1.0.dist-info");
+        dist_info.create_dir_all()?;
+        let record = dist_info.child("RECORD");
+        fs_err::hard_link(&cached, &record)?;
+
+        let entries = read_record(b"foo.py,,4\n".as_slice())?;
+        write_record(dir.path(), "foo-1.0", entries)?;
+
+        cached.assert("original");
+        record.assert("foo.py,,4\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_data_copy_replaces_symlink() -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let cached = dir.child("cached");
+        cached.write_str("original")?;
+        let destination = dir.child("destination");
+        fs_err::os::unix::fs::symlink(&cached, &destination)?;
+        let source = dir.child("source");
+        source.write_str("new")?;
+
+        // Start in copy mode to exercise the fallback without a second filesystem.
+        RenameOrCopy::Copy.rename_or_copy(&source, &destination)?;
+
+        cached.assert("original");
+        destination.assert("new");
+        Ok(())
+    }
 
     #[test]
     fn test_parse_email_message_file() {
