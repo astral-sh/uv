@@ -8,7 +8,7 @@ use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
 #[cfg(unix)]
 use fs_err::{metadata, set_permissions};
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -934,7 +934,7 @@ fn tool_run_with_project_source_exclusion() -> Result<()> {
         .arg("simple_launcher"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    error: Cannot reuse the installed tool `simple-launcher` with the requested source exclusions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
     Ok(())
 }
@@ -974,7 +974,7 @@ fn tool_run_ignores_inactive_archive() -> Result<()> {
         .arg("simple_launcher"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    error: Cannot reuse the installed tool `simple-launcher` with the requested source exclusions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
     Ok(())
 }
@@ -1773,6 +1773,127 @@ fn tool_run_reuses_installed_source_exclusion() -> Result<()> {
     Hi from the simple launcher!
     ");
 
+    Ok(())
+}
+
+/// A project can select a private index for the tool even when the command
+/// and its receipt list only the public index.
+#[test]
+fn tool_run_project_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let public = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.simple-launcher.versions."1.0"]
+        entry_points = ["simple_launcher"]
+        sdist = false
+    "#})?;
+    let private = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.simple-launcher.versions."2.0"]
+        entry_points = ["simple_launcher"]
+        sdist = false
+    "#})?;
+    context
+        .temp_dir
+        .child("project/pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = ["simple-launcher"]
+
+        [tool.uv.sources]
+        simple-launcher = {{ index = "private" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+    context
+        .tool_install()
+        .arg("--index-url")
+        .arg(public.index_url())
+        .args(["--with-requirements", "project/pyproject.toml"])
+        .arg("simple-launcher")
+        .assert()
+        .success();
+    let site_packages = site_packages_path(
+        &context.temp_dir.join("tools/simple-launcher"),
+        "python3.12",
+    );
+    assert!(site_packages.join("simple_launcher-2.0.dist-info").is_dir());
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--no-cache", "--index-url"])
+        .arg(public.index_url())
+        .args(["--no-sources-package", "simple-launcher", "simple_launcher"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested source exclusions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    ");
+    Ok(())
+}
+
+/// Resolving the same tool again would discard the dependency supplied by
+/// `--with` and install the other `basic-package` wheel from the index.
+#[test]
+fn tool_run_keeps_direct_dependency_source() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.simple-launcher.versions."1.0"]
+        entry_points = ["simple_launcher"]
+        requires = ["basic-package"]
+        sdist = false
+
+        [packages.basic-package.versions."0.1.0"]
+        sdist = false
+    "#})?;
+    let (dependency, wheel) = WheelBuilder::new(&"basic-package".parse()?, &"1.0".parse()?).build();
+    context.temp_dir.child(&dependency).write_binary(&wheel)?;
+    context
+        .tool_install()
+        .arg("--index-url")
+        .arg(index.index_url())
+        .args(["--no-sources-package", "a"])
+        .args(["--with", &dependency, "simple-launcher"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--no-cache", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "b")
+        .args(["--no-sources-package", "a", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from simple-launcher!
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--no-cache", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "basic-package")
+        .args(["--no-sources-package", "a", "simple_launcher"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested source exclusions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--no-cache", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "basic-package")
+        .args(["--no-sources-package", "a", "--isolated", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from simple-launcher!
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + basic-package==0.1.0
+     + simple-launcher==1.0
+    ");
     Ok(())
 }
 
