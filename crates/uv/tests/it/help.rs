@@ -475,7 +475,7 @@ fn help_subcommand() {
 
               Possible values:
               - system: The operating system's certificate store
-              - webpki: Mozilla roots bundled with uv (aliases `mozilla` and `bundled`)
+              - webpki: Mozilla roots bundled with uv
 
               [env: UV_TLS_CA_STORE=]
 
@@ -796,7 +796,7 @@ fn help_subsubcommand() {
 
               Possible values:
               - system: The operating system's certificate store
-              - webpki: Mozilla roots bundled with uv (aliases `mozilla` and `bundled`)
+              - webpki: Mozilla roots bundled with uv
 
               [env: UV_TLS_CA_STORE=]
 
