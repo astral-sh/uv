@@ -682,8 +682,8 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
-/// Invalid metadata must not prevent a fresh install when different
-/// settings rule out reuse or require inspecting the installed wheel.
+/// The requested wheel can be installed even if the installed metadata is
+/// unreadable. A repeated flag can normalize to the same settings as the receipt.
 #[test]
 fn tool_run_ignores_incompatible_environment() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -692,7 +692,7 @@ fn tool_run_ignores_incompatible_environment() -> Result<()> {
         .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
     context
         .tool_install()
-        .arg("--offline")
+        .args(["--offline", "--no-build-package", "unused"])
         .arg(&wheel)
         .assert()
         .success();
@@ -723,6 +723,23 @@ fn tool_run_ignores_incompatible_environment() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-build", "--from"])
+        .arg(&wheel)
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache"])
+        .args(["--no-build-package", "unused", "--no-build-package", "unused"])
+        .arg("--from")
         .arg(wheel)
         .arg("simple_launcher"), @"
     exit_code: 0 (success)

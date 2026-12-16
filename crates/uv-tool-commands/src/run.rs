@@ -747,13 +747,18 @@ impl std::fmt::Display for ToolRequirement {
 }
 
 /// Read the installed packages only if the tool's settings permit reuse.
-/// A local tool resolved again by name can refer to a different distribution.
 fn reusable_site_packages(
     environment: &PythonEnvironment,
     receipt: &Tool,
+    requirement: &Requirement,
     options: ToolOptions,
 ) -> anyhow::Result<Option<SitePackages>> {
-    if &options == receipt.options() && receipt.build_defaults().rules.overrides.is_empty() {
+    // Resolving a name again can select a different distribution. If the caller
+    // supplied a source, we can install it even when the metadata is unreadable.
+    if matches!(requirement.source, RequirementSource::Registry { .. })
+        && &options == receipt.options()
+        && receipt.build_defaults().rules.overrides.is_empty()
+    {
         return SitePackages::from_environment(environment).map(Some);
     }
 
@@ -766,8 +771,6 @@ fn reusable_site_packages(
         return Ok(None);
     }
 
-    // With different settings, reuse is an optimization. If we cannot
-    // establish compatibility, resolve the requested tool from scratch.
     let Ok(packages) = SitePackages::from_environment(environment) else {
         return Ok(None);
     };
@@ -1165,9 +1168,12 @@ async fn get_or_create_environment(
             {
                 let options =
                     ToolOptions::from_options(options, &settings.resolver.index_locations);
-                if let Some(site_packages) =
-                    reusable_site_packages(environment.environment(), &receipt, options)?
-                {
+                if let Some(site_packages) = reusable_site_packages(
+                    environment.environment(),
+                    &receipt,
+                    requirement,
+                    options,
+                )? {
                     let ResolverInstallerSettings {
                         resolver:
                             ResolverSettings {
