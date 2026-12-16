@@ -2724,6 +2724,57 @@ fn additional_packages(
 }
 
 impl ToolBuildDefaults {
+    /// An inherited ban on wheels must not grant permission to build from source
+    /// when an upgrade adds a global build ban, and vice versa. Keep both bans
+    /// for names added only by merging the environment on a previous invocation.
+    pub fn apply_new_global_bans(
+        &self,
+        previous: &ToolOptions,
+        options: &mut ResolverInstallerOptions,
+    ) {
+        // Compare against the new receipt lists so that an explicit exception
+        // on this upgrade takes precedence over the saved restriction.
+        let (restrictions, exceptions, inherited) = if options.no_build == Some(true)
+            && previous.no_build != Some(true)
+            && options.no_binary.is_none()
+        {
+            (
+                &mut options.no_build_package,
+                &options.no_binary_package,
+                additional_packages(
+                    previous.no_binary_package.as_deref(),
+                    self.wheel_restrictions.as_deref(),
+                ),
+            )
+        } else if options.no_binary == Some(true)
+            && previous.no_binary != Some(true)
+            && options.no_build.is_none()
+        {
+            (
+                &mut options.no_binary_package,
+                &options.no_build_package,
+                additional_packages(
+                    previous.no_build_package.as_deref(),
+                    self.build_restrictions.as_deref(),
+                ),
+            )
+        } else {
+            return;
+        };
+        let Some(exceptions) = exceptions else {
+            return;
+        };
+        for name in inherited {
+            if !exceptions.contains(&name) {
+                continue;
+            }
+            let names = restrictions.get_or_insert_default();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+
     /// Older upgraders treat the opposite list as exceptions to a global ban.
     /// They cannot reject both formats for one package. Keep the exceptions
     /// they recognize, without adding any from a merged environment list.

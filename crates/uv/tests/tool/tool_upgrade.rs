@@ -1348,7 +1348,6 @@ fn tool_upgrade_keeps_original_build_exceptions() -> Result<()> {
     context
         .tool_upgrade()
         .args(["--offline", "--no-build", "simple-launcher"])
-        .env(EnvVars::UV_NO_BUILD_PACKAGE, "dep")
         .assert()
         .success();
 

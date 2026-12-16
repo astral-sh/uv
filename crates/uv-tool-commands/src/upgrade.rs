@@ -492,6 +492,7 @@ async fn upgrade_tool(
         wheel_restrictions: no_binary_package.clone(),
         rules,
     };
+    build_defaults.apply_new_global_bans(existing_tool_receipt.options(), &mut options);
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
     options.retain_receipt_lists(
         no_build_package,
