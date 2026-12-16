@@ -8,7 +8,7 @@ use tracing::info_span;
 
 use uv_client::BaseClientBuilder;
 use uv_configuration::{BuildOptions, HashCheckingMode, RequirementsInput, TargetTriple};
-use uv_distribution_types::{RequiresPython, Resolution};
+use uv_distribution_types::{RequiresPython, Resolution, UnresolvedDependencies};
 use uv_lock::{PylockToml, PylockTomlError};
 use uv_normalize::{ExtraName, GroupName};
 use uv_pep440::Version;
@@ -127,5 +127,10 @@ pub(crate) fn resolve_pylock_toml(
         HashStrategy::default()
     };
 
+    // Lockfile extras select packages. Wheel extras are requested by individual requirements.
+    let resolution = resolution.with_unresolved_dependencies(UnresolvedDependencies {
+        markers: marker_env.markers().clone(),
+        extras: Vec::new(),
+    });
     Ok((resolution, hasher))
 }

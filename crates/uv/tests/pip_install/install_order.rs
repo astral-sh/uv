@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
 
 use anyhow::Result;
@@ -69,6 +70,126 @@ fn install_dependencies_before_dependents() -> Result<()> {
     Prepared 1 package in [TIME]
     Installed 2 packages in [TIME]
      + alpha==1.0.0
+     + zulu==1.0.0
+    ");
+    assert_winner(&context, "alpha");
+    Ok(())
+}
+
+/// A requirements file lists packages without recording the dependencies between them. Only
+/// `zulu` is cached, so without ordering it would overwrite `alpha`. The dependency goes in
+/// the opposite direction on the host interpreter.
+#[test]
+fn pip_sync_orders_listed_wheels_for_the_target_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    write_wheel(&context, "zulu", &["alpha; python_version >= '3.12'"])?;
+    write_wheel(
+        &context,
+        "alpha",
+        &["zulu; python_version < '3.12'", "unlisted"],
+    )?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str("alpha==1.0.0\nzulu==1.0.0\n")?;
+
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", ".", "--no-deps"])
+        .args(["--target", "warm", "zulu"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview-features", "install-ordered"])
+        .args(["--no-index", "--find-links", ".", "requirements.txt"])
+        .args(["--python-version", "3.11"])
+        .env(EnvVars::UV_CONCURRENT_INSTALLS, "1"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 2 packages in [TIME]
+     + alpha==1.0.0
+     + zulu==1.0.0
+    ");
+    assert_winner(&context, "alpha");
+    Ok(())
+}
+
+/// The `feature` extra is requested only on `alpha`. Enabling it on `zulu` would create a cycle.
+#[test]
+fn no_deps_orders_wheels_by_requested_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    write_wheel(&context, "zulu", &["alpha; extra == 'feature'"])?;
+    let (filename, wheel) = WheelBuilder::new(&"alpha".parse()?, &"1.0.0".parse()?)
+        .extras(&BTreeMap::from([(
+            "feature".parse()?,
+            vec!["zulu".parse()?, "unlisted".parse()?],
+        )]))
+        .entry_points(&["shared-command".to_string()])
+        .files(&[("shared/__init__.py", "NAME = 'alpha'\n")])
+        .build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+
+    context
+        .pip_install()
+        .args(["--no-index", "--find-links", "."])
+        .args(["--target", "warm", "zulu"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "install-ordered"])
+        .args(["--no-index", "--find-links", ".", "--no-deps", "alpha[feature]", "zulu"])
+        .env(EnvVars::UV_CONCURRENT_INSTALLS, "1"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 2 packages in [TIME]
+     + alpha==1.0.0
+     + zulu==1.0.0
+    ");
+    assert_winner(&context, "alpha");
+    Ok(())
+}
+
+/// The lockfile lists `bridge` without the extra that `alpha` requests. The extra brings in
+/// `zulu` and refers back to itself, so it should only be expanded once.
+#[test]
+fn pylock_orders_wheels_by_transitive_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    write_wheel(&context, "zulu", &[])?;
+    write_wheel(&context, "alpha", &["bridge[feature]"])?;
+    let (filename, wheel) = WheelBuilder::new(&"bridge".parse()?, &"1.0.0".parse()?)
+        .extras(&BTreeMap::from([(
+            "feature".parse()?,
+            vec!["bridge[feature]".parse()?, "zulu".parse()?],
+        )]))
+        .build();
+    context.temp_dir.child(filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("alpha")?;
+    context
+        .pip_compile()
+        .args(["--no-index", "--find-links", ".", "requirements.in"])
+        .args(["-o", "pylock.toml"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "pylock,install-ordered"])
+        .args(["--no-index", "-r", "pylock.toml"])
+        .env(EnvVars::UV_CONCURRENT_INSTALLS, "4"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + alpha==1.0.0
+     + bridge==1.0.0
      + zulu==1.0.0
     ");
     assert_winner(&context, "alpha");

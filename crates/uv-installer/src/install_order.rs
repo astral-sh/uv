@@ -3,11 +3,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use itertools::Itertools;
 use petgraph::algo::kosaraju_scc;
-use petgraph::visit::{EdgeFiltered, EdgeRef, IntoEdgeReferences, IntoNeighbors};
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{
+    EdgeFiltered, EdgeRef, IntoEdgeReferences, IntoNeighborsDirected, IntoNodeIdentifiers,
+    NodeCount, Visitable,
+};
 use rayon::Scope;
-use rustc_hash::FxHashMap;
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rustc_hash::{FxHashMap, FxHashSet};
+use tracing::debug;
 
-use uv_distribution_types::{CachedDist, Edge, Name, Node, Resolution};
+use uv_distribution_types::{CachedDist, Edge, Name, Node, Resolution, UnresolvedDependencies};
+use uv_metadata::read_flat_wheel_metadata;
+use uv_normalize::PackageName;
+use uv_threads::initialize_rayon_once;
 
 use crate::installer::InstallError;
 
@@ -26,7 +35,7 @@ struct Component {
 }
 
 impl InstallOrder {
-    /// Build a schedule, if the resolution specifies an order between packages.
+    /// Build a schedule if the wheels have dependencies on each other.
     pub(crate) fn new(
         wheels: &[CachedDist],
         resolution: Option<&Resolution>,
@@ -34,6 +43,13 @@ impl InstallOrder {
         let Some(resolution) = resolution.filter(|_| wheels.len() > 1) else {
             return Ok(None);
         };
+        if let Some(unresolved) = resolution.unresolved_dependencies() {
+            let prepared = index_wheels(wheels)?;
+            let graph = wheel_dependencies(wheels, &prepared, unresolved);
+            return Ok((graph.edge_count() > 0)
+                .then(|| Self::from_graph(wheels, &graph, |node| Some(node.index()))));
+        }
+
         let graph = resolution.graph();
         // Like an edge from the root, `Edge::Dev` records a request to install a package.
         // For example, a group can request a plugin that depends on the project. Treating
@@ -47,29 +63,39 @@ impl InstallOrder {
             return Ok(None);
         }
 
-        let mut prepared = FxHashMap::default();
-        for (index, wheel) in wheels.iter().enumerate() {
-            if prepared.insert(wheel.name(), index).is_some() {
-                return Err(InstallError::DuplicateWheel(wheel.name().clone()));
-            }
+        let mut prepared = index_wheels(wheels)?;
+        let order = Self::from_graph(wheels, &dependency_graph, |node| match &graph[node] {
+            Node::Dist { dist, .. } => prepared.remove(dist.name()),
+            Node::Root | Node::Excluded { .. } => None,
+        });
+        if let Some(name) = prepared.into_keys().min() {
+            return Err(InstallError::MissingFromResolution(name.clone()));
         }
+        Ok(Some(order))
+    }
 
+    fn from_graph<G>(
+        wheels: &[CachedDist],
+        graph: G,
+        mut wheel_index: impl FnMut(NodeIndex) -> Option<usize>,
+    ) -> Self
+    where
+        G: IntoNeighborsDirected<NodeId = NodeIndex> + IntoNodeIdentifiers + Visitable + NodeCount,
+    {
         // Kosaraju's iterative traversal returns strongly connected components with dependencies
         // first. An edge within the current component has no entry in `component_by_node` yet.
         let mut order = Self::default();
         let mut component_by_node = vec![None; graph.node_count()];
-        for nodes in kosaraju_scc(&dependency_graph) {
+        for nodes in kosaraju_scc(graph) {
             let members = nodes
                 .iter()
-                .filter_map(|&node| match &graph[node] {
-                    Node::Dist { dist, .. } => prepared.remove(dist.name()),
-                    Node::Root | Node::Excluded { .. } => None,
-                })
+                .copied()
+                .filter_map(&mut wheel_index)
                 .sorted_unstable_by_key(|&wheel| wheels[wheel].name())
                 .collect::<Vec<_>>();
             let dependencies = nodes
                 .iter()
-                .flat_map(|&node| dependency_graph.neighbors(node))
+                .flat_map(|&node| graph.neighbors(node))
                 .filter_map(|dependency| component_by_node[dependency.index()])
                 .sorted_unstable()
                 .dedup()
@@ -87,11 +113,7 @@ impl InstallOrder {
             }
         }
 
-        if let Some(name) = prepared.into_keys().min() {
-            return Err(InstallError::MissingFromResolution(name.clone()));
-        }
-
-        Ok(Some(order))
+        order
     }
 
     fn push(&mut self, wheels: Vec<usize>, dependencies: &[usize]) -> usize {
@@ -153,6 +175,89 @@ impl InstallOrder {
             }
         });
     }
+}
+
+fn index_wheels(wheels: &[CachedDist]) -> Result<FxHashMap<&PackageName, usize>, InstallError> {
+    let mut prepared = FxHashMap::default();
+    for (index, wheel) in wheels.iter().enumerate() {
+        if prepared.insert(wheel.name(), index).is_some() {
+            return Err(InstallError::DuplicateWheel(wheel.name().clone()));
+        }
+    }
+    Ok(prepared)
+}
+
+/// Direct-only installs skip dependency resolution. Use the requirements of the prepared
+/// wheels to order this batch without adding packages or changing any selected versions.
+fn wheel_dependencies(
+    wheels: &[CachedDist],
+    prepared: &FxHashMap<&PackageName, usize>,
+    unresolved: &UnresolvedDependencies,
+) -> DiGraph<(), ()> {
+    initialize_rayon_once();
+    let requirements = wheels
+        .par_iter()
+        .map(|wheel| {
+            // Direct-only installs do not require valid dependency metadata.
+            read_flat_wheel_metadata(wheel.filename(), wheel.path())
+                .map(|metadata| metadata.requires_dist)
+                .unwrap_or_else(|err| {
+                    debug!(
+                        "Ignoring dependencies of `{}` for installation order: {err}",
+                        wheel.filename()
+                    );
+                    Box::default()
+                })
+        })
+        .collect::<Vec<_>>();
+
+    // Each wheel contributes its base requirements. An extra can be requested directly
+    // or by another wheel. For example, `app` can require `lib[feature]` even if the
+    // requirements file lists only `lib` and `app`.
+    let mut graph = DiGraph::with_capacity(wheels.len(), wheels.len());
+    let mut pending = wheels
+        .iter()
+        .map(|_| (graph.add_node(()), None))
+        .collect::<Vec<_>>();
+    pending.extend(
+        unresolved
+            .extras
+            .iter()
+            .filter_map(|(name, extra)| Some((NodeIndex::new(*prepared.get(name)?), Some(extra)))),
+    );
+
+    // Extras can request each other, including on the same wheel.
+    let mut seen = FxHashSet::default();
+    while let Some((node, extra)) = pending.pop() {
+        if let Some(extra) = extra
+            && !seen.insert((node, extra))
+        {
+            continue;
+        }
+        for requirement in &requirements[node.index()] {
+            let Some(&dependency) = prepared.get(&requirement.name) else {
+                continue;
+            };
+            if !requirement
+                .marker
+                .for_dependency_extra(extra)
+                .evaluate(&unresolved.markers, &[])
+            {
+                continue;
+            }
+            let dependency = NodeIndex::new(dependency);
+            if dependency != node {
+                graph.add_edge(node, dependency, ());
+            }
+            pending.extend(
+                requirement
+                    .extras
+                    .iter()
+                    .map(|extra| (dependency, Some(extra))),
+            );
+        }
+    }
+    graph
 }
 
 #[cfg(test)]

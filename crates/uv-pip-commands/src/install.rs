@@ -19,7 +19,7 @@ use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, Name, NameRequirementSpecification,
-    PackageConfigSettings, Requirement, Resolution,
+    PackageConfigSettings, Requirement,
 };
 use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
@@ -581,7 +581,7 @@ pub async fn pip_install(
         )
         .await
         {
-            Ok((graph, hasher)) => (Resolution::from(graph), hasher),
+            Ok((graph, hasher)) => (graph.into_resolution(&marker_env), hasher),
             Err(err) => {
                 return Err(UvError::from(err).into());
             }

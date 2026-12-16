@@ -6923,6 +6923,7 @@ dependencies = [
  "uv-git-types",
  "uv-install-wheel",
  "uv-macros",
+ "uv-metadata",
  "uv-normalize",
  "uv-pep440",
  "uv-pep508",
