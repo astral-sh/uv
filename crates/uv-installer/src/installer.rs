@@ -65,7 +65,7 @@ impl RequestedPackages {
     }
 
     /// Return the installer metadata to write for a package.
-    fn metadata_for(&self, name: &PackageName) -> InstallerMetadata {
+    pub(crate) fn metadata_for(&self, name: &PackageName) -> InstallerMetadata {
         match self {
             Self::Disabled => InstallerMetadata::Disabled,
             Self::Direct(names) if names.contains(name) => InstallerMetadata::Direct,

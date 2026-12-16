@@ -16,7 +16,7 @@ use uv_static::EnvVars;
 
 use uv_test::package_server::PackageServer;
 use uv_test::packse::PackseServer;
-use uv_test::{uv_snapshot, venv_bin_path};
+use uv_test::{site_packages_path, uv_snapshot, venv_bin_path};
 
 #[test]
 fn tool_upgrade_empty() {
@@ -2190,6 +2190,37 @@ async fn tool_upgrade_lock_verifies_hashes() -> Result<()> {
              Computed:
                sha256:5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4
     ");
+
+    Ok(())
+}
+
+/// Repairing a missing marker alone does not upgrade the tool or its dependencies.
+#[test]
+fn tool_upgrade_lock_requested_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .with_env(EnvVars::UV_OFFLINE, "1");
+
+    context
+        .tool_install()
+        .args(["simple-launcher", "--no-index", "--find-links"])
+        .arg(context.workspace_root.join("test/links"))
+        .assert()
+        .success();
+
+    let tool = context.temp_dir.child("tools/simple-launcher");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let marker = site_packages.join("simple_launcher-0.1.0.dist-info/REQUESTED");
+    fs_err::remove_file(&marker)?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade().arg("simple-launcher"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    assert!(marker.is_file());
 
     Ok(())
 }
