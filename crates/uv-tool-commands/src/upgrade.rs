@@ -366,8 +366,14 @@ async fn upgrade_tool(
     defaults.no_build = receipt.no_build.or(defaults.no_build);
     defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
 
+    // A saved reset disables the environment's list just like a CLI reset.
+    // Older versions of `uvx` still compare the inactive package names.
     let receipt_lists = ToolReceiptLists::from_inputs(
-        args,
+        &ResolverInstallerOptions {
+            no_build: receipt.no_build,
+            no_binary: receipt.no_binary,
+            ..args.clone()
+        },
         environment_options,
         Some(&saved.receipt_lists),
         &defaults,

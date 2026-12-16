@@ -1651,6 +1651,46 @@ fn tool_upgrade_resets_inherited_wheel_ban() -> Result<()> {
     Ok(())
 }
 
+/// A saved reset outranks the environment, even when the upgrade doesn't
+/// repeat the flag. Older versions of `uvx` compare both inactive lists
+/// before running the installed wheel.
+#[test]
+fn tool_upgrade_preserves_lists_for_saved_resets() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str("no-binary = false")?;
+    context
+        .tool_install()
+        .args(["--offline", "--build"])
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    config.write_str(indoc! {r#"
+        no-build-package = ["b"]
+        no-binary-package = ["d"]
+    "#})?;
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "c")
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["a", "b"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["c", "d"]"#);
+    Ok(())
+}
+
 /// The first upgrade can leave `a` in both lists for older versions of `uvx`.
 /// The inactive entry from `--build` does not grant permission to override a
 /// new build ban the next time we upgrade.
