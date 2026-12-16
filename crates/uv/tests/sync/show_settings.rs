@@ -51,8 +51,10 @@ fn show_settings_returns_before_running_commands() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -188,8 +190,10 @@ fn pip_compile_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -403,8 +407,10 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -598,8 +604,10 @@ fn pip_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -794,8 +802,10 @@ fn lock_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -926,8 +936,10 @@ fn version_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -1073,8 +1085,10 @@ fn tool_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            tls_ca_stores: Bundled,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: Bundled,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -5139,12 +5153,12 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
         .args(["cache", "dir", "--show-settings"])
         .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: Bundled,
-    +        tls_ca_stores: System,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: System,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
@@ -5176,12 +5190,12 @@ fn tls_ca_store() {
         .args(["cache", "dir", "--show-settings"])
         .args(["--tls-ca-store", "system,bundled"]), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: Bundled,
-    +        tls_ca_stores: SystemAndBundled,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: SystemAndBundled,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
@@ -5215,12 +5229,12 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
         .arg("--show-settings"), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: Bundled,
-    +        tls_ca_stores: SystemAndBundled,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: SystemAndBundled,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
@@ -5255,12 +5269,12 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
         .arg("--show-settings"), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: System,
-    +        tls_ca_stores: SystemAndBundled,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: SystemAndBundled,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
@@ -5306,12 +5320,12 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     let project_selection = diff_uv_snapshot!(context.filters(), &bundled, add_shared_args(context.version())
         .arg("--show-settings"), @r#"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        tls_ca_stores: Bundled,
-    +        tls_ca_stores: System,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: System,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
