@@ -37,6 +37,7 @@ pub enum HintOrdering {
 pub struct Hint<'a> {
     message: Cow<'a, str>,
     ordering: HintOrdering,
+    wrap: bool,
 }
 
 impl<'a> Hint<'a> {
@@ -45,6 +46,7 @@ impl<'a> Hint<'a> {
         Self {
             message: message.into(),
             ordering: HintOrdering::default(),
+            wrap: true,
         }
     }
 
@@ -55,11 +57,20 @@ impl<'a> Hint<'a> {
         self
     }
 
+    /// Set whether a nested hint can wrap at word boundaries. Disable wrapping for
+    /// commands with literal backticks, which can be mistaken for the end of the command.
+    #[must_use]
+    pub fn with_wrapping(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
     /// Convert a borrowed hint to owned, extending its lifetime to `'static`.
     fn into_owned(self) -> Hint<'static> {
         Hint {
             message: Cow::Owned(self.message.into_owned()),
             ordering: self.ordering,
+            wrap: self.wrap,
         }
     }
 }
@@ -125,6 +136,7 @@ impl<'a> Hints<'a> {
     /// Extend with another set of hints, converting borrowed hints to owned.
     ///
     /// Duplicate messages retain their first insertion position and earliest ordering.
+    /// If either copy disables wrapping, the combined hint stays unwrapped.
     pub fn extend(&mut self, other: Hints<'_>) {
         for hint in other.0 {
             if let Some(existing) = self
@@ -133,6 +145,7 @@ impl<'a> Hints<'a> {
                 .find(|existing| existing.message == hint.message)
             {
                 existing.ordering = existing.ordering.min(hint.ordering);
+                existing.wrap &= hint.wrap;
             } else {
                 self.0.push(hint.into_owned());
             }
@@ -148,17 +161,23 @@ pub struct HintsIter<'h, 'a> {
     remaining: std::array::IntoIter<HintOrdering, 2>,
 }
 
-impl<'h> Iterator for HintsIter<'h, '_> {
-    type Item = &'h str;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'h, 'a> HintsIter<'h, 'a> {
+    fn next_hint(&mut self) -> Option<&'h Hint<'a>> {
         loop {
             if let Some(hint) = self.current.find(|hint| hint.ordering == self.ordering) {
-                return Some(hint.message.as_ref());
+                return Some(hint);
             }
             self.ordering = self.remaining.next()?;
             self.current = self.hints.iter();
         }
+    }
+}
+
+impl<'h> Iterator for HintsIter<'h, '_> {
+    type Item = &'h str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_hint().map(|hint| hint.message.as_ref())
     }
 }
 
@@ -406,8 +425,10 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
     }
 
     if nested_hints {
-        for hint in hints {
-            let wrapped = wrap_hint(hint, width, "  hint: ".len());
+        let mut hints = hints.iter();
+        while let Some(hint) = hints.next_hint() {
+            let width = if hint.wrap { width } else { None };
+            let wrapped = wrap_hint(&hint.message, width, "  hint: ".len());
             writeln!(&mut stream, "  {HintPrefix} {}", wrapped.trim())?;
         }
     } else if !hints.is_empty() {

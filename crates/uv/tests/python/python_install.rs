@@ -130,6 +130,35 @@ fn python_install() {
     bin_python.assert(predicate::path::missing());
 }
 
+/// A PowerShell escape inside a quoted path must not let the hint wrap inside the command.
+#[cfg(unix)]
+#[test]
+fn python_install_warn_path() {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_latest_python_versions()
+        .with_managed_python_dirs()
+        .with_empty_python_install_mirror();
+
+    let bin = context.temp_dir.child("$Alice Smith/Python bin");
+    // Leave room for the path in the warning, but force the hint to exceed the terminal width.
+    let columns = bin.path().as_os_str().len() + 40;
+    uv_snapshot!(context.filters(), context.python_install()
+        .arg("3.12")
+        .env(EnvVars::UV_PYTHON_BIN_DIR, bin.path())
+        .env(EnvVars::SHELL, "pwsh")
+        .env(EnvVars::COLUMNS, columns.to_string())
+        .env_remove(EnvVars::UV_NO_WRAP)
+        .env_remove(EnvVars::PATH), @r#"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.[LATEST] in [TIME]
+     + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
+    warning: `[TEMP_DIR]/$Alice Smith/Python bin` is not on your PATH
+      hint: To use installed Python executables, run `$env:PATH = "[TEMP_DIR]/`$Alice Smith/Python bin;$env:PATH"` or `uv python update-shell`
+    "#);
+}
+
 #[cfg(unix)]
 #[test]
 fn python_uninstall_removal_failure() -> anyhow::Result<()> {

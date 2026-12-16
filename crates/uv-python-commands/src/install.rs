@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{Concurrency, PythonUpgrade, PythonUpgradeSource};
-use uv_errors::Hints;
+use uv_errors::{Hint, Hints};
 use uv_fs::Simplified;
 use uv_platform::{Arch, Libc};
 use uv_preview::{Preview, PreviewFeature};
@@ -1294,36 +1294,30 @@ pub(crate) fn format_executables(
 }
 
 fn warn_if_not_on_path(bin: &Path) {
-    if !Shell::contains_path(bin) {
-        if let Some(shell) = Shell::from_env() {
-            if let Some(command) = shell.prepend_path(bin) {
-                if shell.supports_update() {
-                    warn_user!(
-                        "`{}` is not on your PATH. To use installed Python executables, run `{}` or `{}`.",
-                        bin.simplified_display().cyan(),
-                        command.green(),
-                        "uv python update-shell".green()
-                    );
-                } else {
-                    warn_user!(
-                        "`{}` is not on your PATH. To use installed Python executables, run `{}`.",
-                        bin.simplified_display().cyan(),
-                        command.green()
-                    );
-                }
-            } else {
-                warn_user!(
-                    "`{}` is not on your PATH. To use installed Python executables, add the directory to your PATH.",
-                    bin.simplified_display().cyan(),
-                );
-            }
-        } else {
-            warn_user!(
-                "`{}` is not on your PATH. To use installed Python executables, add the directory to your PATH.",
-                bin.simplified_display().cyan(),
-            );
-        }
+    if Shell::contains_path(bin) {
+        return;
     }
+
+    let hint = if let Some(shell) = Shell::from_env()
+        && let Some(command) = shell.prepend_path(bin)
+    {
+        let message = if shell.supports_update() {
+            format!(
+                "To use installed Python executables, run `{}` or `{}`",
+                command.green(),
+                "uv python update-shell".green()
+            )
+        } else {
+            format!(
+                "To use installed Python executables, run `{}`",
+                command.green()
+            )
+        };
+        Hint::new(message).with_wrapping(!command.contains('`'))
+    } else {
+        Hint::new("To use installed Python executables, add the directory to your PATH")
+    };
+    warn_user!("`{}` is not on your PATH", bin.simplified_display().cyan(); hint: hint);
 }
 
 /// Find the [`ManagedPythonInstallation`] corresponding to an executable link installed at the
