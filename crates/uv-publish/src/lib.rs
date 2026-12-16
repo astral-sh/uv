@@ -997,7 +997,8 @@ impl<'a> PublishSession<'a> {
             return Ok(false);
         };
 
-        // Avoid using the PyPI 10min default cache.
+        // A cached index response can predate the upload, so refresh this package before
+        // checking whether the file exists.
         let cache_refresh = (*cache)
             .clone()
             .with_refresh(Refresh::from_args(None, vec![filename.name().clone()]));
