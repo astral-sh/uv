@@ -79,7 +79,13 @@ fn write_warning_chain_with_options<C, W: fmt::Write>(
 /// A formatted warning with no underlying cause.
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct Warning<'a>(pub fmt::Arguments<'a>);
+pub struct Warning<'a>(fmt::Arguments<'a>);
+
+impl<'a> From<fmt::Arguments<'a>> for Warning<'a> {
+    fn from(args: fmt::Arguments<'a>) -> Self {
+        Self(args)
+    }
+}
 
 impl fmt::Display for Warning<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,7 +110,7 @@ macro_rules! __warn_user {
         use $crate::owo_colors::OwoColorize as _;
 
         $crate::$chain!(
-            &$crate::Warning(format_args!($($args)*)),
+            &$crate::Warning::from(format_args!($($args)*)),
             $crate::Hints::from($hint),
         )
     }};
