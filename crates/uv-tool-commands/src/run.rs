@@ -753,15 +753,6 @@ fn reusable_site_packages(
     requirement: &Requirement,
     options: ToolOptions,
 ) -> anyhow::Result<Option<SitePackages>> {
-    // Resolving a name again can select a different distribution. If the caller
-    // supplied a source, we can install it even when the metadata is unreadable.
-    if matches!(requirement.source, RequirementSource::Registry { .. })
-        && &options == receipt.options()
-        && receipt.build_defaults().rules.overrides.is_empty()
-    {
-        return SitePackages::from_environment(environment).map(Some);
-    }
-
     let (options, build) = options.split_package_options(&BTreeSet::new());
     let (saved, saved_build) = receipt
         .options()
@@ -771,8 +762,14 @@ fn reusable_site_packages(
         return Ok(None);
     }
 
-    let Ok(packages) = SitePackages::from_environment(environment) else {
-        return Ok(None);
+    // Resolving a bare name again can select a different distribution. Only
+    // fall back to a fresh install on a read error if the caller supplied a source.
+    let packages = match SitePackages::from_environment(environment) {
+        Ok(packages) => packages,
+        Err(err) if matches!(requirement.source, RequirementSource::Registry { .. }) => {
+            return Err(err);
+        }
+        Err(_) => return Ok(None),
     };
 
     // A less restrictive policy still permits every installed artifact,

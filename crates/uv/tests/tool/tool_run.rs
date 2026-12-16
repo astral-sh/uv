@@ -706,6 +706,18 @@ fn tool_run_ignores_incompatible_environment() -> Result<()> {
         "invalid",
     )?;
 
+    // Looking up this name again could select a different tool. Report the
+    // metadata error even though the environment adds a restriction.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-build-package", "unused"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
+        .arg("simple_launcher"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to read metadata from: [TEMP_DIR]/tools/simple-launcher/[PYTHON-LIB]/site-packages/simple_launcher-0.1.0.dist-info
+      cause: expected value at line 1 column 1
+    ");
+
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--link-mode", "copy", "--from"])
         .arg(&wheel)
