@@ -1139,8 +1139,8 @@ fn init_script_shebang() -> Result<()> {
     uv_snapshot!(context.filters(), context.init().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: If you execute script.py directly, it might ignore its inline metadata.
-    Consider replacing its shebang with: #!/usr/bin/env -S uv run --script
+    warning: If you execute `script.py` directly, it might ignore its inline metadata
+      hint: Consider replacing its shebang with `#!/usr/bin/env -S uv run --script`
     Initialized script at `script.py`
     ");
     let resulting_script = context.read("script.py");
