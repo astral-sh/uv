@@ -35,7 +35,7 @@ pub enum Error {
     Fmt(#[from] std::fmt::Error),
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
-    #[error("The environment is outdated; run `{}` to update the environment", "uv sync".cyan())]
+    #[error("The environment is outdated")]
     OutdatedEnvironment(Box<Changelog>),
 }
 
@@ -99,8 +99,11 @@ impl uv_errors::Hinted for Error {
             | Self::Hash(_)
             | Self::Io(_)
             | Self::Fmt(_)
-            | Self::Anyhow(_)
-            | Self::OutdatedEnvironment(_) => uv_errors::Hints::none(),
+            | Self::Anyhow(_) => uv_errors::Hints::none(),
+            Self::OutdatedEnvironment(_) => uv_errors::Hints::from(format!(
+                "Run `{}` to update the environment",
+                "uv sync".cyan()
+            )),
         }
     }
 }

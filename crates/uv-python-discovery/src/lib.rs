@@ -167,6 +167,7 @@ impl uv_errors::Hinted for Error {
         match self {
             Self::MissingPython(_, Some(hint)) => uv_errors::Hints::from(hint.to_string()),
             Self::Discovery(err) => err.hints(),
+            Self::MissingEnvironment(error) => error.hints(),
             _ => uv_errors::Hints::none(),
         }
     }

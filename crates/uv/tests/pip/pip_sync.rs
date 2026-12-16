@@ -144,7 +144,9 @@ fn missing_venv() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_sync().arg("requirements.txt").env_remove(EnvVars::VIRTUAL_ENV), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     ");
 
     assert!(predicates::path::missing().eval(&context.venv));
@@ -7080,7 +7082,9 @@ fn sync_missing_python_no_target() -> Result<()> {
         .arg("requirements.txt"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
     Ok(())
