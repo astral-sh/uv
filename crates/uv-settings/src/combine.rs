@@ -14,7 +14,7 @@ use uv_distribution_types::{
 };
 use uv_install_wheel::LinkMode;
 use uv_pypi_types::{SchemaConflicts, SupportedEnvironments};
-use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion};
+use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion, SystemPythonRequest};
 use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
 use uv_workspace::pyproject::ExtraBuildDependencies;
@@ -119,6 +119,7 @@ impl_combine_or!(SchemaConflicts);
 impl_combine_or!(String);
 impl_combine_or!(SupportedEnvironments);
 impl_combine_or!(SupportedVariantProperties);
+impl_combine_or!(SystemPythonRequest);
 impl_combine_or!(TargetTriple);
 impl_combine_or!(TorchMode);
 impl_combine_or!(TrustedPublishing);

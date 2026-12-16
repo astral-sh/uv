@@ -10,6 +10,7 @@ use uv_configuration::{
 };
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
 use uv_normalize::PackageName;
+use uv_python_types::SystemPythonRequest;
 use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
 use uv_warnings::owo_colors::OwoColorize;
 
@@ -62,19 +63,8 @@ pub(crate) struct SystemPythonArgs {
 }
 
 impl SystemPythonArgs {
-    pub(crate) fn resolve(self) -> anyhow::Result<SystemPython> {
-        flag(self.system, self.no_system, "system").map(SystemPython)
-    }
-}
-
-/// Whether to restrict Python discovery to system interpreters.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SystemPython(Option<bool>);
-
-impl SystemPython {
-    /// Return `None` to inherit the configured value. An explicit `--no-system` overrides it.
-    pub(crate) fn is_enabled(self) -> Option<bool> {
-        self.0
+    pub(crate) fn resolve(self) -> anyhow::Result<Option<SystemPythonRequest>> {
+        Ok(flag(self.system, self.no_system, "system")?.map(SystemPythonRequest::from))
     }
 }
 

@@ -14,7 +14,8 @@ use uv_installer::SitePackages;
 use uv_normalize::PackageName;
 use uv_python_discovery::find_environment;
 use uv_python_types::{
-    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
+    SystemPythonRequest, Target,
 };
 
 use crate::reporters::report_target_environment;
@@ -29,7 +30,7 @@ pub fn pip_freeze(
     strict: bool,
     dependency_metadata: &DependencyMetadata,
     python: Option<&str>,
-    system: bool,
+    system: SystemPythonRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     paths: Option<Vec<PathBuf>>,

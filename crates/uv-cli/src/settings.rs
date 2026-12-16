@@ -39,7 +39,8 @@ use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::SupportedEnvironments;
 use uv_python_types::{
-    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
+    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion,
+    SystemPythonRequest, Target,
 };
 use uv_redacted::SafeUrl;
 use uv_settings::{
@@ -1650,7 +1651,7 @@ pub struct PythonFindSettings {
     pub show_version: bool,
     pub resolve_links: bool,
     pub no_project: bool,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub python_downloads_json_url: Option<String>,
 }
 
@@ -1696,7 +1697,6 @@ impl PythonFindSettings {
             no_project,
             system: SystemPythonArgs { system, no_system }
                 .resolve()?
-                .is_enabled()
                 .unwrap_or_default(),
             python_downloads_json_url,
         })
@@ -3469,9 +3469,7 @@ impl PipCompileSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
                     no_deps: flag(no_deps, deps, "deps")?,
@@ -3602,9 +3600,7 @@ impl PipSyncSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3809,9 +3805,7 @@ impl PipInstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3877,9 +3871,7 @@ impl PipUninstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3934,9 +3926,7 @@ impl PipFreezeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -3992,9 +3982,7 @@ impl PipListSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4041,9 +4029,7 @@ impl PipShowSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4099,9 +4085,7 @@ impl PipTreeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
@@ -4137,9 +4121,7 @@ impl PipCheckSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     python_version,
                     python_platform,
                     ..PipOptions::default()
@@ -4323,6 +4305,19 @@ impl VenvSettings {
             compat_args: _,
         } = args;
 
+        let system = SystemPythonArgs { system, no_system }.resolve()?;
+        if let Some(system) = system {
+            if system.is_enabled() {
+                warn_user_once!(
+                    "The `--system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--no-managed-python`?"
+                );
+            } else {
+                warn_user_once!(
+                    "The `--no-system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--managed-python`?"
+                );
+            }
+        }
+
         // Resolve flags from CLI and environment variables.
         let seed = seed || environment.venv_seed.value == Some(true);
         let (clear, no_clear) = resolve_flag_pair(
@@ -4358,9 +4353,7 @@ impl VenvSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: SystemPythonArgs { system, no_system }
-                        .resolve()?
-                        .is_enabled(),
+                    system,
                     index_strategy,
                     keyring_provider,
                     exclude_newer,
@@ -4501,7 +4494,7 @@ pub struct PipSettings {
     pub index_options: PipIndexOptions,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub extras: ExtrasSpecification,
     pub groups: Vec<PipGroupName>,
     pub break_system_packages: bool,
