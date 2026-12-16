@@ -11,6 +11,7 @@ use uv_installer::{SitePackages, SitePackagesDiagnostic};
 use uv_python_discovery::find_environment;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonPreference, PythonRequest, PythonVersion,
+    SystemPythonRequest,
 };
 
 use crate::reporters::report_target_environment;
@@ -22,7 +23,7 @@ use uv_resolve_operations::{resolution_markers, resolution_tags};
 pub fn pip_check(
     python_arch: Option<PythonArchitecture>,
     python: Option<&str>,
-    system: bool,
+    system: SystemPythonRequest,
     python_version: Option<&PythonVersion>,
     python_platform: Option<&TargetTriple>,
     dependency_metadata: &DependencyMetadata,

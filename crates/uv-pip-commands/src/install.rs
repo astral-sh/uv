@@ -32,7 +32,7 @@ use uv_python_discovery::find_environment;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{
     EnvironmentPreference, Prefix, PythonArchitecture, PythonDownloads, PythonPreference,
-    PythonRequest, PythonVersion, Target,
+    PythonRequest, PythonVersion, SystemPythonRequest, Target,
 };
 use uv_requirements::{GroupsSpecification, RequirementsSource, RequirementsSpecification};
 use uv_resolver::{
@@ -65,12 +65,12 @@ use uv_resolve_operations::{resolution_markers, resolution_tags};
 pub struct ExternallyManagedError {
     message: String,
     root: PathBuf,
-    system: bool,
+    system: SystemPythonRequest,
 }
 
 impl Hinted for ExternallyManagedError {
     fn hints(&self) -> Hints<'_> {
-        if self.system {
+        if self.system.is_enabled() {
             Hints::from("Virtual environments were not considered due to the `--system` flag")
         } else {
             Hints::from("Consider creating a virtual environment, e.g., with `uv venv`")
@@ -127,7 +127,7 @@ pub async fn pip_install(
     exclude_newer: ExcludeNewer,
     sources: NoSources,
     python: Option<String>,
-    system: bool,
+    system: SystemPythonRequest,
     break_system_packages: bool,
     target: Option<Target>,
     prefix: Option<Prefix>,

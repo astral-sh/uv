@@ -10,6 +10,7 @@ use uv_configuration::{
 };
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
 use uv_normalize::PackageName;
+use uv_python_types::SystemPythonRequest;
 use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
 use uv_warnings::owo_colors::OwoColorize;
 
@@ -52,6 +53,22 @@ pub(crate) fn flag(yes: bool, no: bool, name: &str) -> anyhow::Result<Option<boo
                 format!("--no-{name}").green(),
             )));
         }
+    }
+}
+
+/// The `--system` and `--no-system` flags.
+///
+/// Each command defines these flags in `clap` to customize their help text and conflicts.
+/// For example, `uv venv` hides both flags and `uv python find` rejects them with `--script`.
+/// Commands use this type to share the resolution logic after parsing.
+pub(crate) struct SystemPythonArgs {
+    pub(crate) system: bool,
+    pub(crate) no_system: bool,
+}
+
+impl SystemPythonArgs {
+    pub(crate) fn resolve(self) -> anyhow::Result<Option<SystemPythonRequest>> {
+        Ok(flag(self.system, self.no_system, "system")?.map(SystemPythonRequest::from))
     }
 }
 

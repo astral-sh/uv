@@ -15,7 +15,8 @@ use uv_pep508::UnnamedRequirement;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_discovery::find_environment;
 use uv_python_types::{
-    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
+    SystemPythonRequest, Target,
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
 
@@ -28,7 +29,7 @@ pub async fn pip_uninstall(
     python_arch: Option<PythonArchitecture>,
     sources: &[RequirementsSource],
     python: Option<String>,
-    system: bool,
+    system: SystemPythonRequest,
     break_system_packages: bool,
     target: Option<Target>,
     prefix: Option<Prefix>,
