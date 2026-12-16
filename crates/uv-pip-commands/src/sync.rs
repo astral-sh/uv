@@ -446,7 +446,7 @@ pub async fn pip_sync(
             &groups,
             preferences,
             Some(site_packages.clone()),
-            &hasher,
+            hasher,
             &reinstall,
             &upgrade,
             Some(&tags),

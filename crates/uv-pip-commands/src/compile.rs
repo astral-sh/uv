@@ -576,7 +576,7 @@ pub async fn pip_compile(
         &groups,
         preferences,
         None,
-        &hasher,
+        hasher,
         &Reinstall::None,
         &upgrade,
         tags.as_deref(),
