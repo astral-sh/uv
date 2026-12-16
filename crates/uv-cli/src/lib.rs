@@ -821,6 +821,9 @@ pub struct PipNamespace {
 pub enum PipCommand {
     /// Compile a `requirements.in` file to a `requirements.txt` or `pylock.toml` file.
     #[command(
+        // Hide `--upgrade-group` from pip commands, but keep parsing it so we can
+        // report a dedicated error for the unsupported option.
+        mut_arg("upgrade_group", |arg| arg.hide(true)),
         after_help = "Use `uv help pip compile` for more details.",
         after_long_help = ""
     )]
@@ -842,6 +845,7 @@ pub enum PipCommand {
     Sync(Box<PipSyncArgs>),
     /// Install packages into an environment.
     #[command(
+        mut_arg("upgrade_group", |arg| arg.hide(true)),
         after_help = "Use `uv help pip install` for more details.",
         after_long_help = ""
     )]
@@ -7682,21 +7686,21 @@ mod tests {
 
     use super::{AuthCommand, Cli, Commands};
 
-    #[test_case("login")]
-    #[test_case("logout")]
-    #[test_case("token")]
-    fn auth_keyring_provider_hidden_from_help(subcommand: &str) {
+    #[test_case("auth", "login", "--keyring-provider")]
+    #[test_case("auth", "logout", "--keyring-provider")]
+    #[test_case("auth", "token", "--keyring-provider")]
+    #[test_case("pip", "compile", "--upgrade-group")]
+    #[test_case("pip", "install", "--upgrade-group")]
+    fn option_hidden_from_help(namespace: &str, subcommand: &str, option: &str) {
         let mut command = Cli::command();
-        let auth = command
-            .find_subcommand_mut("auth")
-            .expect("auth subcommand should exist");
-
-        let help = auth
+        let help = command
+            .find_subcommand_mut(namespace)
+            .expect("namespace should exist")
             .find_subcommand_mut(subcommand)
-            .expect("auth subcommand should exist")
+            .expect("subcommand should exist")
             .render_help()
             .to_string();
-        assert!(!help.contains("--keyring-provider"));
+        assert!(!help.contains(option));
     }
 
     #[test]
