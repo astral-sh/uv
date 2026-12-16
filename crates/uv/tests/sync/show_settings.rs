@@ -5043,7 +5043,7 @@ fn system_certs_cli_aliases_override_env() {
      }
     +
     +----- stderr -----
-    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead.
+    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store webpki` instead.
     ...
     "
     );
@@ -5058,7 +5058,7 @@ fn system_certs_cli_aliases_override_env() {
      }
     +
     +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead.
+    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=system` instead.
     ...
     "
     );
@@ -5138,7 +5138,7 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
      }
     +
     +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead.
+    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE=webpki` instead.
     ...
     ");
 
@@ -5295,7 +5295,7 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     user.write_str(r#"tls-ca-store = "webpki""#)?;
 
     let project_selection = diff_uv_snapshot!(context.filters(), &webpki, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+        .arg("--show-settings"), @r#"
     ...
          network_settings: NetworkSettings {
              connectivity: Online,
@@ -5311,9 +5311,9 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
      }
     +
     +----- stderr -----
-    +warning: The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead.
+    +warning: The `native-tls` setting is deprecated and will be removed in a future release. Use `tls-ca-store = "system"` instead.
     ...
-    ");
+    "#);
 
     system.write_str("system-certs = false")?;
     let mut command = add_shared_args(context.version());

@@ -304,10 +304,8 @@ pub struct TlsOptions {
     pub(crate) tls_ca_store: Option<TlsCaStores>,
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// See [`tls-ca-store`](#tls-ca-store) for how uv resolves conflicting settings.
+    /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
+    /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"webpki"`).
     #[option(
         default = "false",
         value_type = "bool",
@@ -319,13 +317,9 @@ pub struct TlsOptions {
     pub(crate) system_certs: Option<bool>,
     /// Whether to load TLS certificates from the platform's native certificate store.
     ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// (Deprecated: use `system-certs` instead.)
-    ///
-    /// See [`tls-ca-store`](#tls-ca-store) for how uv resolves conflicting settings.
-    #[deprecated(note = "use `system-certs` instead")]
+    /// Set [`tls-ca-store`](#tls-ca-store) to `"system"` in place of `native-tls = true`
+    /// or `"webpki"` in place of `native-tls = false`.
+    #[deprecated(note = "Use `tls-ca-store` instead.")]
     #[option(
         default = "false",
         value_type = "bool",
@@ -392,10 +386,12 @@ impl TlsOptions {
             TlsSetting::TlsCaStore => self.tls_ca_store,
             TlsSetting::SystemCerts => self.system_certs.map(TlsCaStores::from_system_certs),
             TlsSetting::NativeTls => {
+                let native_tls = self.native_tls?;
+                let store = if native_tls { "system" } else { "webpki" };
                 warn_user_once!(
-                    "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
+                    r#"The `native-tls` setting is deprecated and will be removed in a future release. Use `tls-ca-store = "{store}"` instead."#
                 );
-                self.native_tls.map(TlsCaStores::from_system_certs)
+                Some(TlsCaStores::from_system_certs(native_tls))
             }
         }
     }

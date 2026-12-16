@@ -397,17 +397,18 @@ fn resolve_tls_ca_stores(
 ) -> anyhow::Result<TlsCaStores> {
     if args.native_tls {
         warn_user_once!(
-            "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--system-certs` instead."
+            "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store system` instead."
         );
     }
     if args.no_native_tls {
         warn_user_once!(
-            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead."
+            "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--tls-ca-store webpki` instead."
         );
     }
-    if environment.native_tls.is_some() {
+    if let Some(native_tls) = environment.native_tls {
+        let store = if native_tls { "system" } else { "webpki" };
         warn_user_once!(
-            "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
+            "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_TLS_CA_STORE={store}` instead."
         );
     }
     let configured = workspace.and_then(|workspace| workspace.globals.tls.resolve());

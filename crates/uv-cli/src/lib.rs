@@ -210,16 +210,12 @@ pub struct GlobalArgs {
     )]
     pub color: Option<ColorChoice>,
 
-    /// (Deprecated: use `--system-certs` instead.) Whether to load TLS certificates from the
-    /// platform's native certificate store [env: UV_NATIVE_TLS=]
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this flag loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// This is equivalent to `--system-certs`.
+    /// (Deprecated: use `--tls-ca-store system` instead.) Load TLS certificates from the
+    /// system store [env: UV_NATIVE_TLS=]
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub native_tls: bool,
 
+    /// (Deprecated: use `--tls-ca-store webpki` instead.) Use bundled Mozilla root certificates.
     #[arg(global = true, long, overrides_with_all = ["native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub no_native_tls: bool,
 
