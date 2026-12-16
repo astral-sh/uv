@@ -316,7 +316,8 @@ impl HashStrategy {
                 continue;
             }
 
-            merge_hashes(&mut constraint_hashes, id, digests, requirement)?;
+            let existing = constraint_hashes.entry(id.clone()).or_default();
+            merge_hashes(existing, &id, digests, requirement)?;
         }
 
         // For each requirement, map from hash identity to allowed hashes.
@@ -376,7 +377,8 @@ impl HashStrategy {
             } else {
                 digests
             };
-            merge_hashes(&mut requirement_hashes, id, digests, requirement)?;
+            let existing = requirement_hashes.entry(id.clone()).or_default();
+            merge_hashes(existing, &id, digests, requirement)?;
         }
 
         // Requirements take precedence because each matching constraint is already applied.
@@ -613,29 +615,18 @@ fn parse_declared_hashes(
     Ok((digests, rejected))
 }
 
-/// Merge repeated hashes for a requirement or constraint into the hash map.
+/// Merge repeated declarations of the same kind for one distribution.
 fn merge_hashes(
-    hashes: &mut FxHashMap<VersionId, Vec<HashDigest>>,
-    id: VersionId,
+    existing: &mut Vec<HashDigest>,
+    id: &VersionId,
     incoming: Vec<HashDigest>,
     requirement: impl Display,
 ) -> Result<(), HashStrategyError> {
-    if incoming.is_empty() {
-        return Ok(());
+    if matches!(id, VersionId::ArchiveUrl { .. }) {
+        merge_digests(existing, &incoming, requirement)?;
+    } else if !incoming.is_empty() {
+        *existing = incoming;
     }
-
-    if !matches!(&id, VersionId::ArchiveUrl { .. }) {
-        hashes.insert(id, incoming);
-        return Ok(());
-    }
-
-    if let Some(existing) = hashes.get_mut(&id) {
-        return merge_digests(existing, &incoming, requirement);
-    }
-
-    let mut merged = Vec::new();
-    merge_digests(&mut merged, &incoming, requirement)?;
-    hashes.insert(id, merged);
     Ok(())
 }
 
