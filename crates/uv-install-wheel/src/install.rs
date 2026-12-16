@@ -12,10 +12,11 @@ use uv_pep440::Version;
 use uv_pypi_types::{DirectUrl, Metadata10};
 
 use crate::linker::{InstallState, LinkMode, link_wheel_files};
+use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
     LibKind, ValidatedWheel, WheelFile, dist_info_metadata, find_dist_info, install_data,
-    read_record, write_installer_metadata, write_record, write_script_entrypoints,
+    write_installer_metadata, write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
 
