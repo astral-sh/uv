@@ -708,7 +708,8 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            const SHORT_READ_LEN: usize = 251; // any small prime will do
+            // Use a size that leaves a partial read at each 64 KiB buffer boundary.
+            const SHORT_READ_LEN: usize = 251;
             let want = cmp::min(self.0.len(), buf.remaining());
             let take = cmp::min(want, SHORT_READ_LEN);
             buf.put_slice(&self.0[..take]);
