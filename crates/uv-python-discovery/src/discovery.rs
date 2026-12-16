@@ -309,7 +309,8 @@ fn python_executables_from_installed<'a>(
                 // Skip interpreter probing if we already know the version doesn't match.
                 let version_filter = move |entry: &WindowsPython| {
                     if let Some(found) = &entry.version {
-                        // Some distributions emit the patch version (example: `SysVersion: 3.9`)
+                        // A registry value like `SysVersion: 3.9` omits the patch number,
+                        // so defer patch matching until we query the interpreter.
                         if found.string.chars().filter(|c| *c == '.').count() == 1 {
                             version.matches_major_minor(found.major(), found.minor())
                         } else {
