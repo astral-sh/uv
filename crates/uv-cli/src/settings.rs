@@ -71,8 +71,8 @@ use crate::{
     HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs, RegistryClientArgs,
     ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
-        Flag, FlagSource, IntoPipOptions, check_conflicts, flag, resolve_flag, resolve_flag_pair,
-        resolver_installer_options, resolver_options, upgrade_options,
+        Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
+        resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
     },
 };
 
@@ -1694,7 +1694,10 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
-            system: flag(system, no_system, "system")?.unwrap_or_default(),
+            system: SystemPythonArgs { system, no_system }
+                .resolve()?
+                .is_enabled()
+                .unwrap_or_default(),
             python_downloads_json_url,
         })
     }
@@ -3466,7 +3469,9 @@ impl PipCompileSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
                     no_deps: flag(no_deps, deps, "deps")?,
@@ -3597,7 +3602,9 @@ impl PipSyncSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3802,7 +3809,9 @@ impl PipInstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3868,7 +3877,9 @@ impl PipUninstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     break_system_packages: flag(
                         break_system_packages,
                         no_break_system_packages,
@@ -3923,7 +3934,9 @@ impl PipFreezeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -3979,7 +3992,9 @@ impl PipListSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4026,7 +4041,9 @@ impl PipShowSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4082,7 +4099,9 @@ impl PipTreeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
@@ -4118,7 +4137,9 @@ impl PipCheckSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     python_version,
                     python_platform,
                     ..PipOptions::default()
@@ -4337,7 +4358,9 @@ impl VenvSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }
+                        .resolve()?
+                        .is_enabled(),
                     index_strategy,
                     keyring_provider,
                     exclude_newer,

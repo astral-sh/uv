@@ -55,6 +55,29 @@ pub(crate) fn flag(yes: bool, no: bool, name: &str) -> anyhow::Result<Option<boo
     }
 }
 
+/// The `--system` and `--no-system` flags, which have command-specific help and conflicts.
+pub(crate) struct SystemPythonArgs {
+    pub(crate) system: bool,
+    pub(crate) no_system: bool,
+}
+
+impl SystemPythonArgs {
+    pub(crate) fn resolve(self) -> anyhow::Result<SystemPython> {
+        flag(self.system, self.no_system, "system").map(SystemPython)
+    }
+}
+
+/// Whether to restrict Python discovery to system interpreters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SystemPython(Option<bool>);
+
+impl SystemPython {
+    /// Return `None` to inherit the configured value. An explicit `--no-system` overrides it.
+    pub(crate) fn is_enabled(self) -> Option<bool> {
+        self.0
+    }
+}
+
 /// The source of a boolean flag value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlagSource {
