@@ -21,7 +21,7 @@ use uv_distribution_types::{
 };
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
-use uv_pep508::{MarkerEnvironment, RequirementOrigin};
+use uv_pep508::{MarkerEnvironment, MarkerTree, RequirementOrigin};
 use uv_platform_tags::Tags;
 use uv_pypi_types::Conflicts;
 use uv_requirements::{
@@ -98,6 +98,8 @@ pub struct ResolveResult {
     pub resolution: ResolverOutput,
     /// The hash strategy to use when installing the resolved distributions.
     pub hasher: HashStrategy,
+    /// Markers on direct requirements skipped before name discovery.
+    pub omitted_markers: Vec<MarkerTree>,
 }
 
 /// Resolve a set of requirements, similar to running `pip compile`.
@@ -140,13 +142,18 @@ pub async fn resolve(
     )
     .with_recorder(recorder.clone());
 
+    let mut omitted_markers = Vec::new();
     // An override can replace a requirement's marker once its name is known.
     if overrides.is_empty() && lowered_overrides.is_empty() {
-        requirements.retain(|spec| match &spec.requirement {
-            UnresolvedRequirement::Named(_) => true,
-            UnresolvedRequirement::Unnamed(requirement) => {
-                resolver_env.includes_root(requirement.marker, &python_requirement)
+        requirements.retain(|spec| {
+            if let UnresolvedRequirement::Unnamed(requirement) = &spec.requirement
+                && !resolver_env.includes_root(requirement.marker, &python_requirement)
+            {
+                // The marker still limits the environments reported by `--emit-marker-expression`.
+                omitted_markers.push(requirement.marker);
+                return false;
             }
+            true
         });
     }
 
@@ -370,7 +377,11 @@ pub async fn resolve(
 
     logger.on_complete(resolution.len(), start, printer)?;
 
-    Ok(ResolveResult { resolution, hasher })
+    Ok(ResolveResult {
+        resolution,
+        hasher,
+        omitted_markers,
+    })
 }
 
 /// Report any diagnostics on resolved distributions.

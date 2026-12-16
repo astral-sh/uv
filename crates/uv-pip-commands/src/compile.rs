@@ -559,7 +559,11 @@ pub async fn pip_compile(
         .build();
 
     // Resolve the requirements.
-    let ResolveResult { mut resolution, .. } = uv_resolve_operations::resolve(
+    let ResolveResult {
+        mut resolution,
+        omitted_markers,
+        ..
+    } = uv_resolve_operations::resolve(
         requirements,
         constraints,
         overrides,
@@ -629,8 +633,11 @@ pub async fn pip_compile(
         PipCompileFormat::RequirementsTxt => {
             if include_marker_expression {
                 if let Some(marker_env) = resolver_env.marker_environment() {
-                    let relevant_markers =
-                        resolution.marker_tree(top_level_index.distributions(), marker_env)?;
+                    let relevant_markers = resolution.marker_tree(
+                        top_level_index.distributions(),
+                        marker_env,
+                        &omitted_markers,
+                    )?;
                     if let Some(relevant_markers) = relevant_markers.contents() {
                         writeln!(
                             writer,

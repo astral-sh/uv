@@ -179,9 +179,8 @@ impl ResolverOutput {
 
     /// Return the marker tree specific to this resolution.
     ///
-    /// This accepts an in-memory-index and marker environment, all
-    /// of which should be the same values given to the resolver that produced
-    /// this graph.
+    /// Use the index and marker environment from resolution. Include the markers
+    /// of any direct requirements omitted before name discovery.
     ///
     /// The marker tree returned corresponds to an expression that, when true,
     /// this resolution is guaranteed to be correct. Note though that it's
@@ -201,6 +200,7 @@ impl ResolverOutput {
         &self,
         index: &DistributionMetadataIndex,
         marker_env: &MarkerEnvironment,
+        omitted_markers: &[MarkerTree],
     ) -> Result<MarkerTree, Box<ParsedUrlError>> {
         use uv_pep508::{
             CanonicalMarkerValueString, CanonicalMarkerValueVersion, MarkerExpression,
@@ -297,6 +297,9 @@ impl ResolverOutput {
                 .apply(DependencyModifierScope::Global, self.requirements.iter()),
         ) {
             add_marker_params_from_tree(direct_req.marker, &mut seen_marker_values);
+        }
+        for &marker in omitted_markers {
+            add_marker_params_from_tree(marker, &mut seen_marker_values);
         }
 
         // Generate the final marker expression as a conjunction of
