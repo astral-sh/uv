@@ -107,9 +107,10 @@ impl ProjectEnvironmentSelection {
                 ActiveEnvironment::Ignore => {}
                 ActiveEnvironment::Warn if !matches_project => {
                     warn_user_once!(
-                        "`VIRTUAL_ENV={}` does not match the project environment path `{}` and will be ignored; use `--active` to target the active environment instead",
+                        "`VIRTUAL_ENV={}` does not match the project environment path `{}` and will be ignored",
                         from_virtual_env.user_display(),
-                        project_environment_path.user_display()
+                        project_environment_path.user_display();
+                        hint: "Use `--active` to target the active environment instead.",
                     );
                 }
                 ActiveEnvironment::Warn => {}

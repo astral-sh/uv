@@ -4604,7 +4604,8 @@ fn edit_no_sync_active_environment_mismatch() -> Result<()> {
         .env(EnvVars::VIRTUAL_ENV, "active"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=active` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=active` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead.
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
