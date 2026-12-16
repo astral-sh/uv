@@ -2770,7 +2770,7 @@ impl std::fmt::Display for PackageRange<'_> {
         }
         for (lower, upper) in &segments {
             if segments.len() > 1 {
-                write!(f, "\n    ")?;
+                write!(f, "\n- ")?;
             }
             match (lower, upper) {
                 (Bound::Unbounded, Bound::Unbounded) => match self.kind {

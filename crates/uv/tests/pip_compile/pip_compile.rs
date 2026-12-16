@@ -4029,9 +4029,9 @@ fn compile_yanked_version_indirect() -> Result<()> {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because attrs==21.1.0 was yanked (reason: Installable but not importable on Python 3.4) and only the following versions of attrs are available:
-                 attrs<=20.3.0
-                 attrs==21.1.0
-                 attrs>=21.2.0
+             - attrs<=20.3.0
+             - attrs==21.1.0
+             - attrs>=21.2.0
              we can conclude that attrs>20.3.0,<21.2.0 cannot be used.
              And because you require attrs>20.3.0,<21.2.0, we can conclude that your requirements are unsatisfiable.
     "
@@ -16817,8 +16817,8 @@ fn invalid_platform() -> Result<()> {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because open3d<=0.15.2 has no wheels with a matching Python ABI tag (e.g., `cp310`) and only the following versions of open3d are available:
-                 open3d<=0.15.2
-                 open3d>=0.16.0
+             - open3d<=0.15.2
+             - open3d>=0.16.0
              we can conclude that open3d<0.16.0 cannot be used.
              And because open3d>=0.16.0 has no wheels with a matching platform tag (e.g., `manylinux_2_17_x86_64`) and you require open3d, we can conclude that your requirements are unsatisfiable.
 

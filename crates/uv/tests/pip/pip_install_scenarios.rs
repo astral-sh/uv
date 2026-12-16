@@ -345,8 +345,8 @@ fn dependency_excludes_non_contiguous_range_of_compatible_versions() {
     error: No solution found when resolving dependencies
       cause: Because a<=1.0.0 depends on b==1.0.0 and c<=1.0.0 depends on a<2.0.0, we can conclude that c<=1.0.0 depends on b==1.0.0.
              And because c>=2.0.0 depends on a>=3.0.0 and a>=3.0.0 depends on b==3.0.0, we can conclude that all versions of c depend on one of:
-                 b<=1.0.0
-                 b>=3.0.0
+             - b<=1.0.0
+             - b>=3.0.0
 
              And because you require b>=2.0.0,<3.0.0 and c, we can conclude that your requirements are unsatisfiable.
     ");
@@ -423,8 +423,8 @@ fn dependency_excludes_range_of_compatible_versions() {
     error: No solution found when resolving dependencies
       cause: Because a<=1.0.0 depends on b==1.0.0 and c<=1.0.0 depends on a<2.0.0, we can conclude that c<=1.0.0 depends on b==1.0.0.
              And because c>=2.0.0 depends on a>=3.0.0 and a>=3.0.0 depends on b==3.0.0, we can conclude that all versions of c depend on one of:
-                 b<=1.0.0
-                 b>=3.0.0
+             - b<=1.0.0
+             - b>=3.0.0
 
              And because you require b>=2.0.0,<3.0.0 and c, we can conclude that your requirements are unsatisfiable.
     ");
@@ -475,15 +475,15 @@ fn excluded_only_compatible_version() {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because a<=1.0.0 depends on b==1.0.0 and a>=3.0.0 depends on b==3.0.0, we can conclude that all of:
-                 a<=1.0.0
-                 a>=3.0.0
+             - a<=1.0.0
+             - a>=3.0.0
              depend on one of:
-                 b==1.0.0
-                 b==3.0.0
+             - b==1.0.0
+             - b==3.0.0
 
              And because you require one of:
-                 a<2.0.0
-                 a>2.0.0
+             - a<2.0.0
+             - a>2.0.0
              and b>=2.0.0,<3.0.0, we can conclude that your requirements are unsatisfiable.
     ");
 
@@ -516,8 +516,8 @@ fn excluded_only_version() {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because only a==1.0.0 is available and you require one of:
-                 a<1.0.0
-                 a>1.0.0
+             - a<1.0.0
+             - a>1.0.0
              we can conclude that your requirements are unsatisfiable.
     ");
 
@@ -4201,15 +4201,15 @@ fn python_greater_than_current_excluded() {
     error: No solution found when resolving dependencies
       cause: Because the current Python version (3.9.[X]) does not satisfy Python>=3.10 and a==2.0.0 depends on Python>=3.10, we can conclude that a==2.0.0 cannot be used.
              And because only the following versions of a are available:
-                 a<=2.0.0
-                 a>=3.0.0
+             - a<=2.0.0
+             - a>=3.0.0
              we can conclude that a>=2.0.0,<3.0.0 cannot be used. (1)
 
              Because the current Python version (3.9.[X]) does not satisfy Python>=3.11 and a==3.0.0 depends on Python>=3.11, we can conclude that a==3.0.0 cannot be used.
              And because we know from (1) that a>=2.0.0,<3.0.0 cannot be used, we can conclude that a>=2.0.0,<=3.0.0 cannot be used.
              And because only the following versions of a are available:
-                 a<=3.0.0
-                 a>=4.0.0
+             - a<=3.0.0
+             - a>=4.0.0
              we can conclude that a>=2.0.0,<4.0.0 cannot be used. (2)
 
              Because the current Python version (3.9.[X]) does not satisfy Python>=3.12 and a==4.0.0 depends on Python>=3.12, we can conclude that a==4.0.0 cannot be used.
@@ -4932,8 +4932,8 @@ fn package_only_yanked_in_range() {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because a==1.0.0 was yanked and only the following versions of a are available:
-                 a<=0.1.0
-                 a==1.0.0
+             - a<=0.1.0
+             - a==1.0.0
              we can conclude that a>0.1.0 cannot be used.
              And because you require a>0.1.0, we can conclude that your requirements are unsatisfiable.
     ");
@@ -5114,8 +5114,8 @@ fn transitive_package_only_yanked_in_range() {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because b==1.0.0 was yanked and only the following versions of b are available:
-                 b<=0.1
-                 b==1.0.0
+             - b<=0.1
+             - b==1.0.0
              we can conclude that b>0.1 cannot be used.
              And because all versions of a depend on b>0.1 and you require a, we can conclude that your requirements are unsatisfiable.
     ");
