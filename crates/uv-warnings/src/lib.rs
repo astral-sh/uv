@@ -76,10 +76,57 @@ fn write_warning_chain_with_options<C, W: fmt::Write>(
     )
 }
 
+/// A formatted warning with no underlying cause.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Warning<'a>(fmt::Arguments<'a>);
+
+impl<'a> From<fmt::Arguments<'a>> for Warning<'a> {
+    fn from(args: fmt::Arguments<'a>) -> Self {
+        Self(args)
+    }
+}
+
+impl fmt::Display for Warning<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_fmt(self.0)
+    }
+}
+
+impl Error for Warning<'_> {}
+
+// Split off the hint without parsing the format arguments as Rust expressions.
+// `format_args!` accepts named arguments like `type = "wheel"` that aren't expressions.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __warn_user {
+    ($plain:ident, $chain:ident, [$($args:tt)*]) => {
+        $crate::$plain!(@plain $($args)*)
+    };
+    ($plain:ident, $chain:ident, [$($args:tt)*] ; hint: $hint:expr $(,)?) => {{
+        use $crate::owo_colors::OwoColorize as _;
+
+        $crate::$chain!(
+            &$crate::Warning::from(format_args!($($args)*)),
+            $crate::Hints::from($hint),
+        )
+    }};
+    ($plain:ident, $chain:ident, [$($args:tt)*] $next:tt $($rest:tt)*) => {
+        $crate::__warn_user!($plain, $chain, [$($args)* $next] $($rest)*)
+    };
+}
+
 /// Warn a user, if warnings are enabled.
+///
+/// Use `; hint:` to attach a suggestion to the warning. The hint can be a string or [`Hints`].
+///
+/// ```
+/// # let path = "requirements.txt";
+/// uv_warnings::warn_user!("Ignoring an option in `{path}`"; hint: "Pass it on the command line");
+/// ```
 #[macro_export]
 macro_rules! warn_user {
-    ($($arg:tt)*) => {{
+    (@plain $($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
 
@@ -89,6 +136,9 @@ macro_rules! warn_user {
             eprintln!("{}{} {formatted}", "warning".yellow().bold(), ":".bold());
         }
     }};
+    ($($arg:tt)*) => {
+        $crate::__warn_user!(warn_user, warn_user_with_chain, [] $($arg)*)
+    };
 }
 
 /// Warn a user with an error and its cause chain, if warnings are enabled.
@@ -122,10 +172,10 @@ macro_rules! warn_user_with_chain {
 pub static WARNINGS: LazyLock<Mutex<FxHashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// Warn a user once, if warnings are enabled, with uniqueness determined by the content of the
-/// message.
+/// message and any hints. Accepts the same arguments as [`warn_user!`].
 #[macro_export]
 macro_rules! warn_user_once {
-    ($($arg:tt)*) => {{
+    (@plain $($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
 
@@ -138,6 +188,9 @@ macro_rules! warn_user_once {
             }
         }
     }};
+    ($($arg:tt)*) => {
+        $crate::__warn_user!(warn_user_once, warn_user_once_with_chain, [] $($arg)*)
+    };
 }
 
 /// Warn a user once with an error and its cause chain, if warnings are enabled.
@@ -242,6 +295,39 @@ mod tests {
           hint: Try another backend.
         ");
         Ok(())
+    }
+
+    #[test]
+    fn warn_user_with_keyword_arguments() {
+        warn_user!("Ignoring `{type}`", type = "wheel");
+        warn_user_once!("Ignoring `{}` of type `{type}`", "demo", type = "wheel");
+    }
+
+    #[test]
+    fn warn_user_with_named_arguments_and_hint() {
+        warn_user!(
+            "Ignoring `{path}`", path = "requirements.txt".cyan();
+            hint: "Pass the option on the command line",
+        );
+        warn_user_once!(
+            "Ignoring `{}` in `{path}`", "--pre".green(), path = "requirements.txt";
+            hint: "Pass the option on the command line",
+        );
+    }
+
+    #[test]
+    fn warn_user_skips_disabled_arguments() {
+        disable();
+        let mut evaluations = 0;
+        let mut evaluate = || {
+            evaluations += 1;
+            "unused"
+        };
+
+        warn_user!("{}", evaluate().cyan(); hint: evaluate());
+        warn_user_once!("{}", evaluate().green(); hint: evaluate());
+
+        assert_eq!(evaluations, 0);
     }
 
     #[test]
