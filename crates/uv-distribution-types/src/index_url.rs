@@ -56,6 +56,17 @@ impl IndexUrl {
         Ok(Self::from(url))
     }
 
+    /// Resolve a local index against `root_dir` using the original path, since parsing
+    /// may have made it absolute in a different working directory.
+    pub fn relative_to(self, root_dir: &Path) -> Result<Self, IndexUrlError> {
+        if let Self::Path(ref url) = self
+            && let Some(given) = url.given()
+        {
+            return Self::parse(given, Some(root_dir));
+        }
+        Ok(self)
+    }
+
     /// Return whether this URL and `other` refer to the same package index.
     pub(crate) fn is_same_index(&self, other: &Self) -> bool {
         RealmRef::from(self.url()) == RealmRef::from(other.url())
