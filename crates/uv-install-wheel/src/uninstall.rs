@@ -10,7 +10,7 @@ use uv_fs::write_atomic_sync;
 use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
-use crate::wheel::read_record;
+use crate::record::read_record;
 use crate::{Error, FormatError, Layout};
 
 /// Uninstall the wheel represented by the given `.dist-info` directory.
