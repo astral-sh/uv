@@ -10,6 +10,7 @@ use std::path::Path;
 
 use tracing::debug;
 use uv_fs::PhysicalSpaceError;
+use uv_fs::cachedir::has_cachedir_tag;
 
 use crate::CleanReporter;
 
@@ -224,12 +225,16 @@ impl Removal {
 
             let entry = entry?;
 
-            // Waiters need the same lock, and future clean operations need the cache tag.
-            if preserve_cache_root
-                && entry.depth() == 1
-                && (entry.file_name() == ".lock" || entry.file_name() == "CACHEDIR.TAG")
-            {
-                continue;
+            if preserve_cache_root && entry.depth() == 1 {
+                // Waiters need the same lock.
+                if entry.file_name() == ".lock" {
+                    continue;
+                }
+                // Cache initialization only creates missing tags. Remove invalid tags so they
+                // can be recreated, but keep unreadable tags since they may still be valid.
+                if entry.file_name() == "CACHEDIR.TAG" && has_cachedir_tag(&path).unwrap_or(true) {
+                    continue;
+                }
             }
 
             if entry.file_type().is_symlink() && {
