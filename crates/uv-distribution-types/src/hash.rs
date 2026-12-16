@@ -12,19 +12,20 @@ pub struct ExpectedHashes<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashCheck<'a> {
     Any(&'a [HashDigest]),
+    Locked(&'a [HashDigest]),
     All(&'a [HashDigest]),
 }
 
 impl HashCheck<'_> {
     fn digests(&self) -> &[HashDigest] {
         match self {
-            Self::Any(digests) | Self::All(digests) => digests,
+            Self::Any(digests) | Self::Locked(digests) | Self::All(digests) => digests,
         }
     }
 
     fn satisfied_by(&self, predicate: impl Fn(&HashDigest) -> bool) -> bool {
         match self {
-            Self::Any(digests) => digests.iter().any(predicate),
+            Self::Any(digests) | Self::Locked(digests) => digests.iter().any(predicate),
             Self::All(digests) => !digests.is_empty() && digests.iter().all(predicate),
         }
     }
@@ -42,6 +43,41 @@ impl<'a> ExpectedHashes<'a> {
         Self {
             checks: Arc::from([HashCheck::Any(digests)]),
         }
+    }
+
+    /// Restrict a registry file to the digests recorded by a previous resolution.
+    pub fn locked(digests: &'a [HashDigest]) -> Self {
+        Self {
+            checks: Arc::from([HashCheck::Locked(digests)]),
+        }
+    }
+
+    /// A locked digest leaves the index integrity check in effect. Explicit hashes
+    /// take precedence except when downloading through a proxy.
+    #[must_use]
+    pub fn index_requirement(&self, is_proxy: bool, advertised: &'a [HashDigest]) -> Self {
+        if is_proxy && advertised.is_empty() {
+            // A proxy without index hashes must still pass the caller's checks on cache hits.
+            return self.clone();
+        }
+        if !advertised.is_empty()
+            && (is_proxy
+                || self
+                    .checks
+                    .iter()
+                    .all(|check| matches!(check, HashCheck::Locked(_))))
+        {
+            Self::all(advertised)
+        } else {
+            Self::none()
+        }
+    }
+
+    /// Check a download or a cached file against every applicable requirement.
+    #[must_use]
+    pub fn with_index(&self, is_proxy: bool, advertised: &'a [HashDigest]) -> Self {
+        self.index_requirement(is_proxy, advertised)
+            .and(self.clone())
     }
 
     /// Match every digest. An empty list rejects the archive.
@@ -78,6 +114,13 @@ impl<'a> ExpectedHashes<'a> {
 
     fn iter(&self) -> impl Iterator<Item = &HashDigest> {
         self.checks.iter().flat_map(HashCheck::digests)
+    }
+
+    /// Whether one recorded digest is insufficient to represent these checks.
+    pub fn requires_multiple_digests(&self) -> bool {
+        self.iter()
+            .next()
+            .is_some_and(|digest| !self.matches(std::slice::from_ref(digest)))
     }
 
     /// Return the expected digests used for validation.

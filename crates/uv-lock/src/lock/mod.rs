@@ -40,7 +40,7 @@ use uv_distribution_types::{
     MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
     PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
-    StaticMetadata, ToUrlError, UrlString, VersionId,
+    StaticMetadata, ToUrlError, UrlString, VersionId, parse_url_hashes,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
@@ -66,7 +66,7 @@ use uv_resolver_types::{
     ResolutionGraphNode, ResolverOutput, UniversalMarker,
 };
 use uv_small_str::SmallString;
-use uv_types::{BuildContext, HashStrategy};
+use uv_types::{BuildContext, HashStrategy, LockedArtifacts};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::dependency_groups::{DependencyGroupError, FlatDependencyGroups};
 use uv_workspace::{Editability, WorkspaceMember};
@@ -3147,17 +3147,13 @@ impl Lock {
         upgrade_packages
     }
 
-    /// Return a [`HashStrategy`] that verifies artifacts recorded in this lockfile.
-    ///
-    /// Registry hashes apply to package names and versions; direct archive hashes apply to URLs
-    /// or paths. Packages in `excluded_packages` are skipped. This strategy does not generate hashes.
-    pub fn hash_strategy(
+    /// Collect the exact artifacts in this lock, excluding packages being upgraded.
+    pub fn locked_artifacts(
         &self,
         root: &Path,
         excluded_packages: &FxHashSet<PackageName>,
-    ) -> Result<HashStrategy, LockError> {
-        let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
-
+    ) -> Result<LockedArtifacts, LockError> {
+        let mut locked = LockedArtifacts::default();
         for package in &self.packages {
             if excluded_packages.contains(package.name()) {
                 continue;
@@ -3167,8 +3163,22 @@ impl Lock {
                     let Some(version) = &package.id.version else {
                         continue;
                     };
+                    if let Ok(Some(index)) = package.index(root) {
+                        let wheels = package.wheels.iter().filter_map(|wheel| {
+                            Some((wheel.filename.clone(), wheel.hash.clone()?))
+                        });
+                        let sdist = package
+                            .sdist
+                            .as_ref()
+                            .and_then(|sdist| sdist.hash())
+                            .cloned();
+                        locked.insert_registry(package.name(), version, &index, wheels, sdist);
+                        continue;
+                    }
+                    // Lock validation can recover from an invalid registry URL.
+                    // Retain the release hashes even if we cannot identify the index.
                     (
-                        VersionId::from_registry(package.id.name.clone(), version.clone()),
+                        VersionId::from_registry(package.name().clone(), version.clone()),
                         package.hashes(),
                     )
                 }
@@ -3191,19 +3201,9 @@ impl Lock {
             if package_hashes.is_empty() {
                 continue;
             }
-            let digests = hashes.entry(id).or_default();
-            for hash in package_hashes {
-                if !digests.contains(&hash) {
-                    digests.push(hash);
-                }
-            }
+            locked.insert(id, package_hashes);
         }
-
-        if hashes.is_empty() {
-            Ok(HashStrategy::default())
-        } else {
-            Ok(HashStrategy::verify(Arc::new(hashes)))
-        }
+        Ok(locked)
     }
 
     /// Return whether every registry artifact in the lockfile has a hash using its index's
@@ -4098,6 +4098,7 @@ impl Lock {
         dependency_groups: BTreeMap<GroupName, Box<[Requirement]>>,
         source_requirements: &DependencySources<'_>,
         modifiers: &DependencyModifiers,
+        hasher: &HashStrategy,
         package_requires_python: Option<&VersionSpecifiers>,
         package_version: Option<&Version>,
         package: &Package,
@@ -4118,6 +4119,16 @@ impl Lock {
                 _ => None,
             })
             .collect::<Vec<_>>();
+
+        if let Some(requirement) = requires_dist
+            .iter()
+            .chain(dependency_groups.values().flatten())
+            .find(|requirement| !hasher.matches_locked_hashes(requirement))
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedRequirementHashes(requirement.name.clone()),
+            ));
+        }
 
         let normalizer = RequirementNormalizer::new(root, &self.requires_python);
 
@@ -4746,6 +4757,14 @@ impl Lock {
                     .chain(dependency_groups.values().flatten()),
             )
             .collect::<Vec<_>>();
+        if let Some(requirement) = root_requirements
+            .iter()
+            .find(|requirement| !hasher.matches_locked_hashes(requirement))
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedRequirementHashes(requirement.name.clone()),
+            ));
+        }
         let dependency_sources = if allow_missing_package_metadata {
             Box::pin(self.collect_dependency_sources(
                 normalized_constraints,
@@ -5017,6 +5036,7 @@ impl Lock {
                             metadata.dependency_groups,
                             &dependency_sources,
                             &dependency_modifiers,
+                            hasher,
                             requires_python.as_ref(),
                             Some(version),
                             package,
@@ -5086,6 +5106,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -5153,6 +5174,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         requires_python.as_ref(),
                         None,
                         package,
@@ -5219,6 +5241,7 @@ impl Lock {
                         metadata.dependency_groups,
                         &dependency_sources,
                         &dependency_modifiers,
+                        hasher,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -6402,6 +6425,9 @@ pub enum LockSatisfactionError {
         name = .0.cyan(), current = .2.cyan(), locked = .1.cyan(),
     )]
     MismatchedVersion(PackageName, Version, Version),
+    /// A URL fragment declares a digest the lockfile cannot confirm.
+    #[error("The archive hashes for `{0}` have changed")]
+    MismatchedRequirementHashes(PackageName),
     /// The lockfile uses a different set of requirements.
     #[error("Requirements {}", set_difference(.0, .1))]
     MismatchedRequirements(BTreeSet<Requirement>, BTreeSet<Requirement>),
@@ -8081,6 +8107,23 @@ impl PackageMetadata {
         // Apply the path policy to the cloned requirements so shared metadata remains unchanged.
         let relative_requirement = |requirement: &Requirement| {
             let mut requirement = requirement.clone();
+            // Direct requirements serialize the archive location and subdirectory.
+            // Keep the same representation in memory so two hashes of the same
+            // archive compare equal to the single requirement read from disk.
+            if let RequirementSource::Url {
+                location,
+                subdirectory,
+                ext,
+                url,
+            } = &mut requirement.source
+                && parse_url_hashes(url).is_some()
+            {
+                *url = VerbatimUrl::from_url(SafeUrl::from(ParsedArchiveUrl {
+                    url: location.as_url().clone(),
+                    subdirectory: subdirectory.clone(),
+                    ext: *ext,
+                }));
+            }
             match package_role {
                 PackageRole::Project | PackageRole::WorkspaceMember => {
                     requirement.set_force_relative(false);
@@ -11336,9 +11379,10 @@ wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae
         )
         .expect("valid lock");
         let root = std::env::current_dir().expect("current directory");
-        let hasher = lock
-            .hash_strategy(&root, &FxHashSet::default())
-            .expect("valid source paths");
+        let hasher = HashStrategy::default().with_locked(
+            lock.locked_artifacts(&root, &FxHashSet::default())
+                .expect("valid source paths"),
+        );
         let digest = HashDigest::from_str(
             "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb",
         )

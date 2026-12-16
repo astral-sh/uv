@@ -2219,6 +2219,202 @@ fn build_requirement_hash_on_prerelease_python() -> Result<()> {
     Ok(())
 }
 
+/// Both builds add the same URL hash to the build constraints. They can
+/// reuse the prepared backend wheel even when the HTTP cache cannot store it.
+#[tokio::test]
+async fn build_reuses_backend_with_matching_url_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let backend = indoc! {r#"
+        from pathlib import Path
+
+        def build_sdist(sdist_directory, config_settings=None):
+            filename = "demo-1.0.tar.gz"
+            Path(sdist_directory, filename).touch()
+            return filename
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            filename = "demo-1.0-py3-none-any.whl"
+            Path(wheel_directory, filename).touch()
+            return filename
+    "#};
+    let (filename, wheel) = WheelBuilder::new(&"shared".parse()?, &"1.0".parse()?)
+        .files(&[("shared/backend.py", backend)])
+        .build();
+    let server = MockServer::start().await;
+    let response = ResponseTemplate::new(200).insert_header("Cache-Control", "max-age=3600");
+    Mock::given(path("/simple/shared/"))
+        .respond_with(response.clone().set_body_raw(
+            format!(r#"<a href="/{filename}" data-core-metadata="true">{filename}</a>"#),
+            "text/html",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{filename}.metadata")))
+        .respond_with(
+            response.set_body_string("Metadata-Version: 2.3\nName: shared\nVersion: 1.0\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{filename}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_bytes(wheel),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let local = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let hash = hex::encode(Sha256::digest(context.read_bytes(&local)));
+    let url = SafeUrl::from_file_path(local).map_err(|()| anyhow!("invalid wheel path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [build-system]
+        requires = ["shared", "ok @ {url}#sha256={hash}"]
+        build-backend = "shared.backend"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--sdist")
+        .arg("--wheel")
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--default-index").arg(format!("{}/simple", server.uri())), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building source distribution...
+    Building wheel...
+    Successfully built dist/demo-1.0.tar.gz
+    Successfully built dist/demo-1.0-py3-none-any.whl
+    ");
+    Ok(())
+}
+
+/// An additional hash from a hook applies even if the initial requirements
+/// already installed the same wheel in the build environment.
+#[test]
+fn build_hook_rechecks_installed_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let url = SafeUrl::from_file_path(wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+
+        [build-system]
+        requires = ["ok @ {url}"]
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context
+        .temp_dir
+        .child("backend.py")
+        .write_str(&formatdoc! {r#"
+        def get_requires_for_build_wheel(config_settings=None):
+            return ["ok @ {url}#sha256=" + "0" * 64]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
+/// The wheel hook adds a hash for a dependency already prepared for the sdist.
+/// Reusing that download would skip the new hash check.
+#[test]
+fn build_hooks_verify_their_own_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let url = SafeUrl::from_file_path(wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0"
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context
+        .temp_dir
+        .child("backend.py")
+        .write_str(&formatdoc! {r#"
+        import tarfile
+        from pathlib import Path
+
+        requirement = "ok @ {url}"
+
+        def get_requires_for_build_sdist(config_settings=None):
+            return [requirement]
+
+        def build_sdist(sdist_directory, config_settings=None):
+            filename = "project-1.0.tar.gz"
+            tarfile.open(Path(sdist_directory) / filename, "w:gz").close()
+            return filename
+
+        def get_requires_for_build_wheel(config_settings=None):
+            # Keep the plain URL last so both hooks select the same distribution.
+            return [requirement + '#sha256=' + '0' * 64, requirement]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--sdist")
+        .arg("--wheel")
+        .arg("--offline")
+        .arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building source distribution...
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn build_transitive_url_build_requirement_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));

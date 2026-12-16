@@ -5,7 +5,7 @@ use indoc::{formatdoc, indoc};
 use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 #[cfg(feature = "test-git")]
 use std::process::Command;
 use tempfile::tempdir_in;
@@ -8181,6 +8181,78 @@ fn project_no_build() -> Result<()> {
      - project==0.1.0 (from file://[TEMP_DIR]/)
     ");
 
+    Ok(())
+}
+
+/// A change in hash policy between locking and installation must preserve prepared build metadata.
+#[tokio::test]
+async fn sync_preserves_prepared_metadata_across_hash_policies() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    // The initial build records only SHA-256. The unselected extra adds a SHA-512
+    // digest to the lock, so installation needs to verify the wheel again.
+    let other = "other".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&other, &"1.0".parse()?).build();
+    let server = PackageServer::new(&other).await;
+    server.serve(&filename, &wheel, None).await;
+    let url = server.file_url(&filename);
+    let hash = hex::encode(Sha512::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["child"]
+
+        [project.optional-dependencies]
+        extra = ["other @ {url}#sha512={hash}"]
+
+        [tool.uv.sources]
+        child = {{ path = "child" }}
+    "#})?;
+
+    let child = context.temp_dir.child("child");
+    child.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [build-system]
+        requires = ["other @ {url}"]
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"child".parse()?, &"1.0".parse()?).build();
+    child.child(&filename).write_binary(&wheel)?;
+    child.child("backend.py").write_str(&formatdoc! {r#"
+        import shutil
+        import sys
+        from pathlib import Path
+        from zipfile import ZipFile
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            info = Path(metadata_directory) / "child-1.0.dist-info"
+            with ZipFile("{filename}") as wheel:
+                wheel.extract("child-1.0.dist-info/METADATA", metadata_directory)
+            (info / "environment").write_text(sys.prefix)
+            (info / "wheel-name").write_text("{filename}")
+            return info.name
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            info = Path(metadata_directory)
+            assert (info / "environment").read_text() != sys.prefix
+            filename = (info / "wheel-name").read_text()
+            shutil.copy(filename, wheel_directory)
+            return filename
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--no-index"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + child==1.0 (from file://[TEMP_DIR]/child)
+    ");
     Ok(())
 }
 
@@ -19853,6 +19925,141 @@ fn project_build_hashes_missing() -> Result<()> {
       cause: Failed to resolve requirements from `build-system.requires`
       cause: No solution found when resolving: `build-dependency==1.0.0`
       cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
+    ");
+    Ok(())
+}
+
+/// A wheel locked for an unselected extra does not supply a required build hash.
+#[tokio::test]
+async fn project_build_hashes_unselected_extra() -> Result<()> {
+    let (context, hash) = build_hash_project()?;
+    let server = PackageServer::new(&"build-dependency".parse()?).await;
+    let filename = "build_dependency-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(format!("wheels/{filename}"));
+    server.serve(filename, &wheel, Some(&hash)).await;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["build-dependency==1.0.0"]
+
+        [build-system]
+        requires = ["build-dependency==1.0.0"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [[tool.uv.index]]
+        url = "{}"
+        default = true
+    "#, server.index_url()})?;
+    context.lock().assert().success();
+    assert!(context.read("uv.lock").contains(&hash));
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--no-editable")
+        .arg("--require-build-hashes")
+        .arg("--preview-features=build-dependency-hashes"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `project @ file://[TEMP_DIR]/`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `build-dependency==1.0.0`
+      cause: Hash-checking is required, but no trusted hash was provided for: `build-dependency`
+    ");
+    context
+        .temp_dir
+        .child("backend-executed")
+        .assert(predicate::path::missing());
+    Ok(())
+}
+
+/// Both build tags satisfy the explicit constraints, but only the older wheel is locked.
+#[tokio::test]
+async fn project_build_hashes_prefer_locked_wheel() -> Result<()> {
+    let (context, hash) = build_hash_project()?;
+    let name = "build-dependency".parse()?;
+    let first = "build_dependency-1.0.0-1-py3-none-any.whl";
+    let second = "build_dependency-1.0.0-2-py3-none-any.whl";
+    let wheel = context.read_bytes("wheels/build_dependency-1.0.0-py3-none-any.whl");
+    let (_, newer) = WheelBuilder::new(&name, &"1.0.0".parse()?)
+        .files(&[("build_dependency/newer.py", "")])
+        .build();
+    let newer_hash = hex::encode(Sha256::digest(&newer));
+    let server = PackageServer::new(&name).await;
+    server.serve(first, &wheel, Some(&hash)).await;
+
+    context.temp_dir.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        extra = ["build-dependency==1.0.0"]
+
+        [build-system]
+        requires = ["build-dependency==1.0.0"]
+        build-backend = "backend"
+        backend-path = ["."]
+
+        [tool.uv]
+        build-constraint-dependencies = [
+            {{ requirement = "build-dependency==1.0.0", hashes = ["sha256:{hash}", "sha256:{newer_hash}"] }},
+        ]
+
+        [[tool.uv.index]]
+        url = "{}"
+        default = true
+    "#, server.index_url()})?;
+    context
+        .lock()
+        .arg("--no-cache")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .assert()
+        .success();
+    let locked = context.read("uv.lock");
+    assert!(locked.contains(first));
+    assert!(!locked.contains(second));
+
+    let server = server.mock_server();
+    server.reset().await;
+    Mock::given(path("/simple/build-dependency/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            formatdoc! {r#"
+                <a href="/{first}#sha256={hash}">{first}</a>
+                <a href="/{second}#sha256={newer_hash}">{second}</a>
+            "#},
+            "text/html",
+        ))
+        .mount(server)
+        .await;
+    Mock::given(path(format!("/{first}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+        .mount(server)
+        .await;
+    Mock::given(path(format!("/{second}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(newer))
+        .expect(0)
+        .mount(server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-editable", "--no-cache", "--require-build-hashes"])
+        .arg("--preview-features=build-dependency-hashes")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + project==0.1.0 (from file://[TEMP_DIR]/)
     ");
     Ok(())
 }

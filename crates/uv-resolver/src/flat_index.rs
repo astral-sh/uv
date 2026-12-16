@@ -21,7 +21,7 @@ use uv_pypi_types::HashDigest;
 use uv_types::HashStrategy;
 
 use crate::prioritized_distribution::{
-    HashComparison, IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
+    IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
     SourceDistCompatibility, WheelCompatibility,
 };
 
@@ -149,6 +149,7 @@ impl FlatDistributions {
 
                 let compatibility = Self::wheel_compatibility(
                     &filename,
+                    &index,
                     file.hashes.as_slice(),
                     tags,
                     hasher,
@@ -170,6 +171,7 @@ impl FlatDistributions {
             DistFilename::SourceDistFilename(filename) => {
                 let compatibility = Self::source_dist_compatibility(
                     &filename,
+                    &index,
                     file.hashes.as_slice(),
                     hasher,
                     build_options,
@@ -194,6 +196,7 @@ impl FlatDistributions {
 
     fn source_dist_compatibility(
         filename: &SourceDistFilename,
+        index: &IndexUrl,
         hashes: &[HashDigest],
         hasher: &HashStrategy,
         build_options: &BuildOptions,
@@ -211,16 +214,15 @@ impl FlatDistributions {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NotPep625Filename);
         }
 
-        let hash = HashComparison::compare(
-            hasher.hashes_for_package(&filename.name, &filename.version),
-            hashes,
-        );
-
+        let hash = hasher
+            .requirements_for_sdist(&filename.name, &filename.version, index)
+            .compatibility(hashes);
         SourceDistCompatibility::Compatible(hash)
     }
 
     fn wheel_compatibility(
         filename: &WheelFilename,
+        index: &IndexUrl,
         hashes: &[HashDigest],
         tags: Option<&Tags>,
         hasher: &HashStrategy,
@@ -247,11 +249,9 @@ impl FlatDistributions {
             None => None,
         };
 
-        let hash = HashComparison::compare(
-            hasher.hashes_for_package(&filename.name, &filename.version),
-            hashes,
-        );
-
+        let hash = hasher
+            .requirements_for_wheel(filename, index)
+            .compatibility(hashes);
         WheelCompatibility::from_tag_priority(filename, hash, priority)
     }
 }

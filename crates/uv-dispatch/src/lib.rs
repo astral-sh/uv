@@ -299,6 +299,10 @@ impl<'a> BuildDispatch<'a> {
 impl BuildContext for BuildDispatch<'_> {
     type SourceDistBuilder = SourceBuild;
 
+    fn build_hasher(&self) -> &HashStrategy {
+        self.base_hasher
+    }
+
     fn tar_backend(&self) -> TarBackend {
         self.tar_backend
     }
@@ -399,6 +403,10 @@ impl BuildContext for BuildDispatch<'_> {
         }
         .map_err(uv_requirements::Error::from)?;
 
+        // A build can recursively resolve the same package under different requirements.
+        // Only this lookahead and its solver can complete each other's metadata requests.
+        let index = InMemoryIndex::default();
+
         // Walk any URL requirements transitively so their sub-URLs (for example, a workspace
         // member that depends on another workspace member) are known before the resolver runs
         // its URL allow-list check. This mirrors what the project resolver does in
@@ -410,7 +418,7 @@ impl BuildContext for BuildDispatch<'_> {
             self.constraints,
             &modifiers,
             &hasher,
-            &self.shared_state.index,
+            &index,
             DistributionDatabase::new(
                 self.client,
                 self,
@@ -440,7 +448,7 @@ impl BuildContext for BuildDispatch<'_> {
             Conflicts::empty(),
             Some(tags),
             self.flat_index,
-            &self.shared_state.index,
+            &index,
             &hasher,
             self,
             EmptyInstalledPackages,
@@ -471,6 +479,7 @@ impl BuildContext for BuildDispatch<'_> {
         &'data self,
         requirements: &'data ResolvedRequirements,
         venv: &'data PythonEnvironment,
+        reinstall: &'data Reinstall,
         build_stack: &'data BuildStack,
     ) -> Result<Vec<CachedDist>, BuildDispatchError> {
         let resolution = requirements.resolution();
@@ -499,7 +508,7 @@ impl BuildContext for BuildDispatch<'_> {
         } = Planner::new(resolution).build(
             site_packages,
             InstallationStrategy::Permissive,
-            &Reinstall::default(),
+            reinstall,
             self.build_options,
             hasher,
             self.index_locations,

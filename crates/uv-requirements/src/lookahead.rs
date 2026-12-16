@@ -126,26 +126,23 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                         } else {
                             None
                         };
-                    let requirements = trusted_requirements
-                        .as_deref()
-                        .unwrap_or_else(|| lookahead.requirements())
-                        .iter()
-                        .filter(|requirement| {
-                            !self.modifiers.is_excluded_for(
-                                lookahead.package(),
-                                lookahead.version(),
-                                &requirement.name,
-                            )
-                        });
+                    let scope =
+                        DependencyModifierScope::Package(lookahead.package(), lookahead.version());
+                    let requirements = self.modifiers.apply(
+                        scope,
+                        trusted_requirements
+                            .as_deref()
+                            .unwrap_or_else(|| lookahead.requirements()),
+                    );
                     hasher = if trusted_requirements.is_some() {
                         hasher.augment_with_requirements(requirements)?
                     } else {
                         hasher.augment_with_metadata_requirements(requirements)?
                     };
-                    for requirement in self.constraints.apply(self.modifiers.apply(
-                        DependencyModifierScope::Package(lookahead.package(), lookahead.version()),
-                        lookahead.requirements(),
-                    )) {
+                    for requirement in self
+                        .constraints
+                        .apply(self.modifiers.apply(scope, lookahead.requirements()))
+                    {
                         if !matches!(requirement.source, RequirementSource::Registry { .. })
                             && requirement
                                 .evaluate_markers(env.marker_environment(), lookahead.extras())

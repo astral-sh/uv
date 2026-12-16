@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use owo_colors::OwoColorize;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tracing::{debug, warn};
 
 use uv_cache::Cache;
@@ -60,7 +60,7 @@ use uv_settings::{
     FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
 };
 use uv_static::is_known_standard_library_package;
-use uv_types::{BuildIsolation, HashStrategy, SourceTreeEditablePolicy};
+use uv_types::{BuildIsolation, HashStrategy, LockedArtifacts, SourceTreeEditablePolicy};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{DependencyType, Source, SourceError, Sources, ToolUvSources};
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache};
@@ -425,7 +425,29 @@ pub async fn add(
 
         // Resolve any unnamed requirements.
         if !unnamed.is_empty() {
-            let hasher = HashStrategy::default();
+            // Name discovery can run a backend before the lock operation. Verify the source
+            // and its build dependencies even when `--no-sync` skips installation.
+            let lock_target = LockTarget::from(&target);
+            let locked_artifacts = if frozen.is_some() {
+                LockedArtifacts::default()
+            } else if let LockCheck::Enabled(source) = lock_check {
+                let lock = lock_target
+                    .read_frozen(source.into())
+                    .await
+                    .map_err(UvError::from)?;
+                lock.locked_artifacts(lock_target.install_path(), &FxHashSet::default())?
+            } else {
+                match lock_target.read().await {
+                    Ok(Some(lock)) => {
+                        let upgrade_packages = lock.upgrade_packages(&settings.resolver.upgrade);
+                        lock.locked_artifacts(lock_target.install_path(), &upgrade_packages)?
+                    }
+                    // The lock operation warns and regenerates a lockfile that fails to parse.
+                    Ok(None) | Err(LockError::Lock(_)) => LockedArtifacts::default(),
+                    Err(err) => return Err(UvError::from(err).into()),
+                }
+            };
+            let hasher = HashStrategy::for_lock(locked_artifacts.clone());
 
             // Initialize the registry client.
             let client = RegistryClientBuilder::new(client_builder.clone(), cache.clone())
@@ -435,7 +457,7 @@ pub async fn add(
                 .platform(python_target.interpreter().platform())
                 .build()?;
 
-            let build_constraints = LockTarget::from(&target)
+            let build_constraints = lock_target
                 .lower_build_constraints(
                     &settings.resolver.index_locations,
                     &settings.resolver.sources,
@@ -448,7 +470,9 @@ pub async fn add(
                 &build_constraints,
                 Some(&python_target.interpreter().to_resolver_marker_environment()),
                 settings.resolver.build_hash_checking,
-            )?;
+            )?
+            .with_locked(locked_artifacts);
+
             // Determine whether to enable build isolation.
             let environment;
             let build_isolation = match &settings.resolver.build_isolation {

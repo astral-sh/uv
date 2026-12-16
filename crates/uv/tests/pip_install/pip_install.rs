@@ -9478,6 +9478,60 @@ fn require_hashes() -> Result<()> {
     Ok(())
 }
 
+/// Resolving the project's dynamic version installs Hatchling in a build environment
+/// before the runtime install. The same wheel must satisfy each requirement's hash.
+#[test]
+fn build_wheel_does_not_bypass_runtime_hash() -> Result<()> {
+    let server = PackseServer::empty();
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "demo"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = ["hatchling"]
+        build-backend = "hatchling.build"
+
+        [tool.hatch.version]
+        path = "demo.py"
+    "#})?;
+    context
+        .temp_dir
+        .child("demo.py")
+        .write_str(r#"__version__ = "1.0""#)?;
+    context.temp_dir.child("build-constraints.txt").write_str(indoc! {"
+        hatchling==1.20.0 --hash=sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    "})?;
+    context.temp_dir.child("requirements.txt").write_str(indoc! {"
+        hatchling==1.20.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(".")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-deps")
+        .arg("--build-constraint").arg("build-constraints.txt")
+        .arg("-r").arg("requirements.txt"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to download `hatchling==1.20.0`
+      cause: Hash mismatch for `hatchling==1.20.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    ");
+
+    Ok(())
+}
+
 /// Use `--require-hashes` when there are no hashes for build dependencies.
 #[test]
 fn require_hashes_build_dependencies() -> Result<()> {
