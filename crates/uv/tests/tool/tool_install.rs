@@ -5985,7 +5985,7 @@ fn tool_install_locks_are_preview() {
     });
 }
 
-/// Adding `--with` can make a dependency direct without changing any wheels.
+/// Adding or dropping `--with` can change the direct requirements without changing any wheels.
 #[test]
 fn tool_install_lock_requested_metadata() -> Result<()> {
     let index = PackseServer::from_inline_toml(indoc! {r#"
@@ -6016,6 +6016,10 @@ fn tool_install_lock_requested_metadata() -> Result<()> {
         .assert()
         .success();
     assert!(marker.is_file());
+
+    context.tool_install().arg("demo").assert().success();
+    assert!(child.is_dir());
+    assert!(!marker.exists());
 
     Ok(())
 }

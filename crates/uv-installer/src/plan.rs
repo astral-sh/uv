@@ -299,10 +299,13 @@ impl<'a> Planner<'a> {
         &self,
         dist: &InstalledDist,
     ) -> Result<Option<RequestedMarkerUpdate>, PlanError> {
-        if self.requested.metadata_for(dist.name()) != InstallerMetadata::Direct {
-            return Ok(None);
+        let metadata = self.requested.metadata_for(dist.name());
+        match self.modifications {
+            Modifications::Sufficient if metadata == InstallerMetadata::Transitive => Ok(None),
+            Modifications::Sufficient | Modifications::Exact => {
+                RequestedMarkerUpdate::for_dist(dist, metadata)
+            }
         }
-        RequestedMarkerUpdate::for_dist(dist)
     }
 
     /// Partition a set of requirements into those that should be linked from the cache, those that
@@ -916,28 +919,40 @@ fn generate_wheel_compatibility_hint(
 #[derive(Debug, Clone)]
 pub struct RequestedMarkerUpdate {
     pub dist: InstalledDist,
+    pub requested: bool,
 }
 
 impl RequestedMarkerUpdate {
-    /// Determine whether a retained direct requirement needs a `REQUESTED` marker.
-    pub(crate) fn for_dist(dist: &InstalledDist) -> Result<Option<Self>, PlanError> {
+    /// Determine whether a retained wheel needs a different `REQUESTED` marker.
+    pub(crate) fn for_dist(
+        dist: &InstalledDist,
+        metadata: InstallerMetadata,
+    ) -> Result<Option<Self>, PlanError> {
         match &dist.kind {
             InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {}
             InstalledDistKind::EggInfoFile(_)
             | InstalledDistKind::EggInfoDirectory(_)
             | InstalledDistKind::LegacyEditable(_) => return Ok(None),
         }
-        let update = uv_install_wheel::needs_requested_update(dist.install_path(), true).map_err(
-            |source| PlanError::RequestedMarker {
+        let requested = match metadata {
+            InstallerMetadata::Disabled => return Ok(None),
+            InstallerMetadata::Direct => true,
+            InstallerMetadata::Transitive => false,
+        };
+        let update = uv_install_wheel::needs_requested_update(dist.install_path(), requested)
+            .map_err(|source| PlanError::RequestedMarker {
                 name: dist.name().clone(),
                 source,
-            },
-        )?;
+            })?;
         if !update {
             return Ok(None);
         }
-        debug!("Need to add `REQUESTED` for {dist}");
-        Ok(Some(Self { dist: dist.clone() }))
+        let action = if requested { "add" } else { "remove" };
+        debug!("Need to {action} `REQUESTED` for {dist}");
+        Ok(Some(Self {
+            dist: dist.clone(),
+            requested,
+        }))
     }
 }
 

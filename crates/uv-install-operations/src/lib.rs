@@ -70,6 +70,7 @@ enum ChangeEventKind {
 #[serde(rename_all = "snake_case")]
 enum MetadataChange {
     RequestedMarkerAdded,
+    RequestedMarkerRemoved,
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +213,11 @@ impl Changelog {
         self.changes
             .extend(updates.into_iter().map(|update| ChangeEvent {
                 dist: ChangedDist::Local(update.dist.into()),
-                kind: ChangeEventKind::MetadataUpdated(MetadataChange::RequestedMarkerAdded),
+                kind: ChangeEventKind::MetadataUpdated(if update.requested {
+                    MetadataChange::RequestedMarkerAdded
+                } else {
+                    MetadataChange::RequestedMarkerRemoved
+                }),
             }));
         self
     }
@@ -701,8 +706,9 @@ impl<'a> PreparedMetadata<'a> {
     fn prepare(updates: &'a [RequestedMarkerUpdate]) -> Result<Self, Error> {
         let mut prepared = Vec::with_capacity(updates.len());
         for update in updates {
-            if let Some(record) = PreparedRequestedUpdate::prepare(update.dist.install_path(), true)
-                .with_context(|| format!("Failed to update `REQUESTED` for {}", update.dist))?
+            if let Some(record) =
+                PreparedRequestedUpdate::prepare(update.dist.install_path(), update.requested)
+                    .with_context(|| format!("Failed to update `REQUESTED` for {}", update.dist))?
             {
                 prepared.push((&update.dist, record));
             }
