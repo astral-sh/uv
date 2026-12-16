@@ -1311,12 +1311,10 @@ fn can_skip_ephemeral(
         extra_build_variables,
     ) {
         // If the requirements are already satisfied, we're done.
-        Ok(SatisfiesResult::Fresh {
-            recursive_requirements,
-        }) => {
+        Ok(SatisfiesResult::Fresh(satisfied)) => {
             debug!(
                 "Base environment satisfies requirements: {}",
-                recursive_requirements
+                satisfied
                     .iter()
                     .map(ToString::to_string)
                     .sorted()
