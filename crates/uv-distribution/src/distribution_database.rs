@@ -1256,6 +1256,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .bytes_stream()
                 .map_err(|err| self.handle_response_errors(err))
                 .into_async_read();
+            let reader = BoundedDownload::with_offset(reader, expected_size, bytes_retrieved);
             let mut hasher = HashReader::new(reader.compat(), &mut hashers);
 
             // Drain the response. This could be a partial response or a full one.
@@ -1267,13 +1268,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     // progress once the download is complete, before the wheel is unzipped.
                     let mut reader = ProgressReader::new(&mut hasher, progress, &**reporter);
 
-                    tokio::io::copy(&mut reader, &mut writer)
-                        .await
-                        .map_err(Error::CacheWrite)
+                    tokio::io::copy(&mut reader, &mut writer).await
                 }
-                None => tokio::io::copy(&mut hasher, &mut writer)
-                    .await
-                    .map_err(Error::CacheWrite),
+                None => tokio::io::copy(&mut hasher, &mut writer).await,
             };
 
             bytes_retrieved += hasher.bytes_read();
@@ -1317,9 +1314,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         "Range response did not complete the download",
                     ))
                 }
-                // Draining the response failed, potentially because the connection was interrupted.
-                // Like above, we don't return this error until we know how we want to treat it.
-                Err(err) => err,
+                // A size mismatch is final, but an interrupted copy may still be resumable.
+                Err(err) => match err.downcast::<DownloadTooLarge>() {
+                    Ok(err) => return Err(Error::DownloadTooLarge(err)),
+                    Err(err) => Error::CacheWrite(err),
+                },
             };
 
             // At this point we have *some* error state: either a synthetic error (from a

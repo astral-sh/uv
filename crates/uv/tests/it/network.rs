@@ -1370,13 +1370,17 @@ async fn retry_read_timeout_stream() {
 enum RangeResponse {
     Supported,
     WeakEtag,
-    Limited { known_length: bool },
+    Limited {
+        known_length: bool,
+    },
     Interrupted,
     LimitedThenInterrupted,
     Ignored,
     NotAdvertised,
     InvalidContentRange,
     ShortBody,
+    #[cfg(feature = "test-python")]
+    Oversized,
     Unsatisfiable,
     Forbidden,
 }
@@ -1469,6 +1473,15 @@ fn wheel_response(
                 }
                 RangeResponse::InvalidContentRange => content_range_start = 0,
                 RangeResponse::ShortBody => body_end = Some(end - 1),
+                #[cfg(feature = "test-python")]
+                RangeResponse::Oversized => {
+                    let mut bytes = wheel.slice(start..).to_vec();
+                    bytes.push(0);
+                    return response
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
+                        .body(delayed_body(bytes.into(), Duration::from_mins(1)));
+                }
                 RangeResponse::Forbidden => {
                     let problem_json = r#"{"status": 403, "title": "Forbidden", "detail": "This file is blocked by policy."}"#;
                     return response
@@ -1730,6 +1743,30 @@ fn direct_url_content_length_mismatch() -> Result<()> {
 #[test]
 fn direct_url_range_resume() -> Result<()> {
     assert_wheel_download(RangeResponse::Supported, 1, 3, 1)
+}
+
+/// The resumed response is smaller than the full wheel but exceeds the remaining
+/// size by one byte. The server stalls so waiting for EOF would time out.
+#[cfg(feature = "test-python")]
+#[test]
+fn oversized_resumed_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard, requests, hash) = wheel_server(&context, RangeResponse::Oversized, 1);
+    write_wheel_lockfile(&context, &server, 932, &hash)?;
+
+    uv_snapshot!(context.filters(), context.pip_sync()
+        .args(["--preview", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_RETRIES, "1")
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY, "true"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`
+      cause: Size mismatch: expected 932 bytes, but downloaded more
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 3);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 1);
+    Ok(())
 }
 
 /// A weak `ETag` allows the wheel bytes to change, so retry the entire download after a timeout.

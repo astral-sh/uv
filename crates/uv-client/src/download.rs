@@ -15,9 +15,14 @@ pub struct BoundedDownload<R> {
 
 impl<R: AsyncRead> BoundedDownload<R> {
     pub fn new(reader: R, expected_size: Option<u64>) -> Self {
+        Self::with_offset(reader, expected_size, 0)
+    }
+
+    /// Resume after `offset` bytes, keeping the full expected size for diagnostics.
+    pub fn with_offset(reader: R, expected_size: Option<u64>, offset: u64) -> Self {
         // Read one extra byte to distinguish an oversized download from an exact fit.
         let expected_size = expected_size.filter(|&size| size < u64::MAX);
-        let limit = expected_size.map_or(u64::MAX, |size| size + 1);
+        let limit = expected_size.map_or(u64::MAX, |size| size.saturating_sub(offset) + 1);
         // Apply the limit before adapting to Tokio. Tokio's `Take` gives `Compat`
         // an uninitialized buffer, forcing it to zero the buffer on every poll.
         Self {
