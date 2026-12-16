@@ -2760,7 +2760,8 @@ async fn run_project(
                 .network_settings
                 .check_refresh_conflict(&args.refresh)?;
 
-            // Reading a project version only accesses `pyproject.toml` or the lockfile.
+            // Reading the version only needs `pyproject.toml` or the lockfile, so skip cache
+            // initialization unless the command edits the version.
             let cache = if args.value.is_none() && args.bump.is_empty() {
                 cache
             } else {
