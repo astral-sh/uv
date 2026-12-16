@@ -197,8 +197,9 @@ impl DirectoryWriter for ListWriter<'_> {
     }
 }
 
-/// PEP 517 requires the wheel to match the prepared metadata when the frontend supplies
-/// it. Compare `METADATA` and `entry_points.txt` to catch changes between the two hooks.
+/// When the frontend passes the metadata directory from `prepare_metadata_for_build_wheel`
+/// to `build_wheel`, PEP 517 requires the wheel to contain identical metadata. We compare
+/// `METADATA` and `entry_points.txt` to catch differences between the two hooks.
 fn check_metadata_directory(
     source_tree: &Path,
     metadata_directory: Option<&Path>,
