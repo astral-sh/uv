@@ -2198,6 +2198,12 @@ pub fn detect_conflicts(
     Ok(())
 }
 
+fn requirements_setting_hint(setting: &str) -> String {
+    format!(
+        "Pass `--{setting}` on the command line or set `{setting}` in `uv.toml` or `pyproject.toml`."
+    )
+}
+
 /// Warn if the user provides (e.g.) an `--index-url` in a requirements file.
 fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: &ResolverSettings) {
     let RequirementsSpecification {
@@ -2214,13 +2220,15 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
         // Nothing to do, we're ignoring the URLs anyway.
     } else if *no_index {
         warn_user_once!(
-            "Ignoring `--no-index` from requirements file. Instead, use the `--no-index` command-line argument, or set `no-index` in a `uv.toml` or `pyproject.toml` file."
+            "Ignoring `--no-index` from requirements file";
+            hint: requirements_setting_hint("no-index"),
         );
     } else {
         if let Some(index_url) = index_url {
             if settings.index_locations.default_index().map(Index::url) != Some(index_url) {
                 warn_user_once!(
-                    "Ignoring `--index-url` value `{index_url}` from requirements file. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file."
+                    "Ignoring `--index-url` value `{index_url}` from requirements file";
+                    hint: requirements_setting_hint("index-url"),
                 );
             }
         }
@@ -2231,7 +2239,8 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
                 .any(|index| index.url() == extra_index_url)
             {
                 warn_user_once!(
-                    "Ignoring `--extra-index-url` value `{extra_index_url}` from requirements file. Instead, use the `--extra-index-url` command-line argument, or set `extra-index-url` in a `uv.toml` or `pyproject.toml` file."
+                    "Ignoring `--extra-index-url` value `{extra_index_url}` from requirements file";
+                    hint: requirements_setting_hint("extra-index-url"),
                 );
             }
         }
@@ -2242,7 +2251,8 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
                 .any(|index| index.url() == find_link)
             {
                 warn_user_once!(
-                    "Ignoring `--find-links` value `{find_link}` from requirements file. Instead, use the `--find-links` command-line argument, or set `find-links` in a `uv.toml` or `pyproject.toml` file."
+                    "Ignoring `--find-links` value `{find_link}` from requirements file";
+                    hint: requirements_setting_hint("find-links"),
                 );
             }
         }
@@ -2250,13 +2260,15 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
 
     if !no_binary.is_none() && settings.build_options.no_binary() != no_binary {
         warn_user_once!(
-            "Ignoring `--no-binary` setting from requirements file. Instead, use the `--no-binary` command-line argument, or set `no-binary` in a `uv.toml` or `pyproject.toml` file."
+            "Ignoring `--no-binary` setting from requirements file";
+            hint: requirements_setting_hint("no-binary"),
         );
     }
 
     if !no_build.is_none() && settings.build_options.no_build() != no_build {
         warn_user_once!(
-            "Ignoring `--no-binary` setting from requirements file. Instead, use the `--no-build` command-line argument, or set `no-build` in a `uv.toml` or `pyproject.toml` file."
+            "Ignoring `--only-binary` setting from requirements file";
+            hint: requirements_setting_hint("no-build"),
         );
     }
 }
