@@ -111,8 +111,9 @@ fn source_dist_matcher(
     // pyproject.toml is always included.
     includes.push(globset::escape("pyproject.toml"));
     for module_relative in modules_relative {
-        // Include each module in the source distribution so the wheel can be built from the
-        // unpacked archive.
+        // When building a wheel from the unpacked source distribution, only files generated
+        // during the build can be missing from the archive. Include the entire module tree
+        // so the build has all its source files.
         let path = &uv_fs::relative_to(src_root.join(module_relative), source_tree)
             .expect("module root is inside source tree");
         let import_path = normalize_path(path).portable_display().to_string();
