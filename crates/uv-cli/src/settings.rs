@@ -4312,7 +4312,7 @@ fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<bool>> 
     let legacy = parse_boolish_environment_variable(EnvVars::UV_SYSTEM_PYTHON)?;
     if legacy.is_some() {
         warn_user_once!(
-            "The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead."
+            "The `UV_SYSTEM_PYTHON` environment variable is deprecated and will be removed in a future release. Use `UV_PIP_SYSTEM_PYTHON` instead."
         );
     }
     Ok(legacy)
