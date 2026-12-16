@@ -1566,7 +1566,7 @@ impl PylockTomlWheel {
                 .transpose()?,
             url: Some(url.with_policy(Raw)),
             path: None,
-            size: wheel.file.size,
+            size: index_locations.file_size(&wheel.index, &wheel.file),
             hashes: Hashes::from(&wheel.file.hashes),
         })
     }
@@ -1759,7 +1759,7 @@ impl PylockTomlSdist {
                 .transpose()?,
             url: Some(url.with_policy(Raw)),
             path: None,
-            size: sdist.file.size,
+            size: index_locations.file_size(&sdist.index, &sdist.file),
             hashes: Hashes::from(&sdist.file.hashes),
         })
     }
