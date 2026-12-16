@@ -783,7 +783,7 @@ pub async fn add(
         false
     };
 
-    // Update the `pypackage.toml` in-memory.
+    // Reparse the project or script metadata so resolution sees the added requirements.
     let target = target.update(&content, &WorkspaceCache::default())?;
 
     // Use separate state for locking and syncing.
@@ -1242,7 +1242,7 @@ async fn lock_and_sync(
             // Write the updated `pyproject.toml` to disk.
             target.write(&content)?;
 
-            // Update the `pypackage.toml` in-memory.
+            // Reparse the updated metadata so the second lock includes the new version bounds.
             target = target.update(&content, &WorkspaceCache::default())?;
 
             // Invalidate any cached project metadata. Reusing a metadata-free lock may not
