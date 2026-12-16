@@ -22,10 +22,10 @@ use uv_configuration::{
     Concurrency, Constraints, DependencyMode, GitLfsSetting, TargetTriple, ToolRunCommand,
 };
 use uv_distribution::LoweredExtraBuildDependencies;
-use uv_distribution_types::InstalledDist;
 use uv_distribution_types::{
-    IndexCapabilities, IndexUrl, Name, NameRequirementSpecification, Requirement,
-    RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
+    IndexCapabilities, IndexUrl, InstalledDist, InstalledDistKind, Name,
+    NameRequirementSpecification, Requirement, RequirementSource, UnresolvedRequirement,
+    UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
@@ -782,7 +782,29 @@ fn reusable_site_packages(
         let name = dist.name();
         !build.no_binary_package(name) && dist.is_prebuilt_wheel()
     });
-    Ok(compatible.then_some(packages))
+    if compatible {
+        return Ok(Some(packages));
+    }
+
+    if !requirement.source.is_empty() {
+        return Ok(None);
+    }
+
+    // Resolving a bare name can run an unrelated package. A project source
+    // or override can supply a URL even when the receipt names a registry
+    // requirement, so check both the receipt and the installed distribution.
+    if let Some(requested) = receipt.requirements().first()
+        && matches!(requested.source, RequirementSource::Registry { .. })
+        && let [installed] = packages.get_packages(&requirement.name).as_slice()
+        && matches!(installed.kind, InstalledDistKind::Registry(_))
+    {
+        return Ok(None);
+    }
+
+    bail!(
+        "Cannot reuse the installed tool `{}` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name",
+        requirement.name
+    )
 }
 
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.

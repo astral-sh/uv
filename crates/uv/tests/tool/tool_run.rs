@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use uv_cache::{Cache, CacheBucket, WheelCache};
 use uv_pep508::VerbatimUrl;
 use uv_static::EnvVars;
-use uv_test::packse::PackseServer;
+use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{copy_dir_ignore, site_packages_path, uv_snapshot, venv_bin_path};
 
 #[test]
@@ -973,12 +973,9 @@ fn tool_run_without_installer_metadata() {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-binary-package", "basic-package"])
         .arg("simple_launcher"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
-    error: No solution found when resolving tool dependencies
-      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
-
-    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
 }
 
@@ -1337,6 +1334,91 @@ fn tool_run_reuses_cli_build_default() -> Result<()> {
     Ok(())
 }
 
+/// An override can install a direct wheel even though the receipt lists
+/// the tool itself by name.
+#[test]
+fn tool_run_checks_installed_tool_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .temp_dir
+        .child("overrides.txt")
+        .write_str(&format!("simple-launcher @ {}\n", wheel.display()))?;
+    context
+        .tool_install()
+        .args(["--offline", "--overrides", "overrides.txt"])
+        .arg("simple-launcher")
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-binary-package", "simple-launcher"])
+        .arg("simple_launcher"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    ");
+    Ok(())
+}
+
+/// Older installers recorded only the CLI restriction. The additional rule
+/// from the environment still allows the tool's wheel, but its dependency
+/// has no record of whether it was built from source.
+#[test]
+fn tool_run_does_not_resolve_direct_tool_by_name() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let links = context.workspace_root.join("test/links");
+    let (filename, wheel) = WheelBuilder::new(&"simple-launcher".parse()?, &"1.0".parse()?)
+        .requires(&["basic-package".parse()?])
+        .entry_points(&["simple_launcher".to_string()])
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    context
+        .tool_install()
+        .args(["--offline", "--no-index", "--find-links"])
+        .arg(&links)
+        .args(["--no-build-package", "basic-package"])
+        .arg(&filename)
+        .assert()
+        .success();
+
+    // The link directory contains a different distribution with the same name.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-index", "--find-links"])
+        .arg(&links)
+        .args(["--no-build-package", "basic-package"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
+        .arg("simple_launcher"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-index", "--find-links"])
+        .arg(&links)
+        .args(["--no-build-package", "basic-package"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
+        .arg("--from")
+        .arg(&filename)
+        .arg("simple_launcher"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from simple-launcher!
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + basic-package==0.1.0
+     + simple-launcher==1.0 (from file://[TEMP_DIR]/simple_launcher-1.0-py3-none-any.whl)
+    ");
+
+    Ok(())
+}
+
 /// Older installers recorded only the CLI list. A ban on source builds still
 /// permits the installed wheel. Resolving its name again could run a different
 /// tool from the registry.
@@ -1369,7 +1451,7 @@ fn tool_run_reuses_legacy_package_exclusions() {
 }
 
 /// Naming a package in both lists closes an exception to the global wheel ban.
-/// A run with that restriction must resolve the tool again.
+/// The installed wheel no longer qualifies for reuse.
 #[test]
 fn tool_run_changed_build_exception() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -1392,12 +1474,9 @@ fn tool_run_changed_build_exception() {
         .args(["--offline", "--no-cache", "--no-binary"])
         .args(["--no-build-package", "simple-launcher"])
         .args(["--no-binary-package", "simple-launcher", "simple_launcher"]), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
-    error: No solution found when resolving tool dependencies
-      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
-
-    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
 }
 
