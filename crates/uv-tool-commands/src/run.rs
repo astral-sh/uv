@@ -677,26 +677,23 @@ impl std::fmt::Display for ExecutableProviderHints<'_> {
             packages => {
                 let provided_by = packages
                     .iter()
-                    .map(uv_distribution_types::Name::name)
-                    .map(|name| format!("- {}", name.cyan()))
+                    .map(|package| format!("- {}", package.name().cyan()))
                     .join("\n");
                 if self.not_from_expected() {
                     let suggested_command = format!("{invocation_source} --from PKG {executable}");
                     write!(
                         f,
-                        "An executable named `{}` is not provided by package `{}` but is available via the following dependencies:\n- {}\nConsider using `{}` instead.",
+                        "An executable named `{}` is not provided by package `{}` but is available via the following dependencies:\n{provided_by}\nConsider using `{}` instead.",
                         executable.cyan(),
                         from.name.cyan(),
-                        provided_by,
                         suggested_command.green(),
                     )?;
                 } else {
                     write!(
                         f,
-                        "An executable named `{}` is provided by package `{}` but is also available via the following dependencies:\n- {}\nUnexpected behavior may occur.",
+                        "An executable named `{}` is provided by package `{}` but is also available via the following dependencies:\n{provided_by}\nUnexpected behavior may occur.",
                         executable.cyan(),
                         from.name.cyan(),
-                        provided_by,
                     )?;
                 }
             }

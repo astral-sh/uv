@@ -365,6 +365,49 @@ fn tool_run_warn_executable_not_in_from() {
 }
 
 #[test]
+fn tool_run_warn_multiple_executable_providers() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        requires = ["provider-a", "provider-b"]
+
+        [packages.provider-a.versions."1.0.0"]
+        entry_points = ["shared"]
+
+        [packages.provider-b.versions."1.0.0"]
+        entry_points = ["shared"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        // Either provider can install its copy of the script last.
+        .with_filter((r"Hello from provider-[ab]!", "Hello from [PROVIDER]!"));
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--index-url")
+        .arg(index.index_url())
+        .arg("--from")
+        .arg("demo")
+        .arg("shared"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from [PROVIDER]!
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + demo==1.0.0
+     + provider-a==1.0.0
+     + provider-b==1.0.0
+    warning: An executable named `shared` is not provided by package `demo` but is available via the following dependencies:
+    - provider-a
+    - provider-b
+    Consider using `uv tool run --from PKG shared` instead.
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn tool_run_from_install() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_counts()
