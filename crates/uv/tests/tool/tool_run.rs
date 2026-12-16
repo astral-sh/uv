@@ -994,9 +994,11 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
         .child("tools/simple-launcher/uv-receipt.toml")
         .write_str(&toml::to_string(&receipt)?)?;
 
+    // Match the receipt's wheel exception for `c` so only the conflict
+    // on the isolated build dependency prevents reuse.
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--from", "./tool"])
-        .args(["--no-build-package", "a", "--no-binary"])
+        .args(["--no-binary", "--no-build-package", "a", "--no-build-package", "c"])
         .arg("simple_launcher"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
@@ -1414,12 +1416,9 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     // The upgrade changed the saved rules but left the wheel installed.
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--no-config", "--offline", "--no-cache", "--no-binary", "simple_launcher"]), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
-    error: No solution found when resolving tool dependencies
-      cause: Because simple-launcher was not found in the cache and you require simple-launcher, we can conclude that your requirements are unsatisfiable.
-
-    hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
 
     Ok(())
@@ -1543,6 +1542,41 @@ fn tool_run_does_not_resolve_direct_tool_by_name() -> Result<()> {
     Installed 2 packages in [TIME]
      + basic-package==0.1.0
      + simple-launcher==1.0 (from file://[TEMP_DIR]/simple_launcher-1.0-py3-none-any.whl)
+    ");
+
+    Ok(())
+}
+
+/// A conflict in a receipt can hide an isolated build dependency. Even with
+/// matching options, that uncertainty can't justify changing the tool's source.
+#[test]
+fn tool_run_does_not_switch_sources_on_build_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_tool_dirs();
+    let links = context.workspace_root.join("test/links");
+    let (filename, wheel) = WheelBuilder::new(&"simple-launcher".parse()?, &"1.0".parse()?)
+        .requires(&["basic-package".parse()?])
+        .entry_points(&["simple_launcher".to_string()])
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    context
+        .tool_install()
+        .args(["--offline", "--no-index", "--find-links"])
+        .arg(&links)
+        .args(["--no-build", "--no-build-package", "unused"])
+        .args(["--no-binary-package", "unused"])
+        .arg(filename)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "--no-index", "--find-links"])
+        .arg(links)
+        .args(["--no-build", "--no-build-package", "unused"])
+        .args(["--no-binary-package", "unused"])
+        .arg("simple_launcher"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
     ");
 
     Ok(())
