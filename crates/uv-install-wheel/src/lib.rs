@@ -119,6 +119,8 @@ pub enum FormatError {
     UnsupportedWheelMajorVersion(String),
     #[error("The wheel is invalid: Unknown wheel data type: {}", .0.display())]
     UnknownWheelDataType(OsString),
+    #[error("The wheel is invalid: Expected a directory at `{}`", .0.display())]
+    WheelDataNotDirectory(PathBuf),
     #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
     InvalidEntryPoints(astral_ini::Error),
     #[error("The wheel is invalid: invalid console script: '{0}'")]

@@ -498,7 +498,6 @@ fn move_folder_recorded(
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     let mut rename_or_copy = RenameOrCopy::default();
-    fs::create_dir_all(dest_dir)?;
     for entry in WalkDir::new(src_dir) {
         let entry = entry?;
         let src = entry.path();
@@ -515,6 +514,13 @@ fn move_folder_recorded(
         let target = dest_dir.join(relative_to_data);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
+        } else if entry.depth() == 0 {
+            // The root maps to the destination directory itself. Copying a file there would
+            // stage it in the destination's parent, potentially outside the environment.
+            return Err(FormatError::WheelDataNotDirectory(
+                relative_to_site_packages.to_path_buf(),
+            )
+            .into());
         } else {
             validate_data_script_destination(&target, scripts)?;
             rename_or_copy.rename_or_copy(src, &target)?;
