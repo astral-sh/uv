@@ -16,11 +16,12 @@ use uv_dispatch::BuildDispatch;
 use uv_distribution::{DistributionDatabase, SourcedDependencyGroups};
 use uv_distribution_types::{
     Diagnostic, NameRequirementSpecification, Requirement, RequirementScope, RequirementSource,
-    ResolutionDiagnostic, ResolutionRecorder, UnresolvedRequirementSpecification,
+    ResolutionDiagnostic, ResolutionRecorder, UnresolvedRequirement,
+    UnresolvedRequirementSpecification,
 };
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
-use uv_pep508::{MarkerEnvironment, RequirementOrigin};
+use uv_pep508::{MarkerEnvironment, MarkerTree, RequirementOrigin};
 use uv_platform_tags::Tags;
 use uv_pypi_types::Conflicts;
 use uv_requirements::{
@@ -90,9 +91,20 @@ pub async fn read_constraints(
     )
 }
 
+/// The result of resolving a set of requirements.
+#[derive(Debug)]
+pub struct ResolveResult {
+    /// The resolved dependency graph.
+    pub resolution: ResolverOutput,
+    /// The hash strategy to use when installing the resolved distributions.
+    pub hasher: HashStrategy,
+    /// Markers on direct requirements skipped before name discovery.
+    pub omitted_markers: Vec<MarkerTree>,
+}
+
 /// Resolve a set of requirements, similar to running `pip compile`.
 pub async fn resolve(
-    requirements: Vec<UnresolvedRequirementSpecification>,
+    mut requirements: Vec<UnresolvedRequirementSpecification>,
     constraints: Vec<NameRequirementSpecification>,
     overrides: Vec<UnresolvedRequirementSpecification>,
     lowered_overrides: Vec<Override<Requirement>>,
@@ -121,7 +133,7 @@ pub async fn resolve(
     recorder: Option<ResolutionRecorder>,
     logger: Box<dyn ResolveLogger>,
     printer: Printer,
-) -> Result<(ResolverOutput, HashStrategy), Error> {
+) -> Result<ResolveResult, Error> {
     let start = std::time::Instant::now();
     let database = DistributionDatabase::new(
         client,
@@ -129,6 +141,21 @@ pub async fn resolve(
         concurrency.downloads_semaphore.clone(),
     )
     .with_recorder(recorder.clone());
+
+    let mut omitted_markers = Vec::new();
+    // An override can replace a requirement's marker once its name is known.
+    if overrides.is_empty() && lowered_overrides.is_empty() {
+        requirements.retain(|spec| {
+            if let UnresolvedRequirement::Unnamed(requirement) = &spec.requirement
+                && !resolver_env.includes_root(requirement.marker, &python_requirement)
+            {
+                // The marker still limits the environments reported by `--emit-marker-expression`.
+                omitted_markers.push(requirement.marker);
+                return false;
+            }
+            true
+        });
+    }
 
     // Resolve the requirements from the provided sources.
     let requirements = {
@@ -350,7 +377,11 @@ pub async fn resolve(
 
     logger.on_complete(resolution.len(), start, printer)?;
 
-    Ok((resolution, hasher))
+    Ok(ResolveResult {
+        resolution,
+        hasher,
+        omitted_markers,
+    })
 }
 
 /// Report any diagnostics on resolved distributions.

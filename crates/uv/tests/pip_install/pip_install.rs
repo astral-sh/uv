@@ -10358,6 +10358,36 @@ fn require_hashes_repeated_file_requirements_constraint() -> Result<()> {
     Ok(())
 }
 
+/// An unnamed source excluded by its marker can be skipped without fetching the archive.
+#[tokio::test]
+async fn skip_excluded_unnamed_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let requirements = context.temp_dir.child("requirements.txt");
+    requirements.write_str(&format!(
+        "{}/release.tar.gz#sha256={} ; python_version < '3'\n",
+        server.uri(),
+        "0".repeat(64),
+    ))?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements.path())
+        .arg("--no-index"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved in [TIME]
+    Checked in [TIME]
+    ");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+
+    Ok(())
+}
+
 /// We allow `--require-hashes` for unnamed URL dependencies.
 #[test]
 fn require_hashes_unnamed() -> Result<()> {

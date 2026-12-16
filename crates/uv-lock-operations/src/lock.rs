@@ -1008,7 +1008,7 @@ async fn do_lock(
             };
 
             // Resolve the requirements.
-            let (resolution, _) = uv_resolve_operations::resolve(
+            let resolution = uv_resolve_operations::resolve(
                 member_requirements
                     .into_iter()
                     .chain(target.group_requirements())
@@ -1055,7 +1055,8 @@ async fn do_lock(
                 Box::new(SummaryResolveLogger),
                 printer,
             )
-            .await?;
+            .await?
+            .resolution;
 
             // Print the success message after completing resolution.
             logger.on_complete(resolution.len(), start, printer)?;

@@ -466,7 +466,7 @@ pub async fn pip_sync(
         )
         .await
         {
-            Ok((resolution, hasher)) => (Resolution::from(resolution), hasher),
+            Ok(result) => (Resolution::from(result.resolution), result.hasher),
             Err(err) => {
                 return Err(UvError::from(err).into());
             }
