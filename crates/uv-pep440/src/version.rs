@@ -2229,8 +2229,8 @@ impl<'a> Parser<'a> {
     /// Parses the dev-release component of a version.
     ///
     /// If this version has no dev-release component, then this is a no-op.
-    /// Otherwise, it sets `self.dev` and positions the parser to the first
-    /// byte immediately following the post-release.
+    /// Otherwise, it sets `self.dev` and positions the parser at the first
+    /// byte immediately following the dev-release.
     fn parse_dev(&mut self) -> Result<(), VersionPatternParseError> {
         let oldpos = self.i;
         self.bump_if_byte_set(&Parser::SEPARATOR);
@@ -2242,8 +2242,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.bump_if_byte_set(&Parser::SEPARATOR);
-        // Under the normalization rules, a post-release without an
-        // explicit number defaults to `0`.
+        // Use zero for an omitted dev-release number so `1.0.dev` normalizes to `1.0.dev0`.
         self.dev = Some(self.parse_number()?.unwrap_or(0));
         Ok(())
     }
