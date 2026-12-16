@@ -126,9 +126,7 @@ pub async fn audit(
                 if explicit_tool {
                     bail!("Tool `{name}` has an invalid receipt: {error}");
                 }
-                warn_user!(
-                    "Ignoring malformed tool `{name}` (run `uv tool uninstall {name}` to remove)"
-                );
+                crate::common::warn_malformed_tool(&name);
                 continue;
             }
         };

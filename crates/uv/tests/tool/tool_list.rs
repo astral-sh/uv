@@ -331,7 +331,8 @@ fn tool_list_missing_receipt() {
     uv_snapshot!(context.filters(), context.tool_list(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring malformed tool `black` (run `uv tool uninstall black` to remove)
+    warning: Ignoring malformed tool `black`
+      hint: Run `uv tool uninstall black` to remove it
     ");
 }
 
@@ -371,7 +372,8 @@ fn tool_list_bad_environment() -> Result<()> {
     - ruff
 
     ----- stderr -----
-    warning: Invalid environment at `tools/black`: missing Python executable at `tools/black/[BIN]/[PYTHON]` (run `uv tool install black --reinstall` to reinstall)
+    warning: Invalid environment at `tools/black`: missing Python executable at `tools/black/[BIN]/[PYTHON]`
+      hint: Run `uv tool install black --reinstall` to reinstall it
     "
     );
 
@@ -448,7 +450,8 @@ fn tool_list_deprecated() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_list(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring malformed tool `black` (run `uv tool uninstall black` to remove)
+    warning: Ignoring malformed tool `black`
+      hint: Run `uv tool uninstall black` to remove it
     ");
 
     Ok(())
