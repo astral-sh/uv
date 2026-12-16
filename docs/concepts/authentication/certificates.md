@@ -25,20 +25,16 @@ To choose which stores uv trusts, use
 [`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store), or configure
 [`tls-ca-store`](../../reference/settings.md#tls-ca-store) in `uv.toml`.
 
-| CLI or environment | `uv.toml`               | Trusted roots                                    |
-| ------------------ | ----------------------- | ------------------------------------------------ |
-| `bundled`          | `"bundled"`             | Mozilla roots bundled with uv (default)          |
-| `system`           | `"system"`              | Roots in the operating system's certificate store |
-| `system,bundled`   | `["system", "bundled"]` | Roots from both stores                           |
+Use `system` to trust the operating system's store, `bundled` to trust Mozilla's roots, or
+`system,bundled` to trust both. In `uv.toml`, use a string for one store (`tls-ca-store = "system"`)
+or a list for both (`tls-ca-store = ["system", "bundled"]`). The order of the stores does not
+matter.
 
 For example, if your organization installs a private CA in the system store for a corporate
 proxy, run `uv sync --tls-ca-store system`. You can also select the system store with
 [`--system-certs`](../../reference/cli.md#uv-sync--system-certs),
 [`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or
 [`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
-
-To trust both the private CA and the bundled Mozilla roots, use
-`uv sync --tls-ca-store system,bundled`. The order of the stores does not matter.
 
 !!! warning
 
