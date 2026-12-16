@@ -29,6 +29,10 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 #[cfg(feature = "test-pypi")]
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+use uv_test::make_project;
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+use uv_test::package_server::PackageServer;
 use uv_test::{TestContext, uv_snapshot};
 
 /// Creates a CONNECT tunnel proxy that forwards connections to the target.
@@ -1344,6 +1348,65 @@ async fn index_wheel_metadata_read_timeout() {
       cause: Failed to read `build_tag-1.0.0.dist-info/METADATA` from wheel
       cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
     ");
+}
+
+/// Without a metadata sidecar or range support, the resolver streams the wheel to find METADATA.
+/// Reject the extra byte even if the server stalls before uv can read the entry.
+#[cfg(feature = "test-python")]
+#[test]
+fn oversized_wheel_metadata_stream() {
+    let context = uv_test::test_context!("3.12");
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel =
+        Bytes::from(context.read_bytes(context.workspace_root.join("test/links").join(filename)));
+    let (server, _guard) = streaming_server(move |request| {
+        if request.uri().path() == "/build-tag/" {
+            let index = format!(r#"<a href="/{filename}" data-size="100">{filename}</a>"#);
+            return hyper::Response::builder()
+                .header(CONTENT_TYPE, "text/html")
+                .body(http_body_util::Full::new(Bytes::from(index)).boxed());
+        }
+        hyper::Response::builder().body(delayed_body(wheel.slice(..101), Duration::from_mins(1)))
+    });
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("build-tag==1.0.0")
+        .arg("--index-url").arg(server)
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Size mismatch: expected 100 bytes, but downloaded more
+    ");
+}
+
+/// METADATA fits in the first 512 bytes. The ZIP reader can buffer more than that
+/// when the server sends the whole wheel at once.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[tokio::test]
+async fn wheel_metadata_stream_read_ahead() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"build-tag".parse()?).await;
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    let hash = hex::encode(Sha256::digest(&wheel));
+    server
+        .serve_with(filename, &wheel, Some(&hash), json!({ "size": 512 }))
+        .await;
+    make_project(
+        context.temp_dir.path(),
+        "project",
+        r#"dependencies = ["build-tag==1.0.0"]"#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
 }
 
 #[tokio::test]

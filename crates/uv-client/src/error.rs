@@ -12,7 +12,7 @@ use tracing::warn;
 
 use crate::base_client::{CertificateSource, TlsCaStores};
 use crate::middleware::OfflineError;
-use crate::{FlatIndexError, html};
+use crate::{DownloadTooLarge, FlatIndexError, html};
 use uv_cache::Error as CacheError;
 use uv_distribution_filename::{WheelFilename, WheelFilenameError};
 use uv_distribution_types::{IndexUrl, ProxyIndexError};
@@ -185,6 +185,7 @@ impl Error {
             | ErrorKind::RemotePackageNotFound(_)
             | ErrorKind::LocalPackageNotFound(_)
             | ErrorKind::LocalIndexNotFound(_)
+            | ErrorKind::DownloadTooLarge(..)
             | ErrorKind::MetadataHashMismatch { .. }
             | ErrorKind::MetadataParseError(..)
             | ErrorKind::BadJson { .. }
@@ -496,6 +497,9 @@ pub enum ErrorKind {
 
     #[error("Failed to read metadata: {0}")]
     Metadata(String, #[source] uv_metadata::Error),
+
+    #[error("Failed to read metadata: {0}")]
+    DownloadTooLarge(SafeUrl, #[source] DownloadTooLarge),
 
     #[error("{0} isn't available locally, but making network requests to registries was banned")]
     NoIndex(String),
