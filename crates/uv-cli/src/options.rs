@@ -376,11 +376,7 @@ impl IntoPipOptions for InstallerArgs {
                     exclude_newer_package,
                 },
             link_mode,
-            compile_bytecode:
-                CompileBytecodeArgs {
-                    compile_bytecode,
-                    no_compile_bytecode,
-                },
+            compile_bytecode,
             sources:
                 SourcesArgs {
                     no_sources,
@@ -404,7 +400,7 @@ impl IntoPipOptions for InstallerArgs {
             exclude_newer,
             exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
             link_mode,
-            compile_bytecode: flag(compile_bytecode, no_compile_bytecode, "compile-bytecode")?,
+            compile_bytecode: compile_bytecode.resolve()?,
             no_sources: if no_sources { Some(true) } else { None },
             no_sources_package: if no_sources_package.is_empty() {
                 None
@@ -419,102 +415,12 @@ impl IntoPipOptions for InstallerArgs {
 impl IntoPipOptions for ResolverInstallerArgs {
     /// Convert resolver and installer arguments into pip options using the effective configuration.
     fn into_pip_options(self, configured_indexes: &[Index]) -> anyhow::Result<PipOptions> {
-        let Self {
-            index_args,
-            upgrade,
-            no_upgrade,
-            upgrade_package,
-            upgrade_group,
-            reinstall:
-                ReinstallArgs {
-                    reinstall,
-                    no_reinstall,
-                    reinstall_package,
-                },
-            registry_client:
-                RegistryClientArgs {
-                    index_strategy,
-                    keyring_provider,
-                },
-            version_selection:
-                VersionSelectionArgs {
-                    resolution,
-                    prerelease,
-                    prerelease_package,
-                    pre,
-                    fork_strategy,
-                },
-            config_setting,
-            config_settings_package,
-            build_isolation:
-                PackageBuildIsolationArgs {
-                    build_isolation:
-                        BuildIsolationArgs {
-                            no_build_isolation,
-                            build_isolation,
-                        },
-                    no_build_isolation_package,
-                },
-            exclude_newer:
-                PackageExcludeNewerArgs {
-                    exclude_newer: ExcludeNewerArgs { exclude_newer },
-                    exclude_newer_package,
-                },
-            link_mode,
-            compile_bytecode:
-                CompileBytecodeArgs {
-                    compile_bytecode,
-                    no_compile_bytecode,
-                },
-            sources:
-                SourcesArgs {
-                    no_sources,
-                    no_sources_package,
-                },
-        } = self;
-
-        if !upgrade_group.is_empty() {
-            bail!(ArgumentError(format!(
-                "`{}` is not supported in `uv pip` commands",
-                "--upgrade-group".green()
-            )));
-        }
-
+        let (resolver, reinstall, compile_bytecode) = self.into_parts();
         Ok(PipOptions {
-            upgrade: flag(upgrade, no_upgrade, "upgrade")?,
-            upgrade_package: Some(upgrade_package),
-            reinstall: flag(reinstall, no_reinstall, "reinstall")?,
-            reinstall_package: Some(reinstall_package),
-            index_strategy,
-            keyring_provider,
-            resolution,
-            prerelease: if pre {
-                Some(PrereleaseMode::Allow)
-            } else {
-                prerelease
-            },
-            prerelease_package: prerelease_package.map(PrereleasePackage::from_iter),
-            fork_strategy,
-            config_settings: config_setting
-                .map(|config_settings| config_settings.into_iter().collect::<ConfigSettings>()),
-            config_settings_package: config_settings_package.map(|config_settings| {
-                config_settings
-                    .into_iter()
-                    .collect::<PackageConfigSettings>()
-            }),
-            no_build_isolation: flag(no_build_isolation, build_isolation, "build-isolation")?,
-            no_build_isolation_package: Some(no_build_isolation_package),
-            exclude_newer,
-            exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
-            link_mode,
-            compile_bytecode: flag(compile_bytecode, no_compile_bytecode, "compile-bytecode")?,
-            no_sources: if no_sources { Some(true) } else { None },
-            no_sources_package: if no_sources_package.is_empty() {
-                None
-            } else {
-                Some(no_sources_package)
-            },
-            ..index_args.into_pip_options(configured_indexes)?
+            reinstall: flag(reinstall.reinstall, reinstall.no_reinstall, "reinstall")?,
+            reinstall_package: Some(reinstall.reinstall_package),
+            compile_bytecode: compile_bytecode.resolve()?,
+            ..resolver.into_pip_options(configured_indexes)?
         })
     }
 }
@@ -597,25 +503,24 @@ impl IntoPipOptions for IndexArgs {
     }
 }
 
-impl From<ResolverArgs> for ResolverInstallerArgs {
-    fn from(args: ResolverArgs) -> Self {
-        Self {
-            index_args: args.index_args,
-            upgrade: args.upgrade,
-            no_upgrade: args.no_upgrade,
-            upgrade_package: args.upgrade_package,
-            upgrade_group: args.upgrade_group,
-            reinstall: ReinstallArgs::default(),
-            registry_client: args.registry_client,
-            version_selection: args.version_selection,
-            config_setting: args.config_setting,
-            config_settings_package: args.config_settings_package,
-            build_isolation: args.build_isolation,
-            exclude_newer: args.exclude_newer,
-            link_mode: args.link_mode,
-            compile_bytecode: CompileBytecodeArgs::default(),
-            sources: args.sources,
-        }
+impl ResolverInstallerArgs {
+    fn into_parts(self) -> (ResolverArgs, ReinstallArgs, CompileBytecodeArgs) {
+        let resolver = ResolverArgs {
+            index_args: self.index_args,
+            upgrade: self.upgrade,
+            no_upgrade: self.no_upgrade,
+            upgrade_package: self.upgrade_package,
+            upgrade_group: self.upgrade_group,
+            registry_client: self.registry_client,
+            version_selection: self.version_selection,
+            config_setting: self.config_setting,
+            config_settings_package: self.config_settings_package,
+            build_isolation: self.build_isolation,
+            exclude_newer: self.exclude_newer,
+            link_mode: self.link_mode,
+            sources: self.sources,
+        };
+        (resolver, self.reinstall, self.compile_bytecode)
     }
 }
 
@@ -659,18 +564,38 @@ pub(crate) fn resolver_installer_options(
     build_args: BuildOptionsArgs,
     configured_indexes: &[Index],
 ) -> anyhow::Result<ResolverInstallerOptions> {
-    let ResolverInstallerArgs {
+    let (resolver, reinstall, compile_bytecode) = resolver_installer_args.into_parts();
+    Ok(ResolverInstallerOptions {
+        reinstall: Reinstall::from_args(
+            flag(reinstall.reinstall, reinstall.no_reinstall, "reinstall")?,
+            reinstall.reinstall_package,
+        ),
+        compile_bytecode: compile_bytecode.resolve()?,
+        ..resolver_options(resolver, build_args, configured_indexes)?
+    })
+}
+
+impl CompileBytecodeArgs {
+    fn resolve(self) -> anyhow::Result<Option<bool>> {
+        flag(
+            self.compile_bytecode,
+            self.no_compile_bytecode,
+            "compile-bytecode",
+        )
+    }
+}
+
+pub(crate) fn resolver_options(
+    resolver_args: ResolverArgs,
+    build_args: BuildOptionsArgs,
+    configured_indexes: &[Index],
+) -> anyhow::Result<ResolverInstallerOptions> {
+    let ResolverArgs {
         index_args,
         upgrade,
         no_upgrade,
         upgrade_package,
         upgrade_group,
-        reinstall:
-            ReinstallArgs {
-                reinstall,
-                no_reinstall,
-                reinstall_package,
-            },
         registry_client:
             RegistryClientArgs {
                 index_strategy,
@@ -701,16 +626,11 @@ pub(crate) fn resolver_installer_options(
                 exclude_newer_package,
             },
         link_mode,
-        compile_bytecode:
-            CompileBytecodeArgs {
-                compile_bytecode,
-                no_compile_bytecode,
-            },
         sources: SourcesArgs {
             no_sources,
             no_sources_package,
         },
-    } = resolver_installer_args;
+    } = resolver_args;
 
     let BuildOptionsArgs {
         no_build,
@@ -730,10 +650,7 @@ pub(crate) fn resolver_installer_options(
             upgrade_package.into_iter().map(Requirement::from).collect(),
             upgrade_group,
         ),
-        reinstall: Reinstall::from_args(
-            flag(reinstall, no_reinstall, "reinstall")?,
-            reinstall_package,
-        ),
+        reinstall: None,
         index_strategy,
         keyring_provider,
         resolution,
@@ -767,7 +684,7 @@ pub(crate) fn resolver_installer_options(
         exclude_newer,
         exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
         link_mode,
-        compile_bytecode: flag(compile_bytecode, no_compile_bytecode, "compile-bytecode")?,
+        compile_bytecode: None,
         no_build: flag(no_build, build, "build")?,
         no_build_package: if no_build_package.is_empty() {
             None

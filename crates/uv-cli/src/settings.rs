@@ -72,7 +72,7 @@ use crate::{
     ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
         Flag, FlagSource, IntoPipOptions, check_conflicts, flag, resolve_flag, resolve_flag_pair,
-        resolver_installer_options, upgrade_options,
+        resolver_installer_options, resolver_options, upgrade_options,
     },
 };
 
@@ -4387,7 +4387,8 @@ fn resolve_resolver_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverSettings> {
-    Ok(resolve_resolver_installer_settings(args.into(), build, filesystem, environment)?.resolver)
+    let options = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
+    Ok(combine_resolver_installer_settings(options, filesystem, environment)?.resolver)
 }
 
 /// Resolve the [`ResolverInstallerSettings`] from CLI, environment, and filesystem options.
