@@ -796,20 +796,20 @@ mod tests {
     #[test]
     fn format_multiline_warning() {
         let error = anyhow!(indoc! {"
-            Requirements conflict:
-            - foo==1.0
-              - bar>=2
+            Nested list:
+            - Level one
+              - Level two
 
-            Select compatible requirements."
+            Text after the list."
         });
         let hints = [
             indoc! {"
-                Check the dependency versions before retrying.
-                Try one of:
-                  - foo==2.0
-                  - bar<2"
+                This hint is long enough to wrap onto a second line.
+                Items at the same level:
+                  - First item
+                  - Second item"
             },
-            "Recreate the environment.",
+            "Second hint.",
         ]
         .into_iter()
         .collect();
@@ -828,17 +828,17 @@ mod tests {
         let output = anstream::adapter::strip_str(&output);
 
         assert_snapshot!(output, @"
-        warning: Requirements conflict:
-                 - foo==1.0
-                   - bar>=2
+        warning: Nested list:
+                 - Level one
+                   - Level two
 
-                 Select compatible requirements.
-          hint: Check the dependency versions before
-                retrying.
-                Try one of:
-                  - foo==2.0
-                  - bar<2
-          hint: Recreate the environment.
+                 Text after the list.
+          hint: This hint is long enough to wrap onto a
+                second line.
+                Items at the same level:
+                  - First item
+                  - Second item
+          hint: Second hint.
         ");
     }
 
