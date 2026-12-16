@@ -234,8 +234,9 @@ impl InstalledTools {
             .to_toml()
             .map_err(|err| Error::ReceiptWrite(path.clone(), Box::new(err)))?;
 
-        // Save the modified `uv-receipt.toml`.
-        fs_err::write(&path, doc)?;
+        // A wheel can install `uv-receipt.toml` as a hardlink to the cache via its data directory.
+        // Replace the file atomically to avoid modifying the cached contents.
+        uv_fs::write_atomic_sync(&path, doc)?;
 
         Ok(())
     }
