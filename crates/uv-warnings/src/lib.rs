@@ -122,7 +122,7 @@ macro_rules! __warn_user {
 ///
 /// ```
 /// # let path = "requirements.txt";
-/// uv_warnings::warn_user!("Ignoring an option in `{path}`"; hint: "Pass it on the command line.");
+/// uv_warnings::warn_user!("Ignoring an option in `{path}`"; hint: "Pass it on the command line");
 /// ```
 #[macro_export]
 macro_rules! warn_user {
@@ -307,11 +307,11 @@ mod tests {
     fn warn_user_with_named_arguments_and_hint() {
         warn_user!(
             "Ignoring `{path}`", path = "requirements.txt".cyan();
-            hint: "Pass the option on the command line.",
+            hint: "Pass the option on the command line",
         );
         warn_user_once!(
             "Ignoring `{}` in `{path}`", "--pre".green(), path = "requirements.txt";
-            hint: "Pass the option on the command line.",
+            hint: "Pass the option on the command line",
         );
     }
 
