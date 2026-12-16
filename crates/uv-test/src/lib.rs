@@ -104,6 +104,8 @@ pub const INSTA_FILTERS: &[(&str, &str)] = &[
     // Timestamps
     (r"tv_sec: \d+", "tv_sec: [TIME]"),
     (r"tv_nsec: \d+", "tv_nsec: [TIME]"),
+    // Windows reports `SystemTime` in intervals, so normalize that field too.
+    (r"intervals: \d+", "intervals: [TIME]"),
     // Rewrite Windows output to Unix output
     (r"\\([\w\d]|\.)", "/$1"),
     (r"uv\.exe", "uv"),
