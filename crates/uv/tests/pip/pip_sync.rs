@@ -6353,7 +6353,7 @@ fn pep_751_validates_remote_archive_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`
-      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`: expected 1 bytes, but downloaded 921 bytes
+      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`: expected 1 byte, but downloaded 921 bytes
     ");
 
     context.temp_dir.child("pylock.toml").write_str(&formatdoc! {
@@ -6375,7 +6375,7 @@ fn pep_751_validates_remote_archive_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `a==1.0.0`
-      cause: Size mismatch for `a==1.0.0`: expected 1 bytes, but downloaded 921 bytes
+      cause: Size mismatch for `a==1.0.0`: expected 1 byte, but downloaded 921 bytes
     ");
 
     context.temp_dir.child("pylock.toml").write_str(&formatdoc! {
@@ -6397,7 +6397,7 @@ fn pep_751_validates_remote_archive_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download and build `a==1.0.0`
-      cause: Size mismatch for `a==1.0.0`: expected 1 bytes, but downloaded 607 bytes
+      cause: Size mismatch for `a==1.0.0`: expected 1 byte, but downloaded 607 bytes
     ");
 
     Ok(())
@@ -6454,7 +6454,7 @@ fn pep_751_validates_cached_remote_archive_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`
-      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`: expected 1 bytes, but downloaded 921 bytes
+      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl`: expected 1 byte, but downloaded 921 bytes
     ");
 
     Ok(())
@@ -6515,7 +6515,7 @@ fn pep_751_validates_cached_registry_wheel_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `a==1.0.0`
-      cause: Size mismatch for `a==1.0.0`: expected 1 bytes, but downloaded 921 bytes
+      cause: Size mismatch for `a==1.0.0`: expected 1 byte, but downloaded 921 bytes
     ");
 
     Ok(())
@@ -6580,7 +6580,7 @@ fn pep_751_validates_cached_registry_sdist_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download and build `a==1.0.0`
-      cause: Size mismatch for `a==1.0.0`: expected 1 bytes, but downloaded 607 bytes
+      cause: Size mismatch for `a==1.0.0`: expected 1 byte, but downloaded 607 bytes
     ");
 
     Ok(())
@@ -6639,7 +6639,7 @@ fn pep_751_validates_cached_url_sdist_size() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download and build `a @ http://[LOCALHOST]/files/a-1.0.0.tar.gz`
-      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0.tar.gz`: expected 1 bytes, but downloaded 607 bytes
+      cause: Size mismatch for `a @ http://[LOCALHOST]/files/a-1.0.0.tar.gz`: expected 1 byte, but downloaded 607 bytes
     "#);
 
     Ok(())
