@@ -3126,6 +3126,37 @@ fn tool_install_failure_removes_additional_entrypoints() -> Result<()> {
     Ok(())
 }
 
+/// Older versions of `uvx` compare package lists even when `--build` and
+/// `--binary` disable them. Dropping a configured name makes those versions
+/// resolve the tool by name instead of running the installed wheel.
+#[test]
+fn tool_install_preserves_inactive_package_lists() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["b"]
+        no-binary-package = ["d"]
+    "#})?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--build", "--binary"])
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "c")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["a", "b"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["c", "d"]"#);
+    Ok(())
+}
+
 #[test]
 fn tool_install_no_binary_package_env_var() {
     let context = uv_test::test_context!("3.12")

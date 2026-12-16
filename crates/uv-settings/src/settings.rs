@@ -2653,6 +2653,8 @@ impl ToolReceiptLists {
         // A file reset clears its list before the environment adds any names.
         // Counting a cleared name as a file rule would let an environment-only
         // restriction become an exception to a later global ban.
+        // A CLI reset also disables the environment's list. Older versions
+        // of `uvx` still compare the inactive lists before reusing a tool.
         Self {
             build_restrictions: receipt_package_list(
                 args.no_build_package
@@ -2660,7 +2662,9 @@ impl ToolReceiptLists {
                     .or_else(|| environment.no_build_package.clone()),
                 saved.and_then(|lists| lists.build_restrictions.clone()),
                 defaults.no_build_package.clone().filter(|_| {
-                    defaults.no_build != Some(false) || environment.no_build_package.is_none()
+                    args.no_build == Some(false)
+                        || defaults.no_build != Some(false)
+                        || environment.no_build_package.is_none()
                 }),
             ),
             wheel_restrictions: receipt_package_list(
@@ -2669,7 +2673,9 @@ impl ToolReceiptLists {
                     .or_else(|| environment.no_binary_package.clone()),
                 saved.and_then(|lists| lists.wheel_restrictions.clone()),
                 defaults.no_binary_package.clone().filter(|_| {
-                    defaults.no_binary != Some(false) || environment.no_binary_package.is_none()
+                    args.no_binary == Some(false)
+                        || defaults.no_binary != Some(false)
+                        || environment.no_binary_package.is_none()
                 }),
             ),
         }
