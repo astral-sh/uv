@@ -476,7 +476,9 @@ mod test {
     use uv_pep440::Version;
 
     fn format_error_with_hints(err: &Error) -> String {
-        // Unix uses exit status, Windows uses exit code.
+        // These fixtures use the default exit status because `from_raw` is platform-specific.
+        // The snapshots show exit code 0 even for failed builds. The hints come from `stderr`.
+        // Normalize the Unix exit status label so Windows and Unix share the same snapshots.
         let formatted = std::error::Error::source(err)
             .unwrap()
             .to_string()
@@ -488,7 +490,7 @@ mod test {
     #[test]
     fn missing_header() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            status: ExitStatus::default(),
             stdout: indoc!(r"
                 running bdist_wheel
                 running build
@@ -550,7 +552,7 @@ mod test {
     #[test]
     fn missing_linker_library() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
@@ -592,7 +594,7 @@ mod test {
     #[test]
     fn missing_wheel_package() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
@@ -641,7 +643,7 @@ mod test {
     #[test]
     fn missing_distutils() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
