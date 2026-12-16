@@ -587,7 +587,7 @@ impl TestContext {
     #[inline]
     #[must_use]
     pub fn with_filtered_link_mode_warning(mut self) -> Self {
-        let pattern = "warning: Failed to hardlink files; .*\n.*\n.*\n";
+        let pattern = "warning: Failed to hardlink files, .*\n +If the cache .*\n  hint: .*\n";
         self.filters.push((pattern.to_string(), String::new()));
         self
     }
