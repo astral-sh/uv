@@ -6,42 +6,38 @@ Released on 2026-12-16.
 
 ### Enhancements
 
-- Add `--tls-ca-store` to select system and bundled CA roots ([#23895](https://github.com/astral-sh/uv/pull/23895))
-- Don't rely on .venv to track the most recently used python interpreter when using centralized environments ([#22901](https://github.com/astral-sh/uv/pull/22901))
-- Show `--active` as a hint for mismatched virtual environments ([#23910](https://github.com/astral-sh/uv/pull/23910))
-- Show `PATH` setup advice as a hint in `uv python install` ([#23913](https://github.com/astral-sh/uv/pull/23913))
-- Show `PATH` setup advice as a hint in `uv tool install` ([#23914](https://github.com/astral-sh/uv/pull/23914))
-- Show command-line advice as a hint for unsupported requirements options ([#23906](https://github.com/astral-sh/uv/pull/23906))
-- Show configuration hints for ignored requirements file settings ([#23912](https://github.com/astral-sh/uv/pull/23912))
-- Show packaging advice as a hint when `uv sync` skips entry points ([#23909](https://github.com/astral-sh/uv/pull/23909))
-- Show recovery advice as a hint for older versions of `keyring` ([#23911](https://github.com/astral-sh/uv/pull/23911))
-- Show removal and reinstall commands as hints for broken tools ([#23908](https://github.com/astral-sh/uv/pull/23908))
-- Show the suggested shebang as a hint in `uv init --script` ([#23907](https://github.com/astral-sh/uv/pull/23907))
-- Stabilize PEP 832 support ([#23814](https://github.com/astral-sh/uv/pull/23814))
+- Choose bundled roots, system roots, or both with `--tls-ca-store` ([astral-sh/uv#23895](https://github.com/astral-sh/uv/pull/23895))
+- Use PEP 832 `.venv` redirect files without enabling a preview feature ([astral-sh/uv#23814](https://github.com/astral-sh/uv/pull/23814))
+- Show shell setup commands as hints when installed Python or tool executables are missing from `PATH` ([astral-sh/uv#23913](https://github.com/astral-sh/uv/pull/23913), [astral-sh/uv#23914](https://github.com/astral-sh/uv/pull/23914))
+- Suggest `--active` when the active virtual environment does not match the project environment ([astral-sh/uv#23910](https://github.com/astral-sh/uv/pull/23910))
+- Suggest passing unsupported requirements-file options on the command line ([astral-sh/uv#23906](https://github.com/astral-sh/uv/pull/23906))
+- Show command-line and configuration alternatives as hints when requirements-file settings are ignored ([astral-sh/uv#23912](https://github.com/astral-sh/uv/pull/23912))
+- Show removal or reinstall commands as hints for broken tools ([astral-sh/uv#23908](https://github.com/astral-sh/uv/pull/23908))
+- Show packaging configuration as a hint when `uv sync` skips entry points ([astral-sh/uv#23909](https://github.com/astral-sh/uv/pull/23909))
+- Show how to recover from an outdated `keyring` version as a hint ([astral-sh/uv#23911](https://github.com/astral-sh/uv/pull/23911))
+- Show the recommended shebang as a hint when an existing shebang could bypass inline script metadata ([astral-sh/uv#23907](https://github.com/astral-sh/uv/pull/23907))
 
 ### Preview features
 
-- Fork on explicit index markers in metadata-free resolutions ([#23782](https://github.com/astral-sh/uv/pull/23782))
-- Support PEP 832 redirect files in `uv venv` ([#23813](https://github.com/astral-sh/uv/pull/23813))
+- Select the correct index across platforms when explicit index pins use markers in metadata-free locks ([astral-sh/uv#23782](https://github.com/astral-sh/uv/pull/23782))
+- Follow PEP 832 redirect files when creating environments with `uv venv` ([astral-sh/uv#23813](https://github.com/astral-sh/uv/pull/23813))
+- Reuse centralized project environments even when `.venv` is missing, invalid, or cannot be created ([astral-sh/uv#22901](https://github.com/astral-sh/uv/pull/22901))
+- Find interpreters in centralized project environments with `uv python find` ([astral-sh/uv#23701](https://github.com/astral-sh/uv/pull/23701))
 
 ### Bug fixes
 
-- Consider centralised project environment interpreters in `uv python find` ([#23701](https://github.com/astral-sh/uv/pull/23701))
-- Don't panic when using `--all-extras` with scrolls ([#23952](https://github.com/astral-sh/uv/pull/23952))
+- Honor declared hashes for local archive URLs during resolution ([astral-sh/uv#23946](https://github.com/astral-sh/uv/pull/23946))
+- Prevent wheel and tool installations from modifying cached files through hardlinks or symlinks ([astral-sh/uv#23947](https://github.com/astral-sh/uv/pull/23947), [astral-sh/uv#23949](https://github.com/astral-sh/uv/pull/23949), [astral-sh/uv#23950](https://github.com/astral-sh/uv/pull/23950))
+- Reject `--all-extras` for PEP 723 scripts without panicking ([astral-sh/uv#23952](https://github.com/astral-sh/uv/pull/23952))
+- Resolve drive-relative local index paths correctly on Windows ([astral-sh/uv#23953](https://github.com/astral-sh/uv/pull/23953))
+- Reject wheels whose `.data` scheme entries are files instead of directories ([astral-sh/uv#23947](https://github.com/astral-sh/uv/pull/23947))
+- Name ignored `--only-binary` requirements-file settings correctly in warnings ([astral-sh/uv#23912](https://github.com/astral-sh/uv/pull/23912))
 
 ### Documentation
 
-- Clarify documentation of per-index settings ([#23848](https://github.com/astral-sh/uv/pull/23848))
-- Clarify limits of cache versioning policy ([#23839](https://github.com/astral-sh/uv/pull/23839))
-- Hide `--upgrade-group` from `pip install/compile` help ([#23951](https://github.com/astral-sh/uv/pull/23951))
-
-### Other changes
-
-- Honor archive hashes in file URLs during resolution ([#23946](https://github.com/astral-sh/uv/pull/23946))
-- Replace linked files atomically when installing wheel data and `RECORD` ([#23947](https://github.com/astral-sh/uv/pull/23947))
-- Replace mutable files atomically when merging wheel contents ([#23949](https://github.com/astral-sh/uv/pull/23949))
-- Resolve drive-relative index paths on Windows ([#23953](https://github.com/astral-sh/uv/pull/23953))
-- Write tool receipts atomically ([#23950](https://github.com/astral-sh/uv/pull/23950))
+- Document that workspace per-index settings must be defined at the workspace root ([astral-sh/uv#23848](https://github.com/astral-sh/uv/pull/23848))
+- Document the limits of cache cleaning and pruning across breaking uv releases ([astral-sh/uv#23839](https://github.com/astral-sh/uv/pull/23839))
+- Hide the unsupported `--upgrade-group` option from `uv pip install` and `uv pip compile` help ([astral-sh/uv#23951](https://github.com/astral-sh/uv/pull/23951))
 
 ## 0.13.16
 
