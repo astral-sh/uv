@@ -39,6 +39,11 @@ pub enum EnvironmentError {
     MissingExtraScript(ExtraName),
 
     #[error(
+        "PEP 723 scripts do not support optional dependencies, but `--all-extras` was specified"
+    )]
+    AllExtrasScript,
+
+    #[error(
         "Found conflicting Python requirements:\n- lockfile: {locked}\n{groups}",
         groups = format_requires_python_sources(.groups)
     )]
@@ -224,6 +229,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::MissingExtraProject(..)
             | EnvironmentError::MissingExtraProjects(..)
             | EnvironmentError::MissingExtraScript(..)
+            | EnvironmentError::AllExtrasScript
             | EnvironmentError::DisjointLockedRequiresPython { .. }
             | EnvironmentError::LockedPythonIncompatibility(..)
             | EnvironmentError::LockedPlatformIncompatibility(..)
@@ -281,6 +287,7 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::MissingExtraProject(..)
             | Self::MissingExtraProjects(..)
             | Self::MissingExtraScript(..)
+            | Self::AllExtrasScript
             | Self::DisjointLockedRequiresPython { .. }
             | Self::LockedPythonIncompatibility(..)
             | Self::LockedPlatformIncompatibility(..)
