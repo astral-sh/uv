@@ -9,8 +9,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use uv_configuration::{Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution_types::{
-    DistributionId, HashCollection, IndexUrl, Name, Requirement, RequiresPython,
-    ResolutionDiagnostic, parse_url_hashes,
+    DistributionId, HashOutput, IndexUrl, Name, Requirement, RequiresPython, ResolutionDiagnostic,
+    parse_url_hashes,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -189,8 +189,11 @@ impl<'a> ResolutionGraphBuilder<'a> {
 
         simplify_conflict_markers(conflicts, &mut graph);
 
-        // Discard any unreachable nodes.
+        // Discard unreachable nodes and edges. A fork can rule out an edge even when both
+        // endpoints remain reachable. Prune only after marker propagation, since nodes without
+        // incoming edges count as roots and conflicts can make a false marker reachable.
         graph.retain_nodes(|graph, node| !graph[node].marker().is_false());
+        graph.retain_edges(|graph, edge| !graph[edge].is_false());
 
         if matches!(resolution_strategy, ResolutionStrategy::Lowest) {
             report_missing_lower_bounds(&graph, &mut diagnostics, &constraints, &modifiers);
@@ -375,19 +378,17 @@ fn get_hashes(
     // 2. Preserve trusted hashes for this URL or path. Wheel metadata lookup does not always
     // hash the archive, so installation still needs the original hashes to verify its contents.
     if let Some(url) = url {
-        let policy = hasher.archive_policy_for_url(&url.verbatim);
-        if !policy.digests().is_empty() {
-            return HashDigests::from(policy.digests());
+        let digests = hasher.expected_for_url(&url.verbatim).digests();
+        if !digests.is_empty() {
+            return HashDigests::from(digests);
         }
     }
 
-    // 3. Reuse a direct URL's declared hash when collecting hashes without validation.
+    // 3. Reuse the declared hash of a remote or local archive when collecting hashes.
     if let Some(url) = url
-        && let ParsedUrl::Archive(_) = &url.parsed_url
-        && hasher.collection() != HashCollection::None
-        && !hasher
-            .archive_policy_for_url(&url.verbatim)
-            .requires_validation()
+        && let ParsedUrl::Archive(_) | ParsedUrl::Path(_) = &url.parsed_url
+        && hasher.output() != HashOutput::None
+        && hasher.expected_for_url(&url.verbatim).is_empty()
         && let Some(hashes) = parse_url_hashes(&url.verbatim)
     {
         return hashes;

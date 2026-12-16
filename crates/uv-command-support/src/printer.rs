@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use anstream::{eprint, print};
 use indicatif::ProgressDrawTarget;
 
@@ -61,6 +63,17 @@ impl Printer {
             Self::Default => Stdout::Enabled,
             Self::Verbose => Stdout::Enabled,
             Self::NoProgress => Stdout::Enabled,
+        }
+    }
+
+    /// Write a serialized report verbatim. Terminal color filters can strip valid JSON data.
+    pub fn write_json(self, json: &str) -> io::Result<()> {
+        if self.stdout_important() == Stdout::Disabled {
+            return Ok(());
+        }
+        match writeln!(io::stdout().lock(), "{json}") {
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
         }
     }
 

@@ -1090,6 +1090,8 @@ impl From<&ManagedPythonInstallation> for PythonDownloadRequest {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use std::path::PathBuf;
     use std::str::FromStr;
@@ -1249,29 +1251,18 @@ mod tests {
         assert!(!default.is_upgrade_of(&freethreaded));
     }
 
-    #[test]
-    fn test_download_request_from_installation_preserves_variant() {
-        for variant in [
-            PythonVariant::Default,
-            PythonVariant::Freethreaded,
-            PythonVariant::Debug,
-            PythonVariant::FreethreadedDebug,
-        ] {
-            let installation = create_test_installation(
-                ImplementationName::CPython,
-                3,
-                14,
-                7,
-                None,
-                variant,
-                None,
-            );
-            let request = PythonDownloadRequest::from(&installation);
-            assert_eq!(
-                request.version(),
-                Some(&VersionRequest::MajorMinorPatch(3, 14, 7, variant))
-            );
-        }
+    #[test_case(PythonVariant::Default; "default_variant")]
+    #[test_case(PythonVariant::Freethreaded; "free_threaded")]
+    #[test_case(PythonVariant::Debug; "debug")]
+    #[test_case(PythonVariant::FreethreadedDebug; "free_threaded_debug")]
+    fn test_download_request_from_installation_preserves_variant(variant: PythonVariant) {
+        let installation =
+            create_test_installation(ImplementationName::CPython, 3, 14, 7, None, variant, None);
+        let request = PythonDownloadRequest::from(&installation);
+        assert_eq!(
+            request.version(),
+            Some(&VersionRequest::MajorMinorPatch(3, 14, 7, variant))
+        );
     }
 
     #[test]

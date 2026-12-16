@@ -62,6 +62,7 @@ pub async fn sync_from_lock(
         index_strategy,
         keyring_provider,
         dependency_metadata,
+        variants_target,
         config_setting,
         config_settings_package,
         build_isolation,
@@ -224,7 +225,9 @@ pub async fn sync_from_lock(
     // Populate credentials from the target.
     store_credentials_from_target(target, &client_builder)?;
 
-    let bytecode_compilation = compile_bytecode.then_some(BytecodeCompilation::All);
+    let bytecode_compilation = compile_bytecode
+        .is_enabled()
+        .then_some(BytecodeCompilation::All);
     let site_packages = SitePackages::from_environment(venv)?;
     let installation_plan = InstallationPlan::build(
         &resolution,
@@ -241,6 +244,7 @@ pub async fn sync_from_lock(
         cache,
         venv,
         &tags,
+        variants_target,
     )?;
 
     // Avoid constructing an HTTP client and build dispatch when planning shows that there is no
@@ -307,6 +311,7 @@ pub async fn sync_from_lock(
         cache,
         &build_constraints,
         venv.interpreter(),
+        variants_target,
         index_locations,
         &flat_index,
         dependency_metadata,

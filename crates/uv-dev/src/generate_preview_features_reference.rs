@@ -367,6 +367,11 @@ mod tests {
         `uv pip install -r pylock.toml` or `uv pip sync pylock.toml`; enabling this feature silences
         the preview warning.
 
+        ### `pypi-attestations` {#pypi-attestations}
+
+        Add support for publish attestations with `uv publish`. Generating attestations requires
+        trusted publishing.
+
         ### `python-install-default` {#python-install-default}
 
         The `uv python install --default` option installs `python` and `python3` executables
@@ -375,6 +380,13 @@ mod tests {
         enabling this feature also makes `uv python install` create these executables by default.
         See [installing Python executables](./python-versions.md#installing-python-executables) for
         details about the installation location and handling of existing executables.
+
+        ### `reject-dynamic-version-exact` {#reject-dynamic-version-exact}
+
+        uv rejects overrides and exclusions scoped to an exact version of a local package whose
+        dynamic version is omitted from the lockfile. The version can change between builds, even if
+        the scope does not match the current build. Omit `version` from the scope or declare a
+        static package version.
 
         ### `relocatable-envs-default` {#relocatable-envs-default}
 
@@ -427,11 +439,6 @@ mod tests {
         uv stores a `uv.lock` file alongside each installed tool and reuses it for subsequent
         installations and upgrades. The lockfile records the tool's resolved dependencies and also
         provides the dependency information used by `uv tool audit`.
-
-        ### `venv-redirect-files` {#venv-redirect-files}
-
-        uv supports `.venv` redirect files ([PEP 832](https://peps.python.org/pep-0832/)). Enabling this
-        feature silences the preview warning.
 
         ### `venv-safe-clear` {#venv-safe-clear}
 

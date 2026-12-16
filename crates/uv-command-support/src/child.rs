@@ -132,6 +132,7 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         use std::ops::Deref;
 
         use anyhow::Context;
+        use nix::errno::Errno;
         use nix::sys::signal;
         use nix::unistd::{Pid, getpgid};
         use tokio::select;
@@ -178,7 +179,7 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         }
 
         // Get the parent PGID
-        let parent_pgid = getpgid(None).context("Failed to get current PID")?;
+        let parent_pgid = getpgid(None).context("Failed to get current process group ID")?;
         if let Some(child_pid) = *ChildPid::from(&handle) {
             debug!("Spawned child {child_pid} in process group {parent_pgid}");
         }
@@ -242,7 +243,13 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
                     };
 
                     // Check if the child pgid has changed
-                    let child_pgid = getpgid(Some(child_pid)).context("Failed to get PID of child process")?;
+                    let child_pgid = match getpgid(Some(child_pid)) {
+                        Ok(group) => group,
+                        // The terminal may have interrupted the child first.
+                        // Let wait() report its exit status.
+                        Err(Errno::ESRCH) => continue,
+                        Err(error) => return Err(error).context("Failed to get process group ID of child process"),
+                    };
 
                     // If the pgid _differs_ from the parent, the child will not receive a SIGINT
                     // and we should forward it. If we think we're not in an interactive terminal,
@@ -362,14 +369,26 @@ pub async fn run_to_completion(mut handle: Child) -> anyhow::Result<ExitStatus> 
         }
     }?;
 
-    // On Windows, we just ignore the console CTRL_C_EVENT and assume it will always be sent to the
-    // child by the console. There's not a clear programmatic way to forward the signal anyway.
+    // On Windows, we just ignore the console CTRL_C_EVENT and CTRL_BREAK_EVENT and assume they will
+    // always be sent to the child by the console. There's not a clear programmatic way to forward
+    // the signals anyway.
     #[cfg(not(unix))]
     let status = {
-        let _ctrl_c_handler =
-            tokio::spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
-        handle.wait().await?
-    };
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+C: {err}"))
+            .ok();
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()
+            .inspect_err(|err| debug!("Failed to listen for Ctrl+Break: {err}"))
+            .ok();
+
+        loop {
+            tokio::select! {
+                result = handle.wait() => break result,
+                Some(()) = async { ctrl_c.as_mut()?.recv().await } => {}
+                Some(()) = async { ctrl_break.as_mut()?.recv().await } => {}
+            }
+        }
+    }?;
 
     // Exit based on the result of the command.
     if let Some(code) = status.code() {

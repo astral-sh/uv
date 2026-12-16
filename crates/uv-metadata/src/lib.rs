@@ -369,9 +369,12 @@ pub fn read_wheel_variant(path: &Path, label: &VariantLabel) -> Result<VariantsJ
 
 #[cfg(test)]
 mod test {
-    use super::{DistInfoStem, dist_info_entry, find_archive_dist_info};
     use std::str::FromStr;
+
+    use test_case::test_case;
     use uv_distribution_filename::WheelFilename;
+
+    use super::{DistInfoStem, dist_info_entry, find_archive_dist_info};
 
     #[test]
     fn test_dot_in_name() {
@@ -392,31 +395,27 @@ mod test {
         assert_eq!(dist_info_stem.as_str(), "Mastodon.py-1.5.1");
     }
 
-    #[test]
-    fn test_dist_info_stem_compatibility() {
+    #[test_case("friendly-bard-1.0"; "hyphenated package")]
+    #[test_case("FrIeNdLy-._.-bArD-1.0"; "mixed case and separators")]
+    #[test_case("friendly_bard-1.0+local"; "local version")]
+    #[test_case("friendly_bard"; "missing version")]
+    #[test_case("friendly_bard_extra-2.0"; "extended package name")]
+    fn test_dist_info_stem_compatibility(name: &str) {
         let filename = WheelFilename::from_str("friendly_bard-1.0-py3-none-any.whl")
             .expect("valid wheel filename");
-        for name in [
-            "friendly-bard-1.0",
-            "FrIeNdLy-._.-bArD-1.0",
-            "friendly_bard-1.0+local",
-            "friendly_bard",
-            "friendly_bard_extra-2.0",
-        ] {
-            let path = format!("{name}.dist-info/METADATA");
-            let ((), archive_name) =
-                find_archive_dist_info(&filename, [((), path.as_str())].into_iter())
-                    .expect("accepted archive directory name");
-            let stream_name = dist_info_entry(&path, &filename, "METADATA")
-                .expect("accepted streaming directory name")
-                .expect("metadata entry");
-            let owned_name = DistInfoStem::new(name.to_owned(), &filename.name)
-                .expect("accepted owned directory name");
+        let path = format!("{name}.dist-info/METADATA");
+        let ((), archive_name) =
+            find_archive_dist_info(&filename, [((), path.as_str())].into_iter())
+                .expect("accepted archive directory name");
+        let stream_name = dist_info_entry(&path, &filename, "METADATA")
+            .expect("accepted streaming directory name")
+            .expect("metadata entry");
+        let owned_name = DistInfoStem::new(name.to_owned(), &filename.name)
+            .expect("accepted owned directory name");
 
-            assert_eq!(archive_name.as_str(), name);
-            assert_eq!(stream_name.as_str(), name);
-            assert_eq!(owned_name.as_str(), name);
-        }
+        assert_eq!(archive_name.as_str(), name);
+        assert_eq!(stream_name.as_str(), name);
+        assert_eq!(owned_name.as_str(), name);
     }
 
     #[test]

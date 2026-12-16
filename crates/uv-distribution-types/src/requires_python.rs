@@ -624,94 +624,50 @@ mod tests {
     use std::collections::Bound;
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use uv_distribution_filename::WheelFilename;
     use uv_pep440::{LowerBound, UpperBound, Version, VersionSpecifiers};
 
     use crate::RequiresPython;
 
-    #[test]
-    fn requires_python_included() {
-        let version_specifiers = VersionSpecifiers::from_str("==3.10.*").unwrap();
+    #[test_case("==3.10.*", "bcrypt-4.1.3-cp37-abi3-macosx_10_12_universal2.whl"; "abi3")]
+    #[test_case("==3.10.*", "black-24.4.2-cp310-cp310-win_amd64.whl"; "cpython310")]
+    #[test_case("==3.10.*", "black-24.4.2-cp310-none-win_amd64.whl"; "cpython310_no_abi")]
+    #[test_case("==3.10.*", "cbor2-5.6.4-py3-none-any.whl"; "python3")]
+    #[test_case("==3.10.*", "solace_pubsubplus-1.8.0-py36-none-manylinux_2_12_x86_64.whl"; "python36")]
+    #[test_case("==3.10.*", "torch-1.10.0-py310-none-macosx_10_9_x86_64.whl"; "python310")]
+    #[test_case("==3.10.*", "torch-1.10.0-py37-none-macosx_10_9_x86_64.whl"; "python37")]
+    #[test_case("==3.10.*", "watchfiles-0.22.0-pp310-pypy310_pp73-macosx_11_0_arm64.whl"; "pypy310")]
+    #[test_case(">=3.12.3", "dearpygui-1.11.1-cp312-cp312-win_amd64.whl"; "patch_lower_bound")]
+    #[test_case("==3.12.6", "lxml-5.3.0-cp312-cp312-musllinux_1_2_aarch64.whl"; "exact_patch")]
+    #[test_case("==3.12", "lxml-5.3.0-cp312-cp312-musllinux_1_2_x86_64.whl"; "exact_minor")]
+    fn requires_python_included(specifier: &str, wheel_name: &str) {
+        let version_specifiers = VersionSpecifiers::from_str(specifier).unwrap();
         let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &[
-            "bcrypt-4.1.3-cp37-abi3-macosx_10_12_universal2.whl",
-            "black-24.4.2-cp310-cp310-win_amd64.whl",
-            "black-24.4.2-cp310-none-win_amd64.whl",
-            "cbor2-5.6.4-py3-none-any.whl",
-            "solace_pubsubplus-1.8.0-py36-none-manylinux_2_12_x86_64.whl",
-            "torch-1.10.0-py310-none-macosx_10_9_x86_64.whl",
-            "torch-1.10.0-py37-none-macosx_10_9_x86_64.whl",
-            "watchfiles-0.22.0-pp310-pypy310_pp73-macosx_11_0_arm64.whl",
-        ];
-        for wheel_name in wheel_names {
-            assert!(
-                requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
-
-        let version_specifiers = VersionSpecifiers::from_str(">=3.12.3").unwrap();
-        let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &["dearpygui-1.11.1-cp312-cp312-win_amd64.whl"];
-        for wheel_name in wheel_names {
-            assert!(
-                requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
-
-        let version_specifiers = VersionSpecifiers::from_str("==3.12.6").unwrap();
-        let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &["lxml-5.3.0-cp312-cp312-musllinux_1_2_aarch64.whl"];
-        for wheel_name in wheel_names {
-            assert!(
-                requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
-
-        let version_specifiers = VersionSpecifiers::from_str("==3.12").unwrap();
-        let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &["lxml-5.3.0-cp312-cp312-musllinux_1_2_x86_64.whl"];
-        for wheel_name in wheel_names {
-            assert!(
-                requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
+        assert!(
+            requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
+            "{wheel_name}"
+        );
     }
 
-    #[test]
-    fn requires_python_dropped() {
-        let version_specifiers = VersionSpecifiers::from_str("==3.10.*").unwrap();
+    #[test_case("==3.10.*", "PySocks-1.7.1-py27-none-any.whl"; "python27")]
+    #[test_case("==3.10.*", "black-24.4.2-cp39-cp39-win_amd64.whl"; "cpython39")]
+    #[test_case("==3.10.*", "dearpygui-1.11.1-cp312-cp312-win_amd64.whl"; "cpython312")]
+    #[test_case("==3.10.*", "psutil-6.0.0-cp27-none-win32.whl"; "cpython27")]
+    #[test_case("==3.10.*", "psutil-6.0.0-cp36-cp36m-win32.whl"; "cpython36m")]
+    #[test_case("==3.10.*", "pydantic_core-2.20.1-pp39-pypy39_pp73-win_amd64.whl"; "pypy39")]
+    #[test_case("==3.10.*", "torch-1.10.0-cp311-none-macosx_10_9_x86_64.whl"; "cpython311")]
+    #[test_case("==3.10.*", "torch-1.10.0-cp36-none-macosx_10_9_x86_64.whl"; "cpython36")]
+    #[test_case("==3.10.*", "torch-1.10.0-py311-none-macosx_10_9_x86_64.whl"; "python311")]
+    #[test_case(">=3.12.3", "dearpygui-1.11.1-cp310-cp310-win_amd64.whl"; "below_patch_lower_bound")]
+    fn requires_python_dropped(specifier: &str, wheel_name: &str) {
+        let version_specifiers = VersionSpecifiers::from_str(specifier).unwrap();
         let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &[
-            "PySocks-1.7.1-py27-none-any.whl",
-            "black-24.4.2-cp39-cp39-win_amd64.whl",
-            "dearpygui-1.11.1-cp312-cp312-win_amd64.whl",
-            "psutil-6.0.0-cp27-none-win32.whl",
-            "psutil-6.0.0-cp36-cp36m-win32.whl",
-            "pydantic_core-2.20.1-pp39-pypy39_pp73-win_amd64.whl",
-            "torch-1.10.0-cp311-none-macosx_10_9_x86_64.whl",
-            "torch-1.10.0-cp36-none-macosx_10_9_x86_64.whl",
-            "torch-1.10.0-py311-none-macosx_10_9_x86_64.whl",
-        ];
-        for wheel_name in wheel_names {
-            assert!(
-                !requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
-
-        let version_specifiers = VersionSpecifiers::from_str(">=3.12.3").unwrap();
-        let requires_python = RequiresPython::from_specifiers(version_specifiers);
-        let wheel_names = &["dearpygui-1.11.1-cp310-cp310-win_amd64.whl"];
-        for wheel_name in wheel_names {
-            assert!(
-                !requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
-                "{wheel_name}"
-            );
-        }
+        assert!(
+            !requires_python.matches_wheel_tag(&WheelFilename::from_str(wheel_name).unwrap()),
+            "{wheel_name}"
+        );
     }
 
     #[test]
@@ -756,26 +712,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn is_exact_without_patch() {
-        let test_cases = [
-            ("==3.12", true),
-            ("==3.10, <3.11", true),
-            ("==3.10, <=3.11", true),
-            ("==3.12.1", false),
-            ("==3.12.*", false),
-            ("==3.*", false),
-            (">=3.10", false),
-            (">3.9", false),
-            ("<4.0", false),
-            (">=3.10, <3.11", false),
-            ("", false),
-        ];
-        for (version, expected) in test_cases {
-            let version_specifiers = VersionSpecifiers::from_str(version).unwrap();
-            let requires_python = RequiresPython::from_specifiers(version_specifiers);
-            assert_eq!(requires_python.is_exact_without_patch(), expected);
-        }
+    #[test_case("==3.12", true; "major_minor")]
+    #[test_case("==3.10, <3.11", true; "major_minor_with_excluded_upper_bound")]
+    #[test_case("==3.10, <=3.11", true; "major_minor_with_included_upper_bound")]
+    #[test_case("==3.12.1", false; "with_patch")]
+    #[test_case("==3.12.*", false; "minor_wildcard")]
+    #[test_case("==3.*", false; "major_wildcard")]
+    #[test_case(">=3.10", false; "included_lower_bound")]
+    #[test_case(">3.9", false; "excluded_lower_bound")]
+    #[test_case("<4.0", false; "excluded_upper_bound")]
+    #[test_case(">=3.10, <3.11", false; "bounded_range")]
+    #[test_case("", false; "empty")]
+    fn is_exact_without_patch(version: &str, expected: bool) {
+        let version_specifiers = VersionSpecifiers::from_str(version).unwrap();
+        let requires_python = RequiresPython::from_specifiers(version_specifiers);
+        assert_eq!(requires_python.is_exact_without_patch(), expected);
     }
 
     #[test]

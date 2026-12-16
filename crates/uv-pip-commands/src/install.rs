@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use itertools::Itertools;
@@ -11,15 +10,16 @@ use uv_errors::{Hinted, Hints};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun, EditableMode,
-    ExcludeDependency, ExtrasSpecification, HashCheckingMode, IndexStrategy, KeyringProviderType,
-    Modifications, NoSources, Override, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
+    BreakSystemPackagesRequest, BuildIsolation, BuildOptions, CompileBytecodeRequest, Concurrency,
+    Constraints, DryRun, EditableMode, ExcludeDependency, ExtrasSpecification, HashCheckingMode,
+    IndexStrategy, KeyringProviderType, Modifications, NoSources, Override, PipInstallFormat,
+    Reinstall, TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Index, IndexLocations, Name,
-    NameRequirementSpecification, Origin, PackageConfigSettings, Requirement, Resolution,
+    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Name, NameRequirementSpecification,
+    PackageConfigSettings, Requirement, Resolution, SupportedVariantProperties,
 };
 use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
@@ -33,14 +33,14 @@ use uv_python_discovery::find_environment;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{
     EnvironmentPreference, Prefix, PythonArchitecture, PythonDownloads, PythonPreference,
-    PythonRequest, PythonVersion, Target,
+    PythonRequest, PythonVersion, SystemPythonRequest, Target,
 };
 use uv_requirements::{GroupsSpecification, RequirementsSource, RequirementsSpecification};
 use uv_resolver::{
     DependencyMode, ExcludeNewer, FlatIndex, OptionsBuilder, Prerelease, PythonRequirement,
     ResolutionMode, ResolverEnvironment,
 };
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_torch::{AmdGpuArchitecture, TorchMode, TorchStrategy};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::warn_user;
@@ -66,12 +66,12 @@ use uv_resolve_operations::{resolution_markers, resolution_tags};
 pub struct ExternallyManagedError {
     message: String,
     root: PathBuf,
-    system: bool,
+    system: SystemPythonRequest,
 }
 
 impl Hinted for ExternallyManagedError {
     fn hints(&self) -> Hints<'_> {
-        if self.system {
+        if self.system.is_enabled() {
             Hints::from("Virtual environments were not considered due to the `--system` flag")
         } else {
             Hints::from("Consider creating a virtual environment, e.g., with `uv venv`")
@@ -80,7 +80,6 @@ impl Hinted for ExternallyManagedError {
 }
 
 /// Install packages into the current environment.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn pip_install(
     requirements: &[RequirementsSource],
     constraints: &[RequirementsSource],
@@ -98,17 +97,18 @@ pub async fn pip_install(
     prerelease: Prerelease,
     dependency_mode: DependencyMode,
     upgrade: Upgrade,
-    index_locations: IndexLocations,
+    index_options: PipIndexOptions,
     index_strategy: IndexStrategy,
     torch_backend: Option<TorchMode>,
     cuda_driver_version: Option<Version>,
     amd_gpu_architecture: Option<AmdGpuArchitecture>,
     dependency_metadata: DependencyMetadata,
+    variants_target: Option<&SupportedVariantProperties>,
     keyring_provider: KeyringProviderType,
     client_builder: &BaseClientBuilder<'_>,
     reinstall: Reinstall,
     link_mode: LinkMode,
-    compile: bool,
+    compile_bytecode: CompileBytecodeRequest,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,
     installer_metadata: bool,
@@ -127,8 +127,8 @@ pub async fn pip_install(
     exclude_newer: ExcludeNewer,
     sources: NoSources,
     python: Option<String>,
-    system: bool,
-    break_system_packages: bool,
+    system: SystemPythonRequest,
+    break_system_packages: BreakSystemPackagesRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     python_preference: PythonPreference,
@@ -272,7 +272,7 @@ pub async fn pip_install(
 
     // If the environment is externally managed, abort.
     if let Some(externally_managed) = environment.interpreter().is_externally_managed() {
-        if break_system_packages {
+        if break_system_packages.is_enabled() {
             debug!("Ignoring externally managed environment due to `--break-system-packages`");
         } else {
             let managed_message = match externally_managed.into_error() {
@@ -420,20 +420,8 @@ pub async fn pip_install(
     };
 
     // Incorporate any index locations from the provided sources.
-    let index_locations = index_locations.combine(
-        extra_index_urls
-            .into_iter()
-            .map(Index::from_extra_index_url)
-            .chain(index_url.map(Index::from_index_url))
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        find_links
-            .into_iter()
-            .map(Index::from_find_links)
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        no_index,
-    )?;
+    let index_locations =
+        index_options.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
 
     // Determine the PyTorch backend.
     let torch_backend = torch_backend
@@ -489,6 +477,7 @@ pub async fn pip_install(
         &cache,
         &build_constraints,
         interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,
@@ -568,7 +557,7 @@ pub async fn pip_install(
             excludes,
             source_trees,
             project,
-            BTreeMap::default(),
+            None,
             extras,
             &groups,
             preferences,
@@ -623,6 +612,7 @@ pub async fn pip_install(
         &cache,
         &build_constraints,
         interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,
@@ -653,7 +643,9 @@ pub async fn pip_install(
         &reinstall,
         &build_options,
         link_mode,
-        compile.then_some(uv_install_operations::BytecodeCompilation::Installed),
+        compile_bytecode
+            .is_enabled()
+            .then_some(uv_install_operations::BytecodeCompilation::Installed),
         &hasher,
         &tags,
         &client,

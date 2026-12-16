@@ -305,7 +305,8 @@ fn tool_run_suggest_valid_commands() {
 
 #[test]
 fn tool_run_warn_executable_not_in_from() {
-    // FastAPI 0.111 is only available from this date onwards.
+    // FastAPI 0.111.1 relies on fastapi-cli for the executable. Starting in 0.112.0,
+    // FastAPI provides its own.
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-05-04T00:00:00Z")
         .with_filtered_exe_suffix()
@@ -317,21 +318,23 @@ fn tool_run_warn_executable_not_in_from() {
         .with_filter(("(?s)fastapi` instead.*", "fastapi` instead."));
 
     uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--exclude-newer-package")
+        .arg("fastapi=2024-07-16T00:00:00Z")
         .arg("--from")
         .arg("fastapi")
         .arg("fastapi"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Resolved 35 packages in [TIME]
-    Prepared 35 packages in [TIME]
-    Installed 35 packages in [TIME]
+    Resolved 33 packages in [TIME]
+    Prepared 33 packages in [TIME]
+    Installed 33 packages in [TIME]
      + annotated-types==0.6.0
      + anyio==4.3.0
      + certifi==2024.2.2
      + click==8.1.7
      + dnspython==2.6.1
      + email-validator==2.1.1
-     + fastapi==0.111.0
+     + fastapi==0.111.1
      + fastapi-cli==0.0.2
      + h11==0.14.0
      + httpcore==1.0.5
@@ -342,7 +345,6 @@ fn tool_run_warn_executable_not_in_from() {
      + markdown-it-py==3.0.0
      + markupsafe==2.1.5
      + mdurl==0.1.2
-     + orjson==3.10.3
      + pydantic==2.7.1
      + pydantic-core==2.18.2
      + pygments==2.17.2
@@ -355,12 +357,55 @@ fn tool_run_warn_executable_not_in_from() {
      + starlette==0.37.2
      + typer==0.12.3
      + typing-extensions==4.11.0
-     + ujson==5.9.0
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
-    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`. Consider using `uv tool run --from fastapi-cli fastapi` instead.
+    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`.
+      hint: Consider using `uv tool run --from fastapi-cli fastapi` instead.
     ");
+}
+
+#[test]
+fn tool_run_warn_multiple_executable_providers() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        requires = ["provider-a", "provider-b"]
+
+        [packages.provider-a.versions."1.0.0"]
+        entry_points = ["shared"]
+
+        [packages.provider-b.versions."1.0.0"]
+        entry_points = ["shared"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        // Either provider can install its copy of the script last.
+        .with_filter((r"Hello from provider-[ab]!", "Hello from [PROVIDER]!"));
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--index-url")
+        .arg(index.index_url())
+        .arg("--from")
+        .arg("demo")
+        .arg("shared"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from [PROVIDER]!
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + demo==1.0.0
+     + provider-a==1.0.0
+     + provider-b==1.0.0
+    warning: An executable named `shared` is not provided by package `demo` but is available via the following dependencies:
+             - provider-a
+             - provider-b
+      hint: Consider using `uv tool run --from PKG shared` instead.
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -634,6 +679,48 @@ fn tool_run_from_install_constraints() {
      + python-dotenv==1.0.1
      + werkzeug==3.0.1
     ");
+}
+
+/// A migrated `index-url` must match the tool receipt even when the upstream has a name.
+#[test]
+fn tool_run_reuses_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        index-url = "https://mirror.example.com/simple/"
+
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple/"
+        default = true
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "pypi"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // With no cache or network, the command can only succeed by reusing the installed tool.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
 }
 
 /// Concurrent runs of the same tool should build and use a single cached environment.
@@ -1248,7 +1335,8 @@ fn tool_run_requirements_txt_arguments() {
     Werkzeug 3.0.1
 
     ----- stderr -----
-    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file.
+    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Installed [N] packages in [TIME]
@@ -3089,7 +3177,6 @@ fn tool_run_verbose_hint_install_failure() -> Result<()> {
       cause: Call to `backend.build_wheel` failed (exit status: 1)
 
     hint: Build failures usually indicate a problem with the package or the build environment
-
     hint: You provided `--verbose` to `broken-tool`. Did you mean to provide it to `uv tool run`? e.g., `uv tool run --verbose broken-tool`
     ");
 

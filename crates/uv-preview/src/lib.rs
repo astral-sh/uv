@@ -387,9 +387,6 @@ pub enum PreviewFeature {
     /// cached environments that can be reused later. Explicit environment paths and environments
     /// selected with `--active` are not centralized.
     CentralizedProjectEnvs,
-    /// uv supports `.venv` redirect files ([PEP 832](https://peps.python.org/pep-0832/)). Enabling this
-    /// feature silences the preview warning.
-    VenvRedirectFiles,
     /// uv stores a `uv.lock` file alongside each installed tool and reuses it for subsequent
     /// installations and upgrades. The lockfile records the tool's resolved dependencies and also
     /// provides the dependency information used by `uv tool audit`.
@@ -415,6 +412,11 @@ pub enum PreviewFeature {
     /// dependencies. Their metadata is retained so uv can check whether those sources are requested
     /// or stale without network access.
     LockWithoutMetadata,
+    /// uv rejects overrides and exclusions scoped to an exact version of a local package whose
+    /// dynamic version is omitted from the lockfile. The version can change between builds, even if
+    /// the scope does not match the current build. Omit `version` from the scope or declare a
+    /// static package version.
+    RejectDynamicVersionExact,
     /// The `--index` and `--default-index` options accept the names of configured package indexes
     /// as well as URLs. For example, `--index internal` selects the configured index named
     /// `internal`, so its URL does not need to be repeated on the command line.
@@ -477,6 +479,9 @@ pub enum PreviewFeature {
     Http2KeepAlive,
     /// Allows using [proxy indexes](./indexes.md#proxy-indexes).
     ProxyIndex,
+    /// Add support for publish attestations with `uv publish`. Generating attestations requires
+    /// trusted publishing.
+    PypiAttestations,
 }
 
 impl Display for PreviewFeature {

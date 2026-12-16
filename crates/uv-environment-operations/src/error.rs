@@ -39,6 +39,11 @@ pub enum EnvironmentError {
     MissingExtraScript(ExtraName),
 
     #[error(
+        "PEP 723 scripts do not support optional dependencies, but `--all-extras` was specified"
+    )]
+    AllExtrasScript,
+
+    #[error(
         "Found conflicting Python requirements:\n- lockfile: {locked}\n{groups}",
         groups = format_requires_python_sources(.groups)
     )]
@@ -224,6 +229,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::MissingExtraProject(..)
             | EnvironmentError::MissingExtraProjects(..)
             | EnvironmentError::MissingExtraScript(..)
+            | EnvironmentError::AllExtrasScript
             | EnvironmentError::DisjointLockedRequiresPython { .. }
             | EnvironmentError::LockedPythonIncompatibility(..)
             | EnvironmentError::LockedPlatformIncompatibility(..)
@@ -272,6 +278,8 @@ impl uv_errors::Hinted for EnvironmentError {
             Self::Resolve(error) => error.hints(),
             Self::Install(error) => error.hints(),
             Self::Client(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Conflict(..)
             | Self::MissingGroupProject(..)
             | Self::MissingGroupProjects(..)
@@ -279,6 +287,7 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::MissingExtraProject(..)
             | Self::MissingExtraProjects(..)
             | Self::MissingExtraScript(..)
+            | Self::AllExtrasScript
             | Self::DisjointLockedRequiresPython { .. }
             | Self::LockedPythonIncompatibility(..)
             | Self::LockedPlatformIncompatibility(..)
@@ -299,8 +308,6 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::Interpreter(..)
             | Self::Name(..)
             | Self::Requirements(..)
-            | Self::Metadata(..)
-            | Self::Lowering(..)
             | Self::Workspace(..)
             | Self::DefaultGroups(..)
             | Self::ExtraBuildRequires(..)

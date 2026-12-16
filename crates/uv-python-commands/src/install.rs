@@ -8,15 +8,15 @@ use anyhow::{Context, Error, Result};
 use futures::{StreamExt, join};
 use indexmap::IndexSet;
 use itertools::Itertools;
-use owo_colors::{AnsiColors, OwoColorize};
+use owo_colors::OwoColorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_configuration::{Concurrency, PythonUpgrade, PythonUpgradeSource};
-use uv_errors::{ErrorOptions, Hints, write_error_chain_with_options};
+use uv_configuration::{CompileBytecodeRequest, Concurrency, PythonUpgrade, PythonUpgradeSource};
+use uv_errors::{Hint, Hints};
 use uv_fs::Simplified;
 use uv_platform::{Arch, Libc};
 use uv_preview::{Preview, PreviewFeature};
@@ -40,7 +40,7 @@ use uv_python_types::{
 use uv_settings::PythonInstallMirrors;
 use uv_shell::Shell;
 use uv_trampoline_builder::{Launcher, LauncherKind};
-use uv_warnings::warn_user;
+use uv_warnings::{warn_user, warn_user_with_chain};
 
 use crate::{ChangeEvent, ChangeEventKind};
 use uv_command_support::{ExitStatus, Printer, UvError, conjunction, elapsed};
@@ -152,12 +152,73 @@ impl Changelog {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum InstallErrorKind {
-    DownloadUnpack,
-    Bin,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    Registry,
+#[derive(Debug, thiserror::Error)]
+enum InstallError {
+    #[error("The `--default` flag cannot be used with multiple targets")]
+    DefaultWithMultipleTargets,
+    #[error(transparent)]
+    InvalidUpgradeRequest(#[from] InvalidUpgradeRequestError),
+    #[error(
+        "Python downloads are not allowed (`python-downloads = \"never\"`). Change to `python-downloads = \"manual\"` to allow explicit installs."
+    )]
+    DownloadsDisabled,
+    #[error("Executable already exists at `{}` but is not managed by uv; use `--force` to replace it", .0.simplified_display())]
+    UnmanagedExecutable(PathBuf),
+    #[error("Executables {} already exist in `{}` but are not managed by uv; use `--force` to replace them", unmanaged_executable_names(.paths), .bin.simplified_display())]
+    UnmanagedExecutables { paths: Vec<PathBuf>, bin: PathBuf },
+    #[error("Executable already exists at `{}` but could not be removed", .path.simplified_display())]
+    RemoveExecutable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("Failed to create link at `{}`", .path.simplified_display())]
+    LinkExecutable {
+        path: PathBuf,
+        source: Box<uv_python_managed::Error>,
+    },
+    #[error(transparent)]
+    ClientBuild(#[from] uv_client::ClientBuildError),
+    #[error(transparent)]
+    Download(#[from] downloads::Error),
+    #[error(transparent)]
+    Managed(#[from] uv_python_managed::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Fmt(#[from] std::fmt::Error),
+    #[error(transparent)]
+    Anyhow(#[from] anyhow::Error),
+}
+
+fn unmanaged_executable_names(paths: &[PathBuf]) -> String {
+    conjunction(
+        paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| format!("`{}`", name.to_string_lossy()))
+            .collect(),
+    )
+}
+
+impl From<InstallError> for UvError {
+    fn from(error: InstallError) -> Self {
+        match error {
+            InstallError::DefaultWithMultipleTargets => Self::argument(error.into()),
+            InstallError::InvalidUpgradeRequest(err) => Self::user(err),
+            InstallError::DownloadsDisabled
+            | InstallError::UnmanagedExecutable(_)
+            | InstallError::UnmanagedExecutables { .. } => Self::user(error),
+            InstallError::RemoveExecutable { .. } | InstallError::LinkExecutable { .. } => {
+                Self::unexpected(error.into())
+            }
+            InstallError::ClientBuild(err) => Self::unexpected(err.into()),
+            InstallError::Download(err) => Self::unexpected(err.into()),
+            InstallError::Managed(err) => Self::unexpected(err.into()),
+            InstallError::Io(err) => Self::unexpected(err.into()),
+            InstallError::Fmt(err) => Self::unexpected(err.into()),
+            InstallError::Anyhow(err) => Self::unexpected(err),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,7 +242,6 @@ impl uv_errors::Hinted for InvalidUpgradeRequestError {
 }
 
 /// Download and install Python versions.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn install(
     project_dir: &Path,
     install_dir: Option<PathBuf>,
@@ -197,7 +257,7 @@ pub async fn install(
     python_arch: Option<PythonArchitecture>,
     python_downloads: PythonDownloads,
     config_discovery: ConfigDiscovery,
-    compile_bytecode: bool,
+    compile_bytecode: CompileBytecodeRequest,
     concurrency: &Concurrency,
     cache: &Cache,
     preview: Preview,
@@ -205,29 +265,32 @@ pub async fn install(
 ) -> Result<ExitStatus> {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let compiler = async {
+        let mut errors = Vec::new();
         let mut total_files = 0;
         let mut total_elapsed = std::time::Duration::default();
         let mut total_skipped = 0;
         while let Some(installation) = receiver.recv().await {
-            if let Some((files, elapsed)) =
-                compile_stdlib_bytecode(&installation, concurrency, cache)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to bytecode-compile Python standard library for: {}",
-                            installation.key()
-                        )
-                    })?
-            {
-                total_files += files;
-                total_elapsed += elapsed;
-            } else {
-                total_skipped += 1;
+            match compile_stdlib_bytecode(&installation, concurrency, cache).await {
+                Ok(Some((files, elapsed))) => {
+                    total_files += files;
+                    total_elapsed += elapsed;
+                }
+                Ok(None) => total_skipped += 1,
+                Err(err) => {
+                    let key = installation.key();
+                    errors.push((
+                        key.clone(),
+                        UvError::unexpected(err.context(format!(
+                            "Failed to bytecode-compile Python standard library for: {key}"
+                        ))),
+                    ));
+                }
             }
         }
-        Ok::<_, anyhow::Error>((total_files, total_elapsed, total_skipped))
+        (total_files, total_elapsed, total_skipped, errors)
     };
 
+    let mut installation_errors = Vec::new();
     let installer = perform_install(
         project_dir,
         install_dir,
@@ -244,15 +307,16 @@ pub async fn install(
         python_arch,
         python_downloads,
         config_discovery,
-        compile_bytecode.then_some(sender),
+        compile_bytecode.is_enabled().then_some(sender),
         concurrency,
         preview,
         printer,
+        &mut installation_errors,
     );
 
-    let (installer_result, compiler_result) = join!(installer, compiler);
+    let (installer_result, (total_files, total_elapsed, total_skipped, compilation_errors)) =
+        join!(installer, compiler);
 
-    let (total_files, total_elapsed, total_skipped) = compiler_result?;
     if total_files > 0 {
         let s = if total_files == 1 { "" } else { "s" };
         writeln!(
@@ -283,7 +347,17 @@ pub async fn install(
         )?;
     }
 
-    installer_result
+    let mut errors: Vec<_> = installation_errors
+        .into_iter()
+        .chain(compilation_errors)
+        .sorted_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, err)| err)
+        .collect();
+    if let Err(err) = installer_result {
+        errors.push(UvError::from(err));
+    }
+    UvError::batch(errors)?;
+    Ok(ExitStatus::Success)
 }
 
 async fn perform_install(
@@ -306,7 +380,8 @@ async fn perform_install(
     concurrency: &Concurrency,
     preview: Preview,
     printer: Printer,
-) -> Result<ExitStatus> {
+    errors: &mut Vec<(PythonInstallationKey, UvError)>,
+) -> Result<(), InstallError> {
     let start = std::time::Instant::now();
 
     // TODO(zanieb): We should consider marking the Python installation as the default when
@@ -321,7 +396,7 @@ async fn perform_install(
     }
 
     if default && targets.len() > 1 {
-        anyhow::bail!("The `--default` flag cannot be used with multiple targets");
+        return Err(InstallError::DefaultWithMultipleTargets);
     }
 
     // Read the existing installations, lock the directory for the duration
@@ -425,7 +500,7 @@ async fn perform_install(
             }
             PythonUpgrade::Disabled => {}
         }
-        return Ok(ExitStatus::Success);
+        return Ok(());
     }
 
     let requested_minor_versions = requests
@@ -445,11 +520,11 @@ async fn perform_install(
         if let Some(request) = requests.iter().find(|request| {
             request.request.includes_patch() || request.request.includes_prerelease()
         }) {
-            return Err(UvError::user(InvalidUpgradeRequestError {
+            return Err(InvalidUpgradeRequestError {
                 command: source,
                 request: request.request.to_canonical_string().into_owned(),
                 from_version_file: is_from_python_version_file,
-            })
+            }
             .into());
         }
     }
@@ -569,11 +644,7 @@ async fn perform_install(
 
     // Check if Python downloads are banned
     if matches!(python_downloads, PythonDownloads::Never) && !unsatisfied.is_empty() {
-        writeln!(
-            printer.stderr(),
-            "Python downloads are not allowed (`python-downloads = \"never\"`). Change to `python-downloads = \"manual\"` to allow explicit installs.",
-        )?;
-        return Ok(ExitStatus::Failure);
+        return Err(InstallError::DownloadsDisabled);
     }
 
     // Find downloads for the requests
@@ -613,7 +684,6 @@ async fn perform_install(
         })
         .buffer_unordered(concurrency.downloads);
 
-    let mut errors = vec![];
     let mut downloaded = Vec::with_capacity(downloads.len());
     let mut requests_by_new_installation = BTreeMap::new();
     while let Some((download, result)) = tasks.next().await {
@@ -647,10 +717,11 @@ async fn perform_install(
                 downloaded.push(installation.clone());
             }
             Err(err) => {
+                let key = download.key();
                 errors.push((
-                    InstallErrorKind::DownloadUnpack,
-                    download.key().clone(),
-                    anyhow::Error::new(err),
+                    key.clone(),
+                    UvError::from(InstallError::Download(err))
+                        .context(format!("Failed to install {key}")),
                 ));
             }
         }
@@ -663,6 +734,11 @@ async fn perform_install(
     };
 
     let installations: Vec<_> = downloaded.iter().chain(satisfied.iter().copied()).collect();
+
+    // By default, failures to link executables or register Python on Windows
+    // are warnings. If the user explicitly requests either step, failures in
+    // that step count toward the exit status.
+    let mut warnings = Vec::new();
 
     // Ensure that the installations are _complete_ for both downloaded installations and existing
     // installations that match the request
@@ -680,7 +756,7 @@ async fn perform_install(
                 .contains(&(installation.key().major(), installation.key().minor()));
 
         if let Some(bin_dir) = bin_dir.as_ref() {
-            create_bin_links(
+            for err in create_bin_links(
                 installation,
                 bin_dir,
                 reinstall,
@@ -695,23 +771,31 @@ async fn perform_install(
                 &existing_installations,
                 &installations,
                 &mut changelog,
-                &mut errors,
                 preview,
-            );
+            ) {
+                let key = installation.key();
+                let context = format!("Failed to install executable for {key}");
+                if bin == Some(true) {
+                    errors.push((key.clone(), UvError::from(err).context(context)));
+                } else {
+                    warnings.push((key, Error::new(err).context(context)));
+                }
+            }
         }
 
-        if !matches!(registry, Some(false)) {
+        if registry != Some(false) {
             #[cfg(windows)]
+            if let Err(err) =
+                uv_python_managed::windows_registry::create_registry_entry(installation)
             {
-                match uv_python_managed::windows_registry::create_registry_entry(installation) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        errors.push((
-                            InstallErrorKind::Registry,
-                            installation.key().clone(),
-                            err.into(),
-                        ));
-                    }
+                trace!("Error trace: {err:?}");
+                let key = installation.key();
+                let error =
+                    Error::new(err).context(format!("Failed to create registry entry for {key}"));
+                if registry == Some(true) {
+                    errors.push((key.clone(), UvError::unexpected(error)));
+                } else {
+                    warnings.push((key, error));
                 }
             }
         }
@@ -728,7 +812,7 @@ async fn perform_install(
         installation.ensure_minor_version_link().await?;
     }
 
-    if changelog.installed.is_empty() && errors.is_empty() {
+    if changelog.installed.is_empty() && errors.is_empty() && warnings.is_empty() {
         if is_default_install {
             if matches!(
                 upgrade,
@@ -786,7 +870,7 @@ async fn perform_install(
                 writeln!(printer.stderr(), "All requested versions already installed")?;
             }
         }
-        return Ok(ExitStatus::Success);
+        return Ok(());
     }
 
     if !changelog.installed.is_empty() {
@@ -892,76 +976,14 @@ async fn perform_install(
         }
     }
 
-    if !errors.is_empty() {
-        // If there are only side-effect install errors and the user didn't opt-in, we're only going
-        // to warn
-        let fatal = !errors.iter().all(|(kind, _, _)| match kind {
-            InstallErrorKind::Bin => bin.is_none(),
-            InstallErrorKind::Registry => registry.is_none(),
-            InstallErrorKind::DownloadUnpack => false,
-        });
-
-        for (kind, key, err) in errors
-            .into_iter()
-            .sorted_unstable_by(|(_, key_a, _), (_, key_b, _)| key_a.cmp(key_b))
-        {
-            match kind {
-                InstallErrorKind::DownloadUnpack => {
-                    write_error_chain_with_options(
-                        err.context(format!("Failed to install {key}")).as_ref(),
-                        &Hints::none(),
-                        ErrorOptions::default().with_stream(printer.stderr()),
-                    )?;
-                }
-                InstallErrorKind::Bin => {
-                    let (level, color) = match bin {
-                        None => ("warning", AnsiColors::Yellow),
-                        Some(false) => continue,
-                        Some(true) => ("error", AnsiColors::Red),
-                    };
-
-                    write_error_chain_with_options(
-                        err.context(format!("Failed to install executable for {key}"))
-                            .as_ref(),
-                        &Hints::none(),
-                        ErrorOptions::default()
-                            .with_level(level)
-                            .with_color(color)
-                            .with_stream(printer.stderr()),
-                    )?;
-                }
-                InstallErrorKind::Registry => {
-                    let (level, color) = match registry {
-                        None => ("warning", AnsiColors::Yellow),
-                        Some(false) => continue,
-                        Some(true) => ("error", AnsiColors::Red),
-                    };
-
-                    trace!("Error trace: {err:?}");
-                    write_error_chain_with_options(
-                        err.context(format!("Failed to create registry entry for {key}"))
-                            .as_ref(),
-                        &Hints::none(),
-                        ErrorOptions::default()
-                            .with_level(level)
-                            .with_color(color)
-                            .with_stream(printer.stderr()),
-                    )?;
-                }
-            }
-        }
-
-        if fatal {
-            return Ok(ExitStatus::Failure);
-        }
+    // Report warnings after the installation summary, in interpreter order.
+    for (_, warning) in warnings.into_iter().sorted_by_key(|(key, _)| *key) {
+        warn_user_with_chain!(warning.as_ref());
     }
-
-    Ok(ExitStatus::Success)
+    Ok(())
 }
 
-/// Link the binaries of a managed Python installation to the bin directory.
-///
-/// This function is fallible, but errors are pushed to `errors` instead of being thrown.
+/// Attempt each executable link and return any failures.
 #[expect(clippy::fn_params_excessive_bools)]
 fn create_bin_links(
     installation: &ManagedPythonInstallation,
@@ -975,9 +997,8 @@ fn create_bin_links(
     existing_installations: &[ManagedPythonInstallation],
     installations: &[&ManagedPythonInstallation],
     changelog: &mut Changelog,
-    errors: &mut Vec<(InstallErrorKind, PythonInstallationKey, Error)>,
     preview: Preview,
-) {
+) -> Vec<InstallError> {
     // TODO(zanieb): We want more feedback on the `is_default_install` behavior before stabilizing
     // it. In particular, it may be confusing because it does not apply when versions are loaded
     // from a `.python-version` file.
@@ -994,6 +1015,7 @@ fn create_bin_links(
         vec![installation.key().executable_name_minor()]
     };
 
+    let mut errors = Vec::new();
     let mut existing_unmanaged = Vec::new();
 
     for target in targets {
@@ -1073,7 +1095,7 @@ fn create_bin_links(
                                     );
                                 } else {
                                     // Defer reporting to allow grouping.
-                                    existing_unmanaged.push(target.clone());
+                                    existing_unmanaged.push(target);
                                 }
                                 continue;
                             }
@@ -1144,14 +1166,10 @@ fn create_bin_links(
 
                 // Replace the existing link
                 if let Err(err) = fs_err::remove_file(&target) {
-                    errors.push((
-                        InstallErrorKind::Bin,
-                        installation.key().clone(),
-                        anyhow::anyhow!(
-                            "Executable already exists at `{}` but could not be removed: {err}",
-                            target.simplified_display()
-                        ),
-                    ));
+                    errors.push(InstallError::RemoveExecutable {
+                        path: target,
+                        source: err,
+                    });
                     continue;
                 }
 
@@ -1168,14 +1186,10 @@ fn create_bin_links(
                 if let Err(err) =
                     create_link_to_executable(&target, PythonExecutable::console(&executable))
                 {
-                    errors.push((
-                        InstallErrorKind::Bin,
-                        installation.key().clone(),
-                        anyhow::anyhow!(
-                            "Failed to create link at `{}`: {err}",
-                            target.simplified_display()
-                        ),
-                    ));
+                    errors.push(InstallError::LinkExecutable {
+                        path: target,
+                        source: Box::new(err),
+                    });
                     continue;
                 }
 
@@ -1192,41 +1206,20 @@ fn create_bin_links(
                     .insert(target.clone());
             }
             Err(err) => {
-                errors.push((
-                    InstallErrorKind::Bin,
-                    installation.key().clone(),
-                    Error::new(err),
-                ));
+                errors.push(err.into());
             }
         }
     }
 
     match existing_unmanaged.as_slice() {
         [] => {}
-        [executable] => errors.push((
-            InstallErrorKind::Bin,
-            installation.key().clone(),
-            anyhow::anyhow!(
-                "Executable already exists at `{}` but is not managed by uv; use `--force` to replace it",
-                executable.simplified_display()
-            ),
-        )),
-        executables => errors.push((
-            InstallErrorKind::Bin,
-            installation.key().clone(),
-            anyhow::anyhow!(
-                "Executables {} already exist in `{}` but are not managed by uv; use `--force` to replace them",
-                conjunction(
-                    executables
-                        .iter()
-                        .filter_map(|path| path.file_name())
-                        .map(|name| format!("`{}`", name.to_string_lossy()))
-                        .collect(),
-                ),
-                bin.simplified_display()
-            ),
-        )),
+        [executable] => errors.push(InstallError::UnmanagedExecutable(executable.clone())),
+        [_, _, ..] => errors.push(InstallError::UnmanagedExecutables {
+            paths: existing_unmanaged,
+            bin: bin.to_path_buf(),
+        }),
     }
+    errors
 }
 
 /// Attempt to compile the bytecode for a [`ManagedPythonInstallation`]'s stdlib
@@ -1300,36 +1293,30 @@ pub(crate) fn format_executables(
 }
 
 fn warn_if_not_on_path(bin: &Path) {
-    if !Shell::contains_path(bin) {
-        if let Some(shell) = Shell::from_env() {
-            if let Some(command) = shell.prepend_path(bin) {
-                if shell.supports_update() {
-                    warn_user!(
-                        "`{}` is not on your PATH. To use installed Python executables, run `{}` or `{}`.",
-                        bin.simplified_display().cyan(),
-                        command.green(),
-                        "uv python update-shell".green()
-                    );
-                } else {
-                    warn_user!(
-                        "`{}` is not on your PATH. To use installed Python executables, run `{}`.",
-                        bin.simplified_display().cyan(),
-                        command.green()
-                    );
-                }
-            } else {
-                warn_user!(
-                    "`{}` is not on your PATH. To use installed Python executables, add the directory to your PATH.",
-                    bin.simplified_display().cyan(),
-                );
-            }
-        } else {
-            warn_user!(
-                "`{}` is not on your PATH. To use installed Python executables, add the directory to your PATH.",
-                bin.simplified_display().cyan(),
-            );
-        }
+    if Shell::contains_path(bin) {
+        return;
     }
+
+    let hint = if let Some(shell) = Shell::from_env()
+        && let Some(command) = shell.prepend_path(bin)
+    {
+        let message = if shell.supports_update() {
+            format!(
+                "To use installed Python executables, run `{}` or `{}`",
+                command.green(),
+                "uv python update-shell".green()
+            )
+        } else {
+            format!(
+                "To use installed Python executables, run `{}`",
+                command.green()
+            )
+        };
+        Hint::new(message).with_wrapping(!command.contains('`'))
+    } else {
+        Hint::new("To use installed Python executables, add the directory to your PATH")
+    };
+    warn_user!("`{}` is not on your PATH", bin.simplified_display().cyan(); hint: hint);
 }
 
 /// Find the [`ManagedPythonInstallation`] corresponding to an executable link installed at the

@@ -16,7 +16,9 @@ use uv_small_str::SmallString;
 use crate::exclude_newer::ExcludeNewerOverride;
 use crate::index_name::{IndexName, IndexNameError};
 use crate::origin::Origin;
-use crate::{IndexStatusCodeStrategy, IndexUrl, IndexUrlError, SerializableStatusCode};
+use crate::{
+    IndexStatusCodeStrategy, IndexUrl, IndexUrlError, ProxyIndexUpstream, SerializableStatusCode,
+};
 
 /// HTTP status and cache policies borrowed from a package index.
 #[derive(Debug, Clone, Copy, Default)]
@@ -350,8 +352,9 @@ pub struct ProxyIndex {
     pub name: Option<IndexName>,
     /// The proxy's Simple API endpoint.
     pub url: IndexUrl,
-    /// The upstream index's name.
-    pub proxy_for: IndexName,
+    /// The upstream index's name or Simple API URL.
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub proxy_for: ProxyIndexUpstream,
     /// The URL prefix under which the proxy serves package files.
     pub artifact_base_url: SafeUrl<Stripped>,
     /// When to authenticate requests to the proxy's Simple API.
@@ -367,7 +370,11 @@ pub struct ProxyIndex {
 
 impl ProxyIndex {
     /// Create a proxy for an upstream index.
-    pub fn new(url: IndexUrl, proxy_for: IndexName, artifact_base_url: SafeUrl<Stripped>) -> Self {
+    pub fn new(
+        url: IndexUrl,
+        proxy_for: ProxyIndexUpstream,
+        artifact_base_url: SafeUrl<Stripped>,
+    ) -> Self {
         Self {
             name: None,
             url,
@@ -378,17 +385,6 @@ impl ProxyIndex {
             cache_control: None,
         }
     }
-
-    /// Promote automatic authentication when configured credentials will be stripped on persistence.
-    #[must_use]
-    pub fn with_promoted_auth_policy(mut self) -> Self {
-        if self.authenticate == AuthPolicy::Auto
-            && index_has_credentials(self.name.as_ref(), &self.url)
-        {
-            self.authenticate = AuthPolicy::Always;
-        }
-        self
-    }
 }
 
 #[derive(Debug, Error)]
@@ -397,12 +393,6 @@ pub struct IndexCredentialsError {
     url: SafeUrl,
     #[source]
     source: CredentialsFromUrlError,
-}
-
-fn index_has_credentials(name: Option<&IndexName>, url: &IndexUrl) -> bool {
-    name.is_some_and(|name| Credentials::from_env(name.to_env_var()).is_some())
-        || !url.url().username().is_empty()
-        || url.url().password().is_some()
 }
 
 impl PartialEq for Index {
@@ -565,6 +555,17 @@ impl From<IndexHashAlgorithm> for HashAlgorithm {
 }
 
 impl Index {
+    /// A default that carries only a URL can select its upstream without losing a
+    /// name, credentials, or index-specific policy. Equality ignores the origin.
+    pub fn is_bare_default(&self) -> bool {
+        self.default
+            && self.raw_url().username().is_empty()
+            && self.raw_url().password().is_none()
+            && self.raw_url().query().is_none()
+            && self.raw_url().fragment().is_none()
+            && *self == Self::from_index_url(self.url.clone())
+    }
+
     /// Initialize an [`Index`] from a pip-style `--index-url`.
     pub fn from_index_url(url: IndexUrl) -> Self {
         Self {
@@ -668,7 +669,11 @@ impl Index {
     /// credentials, since this is used to preserve the authentication policy after credentials are
     /// removed from the stored URL; parsing errors are reported when the credentials are retrieved.
     fn has_credentials(&self) -> bool {
-        index_has_credentials(self.name.as_ref(), &self.url)
+        self.name
+            .as_ref()
+            .is_some_and(|name| Credentials::from_env(name.to_env_var()).is_some())
+            || !self.raw_url().username().is_empty()
+            || self.raw_url().password().is_some()
     }
 
     /// Retrieve the credentials for the index, either from the environment, or from the URL itself.
@@ -929,6 +934,30 @@ mod tests {
     use crate::IndexLocations;
 
     #[test]
+    fn only_bare_defaults_can_stand_in_for_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
+        let url = IndexUrl::parse("https://mirror.example.com/simple/", None)?;
+        let default = Index::from_index_url(url.clone());
+        assert!(default.is_bare_default());
+        let named = Index {
+            name: Some("mirror".parse()?),
+            ..default.clone()
+        };
+        let policy = Index {
+            hash_algorithm: Some(IndexHashAlgorithm::Sha256),
+            ..default
+        };
+        let credentials = Index::from_index_url(IndexUrl::parse(
+            "https://user:secret@mirror.example.com/simple/",
+            None,
+        )?);
+        let extra = Index::from_extra_index_url(url);
+        for index in [named, policy, credentials, extra] {
+            assert!(!index.is_bare_default());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_proxy_index_serialization_redacts_artifact_credentials()
     -> Result<(), Box<dyn std::error::Error>> {
         let index: ProxyIndex = toml::from_str(
@@ -941,7 +970,7 @@ mod tests {
         )?;
 
         assert_eq!(index.name.as_deref(), Some("socket"));
-        assert_eq!(index.proxy_for.as_ref(), "pypi");
+        assert_eq!(index.proxy_for, "pypi".parse()?);
         assert_eq!(index.url.url().username(), "simple-user");
         assert_eq!(index.url.url().password(), Some("simple-secret"));
         assert_eq!(index.artifact_base_url.as_url().username(), "artifact-user");
@@ -965,7 +994,7 @@ mod tests {
 
         let restored: ProxyIndex = toml::from_str(&serialized)?;
         assert_eq!(restored.name.as_deref(), Some("socket"));
-        assert_eq!(restored.proxy_for.as_ref(), "pypi");
+        assert_eq!(restored.proxy_for, "pypi".parse()?);
         assert!(restored.url.url().username().is_empty());
         assert!(restored.url.url().password().is_none());
         let artifact_base = restored.artifact_base_url;

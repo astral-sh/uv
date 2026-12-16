@@ -112,7 +112,10 @@ jobs:
           rebasable_pull_requests=$(
             jaq --compact-output \
               --arg repository "$GH_REPO" \
-              '[.[] | select(.head_repository == $repository or .head_repository == "astral-sh/uv-dev")]' \
+              '[.[] | select(
+                .head_ref != "main" and
+                (.head_repository == $repository or .head_repository == "astral-sh/uv-dev")
+              )]' \
               <<< "$pull_requests"
           )
           rebasable=$(jaq 'length' <<< "$rebasable_pull_requests")
@@ -136,7 +139,7 @@ jobs:
 
             if (( unavailable > 0 )); then
               echo
-              echo "Skipping $unavailable pull requests whose heads cannot be updated by the rebase app token."
+              echo "Skipping $unavailable pull requests with main as the head branch or an unsupported head repository."
             fi
 
             if (( pull_request_count > 0 )); then
@@ -157,7 +160,10 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.identify.outputs.matrix) }}
     uses: $/.github/workflows/rebase-conflicted-pull-request.yml
-    secrets: inherit
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     with:
       number: ${{ matrix.number }}
       base-ref: ${{ matrix.base_ref }}

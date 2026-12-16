@@ -62,8 +62,8 @@ impl GitResolverError {
 /// HTTP settings for fetching a Git repository.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitHttpSettings {
-    disable_ssl: bool,
-    offline: bool,
+    pub(crate) disable_ssl: bool,
+    pub(crate) offline: bool,
 }
 
 impl GitHttpSettings {
@@ -242,16 +242,9 @@ impl GitResolver {
         .await?;
 
         // Fetch the Git repository.
+        let source = GitSource::new(url.as_ref().clone(), cache, http_settings);
         let source = if let Some(reporter) = reporter {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-                .with_reporter(reporter)
-        } else {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-        };
-
-        // If necessary, disable SSL.
-        let source = if http_settings.disable_ssl {
-            source.dangerous()
+            source.with_reporter(reporter)
         } else {
             source
         };

@@ -41,6 +41,42 @@ impl EnvVars {
     #[attr_added_in("0.4.23")]
     pub const UV_INDEX: &'static str = "UV_INDEX";
 
+    /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
+    /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
+    /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
+
+    /// If the default index is just the URL of a configured proxy, use its upstream at the
+    /// same priority. This lets older clients keep using the proxy URL as their default index
+    /// while uv records upstream URLs in lockfiles.
+    #[attr_added_in("0.13.13")]
+    pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
+
+    /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
+    pub fn proxy_index_proxy_for(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
+    }
+
+    /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn proxy_index_artifact_base_url(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn index_artifact_base_url(name: &str) -> String {
+        format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
     /// Equivalent to the `--index-url` command-line argument. If set, uv will use this
     /// URL as the default index when searching for packages.
     /// (Deprecated: use `UV_DEFAULT_INDEX` instead.)
@@ -118,7 +154,9 @@ impl EnvVars {
     /// Equivalent to the `--native-tls` command-line argument. If set to `true`, uv will
     /// load TLS certificates from the platform's native certificate store instead of the
     /// bundled Mozilla root certificates.
-    /// (Deprecated: use `UV_SYSTEM_CERTS` instead.)
+    ///
+    /// This variable is deprecated. Replace `UV_NATIVE_TLS=true` with `UV_TLS_CA_STORE=system`
+    /// and `UV_NATIVE_TLS=false` with `UV_TLS_CA_STORE=bundled`.
     #[attr_added_in("0.1.19")]
     pub const UV_NATIVE_TLS: &'static str = "UV_NATIVE_TLS";
 
@@ -127,6 +165,18 @@ impl EnvVars {
     /// bundled Mozilla root certificates.
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
+
+    /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
+    /// system store or `bundled` to use the bundled Mozilla roots. Both `webpki` and `mozilla`
+    /// are aliases for `bundled`.
+    ///
+    /// To trust both stores, set `UV_TLS_CA_STORE=system,bundled`. Use this combination with
+    /// caution, as it can restore trust in roots removed from the system store.
+    ///
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
+    /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
+    #[attr_added_in("0.13.17")]
+    pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
     /// Equivalent to the `--index-strategy` command-line argument.
     ///
@@ -375,8 +425,13 @@ impl EnvVars {
     #[attr_added_in("0.4.30")]
     pub const UV_PUBLISH_CHECK_URL: &'static str = "UV_PUBLISH_CHECK_URL";
 
+    /// Equivalent to the `--attestations` command-line argument in `uv publish`.
+    /// Controls when uv generates PEP 740 publish attestations.
+    #[attr_added_in("0.13.14")]
+    pub const UV_PUBLISH_ATTESTATIONS: &'static str = "UV_PUBLISH_ATTESTATIONS";
+
     /// Equivalent to the `--no-attestations` command-line argument in `uv publish`. If set,
-    /// uv will skip uploading any collected attestations for the published distributions.
+    /// uv will skip generating and uploading attestations.
     #[attr_added_in("0.9.12")]
     pub const UV_PUBLISH_NO_ATTESTATIONS: &'static str = "UV_PUBLISH_NO_ATTESTATIONS";
 
@@ -402,6 +457,10 @@ impl EnvVars {
     /// Equivalent to the `--preview-features` argument. Enables specific preview features.
     #[attr_added_in("0.8.4")]
     pub const UV_PREVIEW_FEATURES: &'static str = "UV_PREVIEW_FEATURES";
+
+    /// Equivalent to the `--variants-target` argument.
+    #[attr_hidden]
+    pub const UV_VARIANTS_TARGET: &'static str = "UV_VARIANTS_TARGET";
 
     /// Equivalent to the `--token` argument for self update. A GitHub token for authentication.
     #[attr_added_in("0.4.10")]
@@ -847,8 +906,9 @@ impl EnvVars {
     /// Requires a PEM-encoded certificate file (e.g., `certs.pem`, `ca-bundle.crt`). DER-encoded
     /// files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this file will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_DIR` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.1.14")]
     pub const SSL_CERT_FILE: &'static str = "SSL_CERT_FILE";
 
@@ -865,8 +925,9 @@ impl EnvVars {
     ///
     /// Only PEM-encoded files are supported, i.e., DER-encoded files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this directory will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_FILE` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.9.10")]
     pub const SSL_CERT_DIR: &'static str = "SSL_CERT_DIR";
 
@@ -1131,6 +1192,11 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.8.18")]
     pub const PYPI_ID_TOKEN: &'static str = "PYPI_ID_TOKEN";
+
+    /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
+    #[attr_hidden]
+    #[attr_added_in("0.13.14")]
+    pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
 
     /// Used for testing GitLab CI trusted publishing.
     #[attr_hidden]

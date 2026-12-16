@@ -21,7 +21,7 @@ use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::{MarkerTree, Requirement};
 use uv_python_types::PythonVersion;
 
-/// A complete packse scenario definition.
+/// A complete Packse scenario definition.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
@@ -63,27 +63,13 @@ impl Scenario {
         toml::from_str(&contents)
             .with_context(|| format!("failed to parse scenario file `{}`", path.display()))
     }
+}
 
-    /// Construct an otherwise-empty scenario for indexes that should only expose vendored files.
-    pub fn empty() -> Self {
-        Self {
-            name: String::new(),
-            description: None,
-            packages: BTreeMap::new(),
-            root: RootPackage {
-                requires_python: None,
-                requires: Vec::new(),
-            },
-            expected: Expected {
-                satisfiable: true,
-                packages: BTreeMap::new(),
-                explanation: None,
-            },
-            environment: Environment::default(),
-            resolver_options: ResolverOptions::default(),
-            testgen: TestGeneration::default(),
-        }
-    }
+/// Only the packages are used; older inline fixtures may also contain generator metadata.
+#[derive(Deserialize)]
+pub(super) struct InlineIndex {
+    #[serde(default)]
+    pub(super) packages: BTreeMap<PackageName, Package>,
 }
 
 /// A package with one or more versions.
@@ -524,6 +510,7 @@ wheels = false
 "#;
 
         assert!(toml::from_str::<Scenario>(toml).is_err());
+        assert!(toml::from_str::<InlineIndex>(toml).is_err());
     }
 
     #[test]

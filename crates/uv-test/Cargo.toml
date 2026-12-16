@@ -1,6 +1,6 @@
 [package]
 name = "uv-test"
-version = "0.0.101"
+version = "0.0.109"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -23,7 +23,6 @@ tracing-durations-export = []
 
 [dependencies]
 uv-python-types = { workspace = true }
-uv-python-managed = { workspace = true }
 uv-cache = { workspace = true, features = ["clap"] }
 uv-client = { workspace = true }
 uv-configuration = { workspace = true }
@@ -68,3 +67,6 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 walkdir = { workspace = true }
 wiremock = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::fmt::{self, Display, Formatter};
 
 use rustc_hash::FxHashSet;
@@ -97,10 +98,7 @@ pub fn strip_path_prefix<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
     }
 }
 
-// TODO(john): Multiple methods in this struct need to iterate over
-// all the indexes in the set. There are probably not many URLs to
-// iterate through, but we could use a trie instead of a HashSet here
-// for more efficient search.
+// TODO(john): Consider a trie to avoid scanning all indexes for each request.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct Indexes(FxHashSet<Index>);
 
@@ -118,25 +116,21 @@ impl Indexes {
         index_urls
     }
 
-    /// Get the index for a URL if one exists.
+    /// Get the index with the longest root path matching the request URL.
     pub(crate) fn index_for(&self, url: &SafeUrl) -> Option<&Index> {
-        self.find_prefix_index(url)
-    }
-
-    /// Get the [`AuthPolicy`] for a URL.
-    pub(crate) fn auth_policy_for(&self, url: &SafeUrl) -> AuthPolicy {
-        self.find_prefix_index(url)
-            .map(|index| index.auth_policy)
-            .unwrap_or(AuthPolicy::Auto)
-    }
-
-    fn find_prefix_index(&self, url: &SafeUrl) -> Option<&Index> {
-        self.0.iter().find(|&index| index.is_prefix_for(url))
+        self.0
+            .iter()
+            .filter(|index| index.is_prefix_for(url))
+            // Keep the first match in iteration order when roots tie.
+            .min_by_key(|index| Reverse(index.root_url.path().len()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+    use uv_redacted::SafeUrlError;
+
     use super::*;
 
     fn index(root_url: &str, auth_policy: AuthPolicy) -> Index {
@@ -149,43 +143,48 @@ mod tests {
     }
 
     #[test]
-    fn test_index_path_prefix_requires_segment_boundary() {
-        let index = index("https://example.com/simple", AuthPolicy::Always);
+    fn test_longest_matching_index_root() -> Result<(), SafeUrlError> {
+        let parent = Index {
+            url: SafeUrl::parse("https://example.com/simple")?,
+            root_url: SafeUrl::parse("https://example.com/")?,
+            auth_policy: AuthPolicy::Never,
+        };
+        let child = Index {
+            url: SafeUrl::parse("https://example.com/team/simple")?,
+            root_url: SafeUrl::parse("https://example.com/team")?,
+            auth_policy: AuthPolicy::Always,
+        };
+        let indexes = Indexes::from_indexes([parent.clone(), child.clone()]);
 
-        for url in [
-            "https://example.com/simple",
-            "https://example.com/simple/",
-            "https://example.com/simple/anyio",
-        ] {
-            assert!(
-                index.is_prefix_for(&SafeUrl::parse(url).unwrap()),
-                "Failed to match URL with prefix: {url}"
-            );
-        }
+        let url = SafeUrl::parse("https://example.com/team/files/wheel.whl")?;
+        assert_eq!(indexes.index_for(&url), Some(&child));
 
-        for url in [
-            "https://example.com/simpleevil",
-            "https://example.com/simple-evil",
-            "https://example.com/simpl",
-        ] {
-            assert!(
-                !index.is_prefix_for(&SafeUrl::parse(url).unwrap()),
-                "Should not match URL with partial path segment: {url}"
-            );
-        }
+        let url = SafeUrl::parse("https://example.com/team-other/files/wheel.whl")?;
+        assert_eq!(indexes.index_for(&url), Some(&parent));
+        Ok(())
     }
 
-    #[test]
-    fn test_strip_path_prefix() {
-        assert_eq!(strip_path_prefix("/files", "/files"), Some(""));
-        assert_eq!(strip_path_prefix("/files/", "/files"), None);
-        assert_eq!(
-            strip_path_prefix("/files/", "/files//wheel.whl"),
-            Some("/wheel.whl")
-        );
-        assert_eq!(
-            strip_path_prefix("/files", "/files//wheel.whl"),
-            Some("/wheel.whl")
-        );
+    #[test_case("https://example.com/simple", true; "exact path")]
+    #[test_case("https://example.com/simple/", true; "trailing slash")]
+    #[test_case("https://example.com/simple/anyio", true; "child path")]
+    #[test_case("https://example.com/simpleevil", false; "extended segment")]
+    #[test_case("https://example.com/simple-evil", false; "hyphenated segment")]
+    #[test_case("https://example.com/simpl", false; "shorter partial segment")]
+    fn test_index_path_prefix_requires_segment_boundary(
+        url: &str,
+        is_match: bool,
+    ) -> Result<(), SafeUrlError> {
+        let index = index("https://example.com/simple", AuthPolicy::Always);
+
+        assert_eq!(index.is_prefix_for(&SafeUrl::parse(url)?), is_match);
+        Ok(())
+    }
+
+    #[test_case("/files", "/files", Some(""); "exact path")]
+    #[test_case("/files/", "/files", None; "trailing slash in prefix")]
+    #[test_case("/files/", "/files//wheel.whl", Some("/wheel.whl"); "repeated slash and slash prefix")]
+    #[test_case("/files", "/files//wheel.whl", Some("/wheel.whl"); "repeated slash and plain prefix")]
+    fn test_strip_path_prefix(prefix: &str, path: &str, expected: Option<&str>) {
+        assert_eq!(strip_path_prefix(prefix, path), expected);
     }
 }

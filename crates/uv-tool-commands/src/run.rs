@@ -27,7 +27,7 @@ use uv_distribution_types::{
     IndexCapabilities, IndexUrl, Name, NameRequirementSpecification, Requirement,
     RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
-use uv_errors::HintOrdering;
+use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{BuildSettings, InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifier, VersionSpecifiers};
@@ -44,7 +44,7 @@ use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_shell::WindowsRunnable;
 use uv_static::EnvVars;
 use uv_tool::{InstalledTools, entrypoint_paths};
-use uv_warnings::warn_user_once;
+use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::WorkspaceCache;
 
 use uv_command_support::{
@@ -409,11 +409,11 @@ pub async fn run(
             // In the case where `--from` is used, we'll warn on failure if the command is not found
             // TODO(zanieb): Consider if we should require `--with` instead of `--from` in this case?
             // It'd be a breaking change but would make `uvx` invocations safer.
-        } else if provider_hints.not_from_expected() {
+        } else if !provider_hints.has_expected_provider() {
             // However, if the user used `--from`, we shouldn't fail because they requested that the
             // package and executable be different. We'll warn if the executable comes from another
             // package though, because that could be confusing
-            warn_user_once!("{provider_hints}");
+            warn_user_once_with_chain!(provider_hints, provider_hints.hints());
         }
     }
 
@@ -589,10 +589,9 @@ impl<'a> ExecutableProviderHints<'a> {
         }
     }
 
-    /// If the executable is not provided by the expected package.
-    fn not_from_expected(&self) -> bool {
-        !self
-            .packages
+    /// Whether the expected package provides the executable.
+    fn has_expected_provider(&self) -> bool {
+        self.packages
             .iter()
             .any(|package| package.name() == &self.from.name)
     }
@@ -600,6 +599,26 @@ impl<'a> ExecutableProviderHints<'a> {
     /// If the executable is not provided by any package.
     fn not_from_any(&self) -> bool {
         self.packages.is_empty()
+    }
+}
+
+impl std::error::Error for ExecutableProviderHints<'_> {}
+
+impl Hinted for ExecutableProviderHints<'_> {
+    fn hints(&self) -> Hints<'_> {
+        if self.not_from_any() || self.has_expected_provider() {
+            return Hints::none();
+        }
+
+        let package = match self.packages.as_slice() {
+            [package] => package.name().as_str(),
+            _ => "PKG",
+        };
+        let command = format!(
+            "{} --from {package} {}",
+            self.invocation_source, self.executable
+        );
+        Hints::from(format!("Consider using `{}` instead.", command.green()))
     }
 }
 
@@ -660,43 +679,32 @@ impl std::fmt::Display for ExecutableProviderHints<'_> {
                 )?;
             }
             [package] => {
-                let suggested_command = format!(
-                    "{invocation_source} --from {} {}",
-                    package.name(),
-                    executable
-                );
                 write!(
                     f,
-                    "An executable named `{}` is not provided by package `{}` but is available via the dependency `{}`. Consider using `{}` instead.",
+                    "An executable named `{}` is not provided by package `{}` but is available via the dependency `{}`.",
                     executable.cyan(),
                     from.name.cyan(),
                     package.name().cyan(),
-                    suggested_command.green()
                 )?;
             }
             packages => {
                 let provided_by = packages
                     .iter()
-                    .map(uv_distribution_types::Name::name)
-                    .map(|name| format!("- {}", name.cyan()))
+                    .map(|package| format!("- {}", package.name().cyan()))
                     .join("\n");
-                if self.not_from_expected() {
-                    let suggested_command = format!("{invocation_source} --from PKG {executable}");
+                if !self.has_expected_provider() {
                     write!(
                         f,
-                        "An executable named `{}` is not provided by package `{}` but is available via the following dependencies:\n- {}\nConsider using `{}` instead.",
+                        "An executable named `{}` is not provided by package `{}` but is available via the following dependencies:\n{provided_by}",
                         executable.cyan(),
                         from.name.cyan(),
-                        provided_by,
-                        suggested_command.green(),
                     )?;
                 } else {
                     write!(
                         f,
-                        "An executable named `{}` is provided by package `{}` but is also available via the following dependencies:\n- {}\nUnexpected behavior may occur.",
+                        "An executable named `{}` is provided by package `{}` but is also available via the following dependencies:\n{provided_by}\nUnexpected behavior may occur.",
                         executable.cyan(),
                         from.name.cyan(),
-                        provided_by,
                     )?;
                 }
             }
@@ -1108,7 +1116,10 @@ async fn get_or_create_environment(
                     .get_tool_receipt(&requirement.name)
                     .ok()
                     .flatten()
-                    .is_some_and(|receipt| ToolOptions::from(options) == *receipt.options())
+                    .is_some_and(|receipt| {
+                        ToolOptions::from_options(options, &settings.resolver.index_locations)
+                            == *receipt.options()
+                    })
                 {
                     let ResolverInstallerSettings {
                         resolver:

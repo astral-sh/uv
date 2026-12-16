@@ -51,30 +51,31 @@ impl Hashed for Archive {
 mod tests {
     use std::str::FromStr;
 
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn round_trip_current_archive() {
-        for size in [None, Some(42)] {
-            let archive = Archive::new(
-                ArchiveId::default(),
-                HashDigests::from(
-                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                        .parse::<HashDigest>()
-                        .expect("valid SHA-256 digest"),
-                ),
-                WheelFilename::from_str("iniconfig-2.0.0-py3-none-any.whl")
-                    .expect("valid wheel filename"),
-                size,
-            );
-            let bytes = rmp_serde::to_vec(&archive).expect("serialize archive");
-            let parsed: Archive = rmp_serde::from_slice(&bytes).expect("deserialize archive");
+    #[test_case(None; "without_size")]
+    #[test_case(Some(42); "with_size")]
+    fn round_trip_current_archive(size: Option<u64>) {
+        let archive = Archive::new(
+            ArchiveId::default(),
+            HashDigests::from(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse::<HashDigest>()
+                    .expect("valid SHA-256 digest"),
+            ),
+            WheelFilename::from_str("iniconfig-2.0.0-py3-none-any.whl")
+                .expect("valid wheel filename"),
+            size,
+        );
+        let bytes = rmp_serde::to_vec(&archive).expect("serialize archive");
+        let parsed: Archive = rmp_serde::from_slice(&bytes).expect("deserialize archive");
 
-            assert_eq!(parsed.id, archive.id);
-            assert_eq!(parsed.hashes, archive.hashes);
-            assert_eq!(parsed.filename, archive.filename);
-            assert_eq!(parsed.version, archive.version);
-            assert_eq!(parsed.size, archive.size);
-        }
+        assert_eq!(parsed.id, archive.id);
+        assert_eq!(parsed.hashes, archive.hashes);
+        assert_eq!(parsed.filename, archive.filename);
+        assert_eq!(parsed.version, archive.version);
+        assert_eq!(parsed.size, archive.size);
     }
 }

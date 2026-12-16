@@ -27,7 +27,8 @@ use crate::http_server::{HttpServer, content_type_for_filename};
 use crate::vendor::{VendorArtifact, vendor_artifacts};
 
 use super::scenario::{
-    ArtifactMetadata, PackageMetadata, Scenario, VariantWheel, Variants, WheelTag,
+    ArtifactMetadata, InlineIndex, Package, PackageMetadata, Scenario, VariantWheel, Variants,
+    WheelTag,
 };
 use super::scenarios_dir;
 use super::wheel::{DEFAULT_WHEEL_TAG, WheelBuilder, generate_sdist, sha256_hex};
@@ -88,35 +89,35 @@ impl PackseServer {
         let full_path = scenarios_dir().join(scenario_path);
         let scenario =
             Scenario::from_path(&full_path).expect("vendored Packse scenario should parse");
-        Self::from_scenario(&scenario)
+        Self::from_packages(&scenario.packages)
     }
 
     /// Start a mock server with no packages (only cached build dependencies).
     ///
     /// Useful as a dummy index that will 404 for any non-cached package lookup.
     pub fn empty() -> Self {
-        Self::from_scenario(&Scenario::empty())
+        Self::from_packages(&BTreeMap::new())
     }
 
-    /// Start a mock server from a Packse scenario given as a TOML string.
-    pub fn from_toml(toml: &str) -> Result<Self, toml::de::Error> {
-        let scenario = toml::from_str(toml)?;
-        Ok(Self::from_scenario(&scenario))
+    /// Start a mock server from the `packages` table in an inline TOML fixture.
+    pub fn from_inline_toml(toml: &str) -> Result<Self, toml::de::Error> {
+        let index: InlineIndex = toml::from_str(toml)?;
+        Ok(Self::from_packages(&index.packages))
     }
 
-    /// Start a mock server for the given scenario.
-    pub fn from_scenario(scenario: &Scenario) -> Self {
-        Self::start(scenario, true)
+    /// Start a mock server for an index constructed in Rust.
+    pub fn from_packages(packages: &BTreeMap<PackageName, Package>) -> Self {
+        Self::start(packages, true)
     }
 
-    /// Start a mock server that omits hashes from the Simple API, mimicking indexes that don't
-    /// provide hashes, such as HTML-only indexes.
-    pub fn from_scenario_without_hashes(scenario: &Scenario) -> Self {
-        Self::start(scenario, false)
+    /// Like [`Self::from_inline_toml`], but omit hashes to mimic indexes that don't provide them.
+    pub fn from_inline_toml_without_hashes(toml: &str) -> Result<Self, toml::de::Error> {
+        let index: InlineIndex = toml::from_str(toml)?;
+        Ok(Self::start(&index.packages, false))
     }
 
-    fn start(scenario: &Scenario, hashes: bool) -> Self {
-        let index = Arc::new(ServerIndex::new(scenario));
+    fn start(packages: &BTreeMap<PackageName, Package>, hashes: bool) -> Self {
+        let index = Arc::new(ServerIndex::new(packages));
         let server_index = Arc::clone(&index);
         let server = HttpServer::start(move |request, server_uri| {
             handle_request(request, server_uri, &server_index, hashes)
@@ -152,10 +153,10 @@ impl PackseServer {
 
 impl ServerIndex {
     /// Build the index from scenario packages and cached build dependencies.
-    fn new(scenario: &Scenario) -> Self {
+    fn new(packages: &BTreeMap<PackageName, Package>) -> Self {
         let mut index = Self::default();
 
-        for (package_name, package) in &scenario.packages {
+        for (package_name, package) in packages {
             // List packages even when they have no files.
             index.packages.insert(package_name.clone(), Vec::new());
 
@@ -514,50 +515,47 @@ fn extract_package_name(path: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use anyhow::Result;
     use reqwest::StatusCode;
     use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, RANGE};
+    use test_case::test_case;
     use wiremock::MockServer;
 
     use crate::vendor::vendor_artifacts;
 
-    use super::{
-        PackseServer, Scenario, ServerIndex, extract_package_name, mount_mismatched_distribution,
-    };
+    use super::{PackseServer, ServerIndex, extract_package_name, mount_mismatched_distribution};
 
-    #[test]
-    fn extract_package_name_accepts_with_or_without_trailing_slash() {
-        assert_eq!(extract_package_name("/simple/foo/"), Some("foo"));
-        assert_eq!(extract_package_name("/simple/foo"), Some("foo"));
+    #[test_case("/simple/foo/", Some("foo"); "with trailing slash")]
+    #[test_case("/simple/foo", Some("foo"); "without trailing slash")]
+    #[test_case("/simple/", None; "root with trailing slash")]
+    #[test_case("/simple", None; "root without trailing slash")]
+    #[test_case("/simple/foo/bar", None; "nested path")]
+    fn extracts_package_name_from_index_path(path: &str, expected: Option<&str>) {
+        assert_eq!(extract_package_name(path), expected);
     }
 
-    #[test]
-    fn extract_package_name_rejects_invalid_paths() {
-        assert_eq!(extract_package_name("/simple/"), None);
-        assert_eq!(extract_package_name("/simple"), None);
-        assert_eq!(extract_package_name("/simple/foo/bar"), None);
-    }
-
+    #[test_case("a/", "../.."; "with trailing slash")]
+    #[test_case("a", ".."; "without trailing slash")]
     #[tokio::test]
-    async fn relative_index_emits_relative_file_urls() -> Result<()> {
+    async fn relative_index_emits_relative_file_urls(package_path: &str, root: &str) -> Result<()> {
         let server = PackseServer::new("simple/single-package.toml");
-        for (package_path, root) in [("a/", "../.."), ("a", "..")] {
-            let page: serde_json::Value =
-                reqwest::get(format!("{}{package_path}", server.relative_index_url()))
-                    .await?
-                    .json()
-                    .await?;
-            assert_eq!(
-                page["files"][0]["url"],
-                format!("{root}/files/a-1.0.0-py3-none-any.whl")
-            );
-        }
+        let page: serde_json::Value =
+            reqwest::get(format!("{}{package_path}", server.relative_index_url()))
+                .await?
+                .json()
+                .await?;
+        assert_eq!(
+            page["files"][0]["url"],
+            format!("{root}/files/a-1.0.0-py3-none-any.whl")
+        );
         Ok(())
     }
 
     #[test]
     fn server_index_construction_does_not_load_vendor_artifacts() {
-        let _index = ServerIndex::new(&Scenario::empty());
+        let _index = ServerIndex::new(&BTreeMap::new());
 
         assert!(
             vendor_artifacts()
@@ -568,16 +566,8 @@ mod tests {
 
     #[tokio::test]
     async fn serves_artifact_upload_times() -> Result<()> {
-        let server = PackseServer::from_toml(
+        let server = PackseServer::from_inline_toml(
             r#"
-name = "artifact-upload-times"
-
-[root]
-requires = ["a"]
-
-[expected]
-satisfiable = true
-
 [packages.a.versions."1.0.0"]
 sdist = { upload_time = "2024-03-23T00:00:00Z" }
 wheel = { upload_time = "2024-03-26T00:00:00Z" }
@@ -628,16 +618,8 @@ wheel = false
 
     #[tokio::test]
     async fn file_requests_support_byte_ranges() -> Result<()> {
-        let server = PackseServer::from_toml(
+        let server = PackseServer::from_inline_toml(
             r#"
-name = "range-requests"
-
-[root]
-requires = ["a"]
-
-[expected]
-satisfiable = true
-
 [packages.a.versions."1.0.0"]
 sdist = false
 "#,

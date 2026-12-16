@@ -53,7 +53,7 @@ use uv_test::assert_link_target;
 #[cfg(feature = "test-universal")]
 use uv_test::diff_snapshot;
 use uv_test::package_server::PackageServer;
-use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata, Scenario};
+use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata};
 use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{
     DEFAULT_PYTHON_VERSION, TestContext, copy_dir_ignore, download_to_disk, uv_snapshot,
@@ -408,14 +408,14 @@ fn compile_constraints_many_versions() -> Result<()> {
         );
     }
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("package")?,
         Package {
             versions: package_versions,
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("dependency")?,
         Package {
             versions: BTreeMap::from([(
@@ -427,7 +427,7 @@ fn compile_constraints_many_versions() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("package<2")?;
@@ -2779,8 +2779,8 @@ fn conflicting_repeated_url_dependency_version_mismatch() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `werkzeug`:
-    - https://files.pythonhosted.org/packages/bd/24/11c3ea5a7e866bf2d97f0501d0b4b1c9bbeade102bb4b588f0d2919a5212/Werkzeug-2.0.1-py3-none-any.whl
-    - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
+           - https://files.pythonhosted.org/packages/bd/24/11c3ea5a7e866bf2d97f0501d0b4b1c9bbeade102bb4b588f0d2919a5212/Werkzeug-2.0.1-py3-none-any.whl
+           - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
     "
     );
 
@@ -2833,8 +2833,8 @@ fn conflicting_repeated_url_dependency_version_match() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `werkzeug`:
-    - git+https://github.com/pallets/werkzeug.git@2.0.0
-    - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
+           - git+https://github.com/pallets/werkzeug.git@2.0.0
+           - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
     "
     );
 
@@ -2909,8 +2909,8 @@ fn conflicting_repeated_url_dependency() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `uv-public-pypackage`:
-    - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.1
-    - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.2
+           - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.1
+           - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.2
     "
     );
 
@@ -3028,8 +3028,8 @@ fn incompatible_narrowed_url_dependency() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `uv-public-pypackage`:
-    - git+https://github.com/astral-test/uv-public-pypackage@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389
-    - git+https://github.com/astral-test/uv-public-pypackage@test-branch
+           - git+https://github.com/astral-test/uv-public-pypackage@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389
+           - git+https://github.com/astral-test/uv-public-pypackage@test-branch
     "
     );
 
@@ -4036,6 +4036,41 @@ fn compile_yanked_version_indirect() -> Result<()> {
              And because you require attrs>20.3.0,<21.2.0, we can conclude that your requirements are unsatisfiable.
     "
     );
+
+    Ok(())
+}
+
+/// We normally allow a yanked release if the output file already pins it. Even in a
+/// universal resolution, no platform is both Linux and Windows, so the pin to the yanked
+/// 1.0.0 never applies. We should select the non-yanked 0.1.0 instead.
+#[cfg(feature = "test-universal")]
+#[test]
+fn universal_inactive_yanked_preference() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("yanked/requires-package-yanked-and-unyanked-any.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str("a==1.0.0 ; sys_platform == 'linux' and sys_platform == 'win32'")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("-o")
+        .arg("requirements.txt")
+        .arg("--universal")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    # This file was autogenerated by uv via the following command:
+    #    uv pip compile --cache-dir [CACHE_DIR] requirements.in -o requirements.txt --universal
+    a==0.1.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
 
     Ok(())
 }
@@ -5463,14 +5498,7 @@ fn generate_hashes_no_binary_preview() -> Result<()> {
 fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
     // The cutoff falls between the 2024-03-23 uploads and the 2024-03-25 uploads.
     let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-24T00:00:00Z");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "exclude-newer-binary-policies"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = { upload_time = "2024-03-23T00:00:00Z" }
         wheel = { upload_time = "2024-03-25T00:00:00Z" }
@@ -5521,14 +5549,7 @@ fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
 #[test]
 fn generate_hashes_binary_package_overrides_preview() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "artifact-hash-filtering"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-any", "py3-none-win_amd64"]
 
@@ -6021,11 +6042,11 @@ async fn generate_hashes_url_fragment_source_mismatch() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for `http://[LOCALHOST]/source.tar.gz#sha256=0000000000000000000000000000000000000000000000000000000000000000`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:[SOURCE_HASH]
+           Computed:
+             sha256:[SOURCE_HASH]
     ");
     assert!(!sentinel.exists(), "the build backend was executed");
 
@@ -10642,8 +10663,8 @@ fn universal_unnecessary_python() -> Result<()> {
 #[test]
 fn universal_marker_propagation() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("torch")?,
         Package {
             versions: BTreeMap::from([
@@ -10666,7 +10687,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("torchvision")?,
         Package {
             versions: BTreeMap::from([
@@ -10691,7 +10712,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str(indoc::indoc! {r"
@@ -11922,8 +11943,8 @@ fn editable_direct_dependency() -> Result<()> {
 fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("foo")?,
         Package {
             versions: BTreeMap::from([
@@ -11944,7 +11965,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent-b")?,
         Package {
             versions: BTreeMap::from([(
@@ -11957,7 +11978,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12069,8 +12090,8 @@ fn editable_scoped_exclusion_missing_path() -> Result<()> {
 fn scoped_exclusion_recursive_extra() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12086,7 +12107,7 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12127,8 +12148,8 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
 fn shadowed_scoped_override_candidate_policy() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12149,7 +12170,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("existing")?,
         Package {
             versions: BTreeMap::from([(
@@ -12161,7 +12182,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("yanked-target")?,
         Package {
             versions: BTreeMap::from([
@@ -12183,7 +12204,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12200,7 +12221,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12258,8 +12279,8 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
 fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12280,7 +12301,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([
@@ -12303,7 +12324,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -16122,14 +16143,7 @@ fn universal_required_environment() -> Result<()> {
 #[test]
 fn universal_required_environment_find_links_no_build() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "required-environment-find-links-no-build"
-
-        [root]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-manylinux_2_17_x86_64"]
     "#})?;
@@ -16642,7 +16656,6 @@ fn unsupported_requires_python_dynamic_metadata() -> Result<()> {
       cause: Because source-distribution==0.0.3 requires Python >=3.10 and you require source-distribution{python_full_version >= '3.10'}==0.0.3, we can conclude that your requirements are unsatisfiable.
 
     hint: While the active Python version is 3.8, the resolution failed for other Python versions supported by your project. Consider limiting your project's supported Python versions using `requires-python`.
-
     hint: The source distribution for `source-distribution` (v0.0.3) does not include static metadata. Generating metadata for this package requires Python >=3.10, but Python 3.8.[X] is installed.
     ");
 
@@ -16779,7 +16792,6 @@ fn compile_derivation_chain() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `child` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#
     );
@@ -16809,7 +16821,6 @@ fn invalid_platform() -> Result<()> {
              And because open3d>=0.16.0 has no wheels with a matching platform tag (e.g., `manylinux_2_17_x86_64`) and you require open3d, we can conclude that your requirements are unsatisfiable.
 
     hint: You require CPython 3.10 (`cp310`), but we only found wheels for `open3d` (v0.15.2) with the following Python ABI tags: `cp36m`, `cp37m`, `cp38`, `cp39`
-
     hint: Wheels are available for `open3d` (v0.18.0) on the following platforms: `manylinux_2_27_aarch64`, `manylinux_2_27_x86_64`, `macosx_11_0_x86_64`, `macosx_13_0_arm64`, `win_amd64`
     ");
 
@@ -18794,21 +18805,13 @@ fn pep_751_compile_url_sdist() -> Result<()> {
 fn pep_751_compile_missing_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "pylock-compile-missing-hashes"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
         [packages.jinja2.versions."3.1.2"]
         requires = ["markupsafe>=2.0"]
         sdist = false
 
         [packages.markupsafe.versions."2.1.5"]
     "#})?;
-    let server = PackseServer::from_scenario_without_hashes(&scenario);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("jinja2<=3.1.2")?;
@@ -19738,15 +19741,7 @@ fn compile_broken_active_venv() -> Result<()> {
 #[test]
 fn pubgrub_incompatible_self_dependency() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::from_toml(indoc! {r#"
-        name = "incompatible-self-dependency"
-
-        [root]
-        requires = ["a"]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["a>=2.0.0"]
     "#})?;

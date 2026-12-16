@@ -356,7 +356,7 @@ impl<'lock> LockTarget<'lock> {
     /// Returns `Ok(None)` if the lockfile does not exist.
     pub async fn read(self) -> Result<Option<Lock>, LockError> {
         Ok(self
-            .read_with_contents()
+            .read_with_contents(false)
             .await?
             .map(|(lock, _contents)| lock))
     }
@@ -386,12 +386,18 @@ impl<'lock> LockTarget<'lock> {
     /// Read the lockfile and return the exact contents that were parsed.
     ///
     /// Returns `Ok(None)` if the lockfile does not exist.
-    pub(crate) async fn read_with_contents(self) -> Result<Option<(Lock, String)>, LockError> {
+    pub(crate) async fn read_with_contents(
+        self,
+        allow_preview_downgrade: bool,
+    ) -> Result<Option<(Lock, String)>, LockError> {
         let lock_path = self.lock_path();
         match fs_err::tokio::read_to_string(&lock_path).await {
             Ok(encoded) => {
                 let lock = info_span!("parse uv lock", path = %lock_path.display())
-                    .in_scope(|| Lock::from_toml(&encoded))?;
+                    .in_scope(|| Lock::from_toml_for_inspection(&encoded))?;
+                if !allow_preview_downgrade {
+                    lock.check_preview_features()?;
+                }
                 Ok(Some((lock, encoded)))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -664,6 +670,8 @@ pub(crate) fn find_lock_format_error(source: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::find_lock_format_error;
 
     const FORMATTED: &str = r#"version = 1
@@ -701,22 +709,17 @@ requires-dist = [{ name = "sniffio" }]
         assert_eq!(find_lock_format_error(FORMATTED), None);
     }
 
-    #[test]
-    fn rejects_lock_format_changes() {
-        for unformatted in [
-            FORMATTED.replacen("\n    {", "\n{", 1),
-            FORMATTED.replacen("\n    \"", "\n\"", 1),
-            FORMATTED.replacen(" = ", "  = ", 1),
-            FORMATTED.replacen(" = ", "=", 1),
-            FORMATTED.replacen(", ", ",  ", 1),
-            FORMATTED.replacen("{ ", "{", 1),
-            FORMATTED.replacen(" }", "}", 1),
-            FORMATTED.replacen('\n', "\r\n", 1),
-            FORMATTED.replacen('\n', " \n", 1),
-        ] {
-            assert!(find_lock_format_error(&unformatted).is_some());
-        }
-
-        assert!(find_lock_format_error(FORMATTED.trim_end_matches('\n')).is_some());
+    #[test_case(&FORMATTED.replacen("\n    {", "\n{", 1); "unindented table")]
+    #[test_case(&FORMATTED.replacen("\n    \"", "\n\"", 1); "unindented string")]
+    #[test_case(&FORMATTED.replacen(" = ", "  = ", 1); "extra equals space")]
+    #[test_case(&FORMATTED.replacen(" = ", "=", 1); "no equals spaces")]
+    #[test_case(&FORMATTED.replacen(", ", ",  ", 1); "extra comma space")]
+    #[test_case(&FORMATTED.replacen("{ ", "{", 1); "no opening brace space")]
+    #[test_case(&FORMATTED.replacen(" }", "}", 1); "no closing brace space")]
+    #[test_case(&FORMATTED.replacen('\n', "\r\n", 1); "carriage return")]
+    #[test_case(&FORMATTED.replacen('\n', " \n", 1); "trailing space")]
+    #[test_case(FORMATTED.trim_end_matches('\n'); "missing final newline")]
+    fn rejects_lock_format_changes(unformatted: &str) {
+        assert!(find_lock_format_error(unformatted).is_some());
     }
 }

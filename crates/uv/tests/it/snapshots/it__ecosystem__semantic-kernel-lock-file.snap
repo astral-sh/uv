@@ -1717,7 +1717,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
+    { name = "hf-xet", marker = "platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or platform_machine == 'aarch64' and (sys_platform == 'linux' or sys_platform == 'win32')" },
     { name = "packaging" },
     { name = "pyyaml" },
     { name = "requests" },

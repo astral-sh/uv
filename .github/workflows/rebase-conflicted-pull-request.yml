@@ -2,6 +2,13 @@ name: Rebase conflicted pull request
 
 on:
   workflow_call:
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
+        required: true
+      STS_API_URL:
+        required: true
     inputs:
       number:
         required: true
@@ -30,132 +37,20 @@ env:
 
 jobs:
   rebase:
-    name: "Rebase pull request #${{ inputs.number }}"
-    runs-on: depot-ubuntu-24.04-4
-    environment:
-      name: automations
-      deployment: false
-    timeout-minutes: 30
     permissions:
       contents: read
-    outputs:
-      base_sha: ${{ steps.prepare.outputs.base_sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Restore Rust cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          prefix-key: v1-rust-workspace
-          cache-workspace-crates: "true"
-          save-if: false
-
-      - name: Prepare Rust dependencies
-        run: cargo fetch --locked
-
-      - uses: $/.github/actions/setup-uv-toolchain
-        with:
-          enable-cache: auto
-
-      - name: "Install cargo nextest"
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/cargo-tools
-          UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
-        run: |
-          uv sync --only-dev
-          echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
-
-      - name: Prepare pull request branch
-        id: prepare
-        env:
-          BASE_REF: ${{ inputs.base-ref }}
-          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha }}
-          HEAD_REF: ${{ inputs.head-ref }}
-          HEAD_SHA: ${{ inputs.head-sha }}
-          HEAD_REPOSITORY: ${{ inputs.head-repository }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/codex-home"
-          cp agents/codex/config.toml "$RUNNER_TEMP/codex-home/config.toml"
-          cp agents/prompts/rebase-pull-request.md "$RUNNER_TEMP/rebase-pull-request.md"
-
-          git fetch --no-tags "https://github.com/$HEAD_REPOSITORY.git" "refs/heads/$HEAD_REF"
-          current_head=$(git rev-parse 'FETCH_HEAD^{commit}')
-          if [ "$current_head" != "$HEAD_SHA" ]; then
-            echo "The pull request head changed; refusing to rebase a stale revision." >&2
-            exit 1
-          fi
-
-          if [ -n "$BASE_PREVIOUS_SHA" ] && { ! [[ "$BASE_PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$BASE_PREVIOUS_SHA" "$HEAD_SHA"; }; then
-            echo "The stacked pull request does not contain its previous base; refusing to rebase it." >&2
-            exit 1
-          fi
-
-          git checkout --detach "$HEAD_SHA"
-          git config user.name "astral-automations-bot[bot]"
-          git config user.email "305554984+astral-automations-bot[bot]@users.noreply.github.com"
-          base_sha=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
-          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-
-      - name: Enable Linux user namespaces for bubblewrap
-        run: |
-          current_userns="$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || true)"
-          if [ -n "$current_userns" ] && [ "$current_userns" != "1" ]; then
-            sudo sysctl -w kernel.unprivileged_userns_clone=1
-          fi
-
-          current_apparmor="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
-          if [ -n "$current_apparmor" ] && [ "$current_apparmor" != "0" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-
-      - name: Rebase pull request
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
-        env:
-          BASE_REF: ${{ inputs.base-ref }}
-          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha }}
-          TMPDIR: ${{ runner.temp }}
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          model: gpt-6.2-sol
-          effort: high
-          codex-home: "${{ runner.temp }}/codex-home"
-          permission-profile: "pull-request-rebase"
-          safety-strategy: drop-sudo
-          allow-bot-users: "astral-automations-bot[bot]"
-          prompt-file: "${{ runner.temp }}/rebase-pull-request.md"
-
-      - name: Verify rebased pull request
-        env:
-          BASE_REF: ${{ inputs.base-ref }}
-        run: |
-          if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
-            echo "The rebase is still in progress; refusing to push." >&2
-            exit 1
-          fi
-
-          git diff --check "refs/remotes/origin/$BASE_REF...HEAD"
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "The worktree is not clean after the rebase; refusing to push." >&2
-            exit 1
-          fi
-
-          git bundle create "$RUNNER_TEMP/rebased.bundle" "refs/remotes/origin/$BASE_REF..HEAD"
-
-      - name: Upload rebased pull request
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rebased-pull-request-${{ inputs.number }}-${{ inputs.head-sha }}
-          path: ${{ runner.temp }}/rebased.bundle
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+    uses: $/.github/workflows/codex-rebase-conflicted-pull-request.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      number: ${{ fromJSON(inputs.number) }}
+      base-ref: ${{ inputs.base-ref }}
+      base-previous-sha: ${{ inputs.base-previous-sha }}
+      head-ref: ${{ inputs.head-ref }}
+      head-sha: ${{ inputs.head-sha }}
+      head-repository: ${{ inputs.head-repository }}
 
   push:
     name: "Push rebased pull request #${{ inputs.number }}"
@@ -185,9 +80,15 @@ jobs:
         env:
           BASE_REF: ${{ inputs.base-ref }}
           BASE_SHA: ${{ needs.rebase.outputs.base_sha }}
+          HEAD_REF: ${{ inputs.head-ref }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: "1"
         run: |
+          if [[ "${HEAD_REF:?}" == main ]]; then
+            echo "Refusing to push a rebase to main." >&2
+            exit 1
+          fi
+
           current_base_sha=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
           if [ "$current_base_sha" != "$BASE_SHA" ]; then
             echo "The pull request base changed from $BASE_SHA to $current_base_sha; skipping the stale rebase."
@@ -209,7 +110,7 @@ jobs:
       - name: Get pull request head token
         id: token
         if: steps.import.outputs.head_sha != ''
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

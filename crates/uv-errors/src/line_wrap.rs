@@ -1,3 +1,6 @@
+use textwrap::WordSeparator;
+use textwrap::core::Word;
+
 use uv_static::EnvVars;
 
 /// Checks if line wrapping should be enabled.
@@ -33,23 +36,49 @@ pub(crate) fn get_wrap_width(width_override: Option<usize>) -> Option<usize> {
     None
 }
 
-/// Wraps text at word boundaries with proper indentation.
+/// Keep commands in backticks intact. A line break inside a quoted shell argument
+/// changes its value when the command is copied from the terminal.
+fn hint_words(mut line: &str) -> Box<dyn Iterator<Item = Word<'_>> + '_> {
+    Box::new(std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        let mut in_code = false;
+        let end = line
+            .find(|ch| {
+                if ch == '`' {
+                    in_code = !in_code;
+                }
+                ch == ' ' && !in_code
+            })
+            .unwrap_or(line.len());
+        let rest = line[end..].trim_start_matches(' ');
+        let word = Word::from(&line[..line.len() - rest.len()]);
+        line = rest;
+        Some(word)
+    }))
+}
+
+pub(crate) fn wrap_hint(hint: &str, width: Option<usize>, indent: usize) -> String {
+    wrap(hint, width, indent, WordSeparator::Custom(hint_words))
+}
+
+pub(crate) fn wrap_text(text: &str, width: Option<usize>, indent: usize) -> String {
+    wrap(text, width, indent, WordSeparator::AsciiSpace)
+}
+
+/// Indent each non-empty line, including continuations wrapped at word boundaries.
 ///
 /// Based on miette's `wrap()` implementation from:
 /// <https://github.com/zkat/miette/blob/v7.2.0/src/handlers/graphical.rs#L876-L909>
-pub(crate) fn wrap_text(
-    text: &str,
-    width: Option<usize>,
-    initial_indent: &str,
-    subsequent_indent: &str,
-    authored_line_indent: &str,
-) -> String {
+fn wrap(text: &str, width: Option<usize>, indent: usize, separator: WordSeparator) -> String {
+    let indent = " ".repeat(indent);
     let options = width.map(|width| {
         textwrap::Options::new(width)
-            .initial_indent(initial_indent)
-            .subsequent_indent(subsequent_indent)
+            .initial_indent(&indent)
+            .subsequent_indent(&indent)
             .break_words(false)
-            .word_separator(textwrap::WordSeparator::AsciiSpace)
+            .word_separator(separator)
             .word_splitter(textwrap::WordSplitter::NoHyphenation)
     });
 
@@ -64,20 +93,10 @@ pub(crate) fn wrap_text(
             continue;
         }
 
-        let line_indent = if index == 0 {
-            initial_indent
-        } else {
-            authored_line_indent
-        };
         if let Some(options) = &options {
-            // Preserve authored line breaks and wrap each line independently. A caller may
-            // separately indent authored lines to keep nested diagnostic content aligned.
-            wrapped.push_str(&textwrap::fill(
-                line,
-                options.clone().initial_indent(line_indent),
-            ));
+            wrapped.push_str(&textwrap::fill(line, options));
         } else {
-            wrapped.push_str(line_indent);
+            wrapped.push_str(&indent);
             wrapped.push_str(line);
         }
     }

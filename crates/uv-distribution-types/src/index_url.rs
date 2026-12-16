@@ -18,9 +18,10 @@ use uv_redacted::SafeUrl;
 use uv_redacted::policy::{SerializationPolicy, Stripped};
 use uv_warnings::warn_user;
 
+use crate::proxy_index::{build_routes, select_proxy};
 use crate::{
     ExcludeNewerOverride, Index, IndexName, IndexRequestPolicy, ProxyIndex, ProxyIndexConfigError,
-    ProxyRoute, Verbatim,
+    ProxyIndexUpstream, ProxyRoute, Verbatim,
 };
 
 pub static PYPI_URL: LazyLock<SafeUrl> =
@@ -282,44 +283,11 @@ impl Deref for IndexUrl {
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct IndexLocations {
     indexes: Vec<Index>,
-    proxy_indexes: Vec<ProxyIndexDefinition>,
+    proxy_indexes: Vec<ProxyIndex>,
     flat_index: Vec<Index>,
     no_index: bool,
     /// Validated routes from upstream indexes to their configured proxies.
     pub(crate) routes: Vec<Arc<ProxyRoute>>,
-}
-
-/// A proxy endpoint and the upstream index it serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProxyIndexDefinition {
-    pub(super) index: Arc<Index>,
-    pub(super) proxy_for: IndexName,
-    pub(super) artifact_base_url: SafeUrl<Stripped>,
-}
-
-impl From<ProxyIndex> for ProxyIndexDefinition {
-    fn from(proxy: ProxyIndex) -> Self {
-        let ProxyIndex {
-            name,
-            url,
-            proxy_for,
-            artifact_base_url,
-            authenticate,
-            ignore_error_codes,
-            cache_control,
-        } = proxy;
-        Self {
-            index: Arc::new(Index {
-                name,
-                authenticate,
-                ignore_error_codes,
-                cache_control,
-                ..Index::from_extra_index_url(url)
-            }),
-            proxy_for,
-            artifact_base_url,
-        }
-    }
 }
 
 #[expect(
@@ -340,7 +308,51 @@ impl std::fmt::Debug for IndexLocations {
     }
 }
 
+/// Return the first declaration of each named index, even when lookups are disabled.
+fn declared_indexes<'a>(
+    indexes: impl Iterator<Item = &'a Index>,
+) -> impl Iterator<Item = &'a Index> {
+    let mut seen = FxHashSet::default();
+    indexes.filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
+}
+
 impl IndexLocations {
+    /// Replace bare proxy defaults with their upstream in the same priority slot.
+    ///
+    /// Select the first proxy for each upstream before changing any defaults. Include
+    /// shadowed defaults and implicit PyPI here, since the proxy URL can shadow its own
+    /// upstream. As in normal proxy resolution, a matching non-default index takes priority.
+    pub fn resolve_proxy_defaults<'a>(
+        indexes: &mut [Index],
+        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
+    ) {
+        let mut selected = Vec::new();
+        for proxy in proxies {
+            if let Some(upstream) = declared_indexes(indexes.iter())
+                .chain(std::iter::once(&*DEFAULT_INDEX))
+                .filter(|index| proxy.proxy_for.matches(index))
+                .min_by_key(|index| index.default)
+            {
+                select_proxy(&mut selected, upstream, proxy);
+            }
+        }
+
+        let defaults: Vec<_> = selected
+            .into_iter()
+            .filter(|(upstream, _)| upstream.default)
+            .map(|(upstream, proxy)| (&proxy.url, upstream.clone()))
+            .collect();
+        for index in indexes {
+            if index.is_bare_default()
+                && let Some((_, upstream)) = defaults
+                    .iter()
+                    .find(|(url, _)| index.url().is_same_index(url))
+            {
+                index.clone_from(upstream);
+            }
+        }
+    }
+
     /// Determine the index URLs to use for fetching packages.
     pub fn new(
         indexes: Vec<Index>,
@@ -348,24 +360,45 @@ impl IndexLocations {
         flat_index: Vec<Index>,
         no_index: bool,
     ) -> Result<Self, ProxyIndexConfigError> {
-        Self {
-            proxy_indexes: proxy_indexes
-                .into_iter()
-                .map(ProxyIndexDefinition::from)
-                .collect(),
+        let mut locations = Self {
+            indexes,
+            flat_index,
+            no_index,
             ..Self::default()
+        };
+        if proxy_indexes.is_empty() {
+            return Ok(locations);
         }
-        .combine(indexes, flat_index, no_index)
+        // Check names before precedence discards shadowed declarations.
+        locations.check_names(&proxy_indexes)?;
+        if no_index {
+            locations.proxy_indexes = proxy_indexes;
+            return Ok(locations);
+        }
+
+        let selected = locations.select_proxies(proxy_indexes)?;
+        let routes = build_routes(&locations, &selected)?;
+        locations.proxy_indexes = selected.into_iter().map(|(_, proxy)| proxy).collect();
+        locations.routes = routes;
+        Ok(locations)
+    }
+
+    /// All ordinary index declarations in their original order, including shadowed indexes.
+    pub fn index_declarations(&self) -> &[Index] {
+        &self.indexes
+    }
+
+    /// Remove proxy declarations and routes, keeping the resolved upstream indexes.
+    #[must_use]
+    pub fn without_proxies(mut self) -> Self {
+        self.proxy_indexes.clear();
+        self.routes.clear();
+        self
     }
 
     /// Return configured package indexes in declaration order, excluding proxy indexes.
-    ///
-    /// When ordinary index names repeat, the first definition wins.
     pub(crate) fn configured_indexes(&self) -> impl Iterator<Item = &Index> {
-        let mut seen = FxHashSet::default();
-        self.indexes.iter().filter(move |index| {
-            !self.no_index && index.name.as_ref().is_none_or(|name| seen.insert(name))
-        })
+        declared_indexes(self.indexes.iter()).filter(|_| !self.no_index)
     }
 
     /// Return the configured proxy indexes in declaration order.
@@ -373,17 +406,17 @@ impl IndexLocations {
     /// Proxy indexes are not separate package sources. They provide request URLs and
     /// authentication for their original indexes.
     pub fn proxy_indexes(&self) -> impl Iterator<Item = &Index> {
-        self.proxy_definitions().map(|proxy| proxy.index.as_ref())
+        self.proxy_routes().map(ProxyRoute::index)
     }
 
-    pub(super) fn proxy_definitions(&self) -> impl Iterator<Item = &ProxyIndexDefinition> {
-        self.proxy_indexes.iter().filter(|_| !self.no_index)
-    }
-
-    /// Return the upstream index named by a proxy configuration.
-    pub fn proxy_target(&self, name: &IndexName) -> Option<&IndexName> {
-        self.proxy_definitions()
-            .find(|proxy| proxy.index.name.as_ref() == Some(name))
+    /// Return the upstream selector for a named proxy index.
+    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyIndexUpstream> {
+        if self.no_index {
+            return None;
+        }
+        self.proxy_indexes
+            .iter()
+            .find(|proxy| proxy.name.as_ref() == Some(name))
             .map(|proxy| &proxy.proxy_for)
     }
 
@@ -399,21 +432,23 @@ impl IndexLocations {
         flat_index: Vec<Index>,
         no_index: bool,
     ) -> Result<Self, ProxyIndexConfigError> {
-        self.indexes.extend(indexes);
         self.flat_index.extend(flat_index);
-        self.no_index |= no_index;
-        self.routes = if self.no_index || self.proxy_indexes.is_empty() {
-            Vec::new()
-        } else {
-            crate::proxy_index::build_routes(&self)?
-        };
-        Ok(self)
+        // Flat indexes cannot be proxy targets.
+        if indexes.is_empty() && !no_index {
+            return Ok(self);
+        }
+        self.indexes.extend(indexes);
+        Self::new(
+            self.indexes,
+            self.proxy_indexes,
+            self.flat_index,
+            self.no_index || no_index,
+        )
     }
 
-    /// Returns `true` if no index configuration is set, i.e., the [`IndexLocations`] matches the
-    /// default configuration.
-    pub fn is_none(&self) -> bool {
-        *self == Self::default()
+    /// Whether the user configured package sources. Proxies only change how uv accesses them.
+    pub fn has_configured_sources(&self) -> bool {
+        self.no_index || !self.indexes.is_empty() || !self.flat_index.is_empty()
     }
 }
 

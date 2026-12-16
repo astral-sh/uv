@@ -329,10 +329,10 @@ pub async fn run(
             if let LockCheck::Enabled(lock_check) = lock_check {
                 match lock_check {
                     LockedSource::Cli(_) => {
-                        bail!(
+                        return Err(UvError::user(anyhow::anyhow!(
                             "Unable to find lockfile for Python script, but `{lock_check}` was provided. To create a lockfile, run `{}`.",
                             "uv lock --script".green(),
-                        );
+                        )).into());
                     }
                     LockedSource::Env => {
                         warn_user!(
@@ -345,10 +345,10 @@ pub async fn run(
             if let Some(frozen_source) = frozen {
                 match frozen_source {
                     FrozenSource::Cli(_) => {
-                        bail!(
+                        return Err(UvError::user(anyhow::anyhow!(
                             "Unable to find lockfile for Python script, but `{frozen_source}` was provided. To create a lockfile, run `{}`.",
                             "uv lock --script".green(),
-                        );
+                        )).into());
                     }
                     FrozenSource::Env => {
                         warn_user!(
@@ -684,12 +684,13 @@ pub async fn run(
                 // If we're not syncing, we should still attempt to respect the locked preferences
                 // in any `--with` requirements.
                 if !isolated && !requirements.is_empty() {
-                    base_lock = LockTarget::from(project.workspace())
-                        .read()
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|lock| (lock, project.workspace().install_path().to_owned()));
+                    let lock = match LockTarget::from(project.workspace()).read().await {
+                        Ok(lock) => lock,
+                        Err(err @ LockError::Preview(_)) => return Err(UvError::from(err).into()),
+                        Err(_) => None,
+                    };
+                    base_lock =
+                        lock.map(|lock| (lock, project.workspace().install_path().to_owned()));
                 }
                 // `--with` may still build an overlay under `--no-sync`. Unless explicitly frozen,
                 // use the current project build constraints, not those recorded in `uv.lock`.

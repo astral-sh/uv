@@ -1,6 +1,6 @@
 [package]
 name = "uv-client"
-version = "0.0.101"
+version = "0.0.109"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -92,10 +92,12 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 indoc = { workspace = true }
 insta = { workspace = true }
-rcgen = { workspace = true }
+# Select ring for test certificates here so uv-sigstore can choose AWS-LC for signing.
+rcgen = { workspace = true, features = ["ring"] }
 regex = { workspace = true, features = ["perf", "unicode"] }
 temp-env = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing-test = { workspace = true }

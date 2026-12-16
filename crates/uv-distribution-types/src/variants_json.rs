@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+use indexmap::IndexMap;
 use itertools::{Either, Itertools};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::debug;
 
 use uv_distribution_filename::VariantLabel;
@@ -84,12 +85,31 @@ impl fmt::Display for UnsupportedVariantProperties {
 
 /// Compatible features and values by namespace, ordered from most to least preferred.
 ///
-/// Namespaces are also ordered, but their ordering comes from the package instead of the provider
-/// and doesn't need to be captured here.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The package determines namespace priority. All variant namespaces not listed here are
+/// treated as incompatible.
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(transparent)]
 pub struct SupportedVariantProperties {
-    properties: BTreeMap<VariantNamespace, Vec<(VariantFeature, Vec<VariantValue>)>>,
+    properties: BTreeMap<VariantNamespace, SupportedFeatures>,
+}
+
+type SupportedFeatures = IndexMap<VariantFeature, Vec<VariantValue>>;
+
+impl<'de> Deserialize<'de> for SupportedVariantProperties {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let properties =
+            BTreeMap::<VariantNamespace, SupportedFeatures>::deserialize(deserializer)?;
+        for (namespace, features) in &properties {
+            for (feature, values) in features {
+                validate_feature_values(namespace, feature, values)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
+        Ok(Self { properties })
+    }
 }
 
 /// A supported feature and its compatible values, ordered from most to least preferred.
@@ -345,14 +365,11 @@ impl VariantsJsonContent {
 
 /// Return the priority of the first supported value for a feature.
 fn score_feature(
-    supported_features: &[(VariantFeature, Vec<VariantValue>)],
+    supported_features: &SupportedFeatures,
     feature: &VariantFeature,
     values: &[VariantValue],
 ) -> Option<(usize, usize)> {
-    let (feature_priority, (_, supported_values)) = supported_features
-        .iter()
-        .enumerate()
-        .find(|(_, (name, _))| name == feature)?;
+    let (feature_priority, _, supported_values) = supported_features.get_full(feature)?;
     let value_priority = supported_values
         .iter()
         .position(|value| values.contains(value))?;
@@ -469,6 +486,27 @@ pub enum VariantMetadataError {
     NullProperties,
 }
 
+fn validate_feature_values(
+    namespace: &VariantNamespace,
+    feature: &VariantFeature,
+    values: &[VariantValue],
+) -> Result<(), VariantMetadataError> {
+    if values.is_empty() {
+        return Err(VariantMetadataError::EmptyValues(
+            namespace.clone(),
+            feature.clone(),
+        ));
+    }
+    if !values.iter().all_unique() {
+        return Err(VariantMetadataError::DuplicateValues {
+            namespace: namespace.clone(),
+            feature: feature.clone(),
+            values: values.to_vec(),
+        });
+    }
+    Ok(())
+}
+
 impl TryFrom<VariantsJsonWire> for VariantsJsonContent {
     type Error = VariantMetadataError;
 
@@ -540,19 +578,7 @@ impl TryFrom<VariantsJsonWire> for VariantsJsonContent {
                     return Err(VariantMetadataError::MissingNamespace(namespace.clone()));
                 }
                 for (feature, values) in features {
-                    if values.is_empty() {
-                        return Err(VariantMetadataError::EmptyValues(
-                            namespace.clone(),
-                            feature.clone(),
-                        ));
-                    }
-                    if !values.iter().all_unique() {
-                        return Err(VariantMetadataError::DuplicateValues {
-                            namespace: namespace.clone(),
-                            feature: feature.clone(),
-                            values: values.clone(),
-                        });
-                    }
+                    validate_feature_values(namespace, feature, values)?;
                     if label == &NULL_VARIANT_LABEL {
                         return Err(VariantMetadataError::NullProperties);
                     }

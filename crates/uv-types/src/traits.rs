@@ -10,9 +10,9 @@ use uv_cache::Cache;
 use uv_configuration::{BuildKind, BuildOptions, BuildOutput, NoSources};
 use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
-    CachedDist, ConfigSettings, DependencyMetadata, DistributionId, ExtraBuildRequires,
-    ExtraBuildVariables, IndexCapabilities, IndexLocations, InstalledDist, IsBuildBackendError,
-    PackageConfigSettings, Requirement, SourceDist,
+    BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, DistributionId,
+    ExtraBuildRequires, ExtraBuildVariables, IndexCapabilities, IndexLocations, InstalledDist,
+    IsBuildBackendError, PackageConfigSettings, Requirement, SupportedVariantProperties,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -100,6 +100,9 @@ pub trait BuildContext {
     /// Return a reference to the interpreter.
     fn interpreter(&self) -> impl Future<Output = &Interpreter> + '_;
 
+    /// The explicit wheel variant target, if the user supplied one.
+    fn variants_target(&self) -> Option<&SupportedVariantProperties>;
+
     /// Return a reference to the cache.
     fn cache(&self) -> &Cache;
 
@@ -180,7 +183,7 @@ pub trait BuildContext {
     /// Build dependencies are still resolved and installed using [`Self::build_options`].
     ///
     /// `version_id` is for error reporting only.
-    /// `dist` is for safety checks and may be null for editable builds.
+    /// `buildable_source` identifies the distribution or URL being built, if known.
     fn setup_build<'a>(
         &'a self,
         source: &'a Path,
@@ -188,7 +191,7 @@ pub trait BuildContext {
         install_path: &'a Path,
         stop_discovery_at: Option<&'a Path>,
         version_id: Option<&'a str>,
-        dist: Option<&'a SourceDist>,
+        buildable_source: Option<&'a BuildableSource<'a>>,
         sources: &'a NoSources,
         build_kind: BuildKind,
         build_output: BuildOutput,

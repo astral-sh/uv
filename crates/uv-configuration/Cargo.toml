@@ -1,6 +1,6 @@
 [package]
 name = "uv-configuration"
-version = "0.0.101"
+version = "0.0.109"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -54,6 +54,7 @@ version-ranges = { workspace = true }
 anyhow = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
+test-case = { workspace = true }
 toml = { workspace = true }
 
 [features]

@@ -7,7 +7,7 @@ use std::iter;
 
 use owo_colors::{AnsiColors, DynColor, OwoColorize};
 
-use line_wrap::{get_wrap_width, wrap_text};
+use line_wrap::{get_wrap_width, wrap_hint, wrap_text};
 
 /// An error that may carry user-facing hints.
 ///
@@ -37,6 +37,7 @@ pub enum HintOrdering {
 pub struct Hint<'a> {
     message: Cow<'a, str>,
     ordering: HintOrdering,
+    wrap: bool,
 }
 
 impl<'a> Hint<'a> {
@@ -45,6 +46,7 @@ impl<'a> Hint<'a> {
         Self {
             message: message.into(),
             ordering: HintOrdering::default(),
+            wrap: true,
         }
     }
 
@@ -55,11 +57,20 @@ impl<'a> Hint<'a> {
         self
     }
 
+    /// Set whether a nested hint can wrap at word boundaries. Disable wrapping for
+    /// commands with literal backticks, which can be mistaken for the end of the command.
+    #[must_use]
+    pub fn with_wrapping(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
     /// Convert a borrowed hint to owned, extending its lifetime to `'static`.
     fn into_owned(self) -> Hint<'static> {
         Hint {
             message: Cow::Owned(self.message.into_owned()),
             ordering: self.ordering,
+            wrap: self.wrap,
         }
     }
 }
@@ -125,6 +136,7 @@ impl<'a> Hints<'a> {
     /// Extend with another set of hints, converting borrowed hints to owned.
     ///
     /// Duplicate messages retain their first insertion position and earliest ordering.
+    /// If either copy disables wrapping, the combined hint stays unwrapped.
     pub fn extend(&mut self, other: Hints<'_>) {
         for hint in other.0 {
             if let Some(existing) = self
@@ -133,6 +145,7 @@ impl<'a> Hints<'a> {
                 .find(|existing| existing.message == hint.message)
             {
                 existing.ordering = existing.ordering.min(hint.ordering);
+                existing.wrap &= hint.wrap;
             } else {
                 self.0.push(hint.into_owned());
             }
@@ -148,17 +161,23 @@ pub struct HintsIter<'h, 'a> {
     remaining: std::array::IntoIter<HintOrdering, 2>,
 }
 
-impl<'h> Iterator for HintsIter<'h, '_> {
-    type Item = &'h str;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'h, 'a> HintsIter<'h, 'a> {
+    fn next_hint(&mut self) -> Option<&'h Hint<'a>> {
         loop {
             if let Some(hint) = self.current.find(|hint| hint.ordering == self.ordering) {
-                return Some(hint.message.as_ref());
+                return Some(hint);
             }
             self.ordering = self.remaining.next()?;
             self.current = self.hints.iter();
         }
+    }
+}
+
+impl<'h> Iterator for HintsIter<'h, '_> {
+    type Item = &'h str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_hint().map(|hint| hint.message.as_ref())
     }
 }
 
@@ -255,6 +274,7 @@ impl fmt::Display for HintPrefix {
 pub struct ErrorOptions<'a, C = AnsiColors, W = Stderr> {
     level: Cow<'a, str>,
     color: C,
+    nested_hints: bool,
     width_override: Option<usize>,
     stream: W,
 }
@@ -275,6 +295,7 @@ impl Default for ErrorOptions<'_, AnsiColors, Stderr> {
         Self {
             level: Cow::Borrowed("error"),
             color: AnsiColors::Red,
+            nested_hints: false,
             width_override: None,
             stream: Stderr,
         }
@@ -293,9 +314,16 @@ impl<'a, C, W> ErrorOptions<'a, C, W> {
         ErrorOptions {
             level: self.level,
             color,
+            nested_hints: self.nested_hints,
             width_override: self.width_override,
             stream: self.stream,
         }
+    }
+
+    /// Indent hints beneath the diagnostic without separating them with blank lines.
+    pub fn with_nested_hints(mut self) -> Self {
+        self.nested_hints = true;
+        self
     }
 
     /// Override the terminal width used for wrapping.
@@ -312,6 +340,7 @@ impl<'a, C, W> ErrorOptions<'a, C, W> {
         ErrorOptions {
             level: self.level,
             color: self.color,
+            nested_hints: self.nested_hints,
             width_override: self.width_override,
             stream,
         }
@@ -354,14 +383,14 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
     let ErrorOptions {
         level,
         color,
+        nested_hints,
         width_override,
         mut stream,
     } = options;
     let width = get_wrap_width(width_override);
 
     let main_msg = err.to_string();
-    let main_padding = " ".repeat(level.len() + 2);
-    let wrapped_main = wrap_text(&main_msg, width, &main_padding, &main_padding, "");
+    let wrapped_main = wrap_text(&main_msg, width, level.len() + ": ".len());
     writeln!(
         &mut stream,
         "{}{} {}",
@@ -374,7 +403,7 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
         let msg = source.to_string();
         // Reserve the display width of the prefix before wrapping the message. Authored lines
         // retain their own indentation beneath it.
-        let wrapped = wrap_text(&msg, width.map(|width| width.saturating_sub(9)), "", "", "");
+        let wrapped = wrap_text(&msg, width.map(|width| width.saturating_sub(9)), 0);
 
         let mut lines = wrapped.lines();
         if let Some(first) = lines.next() {
@@ -395,8 +424,15 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
         }
     }
 
-    for hint in hints {
-        writeln!(&mut stream, "\n{HintPrefix} {hint}")?;
+    if nested_hints {
+        let mut hints = hints.iter();
+        while let Some(hint) = hints.next_hint() {
+            let width = if hint.wrap { width } else { None };
+            let wrapped = wrap_hint(&hint.message, width, "  hint: ".len());
+            writeln!(&mut stream, "  {HintPrefix} {}", wrapped.trim())?;
+        }
+    } else if !hints.is_empty() {
+        writeln!(&mut stream, "{hints}")?;
     }
 
     Ok(())
@@ -404,6 +440,8 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use anyhow::anyhow;
     use indoc::indoc;
     use insta::{assert_debug_snapshot, assert_snapshot};
@@ -751,9 +789,9 @@ mod tests {
         #[derive(Debug, thiserror::Error)]
         #[error("{}", indoc! {"
             There is no command `foobar` for `uv`. Did you mean one of:
-                auth
-                run
-                init"
+            - auth
+            - run
+            - init"
         })]
         struct Suggestions;
 
@@ -772,10 +810,81 @@ mod tests {
         assert_snapshot!(output, @r"
         error: There is no command `foobar` for `uv`. Did
                you mean one of:
-            auth
-            run
-            init
+               - auth
+               - run
+               - init
         ");
+    }
+
+    #[test]
+    fn format_multiline_warning() {
+        let error = anyhow!(indoc! {"
+            Nested list:
+            - Level one
+              - Level two
+
+            Text after the list."
+        });
+        let hints = [
+            indoc! {"
+                This hint is long enough to wrap onto a second line.
+                Items at the same level:
+                  - First item
+                  - Second item"
+            },
+            "Second hint.",
+        ]
+        .into_iter()
+        .collect();
+        let mut output = String::new();
+        write_error_chain_with_options(
+            error.as_ref(),
+            &hints,
+            ErrorOptions::default()
+                .with_level("warning")
+                .with_color(AnsiColors::Yellow)
+                .with_nested_hints()
+                .with_width_override(50)
+                .with_stream(&mut output),
+        )
+        .unwrap();
+        let output = anstream::adapter::strip_str(&output);
+
+        assert_snapshot!(output, @"
+        warning: Nested list:
+                 - Level one
+                   - Level two
+
+                 Text after the list.
+          hint: This hint is long enough to wrap onto a
+                second line.
+                Items at the same level:
+                  - First item
+                  - Second item
+          hint: Second hint.
+        ");
+    }
+
+    #[test]
+    fn wrap_warning_hint_around_commands() -> fmt::Result {
+        let mut output = String::new();
+        let hint = r#"To use installed tools, run `export PATH="/home/Some User/Tool Directory/bin:$PATH"` or `uv tool update-shell`"#;
+        write_error_chain_with_options(
+            anyhow!("Directory is missing from PATH").as_ref(),
+            &Hints::from(hint),
+            ErrorOptions::default()
+                .with_level("warning")
+                .with_nested_hints()
+                .with_width_override(44)
+                .with_stream(&mut output),
+        )?;
+        assert_snapshot!(anstream::adapter::strip_str(&output), @r#"
+        warning: Directory is missing from PATH
+          hint: To use installed tools, run
+                `export PATH="/home/Some User/Tool Directory/bin:$PATH"`
+                or `uv tool update-shell`
+        "#);
+        Ok(())
     }
 
     #[test]
@@ -826,7 +935,6 @@ mod tests {
           cause: Permission denied
 
         hint: Try running with `--verbose` for more information.
-
         hint: Try running without --offline.
         ");
     }

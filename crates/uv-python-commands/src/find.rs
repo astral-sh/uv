@@ -6,31 +6,30 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
 use uv_fs::Simplified;
-use uv_python_discovery::ConfigDiscovery;
-use uv_python_discovery::PythonInstallation;
+use uv_preview::PreviewFeature;
+use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentDiscovery, PythonInstallation};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
+    SystemPythonRequest,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
-use uv_warnings::{warn_user, warn_user_once_with_chain};
+use uv_warnings::warn_user_once_with_chain;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
-use uv_command_support::UvError;
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::ScriptInterpreter;
 
 /// Find a Python interpreter.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn find(
     project_dir: &Path,
     request: Option<String>,
     show_version: bool,
     resolve_links: bool,
     no_project: bool,
-    system: bool,
+    system: SystemPythonRequest,
     config_discovery: ConfigDiscovery,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -40,11 +39,7 @@ pub async fn find(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
 ) -> Result<ExitStatus> {
-    let environment_preference = if system {
-        EnvironmentPreference::OnlySystem
-    } else {
-        EnvironmentPreference::Any
-    };
+    let environment_preference = EnvironmentPreference::from_system_flag(system, false);
 
     let project = if no_project {
         None
@@ -88,11 +83,26 @@ pub async fn find(
         .python_request
         .as_ref()
         .unwrap_or(&PythonRequest::Default);
+    let project_environment = if let Some(project) = &project
+        && !system.is_enabled()
+        && !cache.is_temporary()
+        && uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs)
+        && project.workspace().environment_selection().is_default()
+    {
+        Some(ProjectEnvironmentDiscovery {
+            start: project_dir,
+            workspace: project.workspace(),
+            cache,
+        })
+    } else {
+        None
+    };
     let python = PythonInstallation::find_existing(
         python_request,
         environment_preference,
         python_preference,
         python_arch,
+        project_environment,
         cache,
     )?;
     python
@@ -106,7 +116,7 @@ pub async fn find(
 
     // Warn if the discovered Python version is incompatible with the current workspace
     if let Err(err) = project_python.check(python.interpreter()) {
-        warn_user!("{err}");
+        err.warn_user();
     }
 
     if show_version {
@@ -153,8 +163,7 @@ pub async fn find_script(
         cache,
         printer,
     )
-    .await
-    .map_err(UvError::user)?
+    .await?
     .into_interpreter();
 
     if show_version {

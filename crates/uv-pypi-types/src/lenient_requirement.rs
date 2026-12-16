@@ -9,8 +9,7 @@ use uv_pep508::{Pep508Error, Pep508Url, Requirement};
 
 use crate::VerbatimParsedUrl;
 
-// Search and replace functions that fix invalid specifiers.
-type FixUp = for<'a> fn(&'a str) -> Cow<'a, str>;
+type FixUp = fn(&str) -> Cow<'_, str>;
 
 /// A list of fixups with a corresponding message about what was fixed.
 static FIXUPS: &[(FixUp, &str)] = &[
@@ -31,13 +30,8 @@ static FIXUPS: &[(FixUp, &str)] = &[
     ),
     // Given `!=3.0*`, rewrite to `!=3.0.*`.
     (
-        |input| regex!(r"(\d\.\d)+\*").replace_all(input, r"${1}.*"),
+        |input| regex!(r"(\d+\.\d+)\*").replace_all(input, r"${1}.*"),
         "inserting missing dot",
-    ),
-    // Given `>=3.6,`, rewrite to `>=3.6`
-    (
-        |input| regex!(r",\s*$").replace_all(input, r"${1}"),
-        "removing trailing comma",
     ),
     // Given `>dev`, rewrite to `>0.0.0dev`
     (
@@ -49,35 +43,29 @@ static FIXUPS: &[(FixUp, &str)] = &[
         |input| regex!(r"(\d+(\.\d)*(a|b|rc|post|dev)\d+)\.0").replace_all(input, r"${1}"),
         "removing trailing zero",
     ),
-    (remove_stray_quotes, "removing stray quotes"),
+    // Given `>= 2.7'`, rewrite to `>= 2.7`.
+    (
+        |input| regex!(r#"['"]"#).replace_all(input, ""),
+        "removing stray quotes",
+    ),
 ];
-
-// Given `>= 2.7'`, rewrite to `>= 2.7`
-fn remove_stray_quotes(input: &str) -> Cow<'_, str> {
-    // Ex) `'>= 2.7'`, `>=3.6'`
-    let stray_quotes = regex!(r#"['"]"#);
-
-    // make sure not to touch markers, which can have quotes (e.g. `python_version >= '3.7'`)
-    match input.find(';') {
-        Some(markers) => {
-            let requirement = stray_quotes.replace_all(&input[..markers], "");
-            format!("{}{}", requirement, &input[markers..]).into()
-        }
-        None => stray_quotes.replace_all(input, ""),
-    }
-}
 
 fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -> Result<T, Err> {
     match T::from_str(input) {
         Ok(requirement) => Ok(requirement),
         Err(err) => {
-            let mut patched_input = input.to_string();
+            // Quoted marker values can look like invalid specifiers, so only patch the
+            // part before the first semicolon.
+            let (requirement, marker) = input.split_at(input.find(';').unwrap_or(input.len()));
+            let mut patched_requirement = requirement.to_string();
             let mut messages = Vec::new();
             for (fixup, message) in FIXUPS {
-                let patched = fixup(patched_input.as_ref());
-                if patched != patched_input {
+                let patched = fixup(&patched_requirement);
+                if patched != patched_requirement {
                     messages.push(*message);
+                    patched_requirement = patched.into_owned();
 
+                    let patched = format!("{patched_requirement}{marker}");
                     if let Ok(requirement) = T::from_str(&patched) {
                         warn!(
                             "Fixing invalid {type_name} by {} (before: `{input}`; after: `{patched}`)",
@@ -85,8 +73,6 @@ fn parse_with_fixups<Err, T: FromStr<Err = Err>>(input: &str, type_name: &str) -
                         );
                         return Ok(requirement);
                     }
-
-                    patched_input = patched.to_string();
                 }
             }
 
@@ -177,6 +163,18 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// A digit followed by `~` in a kernel release doesn't separate two version specifiers.
+    #[test]
+    fn requirement_missing_comma_preserves_marker() {
+        let actual: Requirement =
+            LenientRequirement::from_str("requests>=2.0<3.0; platform_release == '6.12~rc1'")
+                .unwrap()
+                .into();
+        let expected: Requirement =
+            Requirement::from_str("requests>=2.0,<3.0; platform_release == '6.12~rc1'").unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn requirement_not_equal_tile() {
         let actual: Requirement = LenientRequirement::from_str("jupyter-core (!=~5.0,>=4.12)")
@@ -222,11 +220,44 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// <https://github.com/astral-sh/uv/issues/23406>
+    #[test]
+    fn requirement_missing_dot_preserves_version() {
+        let actual: Requirement = LenientRequirement::from_str("requests==2.32.3*")
+            .unwrap()
+            .into();
+        let expected: Requirement = Requirement::from_str("requests==2.32.3.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// Inserting a dot in the marker would change the comparison on Linux releases like `6.12+`.
+    #[test]
+    fn requirement_missing_dot_preserves_marker() {
+        let actual: Requirement =
+            LenientRequirement::from_str("requests!=3.0*; platform_release < '6.12*'")
+                .unwrap()
+                .into();
+        let expected: Requirement =
+            Requirement::from_str("requests!=3.0.*; platform_release < '6.12*'").unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn requirement_trailing_comma() {
         let actual: Requirement = LenientRequirement::from_str("pyzmq >=3.6,").unwrap().into();
         let expected: Requirement = Requirement::from_str("pyzmq >=3.6").unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn requirement_invalid_trailing_comma() {
+        assert!("pyzmq,".parse::<LenientRequirement>().is_err());
+        assert!("pyzmq>=3.6,,".parse::<LenientRequirement>().is_err());
+        assert!(
+            "pyzmq>=3.6; sys_platform == 'linux',"
+                .parse::<LenientRequirement>()
+                .is_err()
+        );
     }
 
     #[test]
@@ -288,11 +319,22 @@ mod tests {
     }
 
     #[test]
+    fn specifier_missing_dot_multiple_digits() {
+        let actual: VersionSpecifiers = LenientVersionSpecifiers::from_str("!=12.34*")
+            .unwrap()
+            .into();
+        let expected: VersionSpecifiers = VersionSpecifiers::from_str("!=12.34.*").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn specifier_trailing_comma() {
         let actual: VersionSpecifiers =
             LenientVersionSpecifiers::from_str(">=3.6,").unwrap().into();
         let expected: VersionSpecifiers = VersionSpecifiers::from_str(">=3.6").unwrap();
         assert_eq!(actual, expected);
+        assert!(LenientVersionSpecifiers::from_str(">=3.6,,").is_err());
+        assert!(LenientVersionSpecifiers::from_str(",").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
 #[cfg(feature = "test-git")]
 use assert_fs::fixture::ChildPath;
@@ -16,6 +16,7 @@ use indoc::indoc;
 use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use sha2::{Digest, Sha256};
+use uv_cache::CacheBucket;
 #[cfg(windows)]
 use uv_fs::Simplified;
 use uv_static::EnvVars;
@@ -47,6 +48,26 @@ fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
     }
 
     std::env::join_paths(paths).unwrap()
+}
+
+/// A symlink loop produces a lookup error even when the tests run as root.
+#[cfg(unix)]
+#[test]
+fn tool_install_inaccessible_unnamed_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_filter((
+            r"(?:Too many levels of symbolic links|Symbolic link loop) \(os error \d+\)",
+            "Too many levels of symbolic links",
+        ));
+    fs_err::os::unix::fs::symlink("loop", context.temp_dir.join("loop"))?;
+    uv_snapshot!(context.filters(), context.tool_install().arg("./loop/source.tar.gz"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect source distribution
+      cause: failed to query metadata of file `[TEMP_DIR]/loop/source.tar.gz`: Too many levels of symbolic links
+    ");
+    Ok(())
 }
 
 #[test]
@@ -196,6 +217,47 @@ fn tool_install() {
         exclude-newer = "2024-03-25T00:00:00Z"
         "#);
     });
+}
+
+/// A wheel can install a hardlinked file at the path where uv writes the tool receipt.
+#[test]
+fn tool_receipt_preserves_hardlinked_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let (filename, wheel) = WheelBuilder::new(&"demo".parse()?, &"1.0.0".parse()?)
+        .entry_points(&["demo".to_string()])
+        .files(&[("demo-1.0.0.data/data/uv-receipt.toml", "")])
+        .build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .args(["--no-index", "--find-links", "wheels"])
+        .args(["--link-mode", "hardlink"])
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Installed 1 executable: demo
+    ");
+
+    let cached = context
+        .cache_files(CacheBucket::Archive)?
+        .into_iter()
+        .find(|path| path.ends_with("uv-receipt.toml"))
+        .context("missing wheel-provided receipt")?;
+    assert_eq!(context.read(cached), "");
+    assert!(!context.read("tools/demo/uv-receipt.toml").is_empty());
+    Ok(())
 }
 
 #[test]
@@ -1548,7 +1610,8 @@ fn tool_install_with_incompatible_build_constraints() -> Result<()> {
 
 #[test]
 fn tool_install_suggest_other_packages_with_executable() {
-    // FastAPI 0.111 is only available from this date onwards.
+    // FastAPI 0.111.1 relies on fastapi-cli for the executable. Starting in 0.112.0,
+    // FastAPI provides its own.
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-05-04T00:00:00Z")
         .with_filtered_exe_suffix()
@@ -1556,22 +1619,24 @@ fn tool_install_suggest_other_packages_with_executable() {
         .with_tool_dirs();
 
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("fastapi==0.111.0"), @"
+        .arg("--exclude-newer-package")
+        .arg("fastapi=2024-07-16T00:00:00Z")
+        .arg("fastapi==0.111.1"), @"
     exit_code: 2 (failure)
     ----- stdout -----
     No executables are provided by package `fastapi`; removing tool
 
     ----- stderr -----
-    Resolved 35 packages in [TIME]
-    Prepared 35 packages in [TIME]
-    Installed 35 packages in [TIME]
+    Resolved 33 packages in [TIME]
+    Prepared 33 packages in [TIME]
+    Installed 33 packages in [TIME]
      + annotated-types==0.6.0
      + anyio==4.3.0
      + certifi==2024.2.2
      + click==8.1.7
      + dnspython==2.6.1
      + email-validator==2.1.1
-     + fastapi==0.111.0
+     + fastapi==0.111.1
      + fastapi-cli==0.0.2
      + h11==0.14.0
      + httpcore==1.0.5
@@ -1582,7 +1647,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + markdown-it-py==3.0.0
      + markupsafe==2.1.5
      + mdurl==0.1.2
-     + orjson==3.10.3
      + pydantic==2.7.1
      + pydantic-core==2.18.2
      + pygments==2.17.2
@@ -1595,7 +1659,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + starlette==0.37.2
      + typer==0.12.3
      + typing-extensions==4.11.0
-     + ujson==5.9.0
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
@@ -3948,7 +4011,8 @@ fn tool_install_requirements_txt_arguments() {
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file.
+    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
     Resolved 7 packages in [TIME]
     Prepared 7 packages in [TIME]
     Installed 7 packages in [TIME]
@@ -4432,7 +4496,8 @@ fn tool_install_warn_path() {
      + pathspec==0.12.1
      + platformdirs==4.2.0
     Installed 2 executables: black, blackd
-    warning: `[TEMP_DIR]/bin` is not on your PATH. To use installed tools, run `export PATH="[TEMP_DIR]/bin:$PATH"` or `uv tool update-shell`.
+    warning: `[TEMP_DIR]/bin` is not on your PATH
+      hint: To use installed tools, run `export PATH="[TEMP_DIR]/bin:$PATH"` or `uv tool update-shell`
     "#);
 }
 
@@ -5383,7 +5448,7 @@ async fn tool_install_default_credentials() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("executable-application")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade executable-application
       cause: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/executable-application/
@@ -5473,14 +5538,7 @@ fn tool_install_publish_url_receipt() -> Result<()> {
 /// Test installing a tool with `--with-executables-from`.
 #[test]
 fn tool_install_with_executables_from() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "tool-executables"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.main-tool.versions."1.0.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -5565,14 +5623,7 @@ fn tool_install_with_executables_from() -> Result<()> {
 
 #[test]
 fn tool_install_sdist_entry_point() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "sdist-entry-point"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.scenario-tool.versions."1.0.0"]
         wheel = false
         entry_points = ["scenario.tool"]
@@ -5940,6 +5991,131 @@ fn tool_install_lock_repeated_requirements() {
      + simple-launcher==0.1.0
     Installed 1 executable: simple_launcher
     ");
+}
+
+/// Packse sdists use Hatchling to build. The universal lock includes the stub Hatchling
+/// wheel for Python 3.13, but the build on Python 3.12 needs the vendored backend.
+#[test]
+fn tool_install_lock_build_requirements_use_host_tags() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+        entry_points = ["demo"]
+        requires = ["hatchling; python_version == '3.13'"]
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["cp313-cp313-any"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Installed 1 executable: demo
+    ");
+
+    Ok(())
+}
+
+/// Script overrides must be checked both when creating a tool lock and when reusing it.
+#[test]
+fn tool_install_lock_dynamic_version_scope() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let project = context.temp_dir.child("demo");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "simple-launcher"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+        "#})?;
+    let wheel = "simple_launcher-0.1.0-py3-none-any.whl";
+    fs_err::copy(
+        context.workspace_root.join("test/links").join(wheel),
+        project.child(wheel),
+    )?;
+    project.child("backend.py").write_str(indoc! {r#"
+        import shutil
+        from pathlib import Path
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            wheel = next(Path(__file__).parent.glob("*.whl"))
+            shutil.copy(wheel, wheel_directory)
+            return wheel.name
+        "#})?;
+    context.temp_dir.child("scopes.py").write_str(indoc! {r#"
+        # /// script
+        # dependencies = []
+        # [tool.uv]
+        # override-dependencies = [
+        #   { package = { name = "simple-launcher", version = "2.0" }, dependencies = ["leaf==1"] },
+        # ]
+        # ///
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks,reject-dynamic-version-exact")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    warning: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+      hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+      hint: This warning will become an error in a future release.
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[TEMP_DIR]/demo)
+    Installed 1 executable: simple_launcher
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks,reject-dynamic-version-exact")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+    ");
+
+    Ok(())
 }
 
 #[test]

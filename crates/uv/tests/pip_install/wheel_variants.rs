@@ -318,11 +318,11 @@ async fn variant_metadata_hashes_are_verified() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/ok-1.0.0-variants.json`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
+           Computed:
+             sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
     ");
     uv_snapshot!(context.filters(), context.pip_compile()
         .arg("requirements.in")
@@ -336,11 +336,11 @@ async fn variant_metadata_hashes_are_verified() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for package metadata at `http://[LOCALHOST]/files/ok-1.0.0-variants.json`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
+           Computed:
+             sha256:d5dd2ecf5be76b72a82f0e739b73a0fd5b26f137c91d9a1074181f0749fa4bba
     ");
     Ok(())
 }
@@ -896,12 +896,21 @@ fn universal_lock_excludes_variant_wheels() -> Result<()> {
         "#);
     });
 
-    // A lockfile containing a variant wheel must not make it installable.
+    // A lockfile containing a variant wheel requires the preview.
     let lock = context.read("uv.lock").replace(
         "ok-1.0.0-py3-none-any.whl",
         "ok-1.0.0-9-py3-none-any-cpu.whl",
     );
     context.temp_dir.child("uv.lock").write_str(&lock)?;
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires preview features that are not enabled: `wheel-variants`
+
+    hint: Pass `--preview-features wheel-variants` to use this lockfile, or run `uv sync --refresh` to regenerate the lockfile.
+    ");
+
+    // Enabling the preview must not make the variant installable.
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
         .arg("--preview-features")

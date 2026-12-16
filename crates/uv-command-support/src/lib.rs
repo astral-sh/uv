@@ -46,9 +46,43 @@ pub enum UvError {
     /// An unexpected internal or environmental error.
     #[error(transparent)]
     Unexpected(anyhow::Error),
+
+    /// Independent failures in the order the CLI should report them.
+    #[error("Multiple operations failed")]
+    Batch(Vec<Self>),
 }
 
 impl UvError {
+    /// Combine errors from independent operations into a single result.
+    ///
+    /// Returns `Ok(())` if there are no errors and `Err(error)` for a single error.
+    /// Multiple errors are grouped in [`Self::Batch`] and reported by the CLI in
+    /// the order supplied.
+    ///
+    /// Use `UvError::batch(errors)?` after trying all operations to propagate any
+    /// failures and continue only if every operation succeeded.
+    pub fn batch(mut errors: Vec<Self>) -> Result<(), Self> {
+        if errors.len() > 1 {
+            return Err(Self::Batch(errors));
+        }
+        match errors.pop() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this error is a [`Self::User`] error or contains one in a batch.
+    ///
+    /// A user error determines the exit status even if other operations failed
+    /// unexpectedly. Retrying those operations cannot resolve the user error.
+    pub fn has_user_error(&self) -> bool {
+        match self {
+            Self::User(_) => true,
+            Self::Argument(_) | Self::Unexpected(_) => false,
+            Self::Batch(errors) => errors.iter().any(Self::has_user_error),
+        }
+    }
+
     /// Create a user-facing error.
     pub fn user(error: impl Into<anyhow::Error>) -> Self {
         Self::User(error.into())
@@ -64,13 +98,30 @@ impl UvError {
         Self::Unexpected(error)
     }
 
-    /// Add command-specific context to a user error without changing unexpected errors.
+    /// Attach diagnostic context to a classified command error.
+    #[must_use]
+    pub fn context(self, context: String) -> Self {
+        match self {
+            Self::User(error) => Self::User(error.context(context)),
+            Self::Argument(error) => Self::Argument(error.context(context)),
+            Self::Unexpected(error) => Self::Unexpected(error.context(context)),
+            Self::Batch(errors) => Self::Batch(
+                errors
+                    .into_iter()
+                    .map(|error| error.context(context.clone()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Add command-specific context to a single user error.
     #[must_use]
     pub fn map_user(self, context: impl FnOnce(anyhow::Error) -> anyhow::Error) -> Self {
         match self {
             Self::User(error) => Self::User(context(error)),
             Self::Argument(error) => Self::Argument(error),
             Self::Unexpected(error) => Self::Unexpected(error),
+            Self::Batch(errors) => Self::Batch(errors),
         }
     }
 }
@@ -102,18 +153,30 @@ pub fn elapsed(duration: Duration) -> String {
     }
 }
 
+/// Whether the output contains terminal styling or already serialized data.
+#[derive(Clone, Copy)]
+pub enum OutputStyle {
+    Styled,
+    Raw,
+}
+
 /// A multicasting writer that writes to both the standard output and an output file, if present.
 pub struct OutputWriter<'a> {
     stdout: Option<Either<anstream::Stdout, BufWriter<anstream::Stdout>>>,
     output_file: Option<&'a Path>,
     buffer: Vec<u8>,
+    style: OutputStyle,
 }
 
 impl<'a> OutputWriter<'a> {
     /// Create a new output writer.
-    pub fn new(include_stdout: bool, output_file: Option<&'a Path>) -> Self {
+    pub fn new(include_stdout: bool, output_file: Option<&'a Path>, style: OutputStyle) -> Self {
         let stdout = include_stdout.then(|| {
-            let stdout = anstream::stdout();
+            let stdout = match style {
+                OutputStyle::Styled => anstream::stdout(),
+                // Pass serialized bytes through without interpreting control characters.
+                OutputStyle::Raw => anstream::AutoStream::always_ansi(std::io::stdout()),
+            };
             if stdout.is_terminal() {
                 Either::Left(stdout)
             } else {
@@ -124,6 +187,7 @@ impl<'a> OutputWriter<'a> {
             stdout,
             output_file,
             buffer: Vec::new(),
+            style,
         }
     }
 
@@ -132,7 +196,10 @@ impl<'a> OutputWriter<'a> {
         self.flush()?;
 
         if let Some(output_file) = self.output_file {
-            let stream = anstream::adapter::strip_bytes(&self.buffer).into_vec();
+            let stream = match self.style {
+                OutputStyle::Styled => anstream::adapter::strip_bytes(&self.buffer).into_vec(),
+                OutputStyle::Raw => self.buffer,
+            };
 
             // Devices and pipes must be opened directly: an atomic rename would replace them
             // with a regular file. Follow symlinks when checking the destination's file type.

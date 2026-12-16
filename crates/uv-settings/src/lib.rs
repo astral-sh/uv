@@ -1,3 +1,5 @@
+use std::fmt;
+use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -5,13 +7,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::ValueEnum;
+use serde::{Deserialize, Deserializer};
+use serde_ignored::Path as IgnoredPath;
+use toml_writer::{TomlKeyBuilder, TomlWrite};
 use tracing::info_span;
-use uv_client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD};
+use uv_client::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_UPLOAD, TlsCaStores,
+};
 use uv_configuration::{
     ProjectBuildBackend, RequiredVersion, RequirementsInput, RequirementsInputError,
 };
 use uv_dirs::{system_config_file, user_config_dir};
-use uv_distribution_types::{IndexUrlError, Origin};
+use uv_distribution_types::{IndexUrlError, Origin, SupportedVariantProperties};
 use uv_flags::EnvironmentFlags;
 use uv_fs::Simplified;
 use uv_normalize::{GroupName, PackageName};
@@ -23,12 +30,126 @@ use uv_torch::AmdGpuArchitecture;
 use uv_warnings::warn_user;
 
 pub use crate::combine::*;
+pub use crate::index_environment::{IndexSettingsError, PipIndexOptions};
 pub use crate::resolved::*;
 pub use crate::settings::*;
 
 mod combine;
+mod index_environment;
 mod resolved;
 mod settings;
+
+/// Settings and unrecognized option names from a single configuration file.
+#[derive(Debug, Clone)]
+struct ParsedOptions {
+    options: Options,
+    unknown: Vec<UnknownSetting>,
+}
+
+/// An unrecognized key and its enclosing settings table, if any.
+#[derive(Debug, Clone)]
+struct UnknownSetting {
+    group: Option<&'static str>,
+    key: String,
+}
+
+impl UnknownSetting {
+    /// Render the key as a TOML path under the given prefix.
+    fn display(&self, prefix: &[&str]) -> impl fmt::Display {
+        fmt::from_fn(move |formatter| {
+            let mut writer = DiagnosticKeyWriter(formatter);
+            let components = prefix
+                .iter()
+                .copied()
+                .chain(self.group)
+                .chain(iter::once(self.key.as_str()));
+            for (index, component) in components.enumerate() {
+                if index > 0 {
+                    writer.key_sep()?;
+                }
+                let key = TomlKeyBuilder::new(component);
+                writer.key(key.as_unquoted().unwrap_or_else(|| key.as_basic()))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Escape nonprinting Unicode that the TOML writer can include verbatim.
+///
+/// Quoted keys must use basic strings so TOML interprets the emitted `\u` and `\U`
+/// sequences as Unicode escapes. Literal strings preserve them as text.
+struct DiagnosticKeyWriter<W>(W);
+
+impl<W: fmt::Write> fmt::Write for DiagnosticKeyWriter<W> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for character in text.chars() {
+            if !character.is_ascii() && character.escape_debug().next() != Some(character) {
+                let codepoint = u32::from(character);
+                if codepoint <= 0xFFFF {
+                    write!(self.0, "\\u{codepoint:04X}")?;
+                } else {
+                    write!(self.0, "\\U{codepoint:08X}")?;
+                }
+            } else {
+                self.0.write_char(character)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for ParsedOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut unknown = Vec::new();
+        let options = serde_ignored::deserialize(deserializer, |path| {
+            // We only want to collect unknown settings, but `serde_ignored` also reports
+            // settings we recognize and parse elsewhere. For example, if `[tool.uv]`
+            // contains `unknown` and `sources`, we get these paths.
+            //
+            //     Root → Map("unknown")
+            //     Root → Map("sources") → Some
+            //
+            // Serde skips `unknown` at the map key. We parse `sources` in `uv-workspace`,
+            // so `OptionsWire` declares it as `Option<IgnoredAny>` and Serde skips the
+            // value inside `Some`. Matching on `Map` lets us pick out just `unknown`.
+            let IgnoredPath::Map { parent, key } = path else {
+                return;
+            };
+            if let IgnoredPath::Root = parent {
+                unknown.push(UnknownSetting { group: None, key });
+            } else if let IgnoredPath::Some { parent } = parent
+                && let IgnoredPath::Map {
+                    parent: IgnoredPath::Root,
+                    key: group,
+                } = parent
+            {
+                let group = match group.as_str() {
+                    "pip" => "pip",
+                    "audit" => "audit",
+                    _ => return,
+                };
+                unknown.push(UnknownSetting {
+                    group: Some(group),
+                    key,
+                });
+            }
+        })?;
+        Ok(Self { options, unknown })
+    }
+}
+
+impl ParsedOptions {
+    fn warn_unknown(&self, path: &Path, prefix: &[&str]) {
+        for key in &self.unknown {
+            warn_user!(
+                "Ignoring unknown setting `{}` in `{}`",
+                key.display(prefix),
+                path.user_display().cyan()
+            );
+        }
+    }
+}
 
 /// The [`Options`] as loaded from a configuration file on disk.
 #[derive(Debug, Clone)]
@@ -65,9 +186,9 @@ impl FilesystemOptions {
 
         tracing::debug!("Searching for user configuration in: {}", file.display());
         match read_file(&file) {
-            Ok(options) => {
+            Ok(parsed) => {
                 tracing::debug!("Found user configuration in: {}", file.display());
-                validate_uv_toml(&file, &options)?;
+                let options = validate_uv_toml(&file, parsed)?;
                 Ok(Some(Self(options.with_origin(Origin::User))))
             }
             Err(Error::Io(err))
@@ -94,8 +215,7 @@ impl FilesystemOptions {
         };
 
         tracing::debug!("Found system configuration in: {}", file.display());
-        let options = read_file(&file)?;
-        validate_uv_toml(&file, &options)?;
+        let options = validate_uv_toml(&file, read_file(&file)?)?;
         Ok(Some(Self(options.with_origin(Origin::System))))
     }
 
@@ -134,39 +254,27 @@ impl FilesystemOptions {
     fn from_directory(dir: &Path) -> Result<Option<Self>, Error> {
         // Read a `uv.toml` file in the current directory.
         let path = dir.join("uv.toml");
-        match fs_err::read_to_string(&path) {
-            Ok(content) => {
-                let options =
-                    info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
-                        .in_scope(|| toml::from_str::<Options>(&content))
-                        .map_err(|err| {
-                            check_uv_toml_required_version(
-                                &path,
-                                &content,
-                                Error::UvToml(path.clone(), Box::new(err)),
-                            )
-                        })?
-                        .relative_to(&std::path::absolute(dir)?)?;
-
+        match read_file(&path) {
+            Ok(parsed) => {
                 // If the directory also contains a `[tool.uv]` table in a `pyproject.toml` file,
                 // warn.
                 let pyproject = dir.join("pyproject.toml");
                 if let Ok(content) = fs_err::read_to_string(&pyproject) {
                     let result = info_span!("toml::from_str filesystem options pyproject.toml", path = %pyproject.display())
                         .in_scope(|| toml::from_str::<PyProjectToml>(&content)).ok();
-                    if let Some(options) =
+                    if let Some(masked) =
                         result.and_then(|pyproject| pyproject.tool.and_then(|tool| tool.uv))
                     {
-                        warn_uv_toml_masked_fields(&options);
+                        warn_uv_toml_masked_fields(&masked.options);
                     }
                 }
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
-                validate_uv_toml(&path, &options)?;
+                let options = validate_uv_toml(&path, parsed)?;
                 return Ok(Some(Self(options.with_origin(Origin::Project))));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
         // Read a `pyproject.toml` file in the current directory.
@@ -187,7 +295,7 @@ impl FilesystemOptions {
                     );
                     return Ok(None);
                 };
-                let Some(options) = tool.uv else {
+                let Some(parsed) = tool.uv else {
                     tracing::debug!(
                         "Skipping `pyproject.toml` in `{}` (no `[tool.uv]` section)",
                         dir.display()
@@ -195,7 +303,15 @@ impl FilesystemOptions {
                     return Ok(None);
                 };
 
-                let options = options.relative_to(&std::path::absolute(dir)?)?;
+                // A version mismatch takes precedence over warnings about newer settings.
+                if !parsed.unknown.is_empty()
+                    && let Some(err) =
+                        required_version_mismatch(parsed.options.globals.required_version.clone())
+                {
+                    return Err(err);
+                }
+                parsed.warn_unknown(&path, &["tool", "uv"]);
+                let options = parsed.options.relative_to(&std::path::absolute(dir)?)?;
 
                 tracing::debug!("Found workspace configuration at `{}`", path.display());
                 return Ok(Some(Self(options)));
@@ -212,8 +328,7 @@ impl FilesystemOptions {
         let path = path.as_ref();
         tracing::debug!("Reading user configuration from: {}", path.display());
 
-        let options = read_file(path)?;
-        validate_uv_toml(path, &options)?;
+        let options = validate_uv_toml(path, read_file(path)?)?;
         Ok(Self(options))
     }
 }
@@ -224,24 +339,23 @@ impl From<Options> for FilesystemOptions {
     }
 }
 
-/// Load [`Options`] from a `uv.toml` file.
-fn read_file(path: &Path) -> Result<Options, Error> {
+/// Parse a `uv.toml` file and resolve paths relative to its directory.
+fn read_file(path: &Path) -> Result<ParsedOptions, Error> {
     let content = fs_err::read_to_string(path)?;
-    let options = info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
-        .in_scope(|| toml::from_str::<Options>(&content))
-        .map_err(|err| {
-            check_uv_toml_required_version(
-                path,
-                &content,
-                Error::UvToml(path.to_path_buf(), Box::new(err)),
-            )
-        })?;
-    let options = if let Some(parent) = std::path::absolute(path)?.parent() {
-        options.relative_to(parent)?
-    } else {
-        options
-    };
-    Ok(options)
+    let mut parsed =
+        info_span!("toml::from_str filesystem options uv.toml", path = %path.display())
+            .in_scope(|| toml::from_str::<ParsedOptions>(&content))
+            .map_err(|err| {
+                check_uv_toml_required_version(
+                    path,
+                    &content,
+                    Error::UvToml(path.to_path_buf(), Box::new(err)),
+                )
+            })?;
+    if let Some(parent) = std::path::absolute(path)?.parent() {
+        parsed.options = parsed.options.relative_to(parent)?;
+    }
+    Ok(parsed)
 }
 
 /// If `required_version` is set and incompatible with the running uv, return the corresponding
@@ -293,10 +407,21 @@ fn check_uv_toml_required_version(path: &Path, content: &str, source: Error) -> 
 }
 
 /// Validate that an [`Options`] schema is compatible with `uv.toml`.
-fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
+fn validate_uv_toml(path: &Path, parsed: ParsedOptions) -> Result<Options, Error> {
+    let options = &parsed.options;
     // A `required-version` mismatch takes precedence over a schema error.
     if let Some(err) = required_version_mismatch(options.globals.required_version.clone()) {
         return Err(err);
+    }
+    // Reject `pyproject.toml` tables even if the file has a different name.
+    for field in ["project", "tool", "build-system"] {
+        if parsed
+            .unknown
+            .iter()
+            .any(|setting| setting.group.is_none() && setting.key == field)
+        {
+            return Err(Error::PyprojectOnlyField(path.to_path_buf(), field));
+        }
     }
     let Options {
         globals: _,
@@ -325,8 +450,7 @@ fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
         build_backend,
     } = options;
     // The `uv.toml` format is not allowed to include any of the following, which are
-    // permitted by the schema since they _can_ be included in `pyproject.toml` files
-    // (and we want to use `deny_unknown_fields`).
+    // permitted by the schema since they _can_ be included in `pyproject.toml` files.
     if conflicts.is_some() {
         return Err(Error::PyprojectOnlyField(path.to_path_buf(), "conflicts"));
     }
@@ -384,7 +508,8 @@ fn validate_uv_toml(path: &Path, options: &Options) -> Result<(), Error> {
             "minimum-libc-version",
         ));
     }
-    Ok(())
+    parsed.warn_unknown(path, &[]);
+    Ok(parsed.options)
 }
 
 /// Validate that an [`Options`] contains no fields that `uv.toml` would mask
@@ -396,8 +521,13 @@ fn warn_uv_toml_masked_fields(options: &Options) {
         globals:
             GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls:
+                    TlsOptions {
+                        first: _,
+                        tls_ca_store,
+                        system_certs,
+                        native_tls,
+                    },
                 offline,
                 no_cache,
                 cache_dir,
@@ -462,6 +592,7 @@ fn warn_uv_toml_masked_fields(options: &Options) {
             PublishOptions {
                 publish_url,
                 trusted_publishing,
+                attestations,
                 check_url,
             },
         add: AddOptions { add_bounds },
@@ -490,6 +621,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
 
     if required_version.is_some() {
         masked_fields.push("required-version");
+    }
+    if tls_ca_store.is_some() {
+        masked_fields.push("tls-ca-store");
     }
     if system_certs.is_some() {
         masked_fields.push("system-certs");
@@ -658,6 +792,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
     if trusted_publishing.is_some() {
         masked_fields.push("trusted-publishing");
     }
+    if attestations.is_some() {
+        masked_fields.push("attestations");
+    }
     if check_url.is_some() {
         masked_fields.push("check-url");
     }
@@ -698,6 +835,9 @@ pub enum Error {
 
     #[error(transparent)]
     Index(#[from] uv_distribution_types::IndexUrlError),
+
+    #[error(transparent)]
+    IndexSettings(#[from] IndexSettingsError),
 
     #[error("Failed to parse: {}", _0.user_display())]
     PyprojectToml(PathBuf, #[source] Box<toml::de::Error>),
@@ -748,12 +888,40 @@ impl EnvFlag {
     }
 }
 
+/// A CA store used to verify TLS certificates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TlsCaStore {
+    /// The operating system's certificate store.
+    System,
+    /// Mozilla roots bundled with uv.
+    #[serde(alias = "webpki", alias = "mozilla")]
+    #[value(alias = "webpki", alias = "mozilla")]
+    Bundled,
+}
+
+impl TlsCaStore {
+    /// Store order and repeated entries have no effect on which roots are trusted.
+    pub fn resolve(stores: &[Self]) -> TlsCaStores {
+        match (
+            stores.contains(&Self::System),
+            stores.contains(&Self::Bundled),
+        ) {
+            (true, true) => TlsCaStores::SystemAndBundled,
+            (true, false) => TlsCaStores::System,
+            (false, _) => TlsCaStores::Bundled,
+        }
+    }
+}
+
 /// Options loaded from environment variables.
 ///
 /// This is currently a subset of all respected environment variables, most are parsed via Clap at
 /// the CLI level, however there are limited semantics in that context.
 #[derive(Debug, Clone)]
 pub struct EnvironmentOptions {
+    pub indexes: IndexOptions,
     pub ruff_path: Option<PathBuf>,
     pub ty_path: Option<PathBuf>,
     pub skip_wheel_filename_check: Option<bool>,
@@ -767,6 +935,7 @@ pub struct EnvironmentOptions {
     pub install_mirrors: PythonInstallMirrors,
     pub log_context: Option<bool>,
     pub lfs: Option<bool>,
+    pub variants_target: Option<SupportedVariantProperties>,
     pub cuda_driver_version: Option<Version>,
     pub amd_gpu_architecture: Option<AmdGpuArchitecture>,
     pub http_connect_timeout: Duration,
@@ -785,8 +954,9 @@ pub struct EnvironmentOptions {
     pub no_sync: EnvFlag,
     pub managed_python: EnvFlag,
     pub no_managed_python: EnvFlag,
-    pub native_tls: EnvFlag,
-    pub system_certs: EnvFlag,
+    pub native_tls: Option<bool>,
+    pub system_certs: Option<bool>,
+    pub tls_ca_store: Option<String>,
     pub preview: EnvFlag,
     pub isolated: EnvFlag,
     pub no_progress: EnvFlag,
@@ -841,18 +1011,25 @@ impl EnvironmentOptions {
         )?)
         .map(Duration::from_secs);
 
-        // Ignore the deprecated `UV_NATIVE_TLS` variable when its replacement is set.
-        let system_certs = EnvFlag::new(EnvVars::UV_SYSTEM_CERTS)?;
-        let native_tls = if system_certs.value.is_some() {
-            EnvFlag {
-                value: None,
-                env_var: EnvVars::UV_NATIVE_TLS,
-            }
+        // Skip lower-priority variables so a malformed value in e.g. `UV_NATIVE_TLS`
+        // cannot prevent a higher-priority setting from taking effect.
+        let tls_ca_store = parse_string_environment_variable(EnvVars::UV_TLS_CA_STORE)?;
+        let system_certs = if tls_ca_store.is_none() {
+            parse_boolish_environment_variable(EnvVars::UV_SYSTEM_CERTS)?
         } else {
-            EnvFlag::new(EnvVars::UV_NATIVE_TLS)?
+            None
+        };
+        let native_tls = if tls_ca_store.is_none() && system_certs.is_none() {
+            parse_boolish_environment_variable(EnvVars::UV_NATIVE_TLS)?
+        } else {
+            None
         };
 
         Ok(Self {
+            indexes: IndexOptions {
+                proxy_index: index_environment::proxy_indexes_from_env()?,
+                ..IndexOptions::default()
+            },
             require_build_hashes: parse_boolish_environment_variable(
                 EnvVars::UV_REQUIRE_BUILD_HASHES,
             )?,
@@ -905,6 +1082,7 @@ impl EnvironmentOptions {
             },
             log_context: parse_boolish_environment_variable(EnvVars::UV_LOG_CONTEXT)?,
             lfs: parse_boolish_environment_variable(EnvVars::UV_GIT_LFS)?,
+            variants_target: None,
             cuda_driver_version: parse_typed_environment_variable(
                 EnvVars::UV_CUDA_DRIVER_VERSION,
                 None,
@@ -942,6 +1120,7 @@ impl EnvironmentOptions {
             no_managed_python: EnvFlag::new(EnvVars::UV_NO_MANAGED_PYTHON)?,
             native_tls,
             system_certs,
+            tls_ca_store,
             preview: EnvFlag::new(EnvVars::UV_PREVIEW)?,
             isolated: EnvFlag::new(EnvVars::UV_ISOLATED)?,
             no_progress: EnvFlag::new(EnvVars::UV_NO_PROGRESS)?,
@@ -1004,6 +1183,30 @@ impl EnvironmentOptions {
                 None,
             )?,
         })
+    }
+
+    /// Resolve the environment's CA stores only when the command line does not select a store.
+    pub fn tls_ca_stores(&self) -> Result<Option<TlsCaStores>, Error> {
+        let Some(value) = &self.tls_ca_store else {
+            return Ok(self
+                .system_certs
+                .or(self.native_tls)
+                .map(TlsCaStores::from_system_certs));
+        };
+        let stores = value
+            .split(',')
+            .map(|store| {
+                TlsCaStore::from_str(store, false).map_err(|_| InvalidEnvironmentVariable {
+                    name: EnvVars::UV_TLS_CA_STORE.to_string(),
+                    value: value.clone(),
+                    err: format!(
+                        "unknown CA store `{store}`, expected `system` or `bundled` \
+                         (aliases `webpki` and `mozilla`)"
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(TlsCaStore::resolve(&stores)))
     }
 }
 

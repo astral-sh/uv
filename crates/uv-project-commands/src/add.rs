@@ -495,6 +495,7 @@ pub async fn add(
                 cache,
                 &build_constraints,
                 python_target.interpreter(),
+                settings.resolver.variants_target.as_ref(),
                 &settings.resolver.index_locations,
                 &flat_index,
                 &settings.resolver.dependency_metadata,
@@ -724,7 +725,13 @@ pub async fn add(
     // Validate any indexes that were provided on the command-line to ensure
     // they point to existing non-empty directories when using path URLs.
     let mut valid_indexes = Vec::with_capacity(indexes.len());
+    let resolved = settings.resolver.index_locations.index_declarations();
     for index in indexes {
+        // A bare default disappears from the declarations when uv substitutes its upstream.
+        // Keep the machine-local proxy out of the project.
+        if index.is_bare_default() && !resolved.contains(&index) {
+            continue;
+        }
         if let IndexUrl::Path(url) = &index.url {
             let path = url
                 .to_file_path()
@@ -776,7 +783,7 @@ pub async fn add(
         false
     };
 
-    // Update the `pypackage.toml` in-memory.
+    // Reparse the project or script metadata so resolution sees the added requirements.
     let target = target.update(&content, &WorkspaceCache::default())?;
 
     // Use separate state for locking and syncing.
@@ -1142,7 +1149,7 @@ async fn lock_and_sync(
             printer,
             preview,
         )
-        .with_constraints(constraints)
+        .with_constraints(constraints.clone())
         .with_first_party_exclusions(first_party_exclusions.clone())
         .execute((&target).into()),
     )
@@ -1235,7 +1242,7 @@ async fn lock_and_sync(
             // Write the updated `pyproject.toml` to disk.
             target.write(&content)?;
 
-            // Update the `pypackage.toml` in-memory.
+            // Reparse the updated metadata so the second lock includes the new version bounds.
             target = target.update(&content, &WorkspaceCache::default())?;
 
             // Invalidate any cached project metadata. Reusing a metadata-free lock may not
@@ -1272,6 +1279,7 @@ async fn lock_and_sync(
                     printer,
                     preview,
                 )
+                .with_constraints(constraints)
                 .with_first_party_exclusions(first_party_exclusions)
                 .execute((&target).into()),
             )

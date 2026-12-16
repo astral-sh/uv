@@ -1,7 +1,9 @@
 //! Python request and compatibility failures.
 
 use uv_distribution_types::RequiresPython;
+use uv_errors::{Hinted, Hints};
 use uv_pep440::Version;
+use uv_warnings::warn_user_with_chain;
 use uv_workspace::{RequiresPythonSources, dependency_groups::DependencyGroupError};
 
 use crate::{PythonRequirementConflicts, format_requires_python_sources};
@@ -15,7 +17,7 @@ pub enum PythonSelectionError {
     RequestedPythonProjectIncompatibility(Version, RequiresPython, Box<PythonRequirementConflicts>),
 
     #[error(
-        "The Python request from `{python_request}` resolved to Python {version}, which is incompatible with the project's Python requirement: `{requires_python}`{requires_python_sources}\nUse `uv python pin` to update the `.python-version` file to a compatible version"
+        "The Python request from `{python_request}` resolved to Python {version}, which is incompatible with the project's Python requirement: `{requires_python}`{requires_python_sources}"
     )]
     DotPythonVersionProjectIncompatibility {
         python_request: String,
@@ -60,19 +62,28 @@ pub enum PythonSelectionError {
     Io(#[from] std::io::Error),
 }
 
-impl uv_errors::Hinted for PythonSelectionError {
-    fn hints(&self) -> uv_errors::Hints<'_> {
+impl PythonSelectionError {
+    /// Report the error and its hints when the command can continue with the interpreter.
+    pub fn warn_user(&self) {
+        warn_user_with_chain!(self, self.hints());
+    }
+}
+
+impl Hinted for PythonSelectionError {
+    fn hints(&self) -> Hints<'_> {
         match self {
             Self::Python(error) => error.hints(),
+            Self::DotPythonVersionProjectIncompatibility { .. } => Hints::from(
+                "Use `uv python pin` to update the `.python-version` file to a compatible version",
+            ),
             Self::RequestedPythonProjectIncompatibility(..)
-            | Self::DotPythonVersionProjectIncompatibility { .. }
             | Self::RequiresPythonProjectIncompatibility(..)
             | Self::RequestedPythonScriptIncompatibility(..)
             | Self::DotPythonVersionScriptIncompatibility(..)
             | Self::RequiresPythonScriptIncompatibility(..)
             | Self::DisjointRequiresPython(..)
             | Self::DependencyGroup(..)
-            | Self::Io(..) => uv_errors::Hints::none(),
+            | Self::Io(..) => Hints::none(),
         }
     }
 }

@@ -859,22 +859,12 @@ impl VersionMapLazy {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NotPep625Filename);
         }
 
-        // Check if hashes line up. If hashes aren't required, they're considered matching.
-        let hash_policy = self
-            .hasher
-            .archive_policy_for_package(&filename.name, &filename.version);
-        let required_hashes = hash_policy.digests();
-        let hash = if required_hashes.is_empty() {
-            HashComparison::Matched
-        } else {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        };
+        let hash = HashComparison::compare(
+            self.hasher
+                .hashes_for_package(&filename.name, &filename.version)
+                .filter(|hashes| !hashes.is_empty()),
+            hashes,
+        );
 
         SourceDistCompatibility::Compatible(hash)
     }
@@ -931,20 +921,12 @@ impl VersionMapLazy {
             None
         };
 
-        // Check if hashes line up. If hashes aren't required, they're considered matching.
-        let hash_policy = self.hasher.archive_policy_for_package(name, version);
-        let required_hashes = hash_policy.digests();
-        let hash = if required_hashes.is_empty() {
-            HashComparison::Matched
-        } else {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        };
+        let hash = HashComparison::compare(
+            self.hasher
+                .hashes_for_package(name, version)
+                .filter(|hashes| !hashes.is_empty()),
+            hashes,
+        );
 
         WheelCompatibility::from_tag_priority(filename, hash, priority)
     }

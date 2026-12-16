@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use anyhow::Result;
@@ -9,15 +8,15 @@ use tracing::{debug, warn};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BuildIsolation, BuildOptions, Concurrency, Constraints, DryRun, ExtrasSpecification,
-    HashCheckingMode, IndexStrategy, KeyringProviderType, Modifications, NoSources,
-    PipInstallFormat, Reinstall, TargetTriple, Upgrade,
+    BreakSystemPackagesRequest, BuildIsolation, BuildOptions, CompileBytecodeRequest, Concurrency,
+    Constraints, DryRun, ExtrasSpecification, HashCheckingMode, IndexStrategy, KeyringProviderType,
+    Modifications, NoSources, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Index, IndexLocations, Name, Origin,
-    PackageConfigSettings, Resolution,
+    ConfigSettings, DependencyMetadata, ExtraBuildVariables, Name, PackageConfigSettings,
+    Resolution, SupportedVariantProperties,
 };
 use uv_fs::Simplified;
 use uv_install_wheel::LinkMode;
@@ -31,14 +30,14 @@ use uv_python_discovery::find_environment;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{
     EnvironmentPreference, Prefix, PythonArchitecture, PythonDownloads, PythonPreference,
-    PythonRequest, PythonVersion, Target,
+    PythonRequest, PythonVersion, SystemPythonRequest, Target,
 };
 use uv_requirements::{GroupsSpecification, RequirementsSource, RequirementsSpecification};
 use uv_resolver::{
     DependencyMode, ExcludeNewer, FlatIndex, OptionsBuilder, Prerelease, PythonRequirement,
     ResolutionMode, ResolverEnvironment,
 };
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_torch::{AmdGpuArchitecture, TorchMode, TorchStrategy};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_warnings::warn_user;
@@ -58,7 +57,6 @@ use uv_resolve_operations::loggers::DefaultResolveLogger;
 use uv_resolve_operations::{resolution_markers, resolution_tags};
 
 /// Install a set of locked requirements into the current Python environment.
-#[expect(clippy::fn_params_excessive_bools)]
 pub async fn pip_sync(
     requirements: &[RequirementsSource],
     constraints: &[RequirementsSource],
@@ -67,15 +65,16 @@ pub async fn pip_sync(
     groups: &GroupsSpecification,
     reinstall: Reinstall,
     link_mode: LinkMode,
-    compile: bool,
+    compile_bytecode: CompileBytecodeRequest,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,
-    index_locations: IndexLocations,
+    index_options: PipIndexOptions,
     index_strategy: IndexStrategy,
     torch_backend: Option<TorchMode>,
     cuda_driver_version: Option<Version>,
     amd_gpu_architecture: Option<AmdGpuArchitecture>,
     dependency_metadata: DependencyMetadata,
+    variants_target: Option<&SupportedVariantProperties>,
     keyring_provider: KeyringProviderType,
     client_builder: &BaseClientBuilder<'_>,
     allow_empty_requirements: bool,
@@ -93,8 +92,8 @@ pub async fn pip_sync(
     strict: bool,
     exclude_newer: ExcludeNewer,
     python: Option<String>,
-    system: bool,
-    break_system_packages: bool,
+    system: SystemPythonRequest,
+    break_system_packages: BreakSystemPackagesRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     sources: NoSources,
@@ -234,7 +233,7 @@ pub async fn pip_sync(
 
     // If the environment is externally managed, abort.
     if let Some(externally_managed) = environment.interpreter().is_externally_managed() {
-        if break_system_packages {
+        if break_system_packages.is_enabled() {
             debug!("Ignoring externally managed environment due to `--break-system-packages`");
         } else {
             return if let Some(error) = externally_managed.into_error() {
@@ -298,20 +297,8 @@ pub async fn pip_sync(
     };
 
     // Incorporate any index locations from the provided sources.
-    let index_locations = index_locations.combine(
-        extra_index_urls
-            .into_iter()
-            .map(Index::from_extra_index_url)
-            .chain(index_url.map(Index::from_index_url))
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        find_links
-            .into_iter()
-            .map(Index::from_find_links)
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        no_index,
-    )?;
+    let index_locations =
+        index_options.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
 
     // Determine the PyTorch backend.
     let torch_backend = torch_backend
@@ -372,6 +359,7 @@ pub async fn pip_sync(
         &cache,
         &build_constraints,
         interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,
@@ -453,7 +441,7 @@ pub async fn pip_sync(
             excludes,
             source_trees,
             project,
-            BTreeMap::default(),
+            None,
             extras,
             &groups,
             preferences,
@@ -496,6 +484,7 @@ pub async fn pip_sync(
         &cache,
         &build_constraints,
         interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,
@@ -526,7 +515,9 @@ pub async fn pip_sync(
         &reinstall,
         &build_options,
         link_mode,
-        compile.then_some(uv_install_operations::BytecodeCompilation::All),
+        compile_bytecode
+            .is_enabled()
+            .then_some(uv_install_operations::BytecodeCompilation::All),
         &hasher,
         &tags,
         &client,

@@ -14,8 +14,8 @@ use uv_cache::Cache;
 use uv_client::{
     AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy, RegistryClientBuilder,
 };
-use uv_command_support::{ExitStatus, Printer};
-use uv_configuration::{KeyringProviderType, TrustedPublishing};
+use uv_command_support::{ExitStatus, Printer, UvError};
+use uv_configuration::{Attestations, KeyringProviderType, TrustedPublishing};
 use uv_distribution_types::{IndexLocations, IndexUrl};
 use uv_errors::{ErrorOptions, Hints, write_error_chain_with_options};
 use uv_publish::{
@@ -45,6 +45,7 @@ pub async fn publish(
     index_locations: IndexLocations,
     dry_run: bool,
     no_attestations: bool,
+    attestations: Attestations,
     cache: &Cache,
     printer: Printer,
 ) -> Result<ExitStatus> {
@@ -141,6 +142,15 @@ pub async fn publish(
         .client_name("oidc")
         .build()?;
 
+    // Required signing needs a trusted publisher. Don't fall back to other credentials on error.
+    let trusted_publishing = match (trusted_publishing, attestations) {
+        (TrustedPublishing::Automatic, Attestations::Always) => TrustedPublishing::Always,
+        (TrustedPublishing::Never, Attestations::Always) => {
+            return Err(PublishError::AttestationsWithTrustedPublishingDisabled.into());
+        }
+        _ => trusted_publishing,
+    };
+
     // Load credentials and immediately transfer them to the session.
     let GatheredCredentials {
         publish_url,
@@ -166,16 +176,27 @@ pub async fn publish(
     )
     .with_credentials_prompt(credentials_prompt.clone());
     if let Some(index_url) = check_url {
+        // Check the upstream directly because a proxy can hide recently published files.
         let registry_client_builder =
             RegistryClientBuilder::new(client_builder.clone(), cache.clone())
-                .index_locations(index_locations)
+                .index_locations(index_locations.without_proxies())
                 .keyring(keyring_provider);
         session = session.with_check_url(index_url, registry_client_builder, cache);
     }
 
     // Keep the result so finalization also runs after a preparation or upload error.
-    let result = publish_files(distributions, &mut session, dry_run, printer).await;
-    let outcome = result.as_ref().copied().unwrap_or(PublishOutcome::Failed);
+    let result = async {
+        session.configure_attestations(attestations)?;
+        publish_files(distributions, &mut session, dry_run, printer).await
+    }
+    .await;
+    let outcome = match &result {
+        Ok(ExitStatus::Success) if dry_run => PublishOutcome::DryRun,
+        Ok(ExitStatus::Success) => PublishOutcome::Success,
+        Ok(ExitStatus::Failure | ExitStatus::Error | ExitStatus::External(_)) | Err(_) => {
+            PublishOutcome::Failed
+        }
+    };
     match session.finalize(outcome).await {
         Ok(()) => {}
         Err(PublishFinalizeError::TokenInvalidation(err)) => {
@@ -208,10 +229,7 @@ pub async fn publish(
         )?;
     }
 
-    result.map(|outcome| match outcome {
-        PublishOutcome::Success | PublishOutcome::DryRun => ExitStatus::Success,
-        PublishOutcome::Failed => ExitStatus::Failure,
-    })
+    result
 }
 
 /// Publish each distribution, reporting all validation failures during a dry run.
@@ -220,19 +238,30 @@ async fn publish_files(
     session: &mut PublishSession<'_>,
     dry_run: bool,
     printer: Printer,
-) -> Result<PublishOutcome> {
+) -> Result<ExitStatus> {
     let mut error_count: usize = 0;
+    let mut failure_status = ExitStatus::Failure;
 
     for prepared in distributions {
         let reporter = Arc::new(PublishReporter::single(printer, dry_run));
         match publish_file(prepared, session, reporter, dry_run, printer).await {
             Ok(()) => {}
             Err(err) => {
+                let validation_failure = matches!(
+                    &err, PublishError::PublishPrepare(_, cause) if cause.is_validation_failure()
+                );
                 if !dry_run {
-                    return Err(err);
+                    return if validation_failure {
+                        Err(UvError::user(err).into())
+                    } else {
+                        Err(err.into())
+                    };
+                }
+                if !validation_failure {
+                    failure_status = ExitStatus::Error;
                 }
                 write_error_chain_with_options(
-                    err.as_ref(),
+                    &err,
                     &Hints::none(),
                     ErrorOptions::default().with_stream(printer.stderr()),
                 )?;
@@ -242,16 +271,12 @@ async fn publish_files(
     }
 
     if error_count > 0 {
-        let failed = if error_count == 1 { "file" } else { "files" };
-        writeln!(printer.stderr(), "Found issues with {error_count} {failed}")?;
-        return Ok(PublishOutcome::Failed);
+        let s = if error_count == 1 { "" } else { "s" };
+        writeln!(printer.stderr(), "Found issues with {error_count} file{s}")?;
+        return Ok(failure_status);
     }
 
-    Ok(if dry_run {
-        PublishOutcome::DryRun
-    } else {
-        PublishOutcome::Success
-    })
+    Ok(ExitStatus::Success)
 }
 
 /// Upload a prepared distribution unless this is a dry run.
@@ -261,7 +286,7 @@ async fn publish_file(
     reporter: Arc<PublishReporter>,
     dry_run: bool,
     printer: Printer,
-) -> Result<()> {
+) -> Result<(), PublishError> {
     let normalized_filename = prepared.filename().to_string();
     if prepared.raw_filename() != normalized_filename {
         warn_user_once!(

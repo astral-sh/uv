@@ -10,7 +10,7 @@ use reqwest::Response;
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::base_client::CertificateSource;
+use crate::base_client::{CertificateSource, TlsCaStores};
 use crate::middleware::OfflineError;
 use crate::{FlatIndexError, html};
 use uv_cache::Error as CacheError;
@@ -22,6 +22,18 @@ use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
 use uv_pypi_types::HashDigest;
 use uv_redacted::SafeUrl;
+
+/// Returns `true` if a `Content-Type` header value has the given media type, e.g.,
+/// `application/json`.
+///
+/// Media type parameters (e.g., `charset=utf-8`) are ignored and the type is compared
+/// case-insensitively, per [RFC 9110 §8.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1).
+pub fn is_media_type(content_type: &str, media_type: &str) -> bool {
+    let essence = content_type
+        .split_once(';')
+        .map_or(content_type, |(essence, _parameters)| essence);
+    essence.trim().eq_ignore_ascii_case(media_type)
+}
 
 /// RFC 9457 Problem Details for HTTP APIs
 ///
@@ -68,7 +80,8 @@ impl ProblemDetails {
     /// Try to parse a response body as RFC 9457 Problem Details.
     ///
     /// Returns `None` if parsing fails. The caller is responsible for checking
-    /// that the content type is `application/problem+json` before calling this.
+    /// that the content type is `application/problem+json` (see [`is_media_type`])
+    /// before calling this.
     pub fn try_from_response_body(body: &[u8]) -> Option<Self> {
         match serde_json::from_slice(body) {
             Ok(details) => Some(details),
@@ -84,12 +97,12 @@ impl ProblemDetails {
     /// Returns `None` if the content type is not `application/problem+json`
     /// or if parsing fails. Only consumes the response body if the content
     /// type matches.
-    pub(crate) async fn try_from_response(response: Response) -> Option<Self> {
+    pub async fn try_from_response(response: Response) -> Option<Self> {
         let is_problem = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
-            .is_some_and(|ct| ct == Self::CONTENT_TYPE);
+            .is_some_and(|content_type| is_media_type(content_type, Self::CONTENT_TYPE));
         if !is_problem {
             return None;
         }
@@ -168,7 +181,6 @@ impl Error {
             | ErrorKind::MissingWheelGitLfsArtifacts(..)
             | ErrorKind::NonFileUrl(_)
             | ErrorKind::CannotBeABase(_)
-            | ErrorKind::Metadata(..)
             | ErrorKind::NoIndex(_)
             | ErrorKind::RemotePackageNotFound(_)
             | ErrorKind::LocalPackageNotFound(_)
@@ -180,11 +192,29 @@ impl Error {
             | ErrorKind::MetadataRangeRequestsRequired(..)
             | ErrorKind::WheelFilename(_)
             | ErrorKind::NameMismatch { .. }
-            | ErrorKind::Zip(..)
             | ErrorKind::MissingContentType(_)
             | ErrorKind::InvalidContentTypeHeader(..)
             | ErrorKind::UnsupportedMediaType(..)
             | ErrorKind::Offline(_) => true,
+            ErrorKind::Metadata(
+                _,
+                uv_metadata::Error::Io(error)
+                | uv_metadata::Error::AsyncZip(ZipError::UpstreamReadError(error)),
+            )
+            | ErrorKind::Zip(_, ZipError::UpstreamReadError(error)) => {
+                // The range reader shares the I/O error across reads, so `source()`
+                // skips the middleware error that carries the HTTP status.
+                if let Some(AsyncHttpRangeReaderError::IoError(io)) = range_reader_error(error) {
+                    io.get_ref()
+                        .and_then(|source| source.downcast_ref::<reqwest_middleware::Error>())
+                        .is_some_and(request_is_user_failure)
+                } else {
+                    !uv_extract::is_transport_error(error)
+                }
+            }
+            kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
+                !uv_extract::is_transport_error(kind)
+            }
             ErrorKind::Git(error) => error.is_user_failure(),
             ErrorKind::WrappedReqwestError(_, error) => error.is_user_failure(),
             ErrorKind::Flat(error) => error.is_user_failure(),
@@ -371,11 +401,9 @@ impl Error {
             // The server doesn't support range requests, but we only discovered this while
             // unzipping due to erroneous server behavior.
             ErrorKind::Zip(_, ZipError::UpstreamReadError(err))
-                if let Some(inner) = err.get_ref()
-                    && let Some(range_reader_error) =
-                        inner.downcast_ref::<AsyncHttpRangeReaderError>() =>
+                if let Some(error) = range_reader_error(err) =>
             {
-                match range_reader_error {
+                match error {
                     AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
                     | AsyncHttpRangeReaderError::ContentLengthMissing
                     | AsyncHttpRangeReaderError::ContentRangeMissing => {
@@ -416,12 +444,16 @@ impl Error {
     }
 }
 
+fn range_reader_error(error: &std::io::Error) -> Option<&AsyncHttpRangeReaderError> {
+    error.get_ref()?.downcast_ref()
+}
+
 impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         if self.suggests_system_certs() {
             Hints::from(format!(
                 "Consider enabling use of system TLS certificates with the `{}` command-line flag",
-                "--system-certs".green()
+                "--tls-ca-store system".green()
             ))
         } else {
             Hints::none()
@@ -582,7 +614,7 @@ impl ErrorKind {
     }
 
     /// Create an [`ErrorKind`] from a [`reqwest::Error`] with problem details.
-    pub(crate) fn from_reqwest_with_problem_details(
+    pub fn from_reqwest_with_problem_details(
         url: SafeUrl,
         error: reqwest::Error,
         problem_details: Option<ProblemDetails>,
@@ -611,12 +643,15 @@ enum WrappedReqwestErrorContext {
     TlsCertificateSource(CertificateSource),
 }
 
+fn request_is_user_failure(error: &reqwest_middleware::Error) -> bool {
+    WrappedReqwestError::reqwest_error(error).and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
 impl WrappedReqwestError {
     /// Return whether the request failed because the resource does not exist.
     pub fn is_user_failure(&self) -> bool {
-        self.inner()
-            .and_then(reqwest::Error::status)
-            .is_some_and(|status| status == reqwest::StatusCode::NOT_FOUND)
+        request_is_user_failure(&self.error)
     }
 
     /// Create a new `WrappedReqwestError` with optional problem details
@@ -646,7 +681,7 @@ impl WrappedReqwestError {
         matches!(
             self.context.as_deref(),
             Some(WrappedReqwestErrorContext::TlsCertificateSource(
-                CertificateSource::WebPki
+                CertificateSource::Stores(TlsCaStores::Bundled)
             ))
         )
     }
@@ -673,7 +708,11 @@ impl WrappedReqwestError {
 
     /// Return the inner [`reqwest::Error`] from the error chain, if it exists.
     pub fn inner(&self) -> Option<&reqwest::Error> {
-        match &self.error {
+        Self::reqwest_error(&self.error)
+    }
+
+    fn reqwest_error(error: &reqwest_middleware::Error) -> Option<&reqwest::Error> {
+        match error {
             reqwest_middleware::Error::Reqwest(err) => Some(err),
             reqwest_middleware::Error::Middleware(err) => err.chain().find_map(|err| {
                 if let Some(err) = err.downcast_ref::<reqwest::Error>() {
@@ -800,6 +839,8 @@ impl std::error::Error for WrappedReqwestError {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -830,6 +871,20 @@ mod tests {
             problem_details.instance,
             Some("/account/12345/msgs/abc".to_string())
         );
+    }
+
+    #[test_case("application/problem+json", "application/problem+json", true; "exact")]
+    #[test_case("application/problem+json; charset=utf-8", "application/problem+json", true; "with parameter")]
+    #[test_case("application/problem+json;charset=utf-8", "application/problem+json", true; "with parameter without whitespace")]
+    #[test_case("application/problem+json ; charset=utf-8", "application/problem+json", true; "whitespace before parameter")]
+    #[test_case("Application/Problem+JSON", "application/problem+json", true; "mixed case")]
+    #[test_case("application/json; charset=utf-8", "application/json", true; "json with parameter")]
+    #[test_case("application/json", "application/problem+json", false; "different subtype")]
+    #[test_case("application/problem+json", "application/json", false; "structured syntax suffix")]
+    #[test_case("application/problem+jsonx; charset=utf-8", "application/problem+json", false; "longer subtype")]
+    #[test_case("text/html; charset=utf-8", "application/json", false; "html")]
+    fn test_is_media_type(content_type: &str, media_type: &str, expected: bool) {
+        assert_eq!(is_media_type(content_type, media_type), expected);
     }
 
     #[test]

@@ -3,12 +3,12 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
 use wiremock::{
-    Mock, ResponseTemplate,
+    Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -913,21 +913,28 @@ fn tool_upgrade_all_tool_install_locks() {
 }
 
 #[test]
-fn tool_upgrade_non_existing_package() {
+fn tool_upgrade_missing_tools() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
 
-    // Attempt to upgrade `black`.
+    // Attempt to upgrade `black` and `ruff`.
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("black")
+        .arg("ruff")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade black
-      cause: `black` is not installed; run `uv tool install black` to install
+      cause: `black` is not installed
+
+    hint: To install `black`, run `uv tool install black`.
+    error: Failed to upgrade ruff
+      cause: `ruff` is not installed
+
+    hint: To install `ruff`, run `uv tool install ruff`.
     ");
 
     // Attempt to upgrade all.
@@ -1003,7 +1010,9 @@ fn tool_upgrade_not_stop_if_upgrade_fails() -> anyhow::Result<()> {
      - pytz==2018.5
     Installed 1 executable: pybabel
     error: Failed to upgrade python-dotenv
-      cause: `python-dotenv` is missing a valid receipt; run `uv tool install --force python-dotenv` to reinstall
+      cause: `python-dotenv` is missing a valid receipt
+
+    hint: To reinstall `python-dotenv`, run `uv tool install --force python-dotenv`.
     ");
 
     Ok(())
@@ -1333,7 +1342,7 @@ fn tool_upgrade_python() {
     }, {
         let content = context.read("tools/babel/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 }
 
@@ -1403,7 +1412,7 @@ fn tool_upgrade_python_with_all() {
     }, {
         let content = context.read("tools/babel/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 
     insta::with_settings!({
@@ -1411,7 +1420,7 @@ fn tool_upgrade_python_with_all() {
     }, {
         let content = context.read("tools/python-dotenv/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 }
 
@@ -1669,7 +1678,7 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("executable-application")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade executable-application
       cause: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/executable-application/
@@ -1755,10 +1764,12 @@ async fn mount_simple_launcher_index(server: &PackageServer, hash: &str, wheel: 
         .await;
 }
 
-/// A proxy saved in a tool receipt is not a second declaration of the configured proxy.
+/// When the default is a proxy, both receipt fields should identify the upstream.
 #[tokio::test]
-async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+async fn tool_upgrade_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
     let wheel = context.read_bytes(
         context
@@ -1772,66 +1783,298 @@ async fn tool_upgrade_reconciles_saved_proxy_with_configuration() -> Result<()> 
         &wheel,
     )
     .await;
-
+    let proxy = format!("http://{}/simple/", server.mock_server().address());
     let uv_toml = context.temp_dir.child("uv.toml");
-    let upstream = indoc! {r#"
-        [[index]]
-        name = "pypi"
-        url = "https://pypi.org/simple"
-        default = true
-    "#};
-    let proxy = format!(
-        indoc! {r#"
-            [[proxy-index]]
-            name = "receipt-proxy"
-            url = "http://proxy-user:proxy-secret@{}/simple"
-            artifact-base-url = "{}"
-            proxy-for = "pypi"
-        "#},
-        server.mock_server().address(),
-        server.file_url(""),
-    );
-    uv_toml.write_str(&format!("{upstream}\n{proxy}"))?;
-
+    uv_toml.write_str(&format!("index-url = \"{proxy}\"\n"))?;
     context
         .tool_install()
         .arg("simple-launcher")
         .arg("--config-file")
         .arg(uv_toml.as_os_str())
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(
+            EnvVars::proxy_index_proxy_for("MIRROR"),
+            "https://pypi.org/simple/",
+        )
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            server.file_url(""),
+        )
         .env(EnvVars::PATH, bin_dir.as_os_str())
         .assert()
         .success();
 
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("tools/simple-launcher/uv-receipt.toml"), @r#"
+        [tool]
+        requirements = [{ name = "simple-launcher" }]
+        entrypoints = [
+            { name = "simple_launcher", install-path = "[TEMP_DIR]/bin/simple_launcher", from = "simple-launcher" },
+        ]
+
+        [tool.options]
+        index = [{ url = "https://pypi.org/simple", explicit = false, default = true, format = "simple", authenticate = "auto" }]
+        index-url = "https://pypi.org/simple"
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+
+    // Select the same upstream by name on upgrade.
+    uv_toml.write_str(indoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple"
+        default = true
+    "#})?;
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("simple-launcher")
-        .arg("--config-file")
-        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .arg("--config-file").arg(uv_toml.as_os_str())
         .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "pypi")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), server.file_url(""))
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+    Ok(())
+}
+
+/// Even a no-op upgrade should drop an old proxy from the receipt without contacting it.
+#[tokio::test]
+async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let upstream = old_tool_index();
+
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--default-index")
+        .arg(format!("private={}", upstream.index_url()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            upstream.file_url(""),
+        )
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let proxy = MockServer::start().await;
+    let receipt_file = context
+        .temp_dir
+        .child("tools/python-dotenv/uv-receipt.toml");
+    let receipt = context.read(&receipt_file);
+    receipt_file.write_str(&formatdoc! {r#"
+        {receipt}
+        [[tool.options.proxy-index]]
+        name = "mirror"
+        url = "{url}/simple/"
+        artifact-base-url = "{url}/files/"
+        proxy-for = "private"
+        "#,
+        url = proxy.uri(),
+    })?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--no-cache")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Nothing to upgrade
     ");
 
-    // Only the saved copy is reconciled; both live declarations must still be validated.
-    uv_toml.write_str(&format!("{upstream}\n{proxy}\n{proxy}"))?;
+    assert!(
+        proxy
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(context.read(&receipt_file), receipt);
+    Ok(())
+}
+
+/// Only the newly configured proxy has the newer release. It requires credentials on upgrade.
+#[tokio::test]
+async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let old_proxy = old_tool_index();
+    let new_proxy = new_tool_index();
+    let fallback = MockServer::start().await;
+
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--index")
+        .arg("private=https://private.example.com/simple/")
+        .arg("--default-index")
+        .arg(format!("fallback={}/simple/", fallback.uri()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            "https://private.example.com/files/",
+        )
+        .env(
+            EnvVars::index_artifact_base_url("FALLBACK"),
+            "https://fallback.example.com/files/",
+        )
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}", old_proxy.index_url()),
+        )
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            old_proxy.file_url(""),
+        )
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt_path = "tools/python-dotenv/uv-receipt.toml";
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/files/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&formatdoc! {r#"
+        preview-features = ["proxy-index"]
+
+        [[proxy-index]]
+        name = "mirror"
+        url = "{proxy_url}"
+        artifact-base-url = "{artifact_url}"
+        proxy-for = "https://private.example.com/simple"
+        authenticate = "always"
+        "#,
+        proxy_url = new_proxy.index_url(),
+        artifact_url = new_proxy.file_url(""),
+    })?;
+
     uv_snapshot!(context.filters(), context.tool_upgrade()
-        .arg("simple-launcher")
+        .arg("python-dotenv")
         .arg("--config-file")
         .arg(uv_toml.as_os_str())
-        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
-        .env_remove(EnvVars::UV_DEFAULT_INDEX)
+        .arg("--no-cache")
+        .env_remove(EnvVars::index_username("MIRROR"))
+        .env_remove(EnvVars::index_password("MIRROR"))
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: Failed to fetch: http://[LOCALHOST]/simple/python-dotenv/
+      cause: Missing credentials for: http://[LOCALHOST]/simple/python-dotenv/
+    ");
+    assert!(
+        fallback
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), "https://private.example.com/packages/")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.1
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.1
+    Installed 1 executable: dotenv
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/packages/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_upgrade_mixed_failures() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let server = MockServer::start().await;
+    let index = format!("{}/simple", server.uri());
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("--index-url")
+        .arg(&index)
+        .assert()
+        .success();
+
+    Mock::given(method("GET"))
+        .and(path("/simple/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("uninstalled")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade simple-launcher
-      cause: Each index can have only one proxy, but both `http://proxy-user:****@[LOCALHOST]/simple` and `http://proxy-user:****@[LOCALHOST]/simple` are proxies for `https://pypi.org/simple`
-    ");
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    error: Failed to upgrade uninstalled
+      cause: `uninstalled` is not installed
 
-    Ok(())
+    hint: To install `uninstalled`, run `uv tool install uninstalled`.
+    ");
 }
 
 #[tokio::test]
@@ -1876,6 +2119,7 @@ async fn tool_upgrade_resolution_hints() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade simple-launcher
+      cause: No solution found when resolving dependencies
       cause: Because simple-launcher was not found in the package registry and you require simple-launcher>0.1.0, we can conclude that your requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
@@ -2015,14 +2259,7 @@ fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
 
 /// An index containing earlier synthetic tool releases and their dependencies.
 fn old_tool_index() -> PackseServer {
-    PackseServer::from_toml(indoc! {r#"
-        name = "old-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -2043,14 +2280,7 @@ fn old_tool_index() -> PackseServer {
 
 /// Later synthetic releases change dependencies to exercise upgrade and removal behavior.
 fn new_tool_index() -> PackseServer {
-    PackseServer::from_toml(indoc! {r#"
-        name = "new-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false

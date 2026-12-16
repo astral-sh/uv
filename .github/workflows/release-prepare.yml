@@ -11,77 +11,19 @@ on:
 
 permissions: {}
 
-env:
-  UV_LOCKED: 1
-  UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
-
 jobs:
   prepare-release:
     if: github.repository == 'astral-sh/uv'
-    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment:
-      name: automations
-      deployment: false
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       pull-requests: read
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      branch: ${{ steps.bundle.outputs.branch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: $/.github/actions/setup-uv-toolchain
-        with:
-          enable-cache: true
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: false
-
-      - name: "Configure Git"
-        run: |
-          git config user.name "astral-automations-bot[bot]"
-          git config user.email "305554984+astral-automations-bot[bot]@users.noreply.github.com"
-
-      - name: "Bump version"
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            ./scripts/release.sh --version "$INPUT_VERSION"
-          else
-            ./scripts/release.sh
-          fi
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
-          ROOSTER_NO_CACHE: "1"
-          INPUT_BUMP: ${{ inputs.bump }}
-
-      - uses: astral-sh/github-actions/rewrite-changelog@8c3cdbd26db5b9ed8c75193802db22040888af8c # 2026.11.19.1
-        with:
-          prompt-file: agents/prompts/editorialize-changelog.md
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          model: gpt-5.6-sol
-          effort: high
-
-      - name: "Bundle release commits"
-        id: bundle
-        run: |
-          git bundle create "$RUNNER_TEMP/prepared-release.bundle" "$GITHUB_SHA..HEAD"
-          printf 'branch=%s\n' "$(git symbolic-ref --short HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: "Upload prepared release"
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prepared-release-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/prepared-release.bundle
-          compression-level: 0
-          if-no-files-found: error
+    uses: $/.github/workflows/codex-release-prepare.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      version: ${{ inputs.version }}
 
   push-release:
     needs: prepare-release
@@ -124,7 +66,7 @@ jobs:
 
       - name: "Get uv token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@8c3cdbd26db5b9ed8c75193802db22040888af8c # 2026.11.19.1
+        uses: astral-sh/github-actions/simple-token-service@ff43423cbbeb19ef26cde92fe1636bcf871232cc # 2026.12.16.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

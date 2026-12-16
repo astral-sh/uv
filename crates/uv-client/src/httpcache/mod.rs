@@ -438,18 +438,15 @@ impl ArchivedCachePolicy {
         // we check `ETag`.
         //
         // [RFC 9111 S4.3.4]: https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3.4
-        if let Some(old_etag) = self.response.headers.etag.as_ref() {
-            if let Some(new_etag) = new_policy.response.headers.etag.as_ref() {
-                // We don't support weak validators, so only match if they're
-                // both strong.
-                if !old_etag.weak && !new_etag.weak && old_etag.value == new_etag.value {
-                    tracing::trace!(
-                        "Resource is not modified because old and new etag values ({:?}) match",
-                        new_etag.value,
-                    );
-                    return false;
-                }
-            }
+        if let (Some(old_etag), Some(new_etag)) = (
+            self.response.headers.etag.as_ref(),
+            new_policy.response.headers.etag.as_ref(),
+        ) {
+            // A weak ETag on a 304 can match a strong or weak cached tag. A strong ETag
+            // requires a strong cached tag because a weak tag can cover different bytes.
+            let matches = old_etag.value == new_etag.value && (new_etag.weak || !old_etag.weak);
+            tracing::trace!("ETag comparison for 304 response: {matches}");
+            return !matches;
         }
         // As per [RFC 9111 S4.3.4], we need to confirm that our validators match. Here,
         // we check `Last-Modified`.
@@ -496,9 +493,7 @@ impl ArchivedCachePolicy {
     /// NOT MODIFIED status, which avoids the need to re-transmit the response
     /// body. That is, it indicates that our cached response is still fresh.
     ///
-    /// This will always use a strong etag validator if it's present on the
-    /// cached response. If the given request already has an etag validator
-    /// on it, this routine will add to it and not replace it.
+    /// Append the cached `ETag` to `If-None-Match`, including the `W/` prefix for weak tags.
     ///
     /// In contrast, if the request already has the `If-Modified-Since` header
     /// set, then this will not change or replace it. If it's not set, then one
@@ -515,15 +510,13 @@ impl ArchivedCachePolicy {
         // [RFC 9110 S13.1.2]: https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
         // [RFC 9111 S4.3.1]: https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3.1
         if let Some(etag) = self.response.headers.etag.as_ref() {
-            // We don't support weak validation principally because we want to
-            // be notified if there was a change in the content. Namely, from
-            // RFC 9110 S13.1.2: "... weak entity tags can be used for cache
-            // validation even if there have been changes to the representation
-            // data."
-            if !etag.weak {
-                if let Ok(header) = HeaderValue::from_bytes(&etag.value) {
-                    request.headers_mut().append("if-none-match", header);
-                }
+            let header = if etag.weak {
+                HeaderValue::from_bytes(&[b"W/", etag.value.as_slice()].concat())
+            } else {
+                HeaderValue::from_bytes(&etag.value)
+            };
+            if let Ok(header) = header {
+                request.headers_mut().append("if-none-match", header);
             }
         }
         // We also set `If-Modified-Since` as per [RFC 9110 S13.1.3] and [RFC
@@ -1328,8 +1321,6 @@ struct ETag {
     /// group representations by some self-determined set of equivalency rather
     /// than unique sequences of data."
     ///
-    /// We don't currently support weak validation.
-    ///
     /// [RFC 9110 S8.8.1]: https://www.rfc-editor.org/rfc/rfc9110#section-8.8.1-6
     weak: bool,
 }
@@ -1497,6 +1488,8 @@ mod tests {
     use std::assert_matches;
     use std::time::Duration;
 
+    use test_case::test_case;
+
     use super::*;
 
     fn http_request(method: http::Method, uri: &str) -> reqwest::Request {
@@ -1513,26 +1506,27 @@ mod tests {
             .to_archived()
     }
 
-    #[test]
-    fn archived_response_timing_preserves_optional_values() {
+    #[test_case(0; "no age")]
+    #[test_case(1; "no last modified")]
+    #[test_case(2; "no expires")]
+    #[test_case(3; "no date")]
+    fn archived_response_timing_preserves_optional_values(rotation: usize) {
         let mut values = [None, Some(0), Some(42), Some(u64::MAX)];
-        for _ in 0..values.len() {
-            let timing = ResponseTiming::new(values[0], values[1], values[2], values[3]);
-            let bytes =
-                rkyv::to_bytes::<rkyv::rancor::Error>(&timing).expect("archive response timing");
-            let archived =
-                OwnedArchive::<ResponseTiming>::new(bytes).expect("validate response timing");
-            assert_eq!(
-                [
-                    archived.age_seconds(),
-                    archived.date_unix_timestamp(),
-                    archived.expires_unix_timestamp(),
-                    archived.last_modified_unix_timestamp(),
-                ],
-                values,
-            );
-            values.rotate_left(1);
-        }
+        values.rotate_left(rotation);
+        let timing = ResponseTiming::new(values[0], values[1], values[2], values[3]);
+        let bytes =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&timing).expect("archive response timing");
+        let archived =
+            OwnedArchive::<ResponseTiming>::new(bytes).expect("validate response timing");
+        assert_eq!(
+            [
+                archived.age_seconds(),
+                archived.date_unix_timestamp(),
+                archived.expires_unix_timestamp(),
+                archived.last_modified_unix_timestamp(),
+            ],
+            values,
+        );
     }
 
     /// A server or proxy is free to send an arbitrarily large `Age` header, up

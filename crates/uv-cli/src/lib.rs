@@ -15,7 +15,7 @@ use uv_auth::Service;
 use uv_cache::CacheArgs;
 use uv_configuration::RequirementsInput;
 use uv_configuration::{
-    AddBoundsKind, AnnotationStyle, AuditOutputFormat, AuthorFrom, ColorChoice,
+    AddBoundsKind, AnnotationStyle, Attestations, AuditOutputFormat, AuthorFrom, ColorChoice,
     ExcludeNewerPackageEntry, ExportFormat, ForkStrategy, IndexStrategy, KeyringProviderType,
     ListFormat, MetadataOutputVersion, PackageNameSpecifier, PipCompileFormat, PipInstallFormat,
     PrereleaseMode, PrereleasePackageEntry, ProjectBuildBackend, PythonListFormat, ResolutionMode,
@@ -32,7 +32,7 @@ use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::{PythonDownloads, PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PythonInstallMirrors, TlsCaStore};
 use uv_static::EnvVars;
 use uv_torch::TorchMode;
 use uv_warnings::warn_user_once;
@@ -210,32 +210,48 @@ pub struct GlobalArgs {
     )]
     pub color: Option<ColorChoice>,
 
-    /// (Deprecated: use `--system-certs` instead.) Whether to load TLS certificates from the
-    /// platform's native certificate store [env: UV_NATIVE_TLS=]
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this flag loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// This is equivalent to `--system-certs`.
+    /// (Deprecated: use `--tls-ca-store system` instead.) Load TLS certificates from the
+    /// system store [env: UV_NATIVE_TLS=]
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub native_tls: bool,
 
+    /// (Deprecated: use `--tls-ca-store bundled` instead.) Use bundled Mozilla root certificates.
     #[arg(global = true, long, overrides_with_all = ["native_tls", "system_certs", "no_system_certs"], hide = true)]
     pub no_native_tls: bool,
 
-    /// Whether to load TLS certificates from the platform's native certificate store [env: UV_SYSTEM_CERTS=]
+    /// Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
     ///
-    /// By default, uv uses bundled Mozilla root certificates, which improves portability and
-    /// performance (especially on macOS).
-    ///
-    /// However, in some cases, you may want to use the platform's native certificate store,
-    /// especially if you're relying on a corporate trust root (e.g., for a mandatory proxy) that's
-    /// included in your system's certificate store.
+    /// Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+    /// certificates included with uv.
     #[arg(global = true, long, value_parser = clap::builder::BoolishValueParser::new(), overrides_with_all = ["no_system_certs", "native_tls", "no_native_tls"])]
     pub system_certs: bool,
 
     #[arg(global = true, long, overrides_with_all = ["system_certs", "native_tls", "no_native_tls"], hide = true)]
     pub no_system_certs: bool,
+
+    /// Choose CA stores for TLS [env: UV_TLS_CA_STORE=]
+    ///
+    /// By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
+    /// HTTPS connections even in minimal containers without a system CA store.
+    ///
+    /// Use `system` to trust root certificates in the system store, such as those installed by
+    /// your organization for a corporate proxy.
+    ///
+    /// To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`).
+    /// Use this combination with caution, as it can restore trust in roots removed from the
+    /// system store.
+    ///
+    /// This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+    /// `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or
+    /// `SSL_CERT_DIR` override the selected stores.
+    #[arg(
+        global = true,
+        long,
+        value_enum,
+        value_delimiter = ',',
+        value_name = "STORE"
+    )]
+    pub tls_ca_store: Option<Vec<TlsCaStore>>,
 
     /// Disable network access [env: UV_OFFLINE=]
     ///
@@ -290,6 +306,23 @@ pub struct GlobalArgs {
         alias = "preview-feature",
     )]
     pub preview_features: Vec<MaybePreviewFeature>,
+
+    /// Read the target's supported wheel variant properties from a TOML file.
+    ///
+    /// Each namespace is a table, e.g., `[x86_64]` with `level = ["v3", "v2"]`. List features
+    /// and values in preference order. The file replaces all providers. With an empty file,
+    /// only the null variant matches.
+    ///
+    /// Requires the `wheel-variants` preview feature.
+    #[arg(
+        global = true,
+        long,
+        env = EnvVars::UV_VARIANTS_TARGET,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        hide = true,
+    )]
+    pub variants_target: Option<PathBuf>,
 
     /// Avoid discovering a `pyproject.toml` or `uv.toml` file [env: UV_ISOLATED=]
     ///
@@ -788,6 +821,9 @@ pub struct PipNamespace {
 pub enum PipCommand {
     /// Compile a `requirements.in` file to a `requirements.txt` or `pylock.toml` file.
     #[command(
+        // Hide `--upgrade-group` from pip commands, but keep parsing it so we can
+        // report a dedicated error for the unsupported option.
+        mut_arg("upgrade_group", |arg| arg.hide(true)),
         after_help = "Use `uv help pip compile` for more details.",
         after_long_help = ""
     )]
@@ -809,6 +845,7 @@ pub enum PipCommand {
     Sync(Box<PipSyncArgs>),
     /// Install packages into an environment.
     #[command(
+        mut_arg("upgrade_group", |arg| arg.hide(true)),
         after_help = "Use `uv help pip install` for more details.",
         after_long_help = ""
     )]
@@ -1546,51 +1583,8 @@ pub struct PipCompileArgs {
     #[arg(long, overrides_with("generate_hashes"), hide = true)]
     pub no_generate_hashes: bool,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
-    /// Clear previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
-    /// Clear previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// The Python version to use for resolution.
     ///
@@ -1834,22 +1828,8 @@ pub struct PipSyncArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Install packages into the specified directory, rather than into the virtual or system Python
     /// environment. The packages will be installed at the top-level of the directory.
@@ -1876,51 +1856,8 @@ pub struct PipSyncArgs {
     #[arg(long, conflicts_with = "target", value_hint = ValueHint::DirPath)]
     pub prefix: Option<PathBuf>,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// Allow sync of empty requirements, which will clear the environment of all packages.
     #[arg(long, overrides_with("no_allow_empty_requirements"))]
@@ -2138,22 +2075,8 @@ pub struct PipInstallArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Install packages into the specified directory, rather than into the virtual or system Python
     /// environment. The packages will be installed at the top-level of the directory.
@@ -2180,51 +2103,8 @@ pub struct PipInstallArgs {
     #[arg(long, conflicts_with = "target", value_hint = ValueHint::DirPath)]
     pub prefix: Option<PathBuf>,
 
-    /// Don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution will exit with an error. uv may
-    /// still build editable requirements, and their build backends may run arbitrary Python code.
-    ///
-    /// Alias for `--only-binary :all:`.
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("build")
-    )]
-    pub no_build: bool,
-
-    #[arg(
-        long,
-        conflicts_with = "no_binary",
-        conflicts_with = "only_binary",
-        overrides_with("no_build"),
-        hide = true
-    )]
-    pub build: bool,
-
-    /// Don't install pre-built wheels.
-    ///
-    /// The given packages will be built and installed from source. The resolver will still use
-    /// pre-built wheels to extract package metadata, if available.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub no_binary: Option<Vec<PackageNameSpecifier>>,
-
-    /// Only use pre-built wheels; don't build source distributions.
-    ///
-    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
-    /// operations that require building a source distribution for the given packages will exit
-    /// with an error. uv may still build editable requirements, and their build backends may run
-    /// arbitrary Python code.
-    ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
-    /// previously specified packages with `:none:`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    pub only_binary: Option<Vec<PackageNameSpecifier>>,
+    #[command(flatten)]
+    pub build: PipBuildOptionsArgs,
 
     /// The minimum Python version that should be supported by the requirements (e.g., `3.7` or
     /// `3.7.9`).
@@ -2373,22 +2253,8 @@ pub struct PipUninstallArgs {
     #[arg(long, overrides_with("system"), hide = true)]
     pub no_system: bool,
 
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
-    ///
-    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
-    /// environments, when installing into Python installations that are managed by an external
-    /// package manager, like `apt`. It should be used with caution, as such Python installations
-    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
-    pub break_system_packages: bool,
-
-    #[arg(long, overrides_with("break_system_packages"))]
-    pub no_break_system_packages: bool,
+    #[command(flatten)]
+    pub break_system_packages: BreakSystemPackagesArgs,
 
     /// Uninstall packages from the specified `--target` directory.
     #[arg(short = 't', long, conflicts_with = "prefix", value_hint = ValueHint::DirPath)]
@@ -3964,7 +3830,7 @@ pub struct AddArgs {
     pub constraints: Vec<Maybe<RequirementsInput>>,
 
     /// Apply this marker to all added packages.
-    #[arg(long, short, value_parser = MarkerTree::from_str, value_hint = ValueHint::Other)]
+    #[arg(long, short, value_parser = MarkerTree::parse_environment, value_hint = ValueHint::Other)]
     pub marker: Option<MarkerTree>,
 
     /// Add the requirements to the development dependency group [env: UV_DEV=]
@@ -4968,9 +4834,9 @@ pub struct CheckArgs {
     /// Accepts either a version (e.g., `0.0.1`) which will be treated as an exact pin,
     /// a version specifier (e.g., `>=0.0.1`), or `latest` to use the latest available version.
     ///
-    /// By default, the exact version resolved in `uv.lock` will be used when `ty` is a project
-    /// dependency or a dependency in the project's `dev` group. Otherwise, a constrained version
-    /// range of ty will be used (e.g., `>=0.0,<0.1`).
+    /// By default, uv uses the exact version resolved in `uv.lock` when `ty` is a project
+    /// dependency or a dependency in the project's `dev` group. Otherwise, uv uses the latest
+    /// available version of ty that satisfies `>=0,<2`.
     #[arg(long, value_hint = ValueHint::Other)]
     pub ty_version: Option<String>,
 
@@ -5249,9 +5115,7 @@ pub enum ToolCommand {
     /// If a tool was installed with version constraints, they will be respected on upgrade — to
     /// upgrade a tool beyond the originally provided constraints, use `uv tool install` again.
     ///
-    /// If a tool was installed with specific settings, they will be respected on upgraded. For
-    /// example, if `--prereleases allow` was provided during installation, it will continue to be
-    /// respected in upgrades.
+    /// If you installed a tool with `--prerelease allow`, upgrades will also allow pre-releases.
     #[command(alias = "update")]
     Upgrade(ToolUpgradeArgs),
     /// List installed tools.
@@ -6872,6 +6736,28 @@ pub struct HashCheckingArgs {
     no_verify_hashes: bool,
 }
 
+/// Arguments that control whether uv can modify an externally managed Python installation.
+#[derive(Args)]
+#[group(skip)]
+pub struct BreakSystemPackagesArgs {
+    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
+    ///
+    /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
+    /// environments, when installing into Python installations that are managed by an external
+    /// package manager, like `apt`. It should be used with caution, as such Python installations
+    /// explicitly recommend against modifications by other package managers (like uv or `pip`).
+    #[arg(
+        long,
+        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        overrides_with("no_break_system_packages")
+    )]
+    break_system_packages: bool,
+
+    #[arg(long, overrides_with("break_system_packages"))]
+    no_break_system_packages: bool,
+}
+
 /// Arguments that filter packages by upload date.
 #[derive(Args)]
 #[group(skip)]
@@ -6943,6 +6829,57 @@ pub struct RefreshArgs {
     /// Refresh cached data for a specific package.
     #[arg(long, help_heading = "Cache options", value_hint = ValueHint::Other)]
     refresh_package: Vec<PackageName>,
+}
+
+/// Build options shared by `uv pip compile`, `uv pip install`, and `uv pip sync`.
+#[derive(Args)]
+#[group(skip)]
+pub struct PipBuildOptionsArgs {
+    /// Don't build source distributions.
+    ///
+    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
+    /// operations that require building a source distribution will exit with an error. uv may
+    /// still build editable requirements, and their build backends may run arbitrary Python code.
+    ///
+    /// Alias for `--only-binary :all:`.
+    #[arg(
+        long,
+        conflicts_with = "no_binary",
+        conflicts_with = "only_binary",
+        overrides_with("build")
+    )]
+    no_build: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "no_binary",
+        conflicts_with = "only_binary",
+        overrides_with("no_build"),
+        hide = true
+    )]
+    build: bool,
+
+    /// Don't install pre-built wheels.
+    ///
+    /// The given packages will be built and installed from source. The resolver will still use
+    /// pre-built wheels to extract package metadata, if available.
+    ///
+    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
+    /// previously specified packages with `:none:`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
+    no_binary: Option<Vec<PackageNameSpecifier>>,
+
+    /// Only use pre-built wheels; don't build source distributions.
+    ///
+    /// When enabled, uv will reuse cached wheels from previously built source distributions, but
+    /// operations that require building a source distribution for the given packages will exit
+    /// with an error. uv may still build editable requirements, and their build backends may run
+    /// arbitrary Python code.
+    ///
+    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
+    /// previously specified packages with `:none:`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
+    only_binary: Option<Vec<PackageNameSpecifier>>,
 }
 
 #[derive(Args)]
@@ -7078,7 +7015,7 @@ pub struct PackageBuildIsolationArgs {
     no_build_isolation_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct ReinstallArgs {
     /// Reinstall all packages, regardless of whether they're already installed. Implies
@@ -7105,7 +7042,8 @@ pub struct ReinstallArgs {
     reinstall_package: Vec<PackageName>,
 }
 
-#[derive(Args)]
+/// Whether to compile Python files to bytecode after installation.
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
     /// Compile Python files to bytecode after installation.
@@ -7137,6 +7075,15 @@ pub struct CompileBytecodeArgs {
         help_heading = "Installer options"
     )]
     no_compile_bytecode: bool,
+}
+
+impl From<PythonInstallCompileBytecodeArgs> for CompileBytecodeArgs {
+    fn from(args: PythonInstallCompileBytecodeArgs) -> Self {
+        Self {
+            compile_bytecode: args.compile_bytecode,
+            no_compile_bytecode: args.no_compile_bytecode,
+        }
+    }
 }
 
 /// Arguments that are used by commands that need to install (but not resolve) packages.
@@ -7510,6 +7457,18 @@ pub struct PublishArgs {
     #[arg(long)]
     pub trusted_publishing: Option<TrustedPublishing>,
 
+    /// Control when to generate PEP 740 publish attestations.
+    ///
+    /// With the `pypi-attestations` preview feature enabled, uv signs distributions by default
+    /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
+    /// on other indexes, or `never` to upload only attestations that already exist.
+    ///
+    /// Signing sends the filename and digest to Sigstore's public instance and records the
+    /// signing identity and signature in its public transparency log.
+    // TODO: Unhide this flag when `pypi-attestations` leaves preview.
+    #[arg(long, hide = true, env = EnvVars::UV_PUBLISH_ATTESTATIONS)]
+    pub attestations: Option<Attestations>,
+
     /// Attempt to use `keyring` for authentication for remote requirements files.
     ///
     /// At present, only `--keyring-provider subprocess` is supported, which configures uv to use
@@ -7554,10 +7513,7 @@ pub struct PublishArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Do not upload attestations for the published files.
-    ///
-    /// By default, uv attempts to upload matching PEP 740 attestations with each distribution
-    /// that is published.
+    /// Do not generate or upload attestations, including existing attestation files.
     #[arg(long, env = EnvVars::UV_PUBLISH_NO_ATTESTATIONS)]
     pub no_attestations: bool,
 }
@@ -7726,36 +7682,25 @@ pub enum BuildBackendCommand {
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
+    use test_case::test_case;
 
     use super::{AuthCommand, Cli, Commands};
 
-    #[test]
-    fn auth_keyring_provider_hidden_from_help() {
+    #[test_case("auth", "login", "--keyring-provider")]
+    #[test_case("auth", "logout", "--keyring-provider")]
+    #[test_case("auth", "token", "--keyring-provider")]
+    #[test_case("pip", "compile", "--upgrade-group")]
+    #[test_case("pip", "install", "--upgrade-group")]
+    fn option_hidden_from_help(namespace: &str, subcommand: &str, option: &str) {
         let mut command = Cli::command();
-        let auth = command
-            .find_subcommand_mut("auth")
-            .expect("auth subcommand should exist");
-
-        let login_help = auth
-            .find_subcommand_mut("login")
-            .expect("auth login subcommand should exist")
+        let help = command
+            .find_subcommand_mut(namespace)
+            .expect("namespace should exist")
+            .find_subcommand_mut(subcommand)
+            .expect("subcommand should exist")
             .render_help()
             .to_string();
-        assert!(!login_help.contains("--keyring-provider"));
-
-        let logout_help = auth
-            .find_subcommand_mut("logout")
-            .expect("auth logout subcommand should exist")
-            .render_help()
-            .to_string();
-        assert!(!logout_help.contains("--keyring-provider"));
-
-        let token_help = auth
-            .find_subcommand_mut("token")
-            .expect("auth token subcommand should exist")
-            .render_help()
-            .to_string();
-        assert!(!token_help.contains("--keyring-provider"));
+        assert!(!help.contains(option));
     }
 
     #[test]

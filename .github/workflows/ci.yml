@@ -24,45 +24,36 @@ jobs:
     uses: $/.github/workflows/plan.yml
 
   check-cargo-vet:
-    name: "check | crates"
+    name: "check / crates"
     needs: plan
-    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
     with:
       runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
       workspaces: ${{ needs.plan.outputs.cargo-vet-workspaces }}
-      # renovate: datasource=github-release-attachments depName=astral-sh/uv
-      uv-version: "0.13.7"
     secrets: inherit
     permissions:
       contents: read
       id-token: write
 
   check-fmt:
-    name: "check | fmt"
+    name: "check / fmt"
     needs: plan
     uses: $/.github/workflows/check-fmt.yml
 
   review-security:
-    name: "review | security"
+    name: "review / security"
     needs: plan
     if: ${{ github.event_name == 'pull_request' && github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.review-security == 'true' }}
     # N.B. despite setting this, Depot jobs allow cache writes directly through the API
     cache-mode: read
-    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@e3d054a0792b4a99979f920913d9647c1cd5cd09 # 2026.12.15.3
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     with:
-      runner: depot-ubuntu-24.04-16
-      helper-runner: github-ubuntu-24.04-x86_64-4
-      # renovate: datasource=github-release-attachments depName=astral-sh/uv
-      uv-version: "0.13.7"
-      uv-checksum: "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
-      # Install Rust tools such as cargo-nextest so the reviewer can test PR code.
-      # Keep the environment outside the checkout when switching to the PR head.
-      setup-command: |
-        export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/pull-request-review-tools"
-        export UV_PYTHON_DOWNLOADS_JSON_URL="$GITHUB_WORKSPACE/crates/uv-python-managed/download-metadata.json"
-        uv sync --locked --only-dev
-        echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
-    secrets: inherit
+      setup: uv-sync-dev
+      use-depot: true
     permissions:
       contents: read
       id-token: write
@@ -70,7 +61,7 @@ jobs:
       pull-requests: read
 
   review-code-quality:
-    name: "review | code quality"
+    name: "review / code quality"
     needs: plan
     if: >-
       ${{
@@ -80,7 +71,10 @@ jobs:
         needs.plan.outputs.run-checks == 'true'
       }}
     uses: $/.github/workflows/pull-request-code-quality-review.yml
-    secrets: inherit
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     permissions:
       contents: read
       id-token: write
@@ -88,7 +82,7 @@ jobs:
       pull-requests: read
 
   check-lint:
-    name: "check | lint"
+    name: "check / lint"
     needs: plan
     uses: $/.github/workflows/check-lint.yml
     with:
@@ -96,14 +90,14 @@ jobs:
       save-rust-cache: ${{ needs.plan.outputs.save-rust-cache }}
 
   check-docs:
-    name: "check | docs"
+    name: "check / docs"
     needs: plan
     if: ${{ needs.plan.outputs.run-checks == 'true' }}
     uses: $/.github/workflows/check-docs.yml
     secrets: inherit
 
   check-zizmor:
-    name: "check | zizmor"
+    name: "check / zizmor"
     needs: plan
     if: ${{ needs.plan.outputs.run-checks == 'true' }}
     uses: $/.github/workflows/check-zizmor.yml
@@ -112,19 +106,19 @@ jobs:
       security-events: write
 
   check-publish:
-    name: "check | publish"
+    name: "check / publish"
     needs: plan
     if: ${{ needs.plan.outputs.test-code == 'true' }}
     uses: $/.github/workflows/check-publish.yml
 
   check-release:
-    name: "check | release"
+    name: "check / release"
     needs: plan
     if: ${{ needs.plan.outputs.run-checks == 'true' || needs.plan.outputs.require-check-release == 'true' }}
     uses: $/.github/workflows/check-release.yml
 
   check-crates-policies:
-    name: "check | crates policies"
+    name: "check / crates policies"
     needs: plan
     if: ${{ needs.plan.outputs.check-crates-policies == 'true' }}
     uses: $/.github/workflows/check-crates-policies.yml
@@ -134,7 +128,7 @@ jobs:
       id-token: write
 
   check-cargo-cooldowns:
-    name: "check | crates cooldowns"
+    name: "check / crates cooldowns"
     needs: plan
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-latest' }}
     timeout-minutes: 15
@@ -147,12 +141,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/github-actions/cargo-cooldowns@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+      - uses: astral-sh/github-actions/cargo-cooldowns@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           policy: .github/cargo-cooldowns.toml
 
   check-cargo-lock-changes:
-    name: "check | cargo lockfile changes"
+    name: "check / cargo lockfile changes"
     if: >-
       ${{
         github.event_name == 'pull_request' &&
@@ -175,13 +169,13 @@ jobs:
         run: uv run --script scripts/check-cargo-lock-changes.py HEAD^1 HEAD
 
   check-lock:
-    name: "check | lock"
+    name: "check / lock"
     needs: plan
     if: ${{ needs.plan.outputs.run-checks == 'true' }}
     uses: $/.github/workflows/check-lock.yml
 
   check-generated-files:
-    name: "check | generated files"
+    name: "check / generated files"
     needs: plan
     if: ${{ needs.plan.outputs.test-code == 'true' }}
     uses: $/.github/workflows/check-generated-files.yml
@@ -258,6 +252,10 @@ jobs:
     uses: $/.github/workflows/build-release-binaries.yml
     secrets: inherit
 
+  test-release-artifacts:
+    needs: build-release-artifacts
+    uses: $/.github/workflows/test-release-artifacts.yml
+
   build-docker:
     needs: plan
     if: ${{ needs.plan.outputs.build-docker == 'true' }}
@@ -320,7 +318,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "${{ env.PYTHON_VERSION }}"
 
@@ -427,6 +425,7 @@ jobs:
       - test-system
       - build-dev-binaries
       - build-release-artifacts
+      - test-release-artifacts
       - build-docker
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     steps:
@@ -454,6 +453,7 @@ jobs:
           CONDITIONAL_JOBS: >-
             {
               "build-release-artifacts": ${{ contains(github.event.pull_request.labels.*.name, 'build:release') }},
+              "test-release-artifacts": ${{ contains(github.event.pull_request.labels.*.name, 'build:release') }},
               "check-release": ${{ needs.plan.outputs.require-check-release == 'true' }},
               "test-integration": ${{ contains(github.event.pull_request.labels.*.name, 'test:integration') }},
               "test-system": ${{ contains(github.event.pull_request.labels.*.name, 'test:system') }}

@@ -546,7 +546,7 @@ fn python_find_project() {
 
     ----- stderr -----
     warning: The Python request from `.python-version` resolved to Python 3.10.[X], which is incompatible with the project's Python requirement: `>=3.11` (from `project.requires-python`)
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+      hint: Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     // Unless the pin file is outside the project, in which case we should just ignore it
@@ -703,6 +703,58 @@ fn virtual_dependency_group() {
     ");
 }
 
+/// A workspace member uses the selected interpreter even when both `.venv` paths point elsewhere.
+#[test]
+fn python_find_centralized_project_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let workspace = context.temp_dir.child("project");
+    let member = workspace.child("member");
+    member.create_dir_all()?;
+    workspace.child("pyproject.toml").write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["member"]
+    "#})?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.11"
+    "#})?;
+
+    context
+        .venv()
+        .current_dir(&member)
+        .args(["--python", "3.11"])
+        .assert()
+        .success();
+    context
+        .venv()
+        .current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs"])
+        .args(["--python", "3.12"])
+        .assert()
+        .success();
+    uv_fs::replace_symlink(member.child(".venv"), workspace.child(".venv"))?;
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--preview-features", "centralized-project-envs", "--project"])
+        .arg(member.path()), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/[PYTHON]
+    "#);
+    // An explicit request still filters the selected interpreter.
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs", "3.11"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+    "#);
+    Ok(())
+}
+
 #[test]
 fn python_find_venv() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
@@ -854,19 +906,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     let redirect = context.temp_dir.child(".venv");
     redirect.write_str("external\r\n")?;
 
-    // A redirect is usable without enabling preview.
     uv_snapshot!(context.filters(), context.python_find(), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    [TEMP_DIR]/external/[BIN]/[PYTHON]
-
-    ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
-    ");
-
-    // Enabling the feature silences the warning.
-    uv_snapshot!(context.filters(), context.python_find()
-        .arg("--preview-features").arg("venv-redirect-files"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/external/[BIN]/[PYTHON]
@@ -884,7 +924,6 @@ fn python_find_venv_redirect_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_list().env_remove(EnvVars::VIRTUAL_ENV), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Using Python 3.12.[X] environment at: external
     ");
 
@@ -893,8 +932,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     child.create_dir_all()?;
     context.venv().arg("other").assert().success();
     child.child(".venv").write_str("../other\n")?;
-    uv_snapshot!(context.filters(), context.python_find()
-        .current_dir(&child).arg("--preview-features").arg("venv-redirect-files"), @"
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&child), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/other/[BIN]/[PYTHON]
@@ -1243,7 +1281,7 @@ fn python_find_script_python_not_found() {
         .unwrap();
 
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: No interpreter found in virtual environments or managed installations
 
@@ -1272,7 +1310,7 @@ fn python_find_script_interpreter_error_chain() -> Result<()> {
         .child(".python-version")
         .write_str(python.path().to_str().expect("UTF-8 fixture path"))?;
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py").arg("-q"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to inspect Python interpreter from provided path at `broken-python`
       cause: Querying Python at `[TEMP_DIR]/broken-python` failed with exit status exit status: 42
@@ -1318,7 +1356,7 @@ fn python_find_script_no_such_version() {
         .unwrap();
 
     uv_snapshot!(context.filters(), context.python_find().arg("--script").arg("foo.py"), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: No interpreter found for Python >=3.16 in [PYTHON SOURCES]
     ");
@@ -1772,12 +1810,12 @@ fn python_find_search_path() {
     [PYTHON-3.11]
     ");
 
-    // We can use `UV_PYTHON_SEARCH_PATH` to control which Python versions are visible
-    let python_path_3_12_only = std::env::join_paths(
-        std::env::split_paths(&context.python_path())
-            .filter(|p| p.to_string_lossy().contains("3.12")),
-    )
-    .unwrap();
+    // Expose only the second fixture (Python 3.12). Parent directories may also contain `3.12`.
+    let python_3_12_dir = std::env::split_paths(&context.python_path())
+        .nth(1)
+        .expect("Python 3.12 should be the second fixture");
+    let python_path_3_12_only =
+        std::env::join_paths([python_3_12_dir]).expect("Expected a valid Python search path");
     uv_snapshot!(context.filters(), context.python_find().env(EnvVars::UV_PYTHON_SEARCH_PATH, python_path_3_12_only.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----

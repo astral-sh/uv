@@ -154,6 +154,8 @@ pub enum Error {
     PyprojectToml(#[source] uv_pypi_types::MetadataError),
     #[error(transparent)]
     MetadataLowering(#[from] MetadataError),
+    #[error("Failed to inspect source distribution")]
+    SourceRead(#[source] std::io::Error),
     #[error("Distribution not found at: {0}")]
     NotFound(SafeUrl),
     #[error("Attempted to re-extract the source distribution for `{}`, but the {} hash didn't match. Run `{}` to clear the cache.", _0, _1, "uv cache clean".green())]
@@ -317,7 +319,6 @@ impl Error {
             | Self::BuiltWheelIncompatibleTargetPlatform { .. }
             | Self::Metadata(_)
             | Self::WheelMetadata(..)
-            | Self::Extract(..)
             | Self::MissingPkgInfo
             | Self::MissingSubdirectory(..)
             | Self::MissingSourceDistGitLfsArtifacts(..)
@@ -337,13 +338,15 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
+            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),
             Self::Reqwest(error) => error.is_user_failure(),
             Self::Client(error) => error.is_user_failure(),
             Self::ClientBuild(error) => error.is_user_failure(),
-            Self::CacheRead(_)
+            Self::SourceRead(_)
+            | Self::CacheRead(_)
             | Self::CacheWrite(_)
             | Self::CacheLock(_)
             | Self::CacheDecode(_)

@@ -2229,8 +2229,8 @@ impl<'a> Parser<'a> {
     /// Parses the dev-release component of a version.
     ///
     /// If this version has no dev-release component, then this is a no-op.
-    /// Otherwise, it sets `self.dev` and positions the parser to the first
-    /// byte immediately following the post-release.
+    /// Otherwise, it sets `self.dev` and positions the parser at the first
+    /// byte immediately following the dev-release.
     fn parse_dev(&mut self) -> Result<(), VersionPatternParseError> {
         let oldpos = self.i;
         self.bump_if_byte_set(&Parser::SEPARATOR);
@@ -2242,8 +2242,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.bump_if_byte_set(&Parser::SEPARATOR);
-        // Under the normalization rules, a post-release without an
-        // explicit number defaults to `0`.
+        // Use zero for an omitted dev-release number so `1.0.dev` normalizes to `1.0.dev0`.
         self.dev = Some(self.parse_number()?.unwrap_or(0));
         Ok(())
     }
@@ -2903,6 +2902,8 @@ pub static MIN_VERSION: LazyLock<Version> =
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+
+    use test_case::test_case;
 
     use crate::VersionSpecifier;
 
@@ -4343,12 +4344,14 @@ mod tests {
         assert_eq!(version.only_release_at_precision(0), None);
     }
 
-    #[test]
-    fn only_release_trimmed_discards_non_release_segments() {
-        for version in ["1.2a1", "1.2.post1", "1!1.2", "1.2+local", "1.2.dev1"] {
-            let version = version.parse::<Version>().unwrap();
-            assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
-        }
+    #[test_case("1.2a1"; "prerelease")]
+    #[test_case("1.2.post1"; "post_release")]
+    #[test_case("1!1.2"; "epoch")]
+    #[test_case("1.2+local"; "local_version")]
+    #[test_case("1.2.dev1"; "development_release")]
+    fn only_release_trimmed_discards_non_release_segments(version: &str) {
+        let version = version.parse::<Version>().unwrap();
+        assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
 
         assert_eq!(
             Version::new([1, 2])

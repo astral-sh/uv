@@ -156,8 +156,6 @@ where
 pub enum DirhashError {
     #[error("Invalid path for directory hashing: {path:?}")]
     InvalidPath { path: PathBuf },
-    #[error("Archive path is missing from the directory hash tree: {path:?}")]
-    MissingPath { path: PathBuf },
     #[error("Archive contains duplicate entries for path: {path:?}")]
     DuplicatePath { path: PathBuf },
     #[error("Archive path is used as both a file and a directory: {path:?}")]
@@ -323,41 +321,28 @@ impl DirhashTree {
         &mut self,
         normalized_path: &str,
         original_path: &str,
-        create_dirs: bool,
     ) -> Result<Entry<'_, String, DirhashEntry>, DirhashError> {
         if let Some((component, rest)) = normalized_path.split_once('/') {
             // There are further path components after this one, so this one is a directory.
-            if self.children.contains_key(component) {
+            let child = if self.children.contains_key(component) {
                 // This entry already exists.
                 //
                 // We have to do a double lookup here because of borrowck limitations. The
                 // alternative is using the `.entry()` API and always allocating a temporary
                 // `String` key. Polonius can't come soon enough, but also `BTreeMap` needs a "raw
                 // entry" API.
-                match self.children.get_mut(component).unwrap() {
-                    DirhashEntry::Directory(child) => {
-                        child.insertion_entry(rest, original_path, create_dirs)
-                    }
-                    DirhashEntry::File(_) => Err(DirhashError::FileDirectoryConflict {
-                        path: PathBuf::from(original_path),
-                    }),
-                }
+                self.children.get_mut(component).unwrap()
             } else {
-                // We need to create this directory, or error if `create_dirs` is false.
-                if create_dirs {
-                    let child = self
-                        .children
-                        .entry(String::from(component))
-                        .or_insert(DirhashEntry::Directory(Self::default()));
-                    let DirhashEntry::Directory(child) = child else {
-                        unreachable!()
-                    };
-                    child.insertion_entry(rest, original_path, create_dirs)
-                } else {
-                    Err(DirhashError::MissingPath {
-                        path: PathBuf::from(original_path),
-                    })
-                }
+                // We need to create this directory.
+                self.children
+                    .entry(String::from(component))
+                    .or_insert(DirhashEntry::Directory(Self::default()))
+            };
+            match child {
+                DirhashEntry::Directory(child) => child.insertion_entry(rest, original_path),
+                DirhashEntry::File(_) => Err(DirhashError::FileDirectoryConflict {
+                    path: PathBuf::from(original_path),
+                }),
             }
         } else {
             // This is the final path component.
@@ -379,7 +364,7 @@ impl DirhashTree {
     /// efficient to hash it as you write it than to read it back again. See [`blake3_copy`].
     pub fn add_file(&mut self, path: &str, hash: blake3::Hash) -> Result<(), DirhashError> {
         let normalized_path = normalize_dirhash_path(path)?;
-        let entry = self.insertion_entry(&normalized_path, path, true)?;
+        let entry = self.insertion_entry(&normalized_path, path)?;
         match entry {
             Entry::Vacant(vacant) => {
                 vacant.insert(DirhashEntry::File(hash));
@@ -391,8 +376,8 @@ impl DirhashTree {
         }
     }
 
-    /// Update the hash of a file in the tree. It's an error if the filepath doesn't exist or if it
-    /// refers to a directory.
+    /// Insert or update the hash of a file in the tree, creating parent directories as needed.
+    /// It's an error if the filepath refers to a directory.
     ///
     /// `path` is a Unix-style, `/`-separated relative path. This is the format used in ZIP
     /// archives. Trailing slashes are ignored.
@@ -400,24 +385,18 @@ impl DirhashTree {
     /// The separation between [`add_file`](Self::add_file) and `update_file` is intended to catch
     /// cases where an archive has duplicate entries for the same filepath. Those cases should
     /// ideally produce an error during unpacking, rather than arbitrarily picking a winner.
-    /// `update_file` is intended for callers who are deliberately changing the contents of a path
-    /// that already exists.
+    /// `update_file` is intended for callers who are deliberately creating or rewriting a file.
     pub fn update_file(&mut self, path: &str, hash: blake3::Hash) -> Result<(), DirhashError> {
         let normalized_path = normalize_dirhash_path(path)?;
-        let entry = self.insertion_entry(&normalized_path, path, false)?;
-        match entry {
-            Entry::Vacant(_) => Err(DirhashError::MissingPath {
+        let entry = self.insertion_entry(&normalized_path, path)?;
+        match entry.or_insert(DirhashEntry::File(hash)) {
+            DirhashEntry::File(previous) => {
+                *previous = hash;
+                Ok(())
+            }
+            DirhashEntry::Directory(_) => Err(DirhashError::FileDirectoryConflict {
                 path: PathBuf::from(path),
             }),
-            Entry::Occupied(mut occupied) => match occupied.get_mut() {
-                DirhashEntry::File(prev_hash) => {
-                    *prev_hash = hash;
-                    Ok(())
-                }
-                DirhashEntry::Directory(_) => Err(DirhashError::FileDirectoryConflict {
-                    path: PathBuf::from(path),
-                }),
-            },
         }
     }
 
@@ -430,7 +409,7 @@ impl DirhashTree {
     /// This function creates parent directories as needed.
     pub fn add_empty_dir(&mut self, path: &str) -> Result<(), DirhashError> {
         let normalized_path = normalize_dirhash_path(path)?;
-        let entry = self.insertion_entry(&normalized_path, path, true)?;
+        let entry = self.insertion_entry(&normalized_path, path)?;
         match entry {
             Entry::Vacant(vacant) => {
                 vacant.insert(DirhashEntry::Directory(Self::default()));
@@ -516,6 +495,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     #[cfg(unix)]
     use std::assert_matches;
 
@@ -523,36 +504,29 @@ mod tests {
     use std::cmp;
     use std::task::{Context, Poll};
 
-    #[test]
-    fn test_normalize() {
-        let success_cases = [
-            ("foo", Cow::Borrowed("foo")),
-            ("foo", Cow::Borrowed("foo")),
-            ("foo/", Cow::Borrowed("foo")),
-            ("./foo", Cow::Borrowed("foo")),
-            ("././foo/bar///", Cow::Borrowed("foo/bar")),
-            ("foo//bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/./bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/.///./bar", Cow::Owned("foo/bar".to_string())),
-            ("foo/bar/..", Cow::Owned("foo".to_string())),
-            ("foo/bar/../../baz", Cow::Owned("baz".to_string())),
-        ];
-        for (path, expected) in success_cases {
-            let normalized = super::normalize_dirhash_path(path).unwrap();
-            assert_eq!(normalized, expected);
-        }
-        let error_cases = [
-            "",
-            "/",
-            "/foo",
-            "///foo",
-            "..",
-            "foo/..",
-            "foo/bar/../../../baz",
-        ];
-        for path in error_cases {
-            super::normalize_dirhash_path(path).unwrap_err();
-        }
+    #[test_case("foo", "foo"; "plain_path")]
+    #[test_case("foo/", "foo"; "trailing_slash")]
+    #[test_case("./foo", "foo"; "leading_dot")]
+    #[test_case("././foo/bar///", "foo/bar"; "leading_dots_and_trailing_slashes")]
+    #[test_case("foo//bar", "foo/bar"; "double_slash")]
+    #[test_case("foo/./bar", "foo/bar"; "dot")]
+    #[test_case("foo/.///./bar", "foo/bar"; "dots_and_extra_slashes")]
+    #[test_case("foo/bar/..", "foo"; "parent")]
+    #[test_case("foo/bar/../../baz", "baz"; "multiple_parents")]
+    fn test_normalize(path: &str, expected: &str) -> Result<(), DirhashError> {
+        assert_eq!(super::normalize_dirhash_path(path)?, expected);
+        Ok(())
+    }
+
+    #[test_case(""; "empty_path")]
+    #[test_case("/"; "root_directory")]
+    #[test_case("/foo"; "absolute_path")]
+    #[test_case("///foo"; "multiple_leading_slashes")]
+    #[test_case(".."; "parent")]
+    #[test_case("foo/.."; "empty_normalized_path")]
+    #[test_case("foo/bar/../../../baz"; "parents_escape_root")]
+    fn test_normalize_invalid_path(path: &str) {
+        assert!(super::normalize_dirhash_path(path).is_err());
     }
 
     #[test]
@@ -589,7 +563,7 @@ mod tests {
         // Now, confirm that `DirhashTree` gives the same answer.
         let mut tree = super::DirhashTree::default();
         tree.add_file("a.txt", a_hash).unwrap();
-        tree.add_file("b/c.txt", c_hash).unwrap();
+        tree.update_file("b/c.txt", c_hash).unwrap();
         tree.add_empty_dir("b/d").unwrap();
         assert_eq!(tree.hash(), root_hash);
 

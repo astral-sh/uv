@@ -11,13 +11,13 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::error::{ContextKind, ContextValue};
 use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
 use owo_colors::OwoColorize;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
 #[cfg(not(feature = "self-update"))]
 use crate::install_source::InstallSource;
@@ -39,7 +39,7 @@ use uv_cli::{
     TopLevelArgs, WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
 };
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer, UvError};
+use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
 use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
@@ -56,10 +56,10 @@ use uv_scripts::{Pep723Error, Pep723Item, Pep723Script};
 use uv_settings::{Combine, EnvironmentOptions, FilesystemOptions, Options};
 use uv_static::EnvVars;
 use uv_threads::{RAYON_PARALLELISM, min_stack_size};
-use uv_warnings::{warn_user, warn_user_once};
+use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
 
-use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath};
+use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath, diagnostics};
 
 mod commands;
 #[cfg(not(feature = "self-update"))]
@@ -70,7 +70,7 @@ mod logging;
 fn base_client_builder<'a>(globals: &GlobalSettings) -> BaseClientBuilder<'a> {
     let client_builder = BaseClientBuilder::new(
         globals.network_settings.connectivity,
-        globals.network_settings.system_certs,
+        globals.network_settings.tls_ca_stores,
         globals.network_settings.allow_insecure_host.clone(),
         globals.preview,
         globals.network_settings.read_timeout,
@@ -174,7 +174,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     };
 
     // Load environment variables not handled by Clap.
-    let environment = EnvironmentOptions::new()?;
+    let mut environment = EnvironmentOptions::new()?;
 
     // Resolve preview flags before config discovery for decisions that affect the discovery root.
     let early_preview = settings::resolve_preview(&cli.top_level.global_args, None, &environment)?;
@@ -511,6 +511,22 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         custom_certificate_file,
     )?;
 
+    if let Some(path) = &cli.top_level.global_args.variants_target {
+        if !globals.preview.is_enabled(PreviewFeature::WheelVariants) {
+            bail!(
+                "Variants target file `{}` requires `--preview-features wheel-variants`",
+                path.user_display()
+            );
+        }
+        let contents = fs_err::read_to_string(path)?;
+        environment.variants_target = Some(toml::from_str(&contents).with_context(|| {
+            format!(
+                "Failed to parse variants target file `{}`",
+                path.user_display()
+            )
+        })?);
+    }
+
     if global_initialization.needs_initialization() {
         // Set the global flags.
         uv_flags::init(EnvironmentFlags::from(&environment))
@@ -794,12 +810,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.emit_build_options,
                 args.settings.emit_marker_expression,
                 args.settings.emit_index_annotation,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "compile".to_owned()]),
                 args.settings.config_setting,
@@ -883,12 +900,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.compile_bytecode,
                 args.settings.hash_checking,
                 args.build_hash_checking,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "sync".to_owned()]),
                 args.settings.allow_empty_requirements,
@@ -1044,12 +1062,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.prerelease,
                 args.settings.dependency_mode,
                 args.settings.upgrade,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "install".to_owned()]),
                 args.settings.reinstall,
@@ -1174,7 +1193,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &args.format,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "list".to_owned()]),
@@ -1237,7 +1256,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.invert,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 client_builder.subcommand(vec!["pip".to_owned(), "tree".to_owned()]),
@@ -1363,24 +1382,11 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
             )
             .await
         }
         Commands::Venv(args) => {
             args.compat_args.validate()?;
-
-            if args.no_system {
-                warn_user_once!(
-                    "The `--no-system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--managed-python`?"
-                );
-            }
-
-            if args.system {
-                warn_user_once!(
-                    "The `--system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--no-managed-python`?"
-                );
-            }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::VenvSettings::resolve(args, filesystem, environment)?;
@@ -1430,9 +1436,10 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 globals.python_arch,
                 globals.python_downloads,
                 args.settings.link_mode,
-                &args.settings.index_locations,
+                &args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["venv".to_owned()]),
                 uv_virtualenv::Prompt::from_args(prompt),
@@ -1462,6 +1469,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 run_command,
                 script,
                 globals,
+                environment,
                 config_discovery,
                 cli.top_level.global_args.project.is_some(),
                 client_builder,
@@ -1745,7 +1753,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             command: ToolCommand::List(args),
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::ToolListSettings::resolve(args, filesystem)?;
+            let args = settings::ToolListSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             // Initialize the cache.
@@ -1770,7 +1778,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         Commands::Tool(ToolNamespace {
             command: ToolCommand::Audit(args),
         }) => {
-            let args = settings::ToolAuditSettings::resolve(args, filesystem);
+            let args = settings::ToolAuditSettings::resolve(args, filesystem, &environment);
             show_settings!(args);
 
             let cache = cache.init().await?;
@@ -1821,7 +1829,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &workspace_cache,
                 printer,
                 globals.preview,
-                commands::diagnostics::write_error_chain,
             ))
             .await
         }
@@ -2055,7 +2062,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = PublishSettings::resolve(args, filesystem)?;
+            let args = PublishSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             let PublishSettings {
@@ -2065,6 +2072,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 dry_run,
                 no_attestations,
                 publish_url,
+                attestations,
                 trusted_publishing,
                 keyring_provider,
                 check_url,
@@ -2086,6 +2094,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 index_locations,
                 dry_run,
                 no_attestations,
+                attestations,
                 &cache,
                 printer,
             )
@@ -2258,6 +2267,7 @@ async fn run_project(
     command: Option<RunCommand>,
     script: Option<Pep723Item>,
     globals: GlobalSettings,
+    environment: EnvironmentOptions,
     config_discovery: ConfigDiscovery,
     explicit_project: bool,
     client_builder: BaseClientBuilder<'_>,
@@ -2275,9 +2285,6 @@ async fn run_project(
             }
         };
     }
-
-    // Load environment variables not handled by Clap
-    let environment = EnvironmentOptions::new()?;
 
     match *project_command {
         ProjectCommand::Init(args) => {
@@ -2412,6 +2419,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let allow_preview_downgrade = matches!(args.refresh, Refresh::All(_));
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2430,6 +2438,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.dry_run,
+                allow_preview_downgrade,
                 args.active,
                 args.all_packages,
                 args.package,
@@ -3145,29 +3154,16 @@ where
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
                 Err(err) => UvError::unexpected(err),
             };
-            match error {
-                UvError::User(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Failure.into()
-                }
-                UvError::Argument(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
-                UvError::Unexpected(err) => {
-                    trace!(
-                        "Error chain:\n{}",
-                        uv_errors::debug_error_chain(err.as_ref())
-                    );
-                    if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                        trace!("Error backtrace:\n{}", err.backtrace());
-                    }
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
+            diagnostics::write_command_error(
+                &error,
+                &mut Stderr::Enabled,
+                printer == Printer::Silent,
+            )
+            .expect("writing to stderr should not fail");
+            if error.has_user_error() {
+                ExitStatus::Failure.into()
+            } else {
+                ExitStatus::Error.into()
             }
         }
     }

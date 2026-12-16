@@ -406,11 +406,7 @@ where
         LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
-            if options.on_existing_directory == OnExistingDirectory::Merge {
-                atomic_copy_overwrite(path, target)?;
-            } else {
-                copy_file(path, target, options)?;
-            }
+            copy_file(path, target, options)?;
             Ok(state)
         }
     }
@@ -757,11 +753,15 @@ where
     }
 }
 
-/// Copy a single file, using synchronized copying if [`CopyLocks`] are configured.
+/// Replace the destination atomically when merging, since it may link to a shared file.
 fn copy_file<F>(path: &Path, target: &Path, options: &LinkOptions<'_, F>) -> Result<(), LinkError>
 where
     F: Fn(&Path) -> bool,
 {
+    if options.on_existing_directory == OnExistingDirectory::Merge {
+        return atomic_copy_overwrite(path, target);
+    }
+
     options
         .copy_file(path, target)
         .map_err(|err| LinkError::Copy {
@@ -896,6 +896,7 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     /// Create a temporary directory on the default filesystem.
     fn test_tempdir() -> TempDir {
@@ -1374,6 +1375,35 @@ mod tests {
         );
         assert_eq!(fs_err::read_dir(dst_dir.path())?.count(), 2);
 
+        Ok(())
+    }
+
+    // Set up the link directly so this also exercises the collision on case-sensitive filesystems.
+    #[cfg_attr(unix, test_case(LinkMode::Symlink; "symlink"))]
+    #[test_case(LinkMode::Hardlink; "hardlink")]
+    fn test_mutable_copy_merge_replaces_link(mode: LinkMode) -> Result<(), LinkError> {
+        let src_dir = test_tempdir();
+        let dst_dir = test_tempdir();
+        let original = dst_dir.path().join("original");
+        let destination = dst_dir.path().join("RECORD");
+        fs_err::write(&original, "original content")?;
+        if mode.is_symlink() {
+            create_symlink(&original, &destination)?;
+        } else {
+            fs_err::hard_link(&original, &destination)?;
+        }
+        fs_err::write(src_dir.path().join("RECORD"), "new content")?;
+
+        let locks = CopyLocks::default();
+        let options = LinkOptions::new(mode)
+            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
+            .with_copy_locks(&locks)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        link_dir(src_dir.path(), dst_dir.path(), &options)?;
+
+        assert!(fs_err::symlink_metadata(&destination)?.is_file());
+        assert_eq!(fs_err::read_to_string(&destination)?, "new content");
+        assert_eq!(fs_err::read_to_string(&original)?, "original content");
         Ok(())
     }
 

@@ -18,10 +18,11 @@ use uv_distribution::DistributionDatabase;
 use uv_distribution_types::{
     CachedDist, ConfigSettings, DependencyMetadata, Diagnostic, Dist, DistributionMetadata,
     ExtraBuildRequires, ExtraBuildVariables, IndexLocations, InstalledDist, InstalledMetadata,
-    InstalledVersion, LocalDist, Name, PackageConfigSettings, Resolution, VersionOrUrlRef,
+    InstalledVersion, LocalDist, Name, PackageConfigSettings, Resolution,
+    SupportedVariantProperties, VersionOrUrlRef,
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
-use uv_install_wheel::{LinkMode, installed_dist_info_path, read_record_into_iter};
+use uv_install_wheel::{FormatError, LinkMode, installed_dist_info_path, read_record_into_iter};
 use uv_installer::{InstallationStrategy, Plan, Planner, Preparer, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -236,6 +237,7 @@ impl InstallationPlan {
         cache: &Cache,
         venv: &PythonEnvironment,
         tags: &Tags,
+        variants_target: Option<&SupportedVariantProperties>,
     ) -> Result<Self, Error> {
         let start = Instant::now();
         let plan = Planner::new(resolution)
@@ -253,6 +255,7 @@ impl InstallationPlan {
                 cache,
                 venv,
                 tags,
+                variants_target,
             )
             .map_err(Error::Plan)?;
 
@@ -354,6 +357,7 @@ pub async fn install(
         cache,
         venv,
         tags,
+        build_dispatch.variants_target(),
     )?;
 
     plan.execute(
@@ -747,17 +751,17 @@ async fn execute_plan(
                         if summary.dir_count == 1 { "y" } else { "ies" },
                     );
                 }
-                Err(uv_installer::UninstallError::Uninstall(
-                    uv_install_wheel::Error::MissingRecord(_),
-                )) => {
+                Err(uv_installer::UninstallError::Uninstall(uv_install_wheel::Error::Format(
+                    FormatError::MissingRecord(_),
+                ))) => {
                     warn_user!(
                         "Failed to uninstall package at `{}` due to missing `RECORD` file. Installation may result in an incomplete environment.",
                         dist_info.install_path().user_display().cyan(),
                     );
                 }
-                Err(uv_installer::UninstallError::Uninstall(
-                    uv_install_wheel::Error::MissingTopLevel(_),
-                )) => {
+                Err(uv_installer::UninstallError::Uninstall(uv_install_wheel::Error::Format(
+                    FormatError::MissingTopLevel(_),
+                ))) => {
                     warn_user!(
                         "Failed to uninstall package at `{}` due to missing `top_level.txt` file. Installation may result in an incomplete environment.",
                         dist_info.install_path().user_display().cyan(),

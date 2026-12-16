@@ -338,11 +338,8 @@ impl AuditResults {
         let (vulnerabilities, statuses) = self.split_findings();
         let report = json::Report::from_findings(self.n_packages, &vulnerabilities, &statuses);
 
-        writeln!(
-            self.printer.stdout_important(),
-            "{}",
-            serde_json::to_string_pretty(&report)?
-        )?;
+        self.printer
+            .write_json(&serde_json::to_string_pretty(&report)?)?;
 
         Ok(self.exit_status())
     }
@@ -351,11 +348,8 @@ impl AuditResults {
         let (vulnerabilities, statuses) = self.split_findings();
         let report = sarif::Report::from_findings(&vulnerabilities, &statuses, &self.artifact_uri);
 
-        writeln!(
-            self.printer.stdout_important(),
-            "{}",
-            serde_json::to_string_pretty(&report)?
-        )?;
+        self.printer
+            .write_json(&serde_json::to_string_pretty(&report)?)?;
 
         Ok(self.exit_status())
     }

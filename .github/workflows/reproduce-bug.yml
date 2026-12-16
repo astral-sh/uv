@@ -3,6 +3,13 @@ name: "reproduce-bug"
 
 on:
   workflow_call:
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
+        required: true
+      STS_API_URL:
+        required: true
     inputs:
       issue:
         description: "An issue URL or number"
@@ -63,92 +70,17 @@ env:
 jobs:
   reproduce:
     if: github.repository == 'astral-sh/uv'
-    runs-on: ${{ inputs.runner }}
-    environment:
-      name: automations
-      deployment: false
-    timeout-minutes: 15
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
-    outputs:
-      issue-number: ${{ steps.issue.outputs.number }}
-      result: ${{ steps.reproduce.outputs.final-message }}
-      thread-artifact-id: ${{ steps.upload-thread.outputs.artifact-id }}
-    steps:
-      - if: runner.os == 'macOS'
-        uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: $/.github/actions/setup-uv-toolchain
-        with:
-          group: jaq
-
-      - name: "Collect issue context"
-        id: issue
-        run: |
-          gh issue view "$ISSUE" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,author \
-            > .issue-triage-event.json
-
-          issue_number="$(jaq --raw-output '.number' .issue-triage-event.json)"
-          echo "number=$issue_number" >> "$GITHUB_OUTPUT"
-
-          git init --quiet "$RUNNER_TEMP/issue-context"
-          git -C "$RUNNER_TEMP/issue-context" fetch --quiet --depth 1 \
-            https://github.com/astral-sh/uv-dev.git \
-            "refs/heads/issue/$issue_number"
-          git -C "$RUNNER_TEMP/issue-context" checkout --quiet FETCH_HEAD
-
-          {
-            printf 'Issue reproduction for #%s: %s\n\n' \
-              "$issue_number" \
-              "$(jaq -r '.title | gsub("[\r\n]+"; " ")' .issue-triage-event.json)"
-            cat agents/prompts/reproduce-bug.md
-          } > "$RUNNER_TEMP/reproduce-bug-prompt.md"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE: ${{ inputs.issue }}
-
-      - name: "Reproduce issue behavior"
-        id: reproduce
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TMPDIR: ${{ runner.temp }}
-          UV_CACHE_DIR: ${{ runner.temp }}/uv-reproduce-cache
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          codex-home: "agents/codex"
-          model: gpt-6.2-sol
-          effort: high
-          permission-profile: "reproduce-bug"
-          safety-strategy: drop-sudo
-          allow-users: "*"
-          prompt-file: "${{ runner.temp }}/reproduce-bug-prompt.md"
-          output-schema-file: "agents/schemas/issue-triage-bug.json"
-
-      - name: "Upload issue context"
-        if: steps.reproduce.outputs.final-message != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: issue-context-${{ steps.issue.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/issue-context/README.md
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: "Upload Codex thread"
-        id: upload-thread
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: codex-thread-reproduce-bug-${{ github.run_id }}-${{ github.run_attempt }}
-          path: agents/codex/sessions
-          if-no-files-found: warn
+    uses: $/.github/workflows/codex-reproduce-bug.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      issue: ${{ inputs.issue }}
+      runner: ${{ inputs.runner }}
 
   report:
     needs: reproduce
@@ -179,7 +111,7 @@ jobs:
 
       - name: "Get issue context token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -227,124 +159,19 @@ jobs:
       inputs.issue-type != 'question' &&
       needs.reproduce.outputs.result != '' &&
       fromJSON(needs.reproduce.outputs.result).reproduction == 'reproducible'
-    runs-on: ${{ inputs.runner }}
-    environment:
-      name: automations
-      deployment: false
-    timeout-minutes: 60
     permissions:
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
-    outputs:
-      bundle-artifact-id: ${{ steps.upload-test.outputs.artifact-id }}
-      created: ${{ steps.commit-test.outputs.created }}
-      result: ${{ steps.create-test.outputs.final-message }}
-    steps:
-      - if: runner.os == 'macOS'
-        uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: $/.github/actions/setup-uv-toolchain
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: false
-
-      - name: "Install required Python versions"
-        env:
-          UV_PYTHON_DOWNLOADS_JSON_URL: crates/uv-python-managed/download-metadata.json
-        run: uv python install
-
-      - name: "Collect reproduction context"
-        run: |
-          gh issue view "$ISSUE" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,author \
-            > "$RUNNER_TEMP/issue-triage-event.json"
-          printf '%s\n' "$REPRODUCTION_RESULT" > "$RUNNER_TEMP/bug-reproduction-result.json"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE: ${{ inputs.issue }}
-          REPRODUCTION_RESULT: ${{ needs.reproduce.outputs.result }}
-
-      - name: "Create integration test"
-        id: create-test
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INSTA_UPDATE: "no"
-          TMPDIR: ${{ runner.temp }}
-          UV_CACHE_DIR: ${{ runner.temp }}/uv-create-test-cache
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.169.0"
-          codex-home: "agents/codex"
-          model: gpt-6.2-sol
-          effort: high
-          permission-profile: "create-bug-test"
-          safety-strategy: drop-sudo
-          allow-users: "*"
-          prompt-file: "agents/prompts/create-bug-test.md"
-          output-schema-file: "agents/schemas/create-bug-test.json"
-
-      - name: "Commit integration test"
-        id: commit-test
-        run: |
-          # codex-action rewrites its tracked config to configure the Responses API proxy.
-          git restore -- agents/codex/config.toml
-          git add -- crates/uv/tests crates/uv-client/tests/it
-
-          if [ -n "$(git ls-files --others --exclude-standard)" ] || ! git diff --quiet; then
-            echo "Codex changed files outside the integration-test directories."
-            git status --short
-            exit 1
-          fi
-
-          if git diff --cached --quiet; then
-            if [ "$CREATE_TEST_OUTCOME" != "not_created" ]; then
-              echo "Codex reported an integration test was created, but the checkout is unchanged."
-              exit 1
-            fi
-            echo "Codex did not create a suitable integration test."
-            echo "created=false" >> "$GITHUB_OUTPUT"
-            {
-              printf '%s\n\n' '### Integration test not created'
-              printf '%s\n' "$CREATE_TEST_SUMMARY"
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          if [ "$CREATE_TEST_OUTCOME" != "created" ]; then
-            echo "Codex changed integration-test files, but reported that no test was created."
-            exit 1
-          fi
-
-          git diff --cached --check
-          git \
-            -c core.hooksPath=/dev/null \
-            -c user.name="github-actions[bot]" \
-            -c user.email="github-actions[bot]@users.noreply.github.com" \
-            commit --message "Add regression test"
-
-          git -c core.hooksPath=/dev/null bundle create \
-            "$RUNNER_TEMP/regression-test.bundle" "$GITHUB_SHA..HEAD"
-          echo "created=true" >> "$GITHUB_OUTPUT"
-        env:
-          CREATE_TEST_OUTCOME: ${{ fromJSON(steps.create-test.outputs.final-message).outcome }}
-          CREATE_TEST_SUMMARY: ${{ fromJSON(steps.create-test.outputs.final-message).summary }}
-
-      - name: "Upload regression test"
-        id: upload-test
-        if: steps.commit-test.outputs.created == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: regression-test-${{ needs.reproduce.outputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/regression-test.bundle
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+    uses: $/.github/workflows/codex-create-integration-test.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      issue: ${{ inputs.issue }}
+      runner: ${{ inputs.runner }}
+      issue-number: ${{ needs.reproduce.outputs.issue-number }}
+      reproduction-result: ${{ needs.reproduce.outputs.result }}
 
   publish-integration-test:
     needs: [reproduce, create-integration-test]
@@ -427,7 +254,7 @@ jobs:
 
       - name: "Get uv-dev token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fetch latest python-build-standalone tag
-latest_tag=$(curl -fsSL -H "Accept: application/json" https://github.com/astral-sh/python-build-standalone/releases/latest | jaq -r .tag_name)
+# GitHub can publish a release before it appears in the download index. Use the
+# newest python-build-standalone build selected by fetch-download-metadata.py.
+latest_tag=$(jaq -r '
+  [
+    .[]
+    | select(.url | startswith("https://github.com/astral-sh/python-build-standalone/releases/download/"))
+    | .build
+  ] | max
+' ../uv-python-managed/download-metadata.json)
 
-# Validate we got a tag name back
-if [[ -z "${latest_tag}" ]]; then
-  echo "Error: Failed to fetch the latest tag from astral-sh/python-build-standalone." >&2
+if [[ ! ${latest_tag} =~ ^[0-9]{8}$ ]]; then
+  echo "Error: Expected a python-build-standalone build date in download-metadata.json." >&2
   exit 1
 fi
 

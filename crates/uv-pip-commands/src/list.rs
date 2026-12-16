@@ -25,7 +25,8 @@ use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_python_discovery::find_environment;
 use uv_python_types::{
-    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
+    SystemPythonRequest, Target,
 };
 use uv_resolver::{ExcludeNewer, Prerelease};
 
@@ -52,7 +53,7 @@ pub async fn pip_list(
     exclude_newer: ExcludeNewer,
     dependency_metadata: &DependencyMetadata,
     python: Option<&str>,
-    system: bool,
+    system: SystemPythonRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     cache: &Cache,
@@ -203,7 +204,7 @@ pub async fn pip_list(
                 })
                 .collect_vec();
             let output = serde_json::to_string(&rows)?;
-            writeln!(printer.stdout_important(), "{output}")?;
+            printer.write_json(&output)?;
         }
         ListFormat::Columns if results.is_empty() => {}
         ListFormat::Columns => {

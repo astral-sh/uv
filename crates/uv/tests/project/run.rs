@@ -8,8 +8,11 @@ use insta::assert_snapshot;
 use predicates::{prelude::predicate, str::contains};
 use serde_json::json;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
-use uv_python_discovery::PYTHON_VERSION_FILENAME;
+use uv_cache::Cache;
+use uv_python_discovery::{PYTHON_VERSION_FILENAME, ProjectEnvironmentCache};
 use uv_static::EnvVars;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -404,7 +407,7 @@ fn run_pep723_script() -> Result<()> {
 
     // Running a script with `--locked` should error.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
     ");
@@ -522,10 +525,10 @@ fn run_pep723_script_empty_dependency() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: TOML parse error at line 2, column 17
-      |
-    2 | dependencies = [""]
-      |                 ^^
-    Empty field is not allowed for PEP508
+             |
+           2 | dependencies = [""]
+             |                 ^^
+           Empty field is not allowed for PEP508
     "#);
 
     Ok(())
@@ -852,6 +855,36 @@ fn run_pep723_script_index() -> Result<()> {
     Ok(())
 }
 
+/// An unlocked script can only reference indexes declared in its metadata or on the CLI.
+#[test]
+fn run_pep723_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    context.temp_dir.child("main.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = ["iniconfig"]
+        #
+        # [tool.uv.sources]
+        # iniconfig = { index = "private" }
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run().arg("--script").arg("main.py"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `iniconfig` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
+    ");
+
+    Ok(())
+}
+
 /// Run a PEP 723-compatible script with a relative index and pinned and unpinned dependencies.
 #[test]
 fn run_pep723_script_relative_index() -> Result<()> {
@@ -1152,11 +1185,17 @@ fn run_pep723_script_lock() -> Result<()> {
        "#
     })?;
 
-    // Without a lockfile, running with `--locked` should error.
+    // Both flags require an existing script lockfile.
     uv_snapshot!(context.filters(), context.run().arg("--locked").arg("main.py"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Unable to find lockfile for Python script, but `--locked` was provided. To create a lockfile, run `uv lock --script`.
+    ");
+
+    uv_snapshot!(context.filters(), context.run().arg("--frozen").arg("main.py"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Unable to find lockfile for Python script, but `--frozen` was provided. To create a lockfile, run `uv lock --script`.
     ");
 
     // Explicitly lock the script.
@@ -1239,7 +1278,7 @@ fn run_pep723_script_lock() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 3 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `main.py.lock` needs to be updated, but `--locked` was provided.
       cause: Requirements changed from `iniconfig` to `anyio`
 
     hint: To update the lockfile, run `uv lock`.
@@ -1726,6 +1765,7 @@ fn run_with_pyvenv_cfg_file() -> Result<()> {
     implementation = CPython
     uv = [UV_VERSION]
     version_info = 3.12.[X]
+    python-version = 3.12
     include-system-site-packages = false
     extends-environment = [PARENT_VENV]/
 
@@ -3120,6 +3160,7 @@ fn run_requirements_txt_arguments() -> Result<()> {
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str(indoc! { r"
         --index-url https://test.pypi.org/simple
+        --only-binary :all:
         idna
         "
     })?;
@@ -3132,7 +3173,10 @@ fn run_requirements_txt_arguments() -> Result<()> {
     Installed 2 packages in [TIME]
      + foo==1.0.0 (from file://[TEMP_DIR]/)
      + typing-extensions==4.10.0
-    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file.
+    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
+    warning: Ignoring `--only-binary` setting from requirements file
+      hint: Pass `--no-build` on the command line or set `no-build` in `uv.toml` or `pyproject.toml`
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -3266,7 +3310,8 @@ fn run_from_directory() -> Result<()> {
     3.12.[X]
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: [PROJECT_VENV]/
     Resolved 1 package in [TIME]
@@ -3279,7 +3324,8 @@ fn run_from_directory() -> Result<()> {
     uv_snapshot!(filters.clone(), context.run().arg("--project").arg("project").arg("./project/main.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: [PROJECT_VENV]/
     Resolved 1 package in [TIME]
@@ -3295,7 +3341,8 @@ fn run_from_directory() -> Result<()> {
     3.12.[X]
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -3307,7 +3354,8 @@ fn run_from_directory() -> Result<()> {
     uv_snapshot!(filters.clone(), context.run().arg("--directory").arg("project").arg("./main.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -3319,7 +3367,8 @@ fn run_from_directory() -> Result<()> {
     uv_snapshot!(filters.clone(), context.run().arg("--directory").arg("project").arg("./project/main.py"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -3347,7 +3396,8 @@ fn run_from_directory() -> Result<()> {
     3.10.[X]
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=.venv` does not match the project environment path `[PROJECT_VENV]/` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.10.[X] interpreter at: [PYTHON-3.10]
     Creating virtual environment at: [PROJECT_VENV]/
     Resolved 1 package in [TIME]
@@ -3362,7 +3412,8 @@ fn run_from_directory() -> Result<()> {
     3.10.[X]
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.10.[X] interpreter at: [PYTHON-3.10]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -3796,7 +3847,8 @@ fn run_isolated_incompatible_python() -> Result<()> {
     ----- stderr -----
     Using CPython 3.9.[X] interpreter at: [PYTHON-3.9]
     error: The Python request from `.python-version` resolved to Python 3.9.[X], which is incompatible with the project's Python requirement: `>=3.12` (from `project.requires-python`)
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+
+    hint: Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     // ...even if `--isolated` is provided.
@@ -3804,7 +3856,8 @@ fn run_isolated_incompatible_python() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: The Python request from `.python-version` resolved to Python 3.9.[X], which is incompatible with the project's Python requirement: `>=3.12` (from `project.requires-python`)
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+
+    hint: Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     Ok(())
@@ -4538,7 +4591,8 @@ fn run_active_project_environment() -> Result<()> {
     Python 3.11.[X]
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
     Creating virtual environment at: .venv
     Resolved 2 packages in [TIME]
@@ -4886,7 +4940,8 @@ fn run_remote_pep723_script_with_nonexistent_ssl_cert_file() {
         .env(EnvVars::UV_HTTP_RETRIES, "0")
         .env_remove(EnvVars::SSL_CERT_DIR)
         .env_remove(EnvVars::UV_NATIVE_TLS)
-        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
     exit_code: 2 (failure)
     ----- stderr -----
     warning: Invalid `SSL_CERT_FILE`. Path does not exist: [TEMP_DIR]/missing.pem. No default certificates will be trusted.
@@ -5787,9 +5842,9 @@ fn run_groups_include_requires_python() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Found conflicting Python requirements:
-    - project: >=3.11
-    - project:bar: >=3.13
-    - project:dev: >=3.12, <3.13
+           - project: >=3.11
+           - project:bar: >=3.13
+           - project:dev: >=3.12, <3.13
     ");
 
     // Explicitly requesting an out-of-range python fails
@@ -8005,6 +8060,7 @@ fn run_centralized_environment_no_sync_uses_incompatible_python() -> Result<()> 
         .write_str(&context.read("pyproject.toml").replace(">=3.11", ">=3.13"))?;
 
     uv_snapshot!(context.filters(), context.run()
+        .env_remove(EnvVars::VIRTUAL_ENV)
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")
@@ -8047,6 +8103,12 @@ fn run_centralized_environment_path_file() -> Result<()> {
         .assert()
         .success();
 
+    // Exercise the redirect fallback used by projects without a recorded cache selection.
+    let cache = Cache::from_path(context.cache_dir.path());
+    let current =
+        ProjectEnvironmentCache::new(context.temp_dir.path(), Some("project"), &cache).current();
+    fs_err::remove_file(current.path())?;
+
     // Point the path file at an environment outside the centralized store.
     let environment = context.temp_dir.child(".venv");
     uv_fs::remove_virtualenv(environment.path())?;
@@ -8063,6 +8125,7 @@ fn run_centralized_environment_path_file() -> Result<()> {
 
     // Like a directory link, use the path file's interpreter to select the cached environment.
     uv_snapshot!(context.filters(), context.run()
+        .env(EnvVars::VIRTUAL_ENV, external.path())
         .arg("--preview-features")
         .arg("centralized-project-envs")
         .arg("--no-sync")
@@ -8078,5 +8141,42 @@ fn run_centralized_environment_path_file() -> Result<()> {
     ----- stderr -----
     warning: Using incompatible environment (`project-cp3.12.[X]-[HASH]`) due to `--no-sync` (The project environment's Python version does not satisfy the request: `Python 3.11`)
     "#);
+    Ok(())
+}
+
+/// `uv run` must wait for a child that handles Ctrl+Break, then return the child's exit status.
+#[test]
+#[cfg(windows)]
+fn run_waits_for_child_after_ctrl_break() -> Result<()> {
+    // Ctrl+Break reaches every process on a console, so `uv` needs a console of its own.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let context = uv_test::test_context!("3.12");
+
+    let test_script = context.temp_dir.child("main.py");
+    test_script.write_str(indoc! { r#"
+        import os, signal, sys, time
+
+        received = []
+        signal.signal(signal.SIGBREAK, lambda *_: received.append(True))
+        os.kill(0, signal.CTRL_BREAK_EVENT)
+        while not received:
+            time.sleep(0.01)
+
+        # Give `uv` the chance to exit early.
+        time.sleep(0.5)
+        print("cleanup complete", flush=True)
+        sys.exit(42)
+    "#})?;
+
+    let mut command = context.run();
+    command.arg("main.py").creation_flags(CREATE_NO_WINDOW);
+
+    uv_snapshot!(context.filters(), command, @"
+    exit_code: 42 (failure)
+    ----- stdout -----
+    cleanup complete
+    ");
+
     Ok(())
 }

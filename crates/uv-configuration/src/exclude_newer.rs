@@ -7,7 +7,9 @@ use std::{
 use jiff::Timestamp;
 use rustc_hash::FxHashSet;
 use serde::ser::SerializeMap;
-use uv_distribution_types::{ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue};
+use uv_distribution_types::{
+    ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, IndexLocations,
+};
 use uv_normalize::PackageName;
 use uv_preview::PreviewFeature;
 use uv_warnings::warn_user_once;
@@ -31,16 +33,8 @@ pub enum ExcludeNewerValueChange {
     SpanAdded(ExcludeNewerSpan),
     /// A relative span was removed
     SpanRemoved,
-    /// A relative span is present and the timestamp changed
-    RelativeTimestampChanged(Timestamp, Timestamp, ExcludeNewerSpan),
-    /// The timestamp changed and a relative span is not present
+    /// An absolute timestamp moved earlier
     AbsoluteTimestampChanged(Timestamp, Timestamp),
-}
-
-impl ExcludeNewerValueChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        matches!(self, Self::RelativeTimestampChanged(_, _, _))
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerValueChange {
@@ -55,12 +49,6 @@ impl std::fmt::Display for ExcludeNewerValueChange {
             Self::SpanRemoved => {
                 write!(f, "Exclude-newer span removed")
             }
-            Self::RelativeTimestampChanged(old, new, span) => {
-                write!(
-                    f,
-                    "Exclude-newer timestamp calculated from `{span}` changed from `{old}` to `{new}`"
-                )
-            }
             Self::AbsoluteTimestampChanged(old, new) => {
                 write!(f, "Exclude-newer timestamp changed from `{old}` to `{new}`")
             }
@@ -74,17 +62,6 @@ pub enum ExcludeNewerChange {
     GlobalAdded(ExcludeNewerValue),
     GlobalRemoved,
     Package(ExcludeNewerPackageChange),
-}
-
-impl ExcludeNewerChange {
-    /// Whether the change is due to a change in a relative timestamp.
-    pub fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::GlobalChanged(change) => change.is_relative_timestamp_change(),
-            Self::GlobalAdded(_) | Self::GlobalRemoved => false,
-            Self::Package(change) => change.is_relative_timestamp_change(),
-        }
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerChange {
@@ -109,15 +86,6 @@ pub enum ExcludeNewerPackageChange {
     PackageAdded(PackageName, ExcludeNewerOverride),
     PackageRemoved(PackageName),
     PackageChanged(PackageName, Box<ExcludeNewerOverrideChange>),
-}
-
-impl ExcludeNewerPackageChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::PackageAdded(_, _) | Self::PackageRemoved(_) => false,
-            Self::PackageChanged(_, change) => change.is_relative_timestamp_change(),
-        }
-    }
 }
 
 impl std::fmt::Display for ExcludeNewerPackageChange {
@@ -151,13 +119,6 @@ fn compare_exclude_newer_value(
         (Some(self_span), Some(other_span)) if self_span != other_span => Some(
             ExcludeNewerValueChange::SpanChanged(*self_span, *other_span),
         ),
-        (Some(_), Some(span)) if this.timestamp() != other.timestamp() => {
-            Some(ExcludeNewerValueChange::RelativeTimestampChanged(
-                this.timestamp(),
-                other.timestamp(),
-                *span,
-            ))
-        }
         (None, None) if other.timestamp() < this.timestamp() => Some(
             ExcludeNewerValueChange::AbsoluteTimestampChanged(this.timestamp(), other.timestamp()),
         ),
@@ -262,15 +223,6 @@ pub enum ExcludeNewerOverrideChange {
     TimestampChanged(ExcludeNewerValueChange),
 }
 
-impl ExcludeNewerOverrideChange {
-    fn is_relative_timestamp_change(&self) -> bool {
-        match self {
-            Self::Enabled { .. } => false,
-            Self::TimestampChanged(change) => change.is_relative_timestamp_change(),
-        }
-    }
-}
-
 impl std::fmt::Display for ExcludeNewerOverrideChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -337,9 +289,13 @@ impl ExcludeNewerPackage {
         self.0.is_empty()
     }
 
-    fn compare(&self, other: &Self) -> Option<ExcludeNewerPackageChange> {
+    fn compare(
+        &self,
+        other: &ExcludeNewer,
+        indexes: &IndexLocations,
+    ) -> Option<ExcludeNewerPackageChange> {
         for (package, setting) in self {
-            match (setting, other.get(package)) {
+            match (setting, other.package.get(package)) {
                 (
                     ExcludeNewerOverride::Enabled(self_timestamp),
                     Some(ExcludeNewerOverride::Enabled(other_timestamp)),
@@ -366,13 +322,15 @@ impl ExcludeNewerPackage {
                     ));
                 }
                 (ExcludeNewerOverride::Disabled, Some(ExcludeNewerOverride::Disabled)) => {}
+                (ExcludeNewerOverride::Enabled(locked), None)
+                    if other.covers_package_cutoff(package, locked, indexes) => {}
                 (_, None) => {
                     return Some(ExcludeNewerPackageChange::PackageRemoved(package.clone()));
                 }
             }
         }
 
-        for (package, value) in other {
+        for (package, value) in &other.package {
             if !self.contains_key(package)
                 && let ExcludeNewerOverride::Enabled(_) = value
             {
@@ -500,17 +458,50 @@ impl ExcludeNewer {
         }
     }
 
+    /// Return whether the global cutoff and every enabled index cutoff for `package` are at
+    /// least as late as `locked`. All of these cutoffs must be absolute.
+    fn covers_package_cutoff(
+        &self,
+        package: &PackageName,
+        locked: &ExcludeNewerValue,
+        indexes: &IndexLocations,
+    ) -> bool {
+        let Some(global) = &self.global else {
+            return false;
+        };
+        if locked.span().is_some() || compare_exclude_newer_value(locked, global).is_some() {
+            return false;
+        }
+
+        // Backtracking can consult indexes absent from the final resolution. Check every
+        // known index using the same URL-based precedence as the resolver.
+        indexes
+            .known_indexes()
+            .filter_map(|index| indexes.exclude_newer_for(index.url(), package))
+            .all(|setting| match setting {
+                ExcludeNewerOverride::Disabled => true,
+                ExcludeNewerOverride::Enabled(cutoff) => {
+                    compare_exclude_newer_value(locked, cutoff).is_none()
+                }
+            })
+    }
+
     /// Compare against current configuration when deciding whether a lockfile may be reused.
+    ///
+    /// Relative cutoffs are compared by span since their timestamps depend on the current time,
+    /// which can advance while we are performing comparisons. If the span is unchanged, we apply
+    /// the updated cutoff the next time we resolve.
     ///
     /// A later absolute timestamp permits every artifact in an existing lockfile, so it does not
     /// invalidate that lockfile. It will be recorded when another change triggers a resolution.
-    pub fn compare(&self, other: &Self) -> Option<ExcludeNewerChange> {
+    ///
+    /// Removing a package override can expose a stricter index cutoff. We check the cutoff for
+    /// the package on each known index before treating the override as redundant.
+    pub fn compare(&self, other: &Self, indexes: &IndexLocations) -> Option<ExcludeNewerChange> {
         match (&self.global, &other.global) {
             (Some(self_global), Some(other_global)) => {
                 if let Some(change) = compare_exclude_newer_value(self_global, other_global) {
-                    if !change.is_relative_timestamp_change() {
-                        return Some(ExcludeNewerChange::GlobalChanged(change));
-                    }
+                    return Some(ExcludeNewerChange::GlobalChanged(change));
                 }
             }
             (None, Some(global)) => {
@@ -520,7 +511,7 @@ impl ExcludeNewer {
             (None, None) => (),
         }
         self.package
-            .compare(&other.package)
+            .compare(other, indexes)
             .map(ExcludeNewerChange::Package)
     }
 }

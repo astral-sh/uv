@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder};
+use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder, TlsCaStores};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
 use uv_redacted::SafeUrl;
@@ -251,7 +251,7 @@ impl TestClient {
             let base = BaseClientBuilder::default()
                 .retries(0)
                 .no_retry_delay(true)
-                .with_system_certs(system_certs);
+                .with_tls_ca_stores(TlsCaStores::from_system_certs(system_certs));
             let base = if let Some(certificates) = Certificates::from_env() {
                 base.custom_certificates(certificates)
             } else {
@@ -277,7 +277,7 @@ impl TestClient {
             )
             .unwrap();
             assert_eq!(
-                rendered.contains("Consider enabling use of system TLS certificates"),
+                rendered.contains("--tls-ca-store system"),
                 expected_hint,
                 "unexpected system certificate hint in {rendered:?} for {error:?}"
             );
@@ -351,6 +351,7 @@ impl TestClient {
         let mut vars: Vec<(&'static str, Option<&str>)> = vec![
             (EnvVars::UV_NATIVE_TLS, None),
             (EnvVars::UV_SYSTEM_CERTS, None),
+            (EnvVars::UV_TLS_CA_STORE, None),
             (EnvVars::SSL_CERT_FILE, None),
             (EnvVars::SSL_CERT_DIR, None),
             (EnvVars::SSL_CLIENT_CERT, None),
@@ -469,7 +470,7 @@ async fn send_request_to_with_cert(
     let base = BaseClientBuilder::default()
         .retries(retries)
         .no_retry_delay(true)
-        .with_system_certs(system_certs);
+        .with_tls_ca_stores(TlsCaStores::from_system_certs(system_certs));
     let base = if let Some(certificates) = custom_certificates {
         base.custom_certificates(certificates)
     } else {
@@ -521,6 +522,30 @@ async fn send_tls_alert(stream: &mut TcpStream, alert_description: u8) -> Result
 async fn test_no_custom_certs_rejects_self_signed() -> Result<()> {
     let cert = TestCertificate::new()?;
     client().expect_https_connect_fails(&cert).await;
+    Ok(())
+}
+
+/// A client shared by a registry and a signing service must check each destination separately.
+#[tokio::test]
+async fn test_insecure_host_is_scoped_to_each_request() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let (registry_task, registry) = start_https_user_agent_server(&cert.server).await?;
+    let (signer_task, signer) = start_https_user_agent_server(&cert.server).await?;
+    let client = BaseClientBuilder::default()
+        .allow_insecure_host(vec![registry.to_string().parse()?])
+        .build()?
+        .for_all_hosts();
+
+    client
+        .get(format!("https://{registry}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    registry_task.await??;
+
+    let response = client.get(format!("https://{signer}")).send().await;
+    assert_fatal_reqwest_error(&response);
+    let _ = signer_task.await;
     Ok(())
 }
 
@@ -595,7 +620,7 @@ async fn test_non_certificate_tls_errors_are_retried() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_tls_failure_suggests_system_certs_only_for_webpki_roots() -> Result<()> {
+async fn test_tls_failure_suggests_system_certs_only_for_bundled_roots() -> Result<()> {
     let cert = TestCertificate::new()?;
     let custom_cert = TestCertificate::new()?;
     client()
@@ -983,5 +1008,46 @@ async fn test_system_certs_with_ssl_cert_dir_replaces_system_roots() -> Result<(
         .ssl_cert_dir(dir.path())
         .expect_https_connect_fails_for_host("pypi.org")
         .await;
+    Ok(())
+}
+
+/// Point Linux's platform verifier at a private CA. Constructing the client directly
+/// bypasses uv's custom certificate override, so only the bundled roots can verify PyPI.
+#[cfg(all(target_os = "linux", feature = "test-pypi"))]
+#[tokio::test]
+async fn test_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let settings = client().ssl_cert_file(&cert.trust_path);
+    async_with_vars(settings.ssl_vars(), async {
+        let builder = BaseClientBuilder::default().with_tls_ca_stores(TlsCaStores::System);
+        let pypi = SafeUrl::from_str("https://pypi.org/")?;
+        let system = builder.build()?;
+        assert_fatal_reqwest_error(&system.for_host(&pypi).get(pypi.clone()).send().await);
+
+        let client = builder
+            .with_tls_ca_stores(TlsCaStores::SystemAndBundled)
+            .build()?;
+        let (server_task, addr) = start_https_user_agent_server(&cert.server).await?;
+        let url = SafeUrl::from_str(&format!("https://{addr}"))?;
+        client.for_host(&url).get(url.clone()).send().await?;
+        server_task.await??;
+
+        client.for_host(&pypi).get(pypi.clone()).send().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A custom CA replaces both sources even when they are explicitly enabled.
+#[cfg(feature = "test-pypi")]
+#[tokio::test]
+async fn test_custom_certs_replace_system_and_bundled_certs() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let client = BaseClientBuilder::default()
+        .with_tls_ca_stores(TlsCaStores::SystemAndBundled)
+        .custom_certificates(Certificates::from_file(&cert.trust_path)?)
+        .build()?;
+    let url = SafeUrl::from_str("https://pypi.org/")?;
+    assert_fatal_reqwest_error(&client.for_host(&url).get(url.clone()).send().await);
     Ok(())
 }

@@ -1,9 +1,18 @@
+use crate::upgrade::ToolUpgradeError;
 use uv_command_support::UvError;
 use uv_environment_operations::EnvironmentError;
 
-/// A failure while finding or creating an environment for a tool invocation.
+/// A failure while finding, creating, or updating a tool environment.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ToolError {
+    #[error(transparent)]
+    Upgrade(#[from] ToolUpgradeError),
+    #[error(transparent)]
+    IndexSettings(#[from] uv_settings::IndexSettingsError),
+    #[error(transparent)]
+    HashStrategy(#[from] uv_types::HashStrategyError),
+    #[error(transparent)]
+    Plan(#[from] uv_installer::PlanError),
     #[error(transparent)]
     Environment(#[from] EnvironmentError),
     #[error(transparent)]
@@ -47,6 +56,8 @@ impl From<uv_resolve_operations::Error> for ToolError {
 impl From<ToolError> for UvError {
     fn from(error: ToolError) -> Self {
         match error {
+            ToolError::HashStrategy(error) => Self::from(uv_install_operations::Error::Hash(error)),
+            ToolError::Upgrade(error) => Self::user(error),
             ToolError::Environment(error) => Self::from(error),
             ToolError::Resolve(error) => Self::from(*error),
             ToolError::Requirements(error) => {
@@ -54,11 +65,13 @@ impl From<ToolError> for UvError {
             }
             ToolError::Python(error) => Self::unexpected((*error).into()),
             ToolError::Client(error) => Self::unexpected(error.into()),
+            ToolError::Anyhow(error) => Self::unexpected(error),
             error @ (ToolError::Tool(_)
+            | ToolError::IndexSettings(_)
+            | ToolError::Plan(_)
             | ToolError::ClientBuild(_)
             | ToolError::Tags(_)
-            | ToolError::Io(_)
-            | ToolError::Anyhow(_)) => Self::unexpected(error.into()),
+            | ToolError::Io(_)) => Self::unexpected(error.into()),
         }
     }
 }

@@ -46,7 +46,7 @@ pub async fn uninstall(
     let _lock = installations.lock().await?;
 
     // Perform the uninstallation.
-    do_uninstall(&installations, targets, all, printer).await?;
+    let status = do_uninstall(&installations, targets, all, printer).await?;
 
     // Clean up any empty directories.
     if uv_fs::directories(installations.root())?.all(|path| uv_fs::is_temporary(&path)) {
@@ -70,7 +70,7 @@ pub async fn uninstall(
         }
     }
 
-    Ok(ExitStatus::Success)
+    Ok(status)
 }
 
 /// Perform the uninstallation of managed Python installations.
@@ -133,7 +133,7 @@ async fn do_uninstall(
 
             if matches!(requests.as_slice(), [PythonRequest::Default]) {
                 writeln!(printer.stderr(), "No Python installations found")?;
-                return Ok(ExitStatus::Failure);
+                return Ok(ExitStatus::Success);
             }
 
             writeln!(
@@ -149,7 +149,7 @@ async fn do_uninstall(
             printer.stderr(),
             "No Python installations found matching the requests"
         )?;
-        return Ok(ExitStatus::Failure);
+        return Ok(ExitStatus::Success);
     }
 
     // Remove registry entries first, so we don't have dangling entries between the file removal

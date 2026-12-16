@@ -614,7 +614,7 @@ pub async fn rename_with_retry(
         let from = from.as_ref();
         let to = to.as_ref();
 
-        let rename = async || fs_err::rename(from, to);
+        let rename = || fs_err::tokio::rename(from, to);
 
         rename
             .retry(backoff_file_move())
@@ -708,91 +708,40 @@ async fn persist_with_retry(
 ) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
-        use backon::Retryable;
         // On Windows, antivirus software can lock files temporarily, making them inaccessible.
         // This is most common for DLLs, and the common suggestion is to retry the operation with
         // some backoff.
         //
         // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
         let to = to.as_ref();
+        let mut file = from;
+        let mut backoff = backoff_file_move();
 
-        // Ok there's a lot of complex ownership stuff going on here.
-        //
-        // the `NamedTempFile` `persist` method consumes `self`, and returns it back inside
-        // the Error in case of `PersistError`:
-        // https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist
-        // So every time we fail, we need to reset the `NamedTempFile` to try again.
-        //
-        // Every time we (re)try we call this outer closure (`let persist = ...`), so it needs to
-        // be at least a `FnMut` (as opposed to `Fnonce`). However the closure needs to return a
-        // totally owned `Future` (so effectively it returns a `FnOnce`).
-        //
-        // But if the `Future` is totally owned it *necessarily* can't write back the `NamedTempFile`
-        // to somewhere the outer `FnMut` can see using references. So we need to use `Arc`s
-        // with interior mutability (`Mutex`) to have the closure and all the Futures it creates share
-        // a single memory location that the `NamedTempFile` can be shuttled in and out of.
-        //
-        // In spite of the Mutex all of this code will run logically serially, so there shouldn't be a
-        // chance for a race where we try to get the `NamedTempFile` but it's actually None. The code
-        // is just written pedantically/robustly.
-        let from = std::sync::Arc::new(std::sync::Mutex::new(Some(from)));
-        let persist = || {
-            // Turn our by-ref-captured Arc into an owned Arc that the Future can capture by-value
-            let from2 = from.clone();
+        // `persist` takes ownership of the file and returns it on failure so we can retry.
+        loop {
+            let path = to.to_owned();
+            let persist = tokio::task::spawn_blocking(move || file.persist(path).map(drop));
+            let Err(err) = persist.await? else {
+                return Ok(());
+            };
 
-            async move {
-                let maybe_file: Option<NamedTempFile> = from2
-                    .lock()
-                    .map_err(|_| PersistRetryError::LostState)?
-                    .take();
-                if let Some(file) = maybe_file {
-                    file.persist(to).map_err(|err| {
-                        let error_message: String = err.to_string();
-                        // Set back the `NamedTempFile` returned back by the Error
-                        if let Ok(mut guard) = from2.lock() {
-                            *guard = Some(err.file);
-                            PersistRetryError::Persist(error_message)
-                        } else {
-                            PersistRetryError::LostState
-                        }
-                    })
-                } else {
-                    Err(PersistRetryError::LostState)
-                }
-            }
-        };
-
-        let persisted = persist
-            .retry(backoff_file_move())
-            .sleep(tokio::time::sleep)
-            .when(|err| matches!(err, PersistRetryError::Persist(_)))
-            .notify(|err, _dur| {
-                if let PersistRetryError::Persist(error_message) = err {
-                    warn!(
-                        "Retrying to persist temporary file to `{}`: {}",
-                        to.display(),
-                        error_message,
-                    );
-                }
-            })
-            .await;
-
-        match persisted {
-            Ok(_) => Ok(()),
-            Err(PersistRetryError::Persist(error_message)) => Err(std::io::Error::other(format!(
-                "Failed to persist temporary file to `{}`: {}",
+            let Some(delay) = backoff.next() else {
+                return Err(io::Error::other(format!(
+                    "Failed to persist temporary file to `{}`: {err}",
+                    to.display(),
+                )));
+            };
+            warn!(
+                "Retrying to persist temporary file to `{}`: {err}",
                 to.display(),
-                error_message,
-            ))),
-            Err(PersistRetryError::LostState) => Err(std::io::Error::other(format!(
-                "Failed to retrieve temporary file while trying to persist to `{}`",
-                to.display()
-            ))),
+            );
+            file = err.file;
+            tokio::time::sleep(delay).await;
         }
     }
     #[cfg(not(windows))]
     {
-        async { fs_err::rename(from, to) }.await
+        fs_err::tokio::rename(from, to).await
     }
 }
 
@@ -969,9 +918,13 @@ pub fn is_virtualenv_base(path: impl AsRef<Path>) -> bool {
     path.as_ref().join("pyvenv.cfg").is_file()
 }
 
-/// Read the path in a `.venv` redirect file (PEP 832), relative to the file's directory.
+/// Read a `.venv` redirect file (PEP 832), resolving relative paths from its physical parent.
 pub fn read_venv_redirect(path: &Path) -> io::Result<PathBuf> {
-    let contents = fs_err::read_to_string(path)?;
+    // Canonicalize now, without checking, to ensure that if we succeed then we avoid a TOCTOU
+    // when reading. Canonicalisation can fail if the result is too long, so we only require it
+    // to succeed when we need it to resolve a relative path.
+    let physical_path = fs_err::canonicalize(path);
+    let contents = fs_err::read_to_string(physical_path.as_deref().unwrap_or(path))?;
     let line = contents
         .strip_suffix("\r\n")
         .or_else(|| contents.strip_suffix('\n'))
@@ -987,7 +940,14 @@ pub fn read_venv_redirect(path: &Path) -> io::Result<PathBuf> {
         ));
     }
 
-    Ok(path.parent().unwrap_or(Path::new("")).join(line))
+    let target = Path::new(line);
+    if target.is_absolute() {
+        return Ok(target.to_path_buf());
+    }
+
+    let mut physical_path = physical_path?;
+    physical_path.pop();
+    Ok(physical_path.simplified().join(target))
 }
 
 /// Whether the error is due to a lock being held.
@@ -1133,6 +1093,8 @@ mod tests {
     #[cfg(all(unix, feature = "tokio"))]
     use std::os::unix::net::UnixListener;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[cfg(all(unix, feature = "tokio"))]
@@ -1150,37 +1112,40 @@ mod tests {
         Ok(())
     }
 
+    #[test_case("other environment"; "no_line_ending")]
+    #[test_case("other environment\n"; "lf")]
+    #[test_case("other environment\r\n"; "crlf")]
+    fn read_venv_redirect_file(contents: &str) -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let directory = tempdir.path().simple_canonicalize()?;
+        let path = directory.join(".venv");
+        fs_err::write(&path, contents)?;
+        assert_eq!(
+            read_venv_redirect(&path)?,
+            directory.join("other environment")
+        );
+        Ok(())
+    }
+
     #[test]
-    fn read_venv_redirect_file() -> io::Result<()> {
+    fn read_venv_redirect_absolute_path() -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let path = tempdir.path().join(".venv");
-        for contents in [
-            "other environment",
-            "other environment\n",
-            "other environment\r\n",
-        ] {
-            fs_err::write(&path, contents)?;
-            assert_eq!(
-                read_venv_redirect(&path)?,
-                tempdir.path().join("other environment")
-            );
-        }
-
         let target = tempdir.path().join("environments/default");
         fs_err::write(&path, format!("{}\n", target.display()))?;
         assert_eq!(read_venv_redirect(&path)?, target);
         Ok(())
     }
 
-    #[test]
-    fn read_venv_redirect_rejects_empty_path() -> io::Result<()> {
+    #[test_case(""; "empty")]
+    #[test_case("\n"; "lf")]
+    #[test_case("\r\n"; "crlf")]
+    fn read_venv_redirect_rejects_empty_path(contents: &str) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let path = tempdir.path().join(".venv");
-        for contents in ["", "\n", "\r\n"] {
-            fs_err::write(&path, contents)?;
-            let error = read_venv_redirect(&path).expect_err("A redirect must contain a path");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        }
+        fs_err::write(&path, contents)?;
+        let error = read_venv_redirect(&path).expect_err("A redirect must contain a path");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 

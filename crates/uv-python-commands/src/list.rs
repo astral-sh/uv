@@ -285,7 +285,7 @@ pub async fn list(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            writeln!(printer.stdout(), "{}", serde_json::to_string(&data)?)?;
+            printer.write_json(&serde_json::to_string(&data)?)?;
         }
         PythonListFormat::Text => {
             // Compute the width of the first column.

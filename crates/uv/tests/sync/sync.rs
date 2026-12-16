@@ -51,6 +51,68 @@ fn sync() -> Result<()> {
     Ok(())
 }
 
+/// Regenerating an unreadable preview lock discards all package hashes and needs a full upgrade.
+#[test]
+fn lockfile_unknown_preview_with_unreadable_packages() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    let locked = indoc! {r#"
+        version = 1
+        requires-preview-features = ["future-feature"]
+        requires-python = ">=3.12"
+        [[package]]
+        name = "project"
+        source = { future-source = "." }
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--refresh"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires an unknown preview feature: `future-feature`
+
+    hint: Upgrade to a version of uv that supports the required preview features, or run `uv sync --refresh --upgrade` to regenerate the lockfile without the locked hashes.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+    context
+        .sync()
+        .args(["--refresh", "--upgrade"])
+        .assert()
+        .success();
+    Ok(())
+}
+
+#[test]
+fn lockfile_requires_disabled_preview() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.lock().assert().success();
+    let stable = context.read("uv.lock");
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        requires-preview-features = ["lock-without-metadata"]
+        {stable}"#})?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile requires preview features that are not enabled: `lock-without-metadata`
+
+    hint: Pass `--preview-features lock-without-metadata` to use this lockfile, or run `uv sync --refresh` to regenerate the lockfile.
+    ");
+    context.sync().arg("--refresh").assert().success();
+    assert_eq!(context.read("uv.lock"), stable);
+    Ok(())
+}
+
 /// Sync a frozen resolution after removing the project manifest.
 #[test]
 fn sync_lockfile_without_manifest() -> Result<()> {
@@ -431,6 +493,7 @@ fn sync_lockfile_workspace_members() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Checked in [TIME]
     "#);
     Ok(())
@@ -889,9 +952,9 @@ fn sync_lockfile_disjoint_group_python_requirements() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Found conflicting Python requirements:
-    - lockfile: >=3.12
-    - root:newer: >=3.13
-    - root:older: <3.13
+           - lockfile: >=3.12
+           - root:newer: >=3.13
+           - root:older: <3.13
     ");
     Ok(())
 }
@@ -1760,7 +1823,7 @@ fn sync_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -1777,6 +1840,7 @@ fn sync_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -1787,6 +1851,7 @@ fn sync_json() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
+        .arg("--preview-features").arg("json-output")
         .arg("--output-format").arg("json"), @r#"
     exit_code: 0 (success)
     ----- stdout -----
@@ -1860,6 +1925,7 @@ fn sync_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     "#);
@@ -1881,6 +1947,7 @@ fn sync_json() -> Result<()> {
         .arg("--output-format").arg("json"), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
       cause: Requirements for `project==0.1.0` changed from `iniconfig` to `iniconfig<2`
@@ -1929,6 +1996,120 @@ fn sync_json() -> Result<()> {
     Ok(())
 }
 
+/// Planned actions describe the same replacements that a full sync performs.
+#[test]
+fn sync_json_planned_replacement() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_keys()
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let project = context.temp_dir.child("pyproject.toml");
+    let marker = context.temp_dir.child(".venv").child("marker");
+    project.write_str("[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.11'\n")?;
+    context
+        .sync()
+        .args(["--offline", "--python", "3.11"])
+        .assert()
+        .success();
+    marker.write_str("original")?;
+    let previous = context.read("uv.lock");
+    project.write_str("[project]\nname = 'demo'\nversion = '2'\nrequires-python = '>=3.12'\n")?;
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--dry-run", "--locked", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 1 (failure)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Python requirement changed from `>=3.11` to `>=3.12`
+
+    hint: To update the lockfile, run `uv lock`.
+    "#);
+    marker.assert("original");
+    assert_eq!(context.read("uv.lock"), previous);
+
+    uv_snapshot!(context.filters(), context.sync().args([
+        "--offline", "--output-format", "json", "--preview-features", "json-output",
+    ]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "replace",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Removed virtual environment at: .venv
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    marker.assert(predicate::path::missing());
+    assert_ne!(context.read("uv.lock"), previous);
+    Ok(())
+}
+
 #[test]
 fn sync_json_check_outdated_environment() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1971,7 +2152,7 @@ fn sync_json_check_outdated_environment() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "check",
+        "action": "update",
         "changes": [
           {
             "name": "iniconfig",
@@ -1988,6 +2169,7 @@ fn sync_json_check_outdated_environment() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 2 packages in [TIME]
     Would download 1 package
     Would install 1 package
@@ -1995,6 +2177,126 @@ fn sync_json_check_outdated_environment() -> Result<()> {
     error: The environment is outdated; run `uv sync` to update the environment
     "#);
 
+    Ok(())
+}
+
+/// A discarded lock still counts as an update, including when planning the write.
+#[test]
+fn sync_json_replaces_unusable_lockfile() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let lock = context.temp_dir.child("uv.lock");
+    let unusable = indoc! {r#"
+        version = 1
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { registry = "https://[invalid/simple" }
+    "#};
+    lock.write_str(unusable)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json", "--dry-run"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": true
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    Would make no changes
+    "#);
+    assert_eq!(fs_err::read_to_string(&lock)?, unusable);
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .args(["--output-format", "json"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    {
+      "schema": {
+        "version": "preview"
+      },
+      "target": "project",
+      "project": {
+        "path": "[TEMP_DIR]/",
+        "workspace": {
+          "path": "[TEMP_DIR]/"
+        }
+      },
+      "sync": {
+        "environment": {
+          "path": "[VENV]/",
+          "python": {
+            "path": "[VENV]/[BIN]/[PYTHON]",
+            "version": "3.12.[X]",
+            "implementation": "cpython"
+          }
+        },
+        "action": "check",
+        "changes": []
+      },
+      "lock": {
+        "path": "[TEMP_DIR]/uv.lock",
+        "action": "update"
+      },
+      "dry_run": false
+    }
+
+    ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: Failed to validate existing lockfile
+      cause: Could not parse absolute URL `https://[invalid/simple` as a valid URL
+      cause: invalid IPv6 address
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    assert_ne!(fs_err::read_to_string(&lock)?, unusable);
     Ok(())
 }
 
@@ -2059,6 +2361,7 @@ fn sync_dry_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 2 packages in [TIME]
     Would download 1 package
@@ -2260,9 +2563,9 @@ fn non_project_group_requires_python() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Found conflicting Python requirements:
-    - member: >=3.11
-    - workspace:docs: >=3.12, <3.13
-    - workspace:lint: >=3.13
+           - member: >=3.11
+           - workspace:docs: >=3.12, <3.13
+           - workspace:lint: >=3.13
     ");
     Ok(())
 }
@@ -2587,6 +2890,35 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+/// Creating an environment requires a sync even when there are no packages to install.
+#[test]
+fn check_missing_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.sync().arg("--check"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Would create project environment at: .venv
+    Resolved 1 package in [TIME]
+    Found up-to-date lockfile at: uv.lock
+    Checked in [TIME]
+    Would make no changes
+    error: The environment is outdated; run `uv sync` to update the environment
+    ");
+    assert!(!context.venv.exists());
+    Ok(())
+}
+
 /// Sync development dependencies in a non-project workspace root.
 #[test]
 fn sync_non_project_dev_dependencies() -> Result<()> {
@@ -2595,8 +2927,8 @@ fn sync_non_project_dev_dependencies() -> Result<()> {
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
         r#"
-        [tool.uv]
-        dev-dependencies = ["anyio>3", "requests[socks]", "typing-extensions ; sys_platform == ''"]
+        [dependency-groups]
+        dev = ["anyio>3", "requests[socks]", "typing-extensions ; sys_platform == ''"]
 
         [tool.uv.workspace]
         members = ["child"]
@@ -3033,10 +3365,10 @@ fn sync_frozen_member_default_groups_python_sources() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: The requested interpreter resolved to Python 3.12.[X], which is incompatible with the project's Python requirement: `>=3.14`.
-    The following requirements in `uv.lock` do not permit this version:
-    - lockfile: >=3.13
-    - member:docs: >=3.14
-    - member:test: >=3.13
+           The following requirements in `uv.lock` do not permit this version:
+           - lockfile: >=3.13
+           - member:docs: >=3.14
+           - member:test: >=3.13
     ");
 
     // A `.python-version` request reports the requirements for the default group.
@@ -3051,10 +3383,11 @@ fn sync_frozen_member_default_groups_python_sources() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: The Python request from `.python-version` resolved to Python 3.12.[X], which is incompatible with the project's Python requirement: `>=3.14`.
-    The following requirements in `uv.lock` do not permit this version:
-    - lockfile: >=3.13
-    - member:docs: >=3.14
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+           The following requirements in `uv.lock` do not permit this version:
+           - lockfile: >=3.13
+           - member:docs: >=3.14
+
+    hint: Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     Ok(())
@@ -3559,7 +3892,6 @@ fn sync_build_isolation_package() -> Result<()> {
              ModuleNotFoundError: No module named 'hatchling'
 
     hint: `source-distribution` was included because `project` (v0.1.0) depends on `source-distribution`
-
     hint: This error likely indicates that `source-distribution` depends on `hatchling`, but doesn't declare it as a build dependency. If `source-distribution` is a first-party package, consider adding `hatchling` to its `build-system.requires`. Otherwise, either add it to your `pyproject.toml` under:
 
     [tool.uv.extra-build-dependencies]
@@ -3639,7 +3971,6 @@ fn sync_build_isolation_package_order() -> Result<()> {
              ModuleNotFoundError: No module named 'hatchling'
 
     hint: `source-distribution` was included because `project` (v0.1.0) depends on `source-distribution`
-
     hint: This error likely indicates that `source-distribution` depends on `hatchling`, but doesn't declare it as a build dependency. If `source-distribution` is a first-party package, consider adding `hatchling` to its `build-system.requires`. Otherwise, either add it to your `pyproject.toml` under:
 
     [tool.uv.extra-build-dependencies]
@@ -3804,7 +4135,6 @@ fn sync_build_isolation_extra() -> Result<()> {
              ModuleNotFoundError: No module named 'hatchling'
 
     hint: `source-distribution` was included because `project[compile]` (v0.1.0) depends on `source-distribution`
-
     hint: This error likely indicates that `source-distribution` depends on `hatchling`, but doesn't declare it as a build dependency. If `source-distribution` is a first-party package, consider adding `hatchling` to its `build-system.requires`. Otherwise, either add it to your `pyproject.toml` under:
 
     [tool.uv.extra-build-dependencies]
@@ -3933,7 +4263,6 @@ fn sync_extra_build_dependencies() -> Result<()> {
              Missing `anyio` module
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4000,7 +4329,6 @@ fn sync_extra_build_dependencies() -> Result<()> {
              Missing `anyio` module
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4066,7 +4394,6 @@ fn sync_extra_build_dependencies() -> Result<()> {
              Found `anyio` module
 
     hint: `bad-child` was included because `parent` (v0.1.0) depends on `bad-child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4254,7 +4581,6 @@ fn sync_extra_build_dependencies_setuptools() -> Result<()> {
              Missing `anyio` module
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4435,7 +4761,6 @@ fn sync_extra_build_dependencies_index() -> Result<()> {
              Expected `anyio` version 3.0 but got 4.3.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4484,7 +4809,6 @@ fn sync_extra_build_dependencies_index() -> Result<()> {
              Expected `anyio` version 4.3 but got 3.5.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4575,7 +4899,6 @@ fn sync_extra_build_dependencies_sources_from_child() -> Result<()> {
              Found system anyio instead of local anyio
 
     hint: `child` was included because `project` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -4643,7 +4966,6 @@ fn sync_build_dependencies_module_error_hints() -> Result<()> {
              ModuleNotFoundError: No module named 'a'
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: This error likely indicates that `child@0.1.0` depends on `a`, but doesn't declare it as a build dependency. If `child` is a first-party package, consider adding `a` to its `build-system.requires`. Otherwise, either add it to your `pyproject.toml` under:
 
     [tool.uv.extra-build-dependencies]
@@ -4704,7 +5026,6 @@ fn sync_build_dependencies_module_error_hints() -> Result<()> {
              ModuleNotFoundError: No module named 'sklearn'
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: This error likely indicates that `child@0.1.0` depends on `scikit-learn`, but doesn't declare it as a build dependency. If `child` is a first-party package, consider adding `scikit-learn` to its `build-system.requires`. Otherwise, either add it to your `pyproject.toml` under:
 
     [tool.uv.extra-build-dependencies]
@@ -4918,8 +5239,8 @@ fn sync_dev() -> Result<()> {
         requires-python = ">=3.12"
         dependencies = ["typing-extensions"]
 
-        [tool.uv]
-        dev-dependencies = ["anyio"]
+        [dependency-groups]
+        dev = ["anyio"]
         "#,
     )?;
 
@@ -4928,7 +5249,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--only-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -4940,7 +5260,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--no-dev"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Prepared 1 package in [TIME]
     Uninstalled 3 packages in [TIME]
@@ -4954,7 +5273,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -4966,7 +5284,6 @@ fn sync_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--no-default-groups"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Resolved 5 packages in [TIME]
     Uninstalled 3 packages in [TIME]
      - anyio==4.3.0
@@ -7297,6 +7614,8 @@ fn no_install_project() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     Ok(())
@@ -7768,6 +8087,45 @@ fn no_install_package() -> Result<()> {
      - project==0.1.0 (from file://[TEMP_DIR]/)
     ");
 
+    Ok(())
+}
+
+/// Platform filtering can leave an excluded package without a locked distribution.
+#[test]
+fn no_install_package_without_artifact() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+    let (filename, wheel) = WheelBuilder::new(&"demo".parse()?, &"1.0".parse()?)
+        .tag("py3-none-win_amd64")
+        .requires(&["child".parse()?])
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"child".parse()?, &"1.0".parse()?).build();
+    wheels.child(filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo; sys_platform == 'linux'"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["wheels"]
+    "#})?;
+
+    context.lock().assert().success();
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--python-platform", "linux", "--no-install-package", "demo"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + child==1.0
+    ");
     Ok(())
 }
 
@@ -8886,7 +9244,8 @@ fn sync_active_project_environment() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::VIRTUAL_ENV, "foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
     Creating virtual environment at: .venv
     Resolved 2 packages in [TIME]
@@ -9059,7 +9418,8 @@ fn sync_active_script_environment() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").env(EnvVars::VIRTUAL_ENV, "foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
@@ -9110,7 +9470,7 @@ fn sync_active_script_environment() -> Result<()> {
         .arg("3.12"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: foo
+    Replacing script environment at: foo
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -9221,7 +9581,9 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored; use `--active` to target the active environment instead
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
+    warning: `VIRTUAL_ENV=foo` does not match the script environment path `[CACHE_DIR]/environments-[VERSION]/script-[HASH]` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -9283,6 +9645,7 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -9331,7 +9694,7 @@ fn sync_active_script_environment_json() -> Result<()> {
             "implementation": "cpython"
           }
         },
-        "action": "update",
+        "action": "replace",
         "changes": [
           {
             "name": "anyio",
@@ -9355,6 +9718,7 @@ fn sync_active_script_environment_json() -> Result<()> {
     }
 
     ----- stderr -----
+    warning: The `--output-format json` option is experimental and the schema may change without warning. Pass `--preview-features json-output` to disable this warning.
     Resolved 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + anyio==4.3.0
@@ -9575,7 +9939,8 @@ fn sync_virtual_env_warning() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::VIRTUAL_ENV, "foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");
@@ -9584,7 +9949,8 @@ fn sync_virtual_env_warning() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::VIRTUAL_ENV, context.temp_dir.join("foo")), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");
@@ -9604,7 +9970,8 @@ fn sync_virtual_env_warning() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::VIRTUAL_ENV, "foo").env(EnvVars::UV_PROJECT_ENVIRONMENT, "bar"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `bar` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `bar` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: bar
     Resolved 2 packages in [TIME]
@@ -9620,7 +9987,8 @@ fn sync_virtual_env_warning() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().env(EnvVars::VIRTUAL_ENV, "foo").env(EnvVars::UV_PROJECT_ENVIRONMENT, "foo").current_dir(&child), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=foo` does not match the project environment path `[TEMP_DIR]/foo` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=foo` does not match the project environment path `[TEMP_DIR]/foo` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 2 packages in [TIME]
     Checked 1 package in [TIME]
     ");
@@ -10626,7 +10994,8 @@ fn sync_scripts_without_build_system() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    warning: Skipping installation of entry points (`project.scripts`) for package `foo` because this project is not packaged; to install entry points, set `tool.uv.package = true` or define a `build-system`
+    warning: Skipping installation of entry points (`project.scripts`) for package `foo` because this project is not packaged
+      hint: To install entry points, set `tool.uv.package = true` or define a `build-system`
     Checked in [TIME]
     ");
 
@@ -10672,7 +11041,8 @@ fn sync_scripts_project_not_packaged() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    warning: Skipping installation of entry points (`project.scripts`) for package `foo` because this project is not packaged; to install entry points, set `tool.uv.package = true` or define a `build-system`
+    warning: Skipping installation of entry points (`project.scripts`) for package `foo` because this project is not packaged
+      hint: To install entry points, set `tool.uv.package = true` or define a `build-system`
     Checked in [TIME]
     ");
 
@@ -10720,7 +11090,8 @@ fn sync_scripts_workspace_member_not_packaged() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
-    warning: Skipping installation of entry points (`project.scripts`) for package `member` because this project is not packaged; to install entry points, set `tool.uv.package = true` or define a `build-system`
+    warning: Skipping installation of entry points (`project.scripts`) for package `member` because this project is not packaged
+      hint: To install entry points, set `tool.uv.package = true` or define a `build-system`
     Checked in [TIME]
     ");
 
@@ -10884,7 +11255,8 @@ fn sync_scripts_required_workspace_member_not_packaged() -> Result<()> {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
-    warning: Skipping installation of entry points (`project.scripts`) for package `member` because this project is not packaged; to install entry points, set `tool.uv.package = true` or define a `build-system`
+    warning: Skipping installation of entry points (`project.scripts`) for package `member` because this project is not packaged
+      hint: To install entry points, set `tool.uv.package = true` or define a `build-system`
     Checked in [TIME]
     ");
 
@@ -11275,8 +11647,8 @@ fn sync_invalid_environment() -> Result<()> {
     ----- stderr -----
     error: Querying Python at `[VENV]/[BIN]/[PYTHON]` failed with exit status exit status: 106
 
-    [stderr]
-    No pyvenv.cfg file
+           [stderr]
+           No pyvenv.cfg file
     ");
 
     // Even if there's no Python executable
@@ -11515,7 +11887,8 @@ fn sync_python_version() -> Result<()> {
     ----- stderr -----
     Using CPython 3.10.[X] interpreter at: [PYTHON-3.10]
     error: The Python request from `.python-version` resolved to Python 3.10.[X], which is incompatible with the project's Python requirement: `>=3.11` (from `project.requires-python`)
-    Use `uv python pin` to update the `.python-version` file to a compatible version
+
+    hint: Use `uv python pin` to update the `.python-version` file to a compatible version
     ");
 
     // Unless the pin file is outside the project, in which case we should just ignore it entirely
@@ -12195,7 +12568,6 @@ fn sync_derivation_chain() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -12250,7 +12622,6 @@ fn sync_derivation_chain_extra() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project[wsgi]` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -12307,7 +12678,6 @@ fn sync_derivation_chain_group() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project:wsgi` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#);
 
@@ -13813,6 +14183,52 @@ fn sync_dry_run_and_locked() -> Result<()> {
     Ok(())
 }
 
+/// A locked dry run reports a version mismatch before planning an install.
+#[test]
+fn sync_dry_run_and_locked_version_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [tool.uv]
+        constraint-dependencies = ["iniconfig==2.0.0"]
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+
+    context.lock().assert().success();
+
+    // Change the constraint in both manifests while leaving iniconfig locked at 2.0.0.
+    pyproject_toml.write_str(&pyproject.replace("iniconfig==2.0.0", "iniconfig<2"))?;
+    let lock = context.read("uv.lock");
+    let old_constraint = r#"constraints = [{ name = "iniconfig", specifier = "==2.0.0" }]"#;
+    assert!(lock.contains(old_constraint));
+    let lock = lock.replace(
+        old_constraint,
+        r#"constraints = [{ name = "iniconfig", specifier = "<2" }]"#,
+    );
+    context.temp_dir.child("uv.lock").write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--locked").arg("--dry-run"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Would use project environment at: .venv
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    assert_eq!(context.read("uv.lock"), lock);
+
+    Ok(())
+}
+
 #[test]
 fn sync_dry_run_and_frozen() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -13951,7 +14367,7 @@ fn sync_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 5 packages in [TIME]
     Prepared 2 packages in [TIME]
     Installed 5 packages in [TIME]
@@ -13964,16 +14380,63 @@ fn sync_script() -> Result<()> {
 
     // `--locked` and `--frozen` should fail with helpful error messages.
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     error: `uv sync --locked` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
+    ");
+
+    Ok(())
+}
+
+/// A frozen sync still lowers the script's extra build dependencies during installation.
+#[test]
+fn sync_frozen_script_index_config_file_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [[index]]
+        name = "private"
+        url = "https://example.com/simple/"
+    "#})?;
+    let script = context.temp_dir.child("script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    context
+        .lock()
+        .arg("--script")
+        .arg("script.py")
+        .assert()
+        .success();
+
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        #
+        # [tool.uv.extra-build-dependencies]
+        # example = ["hatchling"]
+        #
+        # [tool.uv.sources]
+        # hatchling = { index = "private" }
+        # ///
+    "#})?;
+    uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Creating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    error: Package `hatchling` references an undeclared index: `private`
+
+    hint: Index `private` was found in a project-level `uv.toml`. To use it in `tool.uv.sources`, add a `[[tool.uv.index]]` entry to the script's inline metadata
     ");
 
     Ok(())
@@ -13993,7 +14456,7 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
     // Report the missing lockfile before checking the requested Python.
     uv_snapshot!(context.filters(), context.sync()
         .args(["--script", "script.py", "--frozen", "--python", "3.12", "--offline"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
     ");
@@ -14138,7 +14601,7 @@ fn sync_locked_script() -> Result<()> {
     ----- stderr -----
     Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     Resolved 4 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
       cause: Requirements differ; added: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
@@ -14235,10 +14698,10 @@ fn sync_locked_script() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--locked"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Updating script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
+    Replacing script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
     warning: Resolving despite existing lockfile due to fork markers being disjoint with `requires-python`: `python_full_version >= '3.11'` vs `python_full_version >= '3.8' and python_full_version < '3.11'`
     Resolved 6 packages in [TIME]
-    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `script.py.lock` needs to be updated, but `--locked` was provided.
       cause: Locked forks do not cover the required Python versions
 
     hint: To update the lockfile, run `uv lock`.
@@ -16443,7 +16906,6 @@ fn sync_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.1 but got 0.3.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -16502,7 +16964,6 @@ fn sync_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.2 but got 0.1.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 

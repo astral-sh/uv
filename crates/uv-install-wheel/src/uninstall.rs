@@ -11,7 +11,7 @@ use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
 use crate::wheel::read_record;
-use crate::{Error, Layout};
+use crate::{Error, FormatError, Layout};
 
 /// Uninstall the wheel represented by the given `.dist-info` directory.
 pub fn uninstall_wheel(
@@ -31,7 +31,7 @@ pub fn uninstall_wheel(
         let mut record_file = match fs_err::File::open(&record_path) {
             Ok(record_file) => record_file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::MissingRecord(record_path));
+                return Err(FormatError::MissingRecord(record_path).into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -284,7 +284,7 @@ pub fn uninstall_egg(egg_info: &Path, distribution: impl Display) -> Result<Unin
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::MissingTopLevel(top_level_path));
+                return Err(FormatError::MissingTopLevel(top_level_path).into());
             }
             Err(err) => return Err(err.into()),
         }
@@ -366,7 +366,7 @@ pub fn uninstall_legacy_editable(egg_link: &Path) -> Result<Uninstall, Error> {
             let line = line.trim();
             if line.is_empty() { None } else { Some(line) }
         })
-        .ok_or_else(|| Error::InvalidEggLink(egg_link.to_path_buf()))?;
+        .ok_or_else(|| FormatError::InvalidEggLink(egg_link.to_path_buf()))?;
 
     // This comes from `pkg_resources.normalize_path`
     let target_line = normcase(target_line);

@@ -11,7 +11,6 @@ use uv_pypi_types::{
     ConflictItem, ConflictItemRef, ConflictKind, ConflictKindRef, ResolverMarkerEnvironment,
 };
 
-use crate::pubgrub::{PubGrubDependency, PubGrubPackage};
 use crate::resolver::ForkState;
 use crate::universal_marker::{ConflictMarker, UniversalMarker};
 use crate::{PythonRequirement, ResolveError};
@@ -185,8 +184,7 @@ impl ResolverEnvironment {
         }
     }
 
-    /// Returns true if the dependency represented by this forker may be
-    /// included in the given resolver environment.
+    /// Returns true if the conflict item may be included in this resolver environment.
     pub(crate) fn included_by_group(&self, group: ConflictItemRef<'_>) -> bool {
         match self.kind {
             Kind::Specific { .. } => true,
@@ -519,102 +517,6 @@ impl std::fmt::Display for ResolverEnvironment {
     }
 }
 
-/// The different forking possibilities.
-///
-/// Upon seeing a dependency, when determining whether to fork, three
-/// different cases are possible:
-///
-/// 1. Forking cannot be ruled out.
-/// 2. The dependency is excluded by the "parent" fork.
-/// 3. The dependency is unconditional and thus cannot provoke new forks.
-///
-/// This enum encapsulates those possibilities. In the first case, a helper is
-/// returned to help management the nuts and bolts of forking.
-#[derive(Debug)]
-pub(crate) enum ForkingPossibility<'d> {
-    Possible(Forker<'d>),
-    DependencyAlwaysExcluded,
-    NoForkingPossible,
-}
-
-impl<'d> ForkingPossibility<'d> {
-    pub(crate) fn new(env: &ResolverEnvironment, dep: &'d PubGrubDependency) -> Self {
-        let marker = dep.package.marker();
-        if !env.included_by_marker(marker) {
-            ForkingPossibility::DependencyAlwaysExcluded
-        } else if marker.is_true() {
-            ForkingPossibility::NoForkingPossible
-        } else {
-            let forker = Forker {
-                package: &dep.package,
-                marker,
-            };
-            ForkingPossibility::Possible(forker)
-        }
-    }
-}
-
-/// An encapsulation of forking based on a single dependency.
-#[derive(Debug)]
-pub(crate) struct Forker<'d> {
-    package: &'d PubGrubPackage,
-    marker: MarkerTree,
-}
-
-impl Forker<'_> {
-    /// Attempt a fork based on the given resolver environment.
-    ///
-    /// If a fork is possible, then a new forker and at least one new
-    /// resolver environment is returned. In some cases, it is possible for
-    /// more resolver environments to be returned. (For example, when the
-    /// negation of this forker's markers has overlap with the given resolver
-    /// environment.)
-    pub(crate) fn fork(
-        &self,
-        env: &ResolverEnvironment,
-    ) -> Option<(Self, Vec<ResolverEnvironment>)> {
-        if !env.included_by_marker(self.marker) {
-            return None;
-        }
-
-        let Kind::Universal {
-            markers: ref env_marker,
-            ..
-        } = env.kind
-        else {
-            panic!("resolver must be in universal mode for forking")
-        };
-
-        let mut envs = vec![];
-        {
-            let not_marker = self.marker.negate();
-            if !env_marker.is_disjoint(not_marker) {
-                envs.push(env.narrow_environment(not_marker));
-            }
-        }
-        // Note also that we push this one last for historical reasons.
-        // Changing the order of forks can change the output in some
-        // ways. While it's probably fine, we try to avoid changing the
-        // output.
-        envs.push(env.narrow_environment(self.marker));
-
-        let mut remaining_marker = self.marker;
-        remaining_marker = remaining_marker.and(env_marker.negate());
-        let remaining_forker = Forker {
-            package: self.package,
-            marker: remaining_marker,
-        };
-        Some((remaining_forker, envs))
-    }
-
-    /// Returns true if the dependency represented by this forker may be
-    /// included in the given resolver environment.
-    pub(crate) fn included(&self, env: &ResolverEnvironment) -> bool {
-        let marker = self.package.marker();
-        env.included_by_marker(marker)
-    }
-}
-
 /// Fork the resolver based on a `Requires-Python` specifier.
 pub(crate) fn fork_version_by_python_requirement(
     requires_python: &VersionSpecifiers,
@@ -659,8 +561,9 @@ pub(crate) fn fork_version_by_python_requirement(
     envs
 }
 
-/// Fork the resolver based on a marker.
-pub(crate) fn fork_version_by_marker(
+/// Split the environment into the parts matching the marker and its complement, in that order.
+/// Return `None` if either part is empty.
+pub(crate) fn fork_by_marker(
     env: &ResolverEnvironment,
     marker: MarkerTree,
 ) -> Option<(ResolverEnvironment, ResolverEnvironment)> {
@@ -680,26 +583,21 @@ pub(crate) fn fork_version_by_marker(
     //   `python_version >= '3.10' and sys_platform == 'linux'`
     //   `python_version >= '3.10' and sys_platform != 'linux'`
     //
-    // If the marker is disjoint with the current environment, then we should return an empty list.
-    // If the marker complement is disjoint with the current environment, then we should also return
-    // an empty list.
+    // If the marker or its complement is disjoint with the current environment, return `None`.
     //
     // For example, given `python_version >= '3.10' and sys_platform == 'linux'` and the split marker
-    // `sys_platform == 'win32'`, return an empty list, since the following isn't satisfiable:
+    // `sys_platform == 'win32'`, return `None`, since the following isn't satisfiable:
     //
     //   python_version >= '3.10' and sys_platform == 'linux' and sys_platform == 'win32'
-    if env_marker.is_disjoint(marker) {
-        return None;
-    }
-    let with_marker = env.narrow_environment(marker);
-
     let complement = marker.negate();
-    if env_marker.is_disjoint(complement) {
+    if env_marker.is_disjoint(marker) || env_marker.is_disjoint(complement) {
         return None;
     }
-    let without_marker = env.narrow_environment(complement);
 
-    Some((with_marker, without_marker))
+    Some((
+        env.narrow_environment(marker),
+        env.narrow_environment(complement),
+    ))
 }
 
 #[cfg(test)]

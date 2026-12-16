@@ -13,17 +13,16 @@ use uv_cache_key::cache_digest;
 use uv_git_types::{GitOid, GitUrl};
 use uv_redacted::SafeUrl;
 
+use crate::GitHttpSettings;
 use crate::credentials::GIT_STORE;
-use crate::git::{GitDatabase, GitRemote};
+use crate::git::{GIT_LFS, GitDatabase, GitError, GitRemote};
 
 /// A remote Git source that can be checked out locally.
 pub(crate) struct GitSource {
     /// The Git reference from the manifest file.
     git: GitUrl,
-    /// Whether to disable SSL verification.
-    disable_ssl: bool,
-    /// Whether to operate without network connectivity.
-    offline: bool,
+    /// Transport settings for fetching the repository.
+    settings: GitHttpSettings,
     /// The path to the Git source database.
     cache: PathBuf,
     /// The reporter to use for this source.
@@ -31,23 +30,13 @@ pub(crate) struct GitSource {
 }
 
 impl GitSource {
-    /// Initialize a [`GitSource`] with the given Git URL, HTTP client, and cache path.
-    pub(crate) fn new(git: GitUrl, cache: impl Into<PathBuf>, offline: bool) -> Self {
+    /// Initialize a [`GitSource`] with the given Git URL, cache path, and fetch settings.
+    pub(crate) fn new(git: GitUrl, cache: impl Into<PathBuf>, settings: GitHttpSettings) -> Self {
         Self {
             git,
-            disable_ssl: false,
-            offline,
+            settings,
             cache: cache.into(),
             reporter: None,
-        }
-    }
-
-    /// Disable SSL verification for this [`GitSource`].
-    #[must_use]
-    pub(crate) fn dangerous(self) -> Self {
-        Self {
-            disable_ssl: true,
-            ..self
         }
     }
 
@@ -80,7 +69,7 @@ impl GitSource {
         // it easier to short-circuit this in the cases where we do have the commit.
         let (db, actual_rev, maybe_task) = || -> Result<(GitDatabase, GitOid, Option<usize>)> {
             let git_remote = GitRemote::new(remote.clone().into_owned());
-            let maybe_db = git_remote.db_at(&db_path).ok();
+            let maybe_db = git_remote.db_at(&db_path, self.settings).ok();
 
             // If we have a locked revision, and we have a pre-existing database which has that
             // revision, then no update needs to happen.
@@ -113,8 +102,7 @@ impl GitSource {
                 maybe_db,
                 self.git.reference(),
                 self.git.precise(),
-                self.disable_ssl,
-                self.offline,
+                self.settings,
                 lfs_requested,
             )?;
 
@@ -172,8 +160,15 @@ impl Fetch {
         &self.path
     }
 
-    pub fn lfs_ready(&self) -> &bool {
-        &self.lfs_ready
+    /// Check that the checkout contains the requested Git LFS artifacts.
+    pub fn check_lfs(&self) -> Result<(), GitError> {
+        if !self.git.lfs().enabled() || self.lfs_ready {
+            Ok(())
+        } else if GIT_LFS.is_err() {
+            Err(GitError::GitLfsNotFound)
+        } else {
+            Err(GitError::GitLfsNotConfigured)
+        }
     }
 }
 

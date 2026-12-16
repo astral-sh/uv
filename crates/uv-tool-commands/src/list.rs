@@ -15,16 +15,21 @@ use uv_distribution_types::{IndexCapabilities, RequiresPython};
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
 use uv_python_types::LenientImplementationName;
-use uv_settings::{Combine, ResolverInstallerOptions};
+use uv_settings::{Combine, ResolverInstallerOptions, ResolverInstallerSettings};
 use uv_tool::InstalledTools;
 use uv_warnings::warn_user;
 
-use crate::common::combine_tool_options;
 use uv_command_support::ExitStatus;
 use uv_command_support::Printer;
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
-use uv_settings::ResolverInstallerSettings;
+
+fn reinstall_hint(name: &PackageName) -> String {
+    format!(
+        "Run `{}` to reinstall it",
+        format!("uv tool install {name} --reinstall").green()
+    )
+}
 
 /// List installed tools.
 #[expect(clippy::fn_params_excessive_bools)]
@@ -69,10 +74,7 @@ pub async fn list(
     for (name, tool) in tools {
         // Skip invalid tools
         let Ok(tool) = tool else {
-            warn_user!(
-                "Ignoring malformed tool `{name}` (run `{}` to remove)",
-                format!("uv tool uninstall {name}").green()
-            );
+            crate::common::warn_malformed_tool(&name);
             continue;
         };
 
@@ -81,16 +83,13 @@ pub async fn list(
             Ok(Some(env)) => env,
             Ok(None) => {
                 warn_user!(
-                    "Tool `{name}` environment not found (run `{}` to reinstall)",
-                    format!("uv tool install {name} --reinstall").green()
+                    "Tool `{name}` environment not found";
+                    hint: reinstall_hint(&name),
                 );
                 continue;
             }
             Err(e) => {
-                warn_user!(
-                    "{e} (run `{}` to reinstall)",
-                    format!("uv tool install {name} --reinstall").green()
-                );
+                warn_user!("{e}"; hint: reinstall_hint(&name));
                 continue;
             }
         };
@@ -100,10 +99,7 @@ pub async fn list(
             Ok(version) => version,
             Err(e) => {
                 if let uv_tool::Error::EnvironmentError(e) = e {
-                    warn_user!(
-                        "{e} (run `{}` to reinstall)",
-                        format!("uv tool install {name} --reinstall").green()
-                    );
+                    warn_user!("{e}"; hint: reinstall_hint(&name));
                 } else {
                     writeln!(printer.stderr(), "{e}")?;
                 }
@@ -131,9 +127,10 @@ pub async fn list(
                 let filesystem = filesystem.clone();
                 async move {
                     let capabilities = IndexCapabilities::default();
-                    let settings = ResolverInstallerSettings::try_from(args.combine(
-                        combine_tool_options(tool.options().clone().into(), filesystem),
-                    ))?;
+                    let receipt = ResolverInstallerOptions::from(tool.options().clone());
+                    let settings = ResolverInstallerSettings::try_from(
+                        args.combine(receipt.combine(filesystem)),
+                    )?;
                     let interpreter = tool_env.environment().interpreter();
 
                     let client = RegistryClientBuilder::new(

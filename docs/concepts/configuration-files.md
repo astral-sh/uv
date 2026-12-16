@@ -39,8 +39,8 @@ default = true
 !!! note
 
     `uv.toml` files take precedence over `pyproject.toml` files, so if both `uv.toml` and
-    `pyproject.toml` files are present in a directory, configuration will be read from `uv.toml`, and
-    the `[tool.uv]` section in the accompanying `pyproject.toml` will be ignored.
+    `pyproject.toml` files are present in a directory, configuration will be read from `uv.toml`,
+    and the `[tool.uv]` section in the accompanying `pyproject.toml` will be ignored.
 
 uv will also discover `uv.toml` configuration files in the user- and system-level
 [configuration directories](../reference/storage.md#configuration-directories), e.g., user-level
@@ -60,8 +60,10 @@ only the first-discovered file will be used, with XDG taking priority.)
 
 For example, if a string, number, or boolean is present in both the project- and user-level
 configuration tables, the project-level value will be used, and the user-level value will be
-ignored. If an array is present in both tables, the arrays will be concatenated, with the
-project-level settings appearing earlier in the merged array.
+ignored. If an array is present in both tables, the arrays are generally concatenated, with the
+project-level settings appearing earlier in the merged array. For
+[`tls-ca-store`](../reference/settings.md#tls-ca-store), the project selection replaces the entire
+user selection so that uv only trusts the requested stores.
 
 Settings provided via environment variables take precedence over persistent configuration, and
 settings provided via the command line take precedence over both.
@@ -76,6 +78,15 @@ configuration files (e.g., user-level configuration will be ignored).
 ## Settings
 
 See the [settings reference](../reference/settings.md) for an enumeration of the available settings.
+
+When uv finds an unknown key at the top level of `uv.toml` or in `[tool.uv]`, it warns and continues
+to use the settings it recognizes. The same applies to keys in the `pip` and `audit` tables. uv
+still validates the values of known settings, including fields in dependency metadata and source
+entries.
+
+If your project depends on a setting introduced in a newer release, use
+[`required-version`](../reference/settings.md#required-version) to prevent older versions of uv from
+running without it.
 
 ## Environment variable files
 

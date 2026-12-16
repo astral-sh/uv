@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, OutputWriter, Printer, UvError};
+use uv_command_support::{ExitStatus, OutputStyle, OutputWriter, Printer, UvError};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DependencyGroupsWithDefaults, EditableMode,
     ExportFormat, ExtrasSpecification, ExtrasSpecificationWithDefaults, InstallOptions,
@@ -562,9 +562,6 @@ async fn render_export<'output>(
         ));
     }
 
-    // Write the resolved dependencies to the output channel.
-    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file);
-
     // Determine the output format.
     let format = format.unwrap_or_else(|| {
         if output_file
@@ -582,6 +579,12 @@ async fn render_export<'output>(
             ExportFormat::RequirementsTxt
         }
     });
+
+    let style = match format {
+        ExportFormat::RequirementsTxt | ExportFormat::PylockToml => OutputStyle::Styled,
+        ExportFormat::CycloneDX1_5 => OutputStyle::Raw,
+    };
+    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file, style);
 
     // Skip conflict detection for CycloneDX exports, as SBOMs are meant to document all dependencies including conflicts.
     if !matches!(format, ExportFormat::CycloneDX1_5) {

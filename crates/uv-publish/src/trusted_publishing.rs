@@ -1,7 +1,5 @@
 //! Trusted publishing (via OIDC) with GitHub Actions and GitLab CI.
 
-use base64::Engine;
-use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use reqwest::StatusCode;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
@@ -9,6 +7,7 @@ use std::env;
 use std::fmt::Display;
 use thiserror::Error;
 use uv_redacted::{SafeUrl, SafeUrlError};
+use uv_sigstore::SIGSTORE_AUDIENCE;
 use uv_static::EnvVars;
 
 pub(crate) mod pypi;
@@ -28,6 +27,8 @@ pub enum TrustedPublishingError {
     /// publishing outside of something like GitHub Actions or GitLab CI.
     #[error("No OIDC token discovered: are you in a supported trusted publishing environment?")]
     NoToken,
+    #[error("The registry requested the `sigstore` audience, which is reserved for signing")]
+    ReservedAudience,
     #[error("Failed to fetch: {0}")]
     Reqwest(SafeUrl, #[source] reqwest::Error),
     #[error("Failed to fetch: {0}")]
@@ -148,6 +149,11 @@ pub(crate) trait TrustedPublishingService {
     async fn get_token(&self) -> Result<Option<TrustedPublishingToken>, TrustedPublishingError> {
         // Get the OIDC token's audience from the registry.
         let audience = self.audience().await?;
+        // The registry receives this token. Don't let it request a signing credential.
+        // GitLab uppercases the audience to find the token's environment variable.
+        if audience.eq_ignore_ascii_case(SIGSTORE_AUDIENCE) {
+            return Err(TrustedPublishingError::ReservedAudience);
+        }
 
         // Perform ambient OIDC token discovery.
         // Depending on the host (GitHub Actions, GitLab CI, etc.)
@@ -174,7 +180,7 @@ pub(crate) trait TrustedPublishingService {
 }
 
 /// Perform ambient OIDC token discovery.
-async fn get_oidc_token(
+pub(crate) async fn get_oidc_token(
     audience: &str,
     client: &ClientWithMiddleware,
 ) -> Result<Option<ambient_id::IdToken>, TrustedPublishingError> {
@@ -191,16 +197,4 @@ async fn get_oidc_token(
         ) => Err(TrustedPublishingError::GitHubPermissions(err)),
         Err(err) => Err(TrustedPublishingError::Discovery(err)),
     }
-}
-
-/// Parse the JSON Web Token that the OIDC token is.
-///
-/// See: <https://github.com/pypa/gh-action-pypi-publish/blob/db8f07d3871a0a180efa06b95d467625c19d5d5f/oidc-exchange.py#L165-L184>
-fn decode_oidc_token(oidc_token: &str) -> Option<OidcTokenClaims> {
-    let token_segments = oidc_token.splitn(3, '.').collect::<Vec<&str>>();
-    let [_header, payload, _signature] = *token_segments.into_boxed_slice() else {
-        return None;
-    };
-    let decoded = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&decoded).ok()
 }

@@ -14,7 +14,9 @@ use uv_distribution_types::{
     ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError, RequiresPython,
 };
 use uv_errors::{Hinted, Hints};
-use uv_lock::{Lock, LockError as LockDataError, LockParseError, LockSatisfactionError};
+use uv_lock::{
+    Lock, LockError as LockDataError, LockParseError, LockPreviewError, LockSatisfactionError,
+};
 use uv_macros::DebugNoInline;
 use uv_normalize::{GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
@@ -117,13 +119,15 @@ pub enum LockMismatchReason {
 /// A failure while reading, validating, or resolving a lockfile.
 #[derive(thiserror::Error, DebugNoInline)]
 pub enum LockError {
-    #[error("The lockfile at `uv.lock` needs to be updated, but `{2}` was provided.")]
-    LockMismatch(
-        Option<Box<Lock>>,
-        Box<Lock>,
-        LockedSource,
-        #[source] Option<Box<LockMismatchReason>>,
-    ),
+    #[error("The lockfile at `{filename}` needs to be updated, but `{lock_source}` was provided.")]
+    LockMismatch {
+        filename: PathBuf,
+        lock_source: LockedSource,
+        /// The replacement lock, if resolution completed before reporting the mismatch.
+        resolved: Option<Box<Lock>>,
+        #[source]
+        reason: Option<Box<LockMismatchReason>>,
+    },
 
     #[error(
         "The lockfile at `{0}` has non-canonical formatting at line {1}, but `{2}` was provided."
@@ -144,6 +148,9 @@ pub enum LockError {
         "The lockfile at `uv.lock` uses an unsupported schema version (v{1}, but only v{0} is supported). Downgrade to a compatible uv version, or remove the `uv.lock` prior to running `uv lock` or `uv sync`."
     )]
     UnsupportedLockVersion(u32, u32),
+
+    #[error(transparent)]
+    Preview(#[from] LockPreviewError),
 
     #[error(
         "Failed to parse `uv.lock`, which uses an unsupported schema version (v{1}, but only v{0} is supported). Downgrade to a compatible uv version, or remove the `uv.lock` prior to running `uv lock` or `uv sync`."
@@ -242,6 +249,7 @@ impl From<LockParseError> for LockError {
                 version,
                 source,
             } => Self::UnparsableLockVersion(supported, version, source),
+            LockParseError::Preview(err) => Self::Preview(err),
             LockParseError::Toml(source) => Self::UvLockParse(source),
         }
     }
@@ -250,7 +258,8 @@ impl From<LockParseError> for LockError {
 impl From<LockError> for UvError {
     fn from(error: LockError) -> Self {
         match error {
-            error @ (LockError::LockMismatch(..)
+            error @ (LockError::LockMismatch { .. }
+            | LockError::Preview(_)
             | LockError::LockFormat(..)
             | LockError::MissingLockfile(..)
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
@@ -289,7 +298,7 @@ impl From<LockError> for UvError {
 impl Hinted for LockError {
     fn hints(&self) -> Hints<'_> {
         match self {
-            Self::LockMismatch(..) | Self::LockWorkspaceMismatch(..) => {
+            Self::LockMismatch { .. } | Self::LockWorkspaceMismatch(..) => {
                 Hints::from("To update the lockfile, run `uv lock`.")
             }
             Self::LockFormat(..) => Hints::from(
@@ -298,6 +307,9 @@ impl Hinted for LockError {
             Self::OverlappingMarkers(_, rhs, replacement) => {
                 Hints::from(format!("replace `{rhs}` with `{replacement}`"))
             }
+            Self::Preview(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Resolve(error) => error.hints(),
             Self::Lock(error) => error.hints(),
             Self::PythonSelection(error) => error.hints(),
@@ -313,8 +325,6 @@ impl Hinted for LockError {
             | Self::MissingGroupScript(_)
             | Self::ClientBuild(_)
             | Self::FlatIndex(_)
-            | Self::Lowering(_)
-            | Self::Metadata(_)
             | Self::ExtraBuildRequires(_)
             | Self::IndexCredentials(_)
             | Self::IndexUrl(_)

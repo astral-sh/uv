@@ -353,6 +353,7 @@ impl From<&DirectUrl> for SafeUrl {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use test_case::test_case;
 
     use super::{DirectUrl, VcsInfo, VcsKind, VcsUrl, read_direct_url_json};
     use uv_redacted::SafeUrl;
@@ -450,21 +451,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn vcs_url_uses_prefixed_parsing_rules() -> Result<()> {
-        for (transport, expected) in [
-            (
-                "http://EXAMPLE.com:80/repo",
-                "git+http://EXAMPLE.com:80/repo",
-            ),
-            ("https:example.com", "git+https:example.com"),
-            (":foo", "git+:foo"),
-        ] {
-            let json = serde_json::json!({"url": transport, "vcs_info": {"vcs": "git"}});
-            let (metadata, _) = read_direct_url_json(json.to_string().as_bytes())?;
-            assert_eq!(SafeUrl::from(&metadata).as_str(), expected);
-            assert_eq!(serde_json::to_value(metadata)?, json);
-        }
+    #[test_case("http://EXAMPLE.com:80/repo", "git+http://EXAMPLE.com:80/repo"; "explicit_port_and_uppercase_host")]
+    #[test_case("https:example.com", "git+https:example.com"; "missing_slashes")]
+    #[test_case(":foo", "git+:foo"; "missing_transport_scheme")]
+    fn vcs_url_uses_prefixed_parsing_rules(transport: &str, expected: &str) -> Result<()> {
+        let json = serde_json::json!({"url": transport, "vcs_info": {"vcs": "git"}});
+        let (metadata, _) = read_direct_url_json(json.to_string().as_bytes())?;
+        assert_eq!(SafeUrl::from(&metadata).as_str(), expected);
+        assert_eq!(serde_json::to_value(metadata)?, json);
         Ok(())
     }
 }

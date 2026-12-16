@@ -10,14 +10,7 @@ use uv_test::uv_snapshot;
 
 #[test]
 fn check_incompatible_packages_quiet() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "check-quiet-policy"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.package-a.versions."1.0.0"]
         sdist = false
         requires = ["package-b==1.0.0"]
@@ -82,14 +75,7 @@ fn check_compatible_packages() -> Result<()> {
 
 #[test]
 fn check_arbitrary_equality() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "arbitrary-equality"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.package-a.versions."1.0.0"]
         sdist = false
         requires = ["package-b===1"]
@@ -161,14 +147,7 @@ fn check_arbitrary_equality() -> Result<()> {
 
 #[test]
 fn check_post_release_after_prerelease() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "post-release-after-prerelease"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.package-a.versions."1.0.0"]
         sdist = false
         requires = ["package-b>1.0.dev0,>1.0a1"]
@@ -392,14 +371,7 @@ fn check_python_version() {
 /// Packages accepted by the resolver must not trigger Python upper-bound diagnostics.
 #[test]
 fn check_python_version_upper_bound() -> Result<()> {
-    let index = PackseServer::from_toml(indoc! {r#"
-        name = "python-version-upper-bound"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.package-a.versions."1.0.0"]
         sdist = false
         requires_python = ">=3.8.6,<3.11"

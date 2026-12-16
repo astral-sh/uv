@@ -183,6 +183,11 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
 pub(super) fn classify_metadata_error(
     error: uv_client::Error,
 ) -> Result<MetadataUnavailable, uv_client::Error> {
+    // A failed transfer does not establish that the candidate is unusable.
+    if !error.is_user_failure() {
+        return Err(error);
+    }
+
     let retries = error.retries();
     let duration = error.duration();
     match error.into_kind() {
@@ -312,7 +317,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
     async fn get_or_build_wheel_metadata<'io>(&'io self, dist: &'io Dist) -> WheelMetadataResult {
         match self
             .fetcher
-            .get_or_build_wheel_metadata(dist, self.hasher.metadata_policy(dist))
+            .get_or_build_wheel_metadata(dist, self.hasher.hash_options_for_metadata(dist))
             .await
         {
             Ok(metadata) => Ok(MetadataResponse::Found(metadata)),
@@ -359,7 +364,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         wheel: &BuiltDist,
     ) -> Result<Option<VariantsJsonContent>, uv_distribution::Error> {
         self.fetcher
-            .get_wheel_variant_metadata(wheel, self.hasher.archive_policy(wheel))
+            .get_wheel_variant_metadata(wheel, self.hasher.hash_options_for_metadata(wheel))
             .await
     }
 
