@@ -5,7 +5,6 @@ use crate::{DependencyMode, Manifest, PythonRequirement, ResolverEnvironment};
 use uv_distribution_types::{IndexMetadata, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
 use uv_pep508::MarkerTree;
-use uv_preview::PreviewFeature;
 
 /// A map of package names to their explicit index.
 ///
@@ -60,10 +59,7 @@ impl Indexes {
         // Limit index forks to workspace locks so `uv pip compile --universal`
         // doesn't lose hashes when it merges the same package version from
         // different indexes into one `requirements.txt` entry.
-        if env.marker_environment().is_none()
-            && manifest.workspace_members.is_some()
-            && uv_preview::is_enabled(PreviewFeature::LockWithoutMetadata)
-        {
+        if env.marker_environment().is_none() && manifest.workspace_members.is_some() {
             // Use the project's Python bounds to check whether the unpinned
             // requirement applies on both sides of the pin. `to_marker_tree`
             // ignores gaps, so a pin for 3.14 alone can still trigger a fork
