@@ -1123,7 +1123,11 @@ impl MarkerTree {
             }
             MarkerTreeKind::VersionString(marker) => {
                 let Ok(version) = env.get_string(marker.key()).parse::<Version>() else {
-                    return false;
+                    // `--python-platform macos` leaves `platform_release` empty. The marker
+                    // can still match if it's true for every possible release.
+                    return marker
+                        .edges()
+                        .all(|(_, tree)| tree.evaluate_reporter_impl(env, extras, reporter));
                 };
                 for (range, tree) in marker.edges() {
                     if range.contains(&version) {
@@ -2308,6 +2312,17 @@ mod test {
             marker.negate(),
             m(&marker.negate().try_to_string().unwrap())
         );
+    }
+
+    #[test]
+    fn unknown_darwin_platform_release() {
+        let env = env37()
+            .with_sys_platform("darwin")
+            .with_platform_release("");
+        let marker = m("platform_release >= '24'");
+        assert!(!marker.evaluate(&env, &[]));
+        assert!(!marker.negate().evaluate(&env, &[]));
+        assert!(marker.or(m("python_version >= '3'")).evaluate(&env, &[]));
     }
 
     fn env37() -> MarkerEnvironment {
