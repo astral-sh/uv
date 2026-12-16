@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.13.17
+
+Released on 2026-12-16.
+
+### Enhancements
+
+- Add `--tls-ca-store` to select system and bundled CA roots ([#23895](https://github.com/astral-sh/uv/pull/23895))
+- Don't rely on .venv to track the most recently used python interpreter when using centralized environments ([#22901](https://github.com/astral-sh/uv/pull/22901))
+- Show `--active` as a hint for mismatched virtual environments ([#23910](https://github.com/astral-sh/uv/pull/23910))
+- Show `PATH` setup advice as a hint in `uv python install` ([#23913](https://github.com/astral-sh/uv/pull/23913))
+- Show `PATH` setup advice as a hint in `uv tool install` ([#23914](https://github.com/astral-sh/uv/pull/23914))
+- Show command-line advice as a hint for unsupported requirements options ([#23906](https://github.com/astral-sh/uv/pull/23906))
+- Show configuration hints for ignored requirements file settings ([#23912](https://github.com/astral-sh/uv/pull/23912))
+- Show packaging advice as a hint when `uv sync` skips entry points ([#23909](https://github.com/astral-sh/uv/pull/23909))
+- Show recovery advice as a hint for older versions of `keyring` ([#23911](https://github.com/astral-sh/uv/pull/23911))
+- Show removal and reinstall commands as hints for broken tools ([#23908](https://github.com/astral-sh/uv/pull/23908))
+- Show the suggested shebang as a hint in `uv init --script` ([#23907](https://github.com/astral-sh/uv/pull/23907))
+- Stabilize PEP 832 support ([#23814](https://github.com/astral-sh/uv/pull/23814))
+
+### Preview features
+
+- Fork on explicit index markers in metadata-free resolutions ([#23782](https://github.com/astral-sh/uv/pull/23782))
+- Support PEP 832 redirect files in `uv venv` ([#23813](https://github.com/astral-sh/uv/pull/23813))
+
+### Bug fixes
+
+- Consider centralised project environment interpreters in `uv python find` ([#23701](https://github.com/astral-sh/uv/pull/23701))
+- Don't panic when using `--all-extras` with scrolls ([#23952](https://github.com/astral-sh/uv/pull/23952))
+
+### Documentation
+
+- Clarify documentation of per-index settings ([#23848](https://github.com/astral-sh/uv/pull/23848))
+- Clarify limits of cache versioning policy ([#23839](https://github.com/astral-sh/uv/pull/23839))
+- Hide `--upgrade-group` from `pip install/compile` help ([#23951](https://github.com/astral-sh/uv/pull/23951))
+
+### Other changes
+
+- Honor archive hashes in file URLs during resolution ([#23946](https://github.com/astral-sh/uv/pull/23946))
+- Replace linked files atomically when installing wheel data and `RECORD` ([#23947](https://github.com/astral-sh/uv/pull/23947))
+- Replace mutable files atomically when merging wheel contents ([#23949](https://github.com/astral-sh/uv/pull/23949))
+- Resolve drive-relative index paths on Windows ([#23953](https://github.com/astral-sh/uv/pull/23953))
+- Write tool receipts atomically ([#23950](https://github.com/astral-sh/uv/pull/23950))
+
 ## 0.13.16
 
 Released on 2026-12-16.
