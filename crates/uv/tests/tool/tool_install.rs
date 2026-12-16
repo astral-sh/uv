@@ -22,7 +22,7 @@ use uv_fs::Simplified;
 use uv_static::EnvVars;
 
 use uv_test::packse::{PackseServer, WheelBuilder};
-use uv_test::{TestContext, copy_dir_ignore, uv_snapshot};
+use uv_test::{TestContext, copy_dir_ignore, site_packages_path, uv_snapshot};
 
 #[cfg(feature = "test-git")]
 fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
@@ -2479,6 +2479,25 @@ fn tool_install_from() {
     ----- stderr -----
     error: Package requirement (`black==24.3.0`) provided with `--from` conflicts with install request (`black==24.2.0`)
     ");
+}
+
+/// A matching receipt can still have a missing `REQUESTED` marker.
+#[test]
+fn tool_install_requested_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let context = with_python_version_tool(context)?;
+
+    context.tool_install().arg("show-python").assert().success();
+
+    let tool = context.temp_dir.child("tools/show-python");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let marker = site_packages.join("show_python-1.0.0.dist-info/REQUESTED");
+    fs_err::remove_file(&marker)?;
+
+    context.tool_install().arg("show-python").assert().success();
+    assert!(marker.is_file());
+
+    Ok(())
 }
 
 /// Test installing and reinstalling an already installed tool
@@ -5964,6 +5983,41 @@ fn tool_install_locks_are_preview() {
         ]
         "#);
     });
+}
+
+/// Adding `--with` can make a dependency direct without changing any wheels.
+#[test]
+fn tool_install_lock_requested_metadata() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        entry_points = ["demo"]
+        requires = ["child"]
+
+        [packages.child.versions."1.0.0"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.tool_install().arg("demo").assert().success();
+
+    let tool = context.temp_dir.child("tools/demo");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let child = site_packages.join("child-1.0.0.dist-info");
+    let marker = child.join("REQUESTED");
+
+    assert!(child.is_dir());
+    assert!(!marker.exists());
+
+    context
+        .tool_install()
+        .args(["demo", "--with", "child"])
+        .assert()
+        .success();
+    assert!(marker.is_file());
+
+    Ok(())
 }
 
 #[test]

@@ -173,12 +173,8 @@ impl InstallLogger for DefaultInstallLogger {
         )
     }
 
-    fn on_complete(
-        &self,
-        changelog: &Changelog,
-        printer: Printer,
-        _dry_run: DryRun,
-    ) -> fmt::Result {
+    fn on_complete(&self, changelog: &Changelog, printer: Printer, dry_run: DryRun) -> fmt::Result {
+        let mut metadata_updated = false;
         for event in changelog.changes.iter().sorted_unstable_by(|a, b| {
             a.dist
                 .name()
@@ -214,7 +210,11 @@ impl InstallLogger for DefaultInstallLogger {
                         event.dist.long_specifier().dimmed()
                     )?;
                 }
+                ChangeEventKind::MetadataUpdated(_) => metadata_updated = true,
             }
+        }
+        if dry_run.enabled() && metadata_updated {
+            writeln!(printer.stderr(), "Would update installer metadata")?;
         }
         Ok(())
     }

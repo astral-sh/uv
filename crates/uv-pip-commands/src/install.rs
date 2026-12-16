@@ -52,9 +52,8 @@ use crate::pylock::{read_pylock_toml, resolve_pylock_toml};
 use crate::reporters::report_target_environment;
 use crate::resolve_build_hash_checking;
 use uv_command_support::{ExitStatus, Printer, UvError};
-use uv_install_operations::Changelog;
 use uv_install_operations::editable::apply_editable_mode;
-use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger};
+use uv_install_operations::loggers::DefaultInstallLogger;
 use uv_python_discovery::PythonDownloadReporter;
 use uv_python_discovery::report_interpreter;
 use uv_resolve_operations::loggers::DefaultResolveLogger;
@@ -365,7 +364,17 @@ pub async fn pip_install(
                     }
                 }
 
-                DefaultInstallLogger.on_check(requirements.len(), start, printer, dry_run)?;
+                let updates =
+                    satisfied.requested_marker_updates(site_packages, installer_metadata)?;
+                let changelog = uv_install_operations::finish_satisfied(
+                    requirements.len(),
+                    start,
+                    updates,
+                    &DefaultInstallLogger,
+                    dry_run,
+                    printer,
+                )
+                .map_err(UvError::from)?;
 
                 if strict && !dry_run.enabled() {
                     uv_install_operations::diagnose_site_packages(
@@ -378,7 +387,7 @@ pub async fn pip_install(
                     )?;
                 }
 
-                write_install_report(&Changelog::default(), dry_run, output_format, printer)?;
+                write_install_report(&changelog, dry_run, output_format, printer)?;
                 return Ok(ExitStatus::Success);
             }
             SatisfiesResult::Unsatisfied(requirement) => {

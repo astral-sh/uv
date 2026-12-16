@@ -29,6 +29,7 @@ use uv_types::InstalledPackagesProvider;
 use uv_warnings::warn_user;
 
 use crate::satisfies::{BuildSettings, RequirementSatisfaction};
+use crate::{PlanError, RequestedMarkerUpdate};
 
 /// An index over the packages installed in an environment.
 ///
@@ -508,6 +509,13 @@ impl SitePackages {
             }
         }
 
+        // Only the initial requirements are direct. Dependencies added while walking the
+        // installed metadata can include the same package with different extras or constraints.
+        let direct = stack
+            .iter()
+            .map(|requirement| requirement.name.clone())
+            .collect();
+
         // Verify that all non-editable requirements are met.
         while let Some(requirement) = stack.pop() {
             let name = &requirement.name;
@@ -603,6 +611,7 @@ impl SitePackages {
         }
 
         Ok(SatisfiesResult::Fresh(SatisfiedRequirements {
+            direct,
             recursive: seen,
         }))
     }
@@ -642,6 +651,8 @@ pub enum SatisfiesResult<T> {
 /// The requirements verified against an existing environment.
 #[derive(Debug)]
 pub struct SatisfiedRequirements {
+    /// Direct package names after applying overrides, exclusions, and markers.
+    direct: FxHashSet<PackageName>,
     /// All checked requirements, including transitive dependencies when requested.
     recursive: FxHashSet<Requirement>,
 }
@@ -655,6 +666,25 @@ impl SatisfiedRequirements {
     /// Return `true` if no requirements were checked.
     pub fn is_empty(&self) -> bool {
         self.recursive.is_empty()
+    }
+
+    /// Promote direct requirements that are already installed.
+    pub fn requested_marker_updates(
+        &self,
+        site_packages: &SitePackages,
+        installer_metadata: bool,
+    ) -> Result<Vec<RequestedMarkerUpdate>, PlanError> {
+        if !installer_metadata {
+            return Ok(Vec::new());
+        }
+
+        let mut updates = Vec::new();
+        for name in &self.direct {
+            for dist in site_packages.get_packages(name) {
+                updates.extend(RequestedMarkerUpdate::for_dist(dist)?);
+            }
+        }
+        Ok(updates)
     }
 }
 

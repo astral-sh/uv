@@ -5905,6 +5905,36 @@ fn exit_status_signal() -> Result<()> {
     Ok(())
 }
 
+/// An unlocked script can request a transitive dependency without needing a resolution.
+#[test]
+fn run_script_requested_metadata() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("anyio==3.0.0").assert().success();
+
+    let marker = context.site_packages().join("idna-3.6.dist-info/REQUESTED");
+    assert!(!marker.exists());
+
+    let script = context.temp_dir.child("main.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # dependencies = ["idna"]
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.run().args(["--active", "--no-index", "main.py"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    assert!(marker.is_file());
+
+    Ok(())
+}
+
 /// Cached environments with identical wheels can have different direct requirements.
 #[test]
 fn run_with_requested_metadata() {
