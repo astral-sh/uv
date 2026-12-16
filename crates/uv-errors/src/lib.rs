@@ -347,6 +347,12 @@ impl<'a, C, W> ErrorOptions<'a, C, W> {
     }
 }
 
+/// Format an exact byte count for a diagnostic.
+pub fn format_bytes(bytes: u64) -> impl fmt::Display {
+    let s = if bytes == 1 { "" } else { "s" };
+    fmt::from_fn(move |f| write!(f, "{bytes} byte{s}"))
+}
+
 /// Format an error chain and explicitly supplied hints to standard error using the default level
 /// and color.
 pub fn write_error_chain(err: &dyn Error, hints: &Hints<'_>) -> fmt::Result {

@@ -1679,7 +1679,7 @@ fn direct_url_content_length_mismatch() -> Result<()> {
     ----- stderr -----
     WARN Streaming failed for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`; downloading wheel to disk (I/O operation failed during extraction)
     error: Failed to download `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`
-      cause: Content-Length mismatch for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`: expected 1 bytes, but the server advertised 932 bytes
+      cause: Content-Length mismatch for `build-tag @ http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`: expected 1 byte, but the server advertised 932 bytes
     ");
     // The first fallback response fails on its headers without consuming a full-download retry.
     assert_eq!(requests.full.load(Ordering::Relaxed), 3);

@@ -11,6 +11,7 @@ use uv_distribution_filename::{VariantLabel, WheelFilename, WheelFilenameError};
 use uv_distribution_types::{
     InstalledDist, InstalledDistError, IsBuildBackendError, UnsupportedVariantProperties,
 };
+use uv_errors::format_bytes;
 use uv_fs::Simplified;
 use uv_git::GitError;
 use uv_macros::DebugNoInline;
@@ -186,7 +187,9 @@ pub enum Error {
     },
 
     #[error(
-        "Size mismatch for `{distribution}`: expected {expected} bytes, but downloaded {actual} bytes"
+        "Size mismatch for `{distribution}`: expected {}, but downloaded {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedSize {
         distribution: String,
@@ -195,7 +198,9 @@ pub enum Error {
     },
 
     #[error(
-        "Content-Length mismatch for `{distribution}`: expected {expected} bytes, but the server advertised {actual} bytes"
+        "Content-Length mismatch for `{distribution}`: expected {}, but the server advertised {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedContentLength {
         distribution: String,
@@ -204,7 +209,9 @@ pub enum Error {
     },
 
     #[error(
-        "Range response size mismatch for `{distribution}`: expected {expected} bytes from Content-Range, but received {actual} bytes"
+        "Range response size mismatch for `{distribution}`: expected {} from Content-Range, but received {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedRangeSize {
         distribution: String,
