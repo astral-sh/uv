@@ -376,11 +376,7 @@ impl IntoPipOptions for InstallerArgs {
                     exclude_newer_package,
                 },
             link_mode,
-            compile_bytecode:
-                CompileBytecodeArgs {
-                    compile_bytecode,
-                    no_compile_bytecode,
-                },
+            compile_bytecode,
             sources:
                 SourcesArgs {
                     no_sources,
@@ -404,7 +400,7 @@ impl IntoPipOptions for InstallerArgs {
             exclude_newer,
             exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
             link_mode,
-            compile_bytecode: flag(compile_bytecode, no_compile_bytecode, "compile-bytecode")?,
+            compile_bytecode: compile_bytecode.resolve()?,
             no_sources: if no_sources { Some(true) } else { None },
             no_sources_package: if no_sources_package.is_empty() {
                 None
@@ -419,102 +415,12 @@ impl IntoPipOptions for InstallerArgs {
 impl IntoPipOptions for ResolverInstallerArgs {
     /// Convert resolver and installer arguments into pip options using the effective configuration.
     fn into_pip_options(self, configured_indexes: &[Index]) -> anyhow::Result<PipOptions> {
-        let Self {
-            index_args,
-            upgrade,
-            no_upgrade,
-            upgrade_package,
-            upgrade_group,
-            reinstall:
-                ReinstallArgs {
-                    reinstall,
-                    no_reinstall,
-                    reinstall_package,
-                },
-            registry_client:
-                RegistryClientArgs {
-                    index_strategy,
-                    keyring_provider,
-                },
-            version_selection:
-                VersionSelectionArgs {
-                    resolution,
-                    prerelease,
-                    prerelease_package,
-                    pre,
-                    fork_strategy,
-                },
-            config_setting,
-            config_settings_package,
-            build_isolation:
-                PackageBuildIsolationArgs {
-                    build_isolation:
-                        BuildIsolationArgs {
-                            no_build_isolation,
-                            build_isolation,
-                        },
-                    no_build_isolation_package,
-                },
-            exclude_newer:
-                PackageExcludeNewerArgs {
-                    exclude_newer: ExcludeNewerArgs { exclude_newer },
-                    exclude_newer_package,
-                },
-            link_mode,
-            compile_bytecode:
-                CompileBytecodeArgs {
-                    compile_bytecode,
-                    no_compile_bytecode,
-                },
-            sources:
-                SourcesArgs {
-                    no_sources,
-                    no_sources_package,
-                },
-        } = self;
-
-        if !upgrade_group.is_empty() {
-            bail!(ArgumentError(format!(
-                "`{}` is not supported in `uv pip` commands",
-                "--upgrade-group".green()
-            )));
-        }
-
+        let (resolver, reinstall, compile_bytecode) = self.into_parts();
         Ok(PipOptions {
-            upgrade: flag(upgrade, no_upgrade, "upgrade")?,
-            upgrade_package: Some(upgrade_package),
-            reinstall: flag(reinstall, no_reinstall, "reinstall")?,
-            reinstall_package: Some(reinstall_package),
-            index_strategy,
-            keyring_provider,
-            resolution,
-            prerelease: if pre {
-                Some(PrereleaseMode::Allow)
-            } else {
-                prerelease
-            },
-            prerelease_package: prerelease_package.map(PrereleasePackage::from_iter),
-            fork_strategy,
-            config_settings: config_setting
-                .map(|config_settings| config_settings.into_iter().collect::<ConfigSettings>()),
-            config_settings_package: config_settings_package.map(|config_settings| {
-                config_settings
-                    .into_iter()
-                    .collect::<PackageConfigSettings>()
-            }),
-            no_build_isolation: flag(no_build_isolation, build_isolation, "build-isolation")?,
-            no_build_isolation_package: Some(no_build_isolation_package),
-            exclude_newer,
-            exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
-            link_mode,
-            compile_bytecode: flag(compile_bytecode, no_compile_bytecode, "compile-bytecode")?,
-            no_sources: if no_sources { Some(true) } else { None },
-            no_sources_package: if no_sources_package.is_empty() {
-                None
-            } else {
-                Some(no_sources_package)
-            },
-            ..index_args.into_pip_options(configured_indexes)?
+            reinstall: flag(reinstall.reinstall, reinstall.no_reinstall, "reinstall")?,
+            reinstall_package: Some(reinstall.reinstall_package),
+            compile_bytecode: compile_bytecode.resolve()?,
+            ..resolver.into_pip_options(configured_indexes)?
         })
     }
 }
