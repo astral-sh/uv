@@ -307,7 +307,15 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         (bytes_read, None)
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    // Distinct paths can alias on disk. Even if the bytes match now, healing
+                    // RECORD could invalidate the digest of an alias before cache publication.
+                    if hash_contents {
+                        return Err(Error::DuplicateOutputPath {
+                            path: relpath.into_path_buf(),
+                        });
+                    }
+
                     debug!(
                         "Found duplicate local file header for: {}",
                         relpath.as_path().display()
@@ -333,8 +341,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    let digest = hash_contents.then(|| blake3::hash(&expected_contents));
-                    (bytes_read as u64, digest)
+                    (bytes_read as u64, None)
                 }
                 Err(err) => return Err(Error::Io(err)),
             };
@@ -996,4 +1003,33 @@ pub async fn archive(
         SourceDistExtension::Legacy(_) => Err(Error::UnsupportedCompression),
     }?;
     Ok((target, files))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+    use std::path::Path;
+
+    use async_zip::base::write::ZipFileWriter;
+    use async_zip::{Compression, ZipEntryBuilder};
+
+    use super::{Error, unzip_and_hash};
+
+    /// Pre-create the output to simulate a filesystem alias on case-sensitive filesystems.
+    #[tokio::test]
+    async fn unzip_and_hash_rejects_existing_file_with_identical_contents() -> anyhow::Result<()> {
+        let target = tempfile::tempdir()?;
+        fs_err::write(target.path().join("record"), b"")?;
+
+        let mut writer = ZipFileWriter::new(Vec::new());
+        let entry = ZipEntryBuilder::new("record".into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"").await?;
+        let archive = writer.close().await?;
+
+        assert_matches!(
+            unzip_and_hash(archive.as_slice(), target).await,
+            Err(Error::DuplicateOutputPath { path }) if path == Path::new("record")
+        );
+        Ok(())
+    }
 }
