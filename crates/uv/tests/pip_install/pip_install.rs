@@ -11703,22 +11703,48 @@ fn local_index_relative() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn drive_letter(path: &Path) -> Result<char> {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(char::from(drive)),
+            prefix => anyhow::bail!("expected a disk path, found {prefix:?}"),
+        },
+        component => anyhow::bail!("expected a Windows path prefix, found {component:?}"),
+    }
+}
+
+/// A drive-relative wheel requirement uses the working directory on the specified drive.
+#[cfg(windows)]
+#[test]
+fn local_wheel_drive_relative() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let drive = drive_letter(context.temp_dir.path())?;
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"1.0.0".parse()?).build();
+    fs::write(context.temp_dir.join(&filename), wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("foo @ {drive}:{filename}")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==1.0.0 (from file://[TEMP_DIR]/foo-1.0.0-py3-none-any.whl)
+    ");
+
+    Ok(())
+}
+
 /// Resolve a drive-relative index against the working directory selected by `--directory`.
 #[cfg(windows)]
 #[test]
 fn local_index_drive_relative() -> Result<()> {
     let context = uv_test::test_context!("3.12");
+    let drive = drive_letter(context.temp_dir.path())?;
 
     let root = context.temp_dir.child("simple-html");
     create_local_index_with_tqdm(&context, root.path())?;
-
-    let drive = match context.temp_dir.path().components().next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => char::from(drive),
-            prefix => anyhow::bail!("expected a disk path, found {prefix:?}"),
-        },
-        component => anyhow::bail!("expected a Windows path prefix, found {component:?}"),
-    };
 
     uv_snapshot!(context.filters(), context.pip_install()
         .current_dir(root.path())
