@@ -3026,7 +3026,9 @@ async fn install_deduplicated_indices() {
         .arg("--default-index")
         .arg(redirect_server.uri())
         .arg("--index-strategy")
-        .arg("unsafe-first-match"),  // Anything but "first-index"
+        // Query all indexes so a duplicate would hit the mock twice.
+        // `first-index` would stop after the first hit even without deduplication.
+        .arg("unsafe-first-match"),
         @"
     exit_code: 0 (success)
     ----- stderr -----
