@@ -3026,8 +3026,8 @@ async fn install_deduplicated_indices() {
         .arg("--default-index")
         .arg(redirect_server.uri())
         .arg("--index-strategy")
-        // Query all indexes so a duplicate would hit the mock twice.
-        // `first-index` would stop after the first hit even without deduplication.
+        // Any strategy that queries all indexes would expose duplicates as extra requests.
+        // With `first-index`, the first hit would stop the search even without deduplication.
         .arg("unsafe-first-match"),
         @"
     exit_code: 0 (success)
