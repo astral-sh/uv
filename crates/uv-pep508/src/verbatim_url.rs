@@ -155,21 +155,24 @@ impl VerbatimUrl {
     ) -> Result<Self, VerbatimUrlError> {
         let url = match split_scheme(input) {
             Some((scheme, ..)) => {
-                match Scheme::parse(scheme) {
-                    Some(_) => {
-                        // Ex) `https://pypi.org/simple`
-                        Self::parse_url(input)?
-                    }
-                    None => {
-                        // Ex) `C:\Users\user\index`
-                        if let Some(root_dir) = root_dir {
-                            Self::from_path_with_fragment(input, Some(root_dir))?
-                        } else {
-                            let absolute_path = std::path::absolute(input).map_err(|err| {
-                                VerbatimUrlError::Absolute(input.to_string(), err)
-                            })?;
-                            Self::from_path_with_fragment(absolute_path, None)?
-                        }
+                if Scheme::parse(scheme).is_some() {
+                    // Ex) `https://pypi.org/simple`
+                    Self::parse_url(input)?
+                } else {
+                    // The drive prefix in `C:simple` makes `Path::join` discard the base,
+                    // leaving the path relative. Let `std::path::absolute` resolve it against
+                    // the working directory on `C:`, even when uv's working directory is on
+                    // `D:`. Windows uses `C:\` if no working directory is set for `C:`.
+                    // See <https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#traditional-dos-paths>.
+                    #[cfg(windows)]
+                    let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
+
+                    if let Some(root_dir) = root_dir {
+                        Self::from_path_with_fragment(input, Some(root_dir))?
+                    } else {
+                        let absolute_path = std::path::absolute(input)
+                            .map_err(|err| VerbatimUrlError::Absolute(input.to_string(), err))?;
+                        Self::from_path_with_fragment(absolute_path, None)?
                     }
                 }
             }
