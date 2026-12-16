@@ -8,7 +8,7 @@ use std::env::current_dir;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uv_static::EnvVars;
-use uv_test::{uv_snapshot, venv_bin_path};
+use uv_test::{capture_uv_snapshot, uv_snapshot, venv_bin_path};
 use wiremock::matchers::{basic_auth, body_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -1670,6 +1670,49 @@ fn dry_run_sdist_with_full_group_name() {
     Checking 1 file against https://test.pypi.org/legacy/
     Checking example-1.0.tar.gz ([SIZE]B)
     ");
+}
+
+/// Only the index under `work` lists the wheel. Both `--check-url` and
+/// `UV_PUBLISH_CHECK_URL` must honor `--directory` to skip the upload.
+#[test]
+fn relative_check_url_with_directory() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let sha256 = hex::encode(Sha256::digest(context.read_bytes(dummy_wheel())));
+    context
+        .temp_dir
+        .child("work/simple/ok/index.html")
+        .write_str(&format!(
+            r#"<a href="ok-1.0.0-py3-none-any.whl#sha256={sha256}">ok-1.0.0-py3-none-any.whl</a>"#
+        ))?;
+
+    let cli = capture_uv_snapshot!(context.filters(), context.publish()
+        .arg("--dry-run")
+        .arg("--directory")
+        .arg("work")
+        .arg("--token")
+        .arg("dummy")
+        .arg(dummy_wheel())
+        .arg("--check-url")
+        .arg("./simple"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checking 1 file against https://upload.pypi.org/legacy/
+    File ok-1.0.0-py3-none-any.whl already exists, skipping
+    ");
+    let env = capture_uv_snapshot!(
+        context.filters(),
+        context
+            .publish()
+            .arg("--dry-run")
+            .arg("--directory")
+            .arg("work")
+            .arg("--token")
+            .arg("dummy")
+            .arg(dummy_wheel())
+            .env(EnvVars::UV_PUBLISH_CHECK_URL, "./simple")
+    );
+    assert_eq!(cli, env);
+    Ok(())
 }
 
 /// An unavailable check URL takes precedence over a later invalid distribution.
