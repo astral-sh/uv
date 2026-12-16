@@ -1319,7 +1319,7 @@ async fn proxy_index_add_preserves_upstream_policy() -> Result<()> {
         name = "pypi"
         url = "https://pypi.org/simple"
         default = true
-        exclude-newer = "2020-01-01"
+        exclude-newer = "2020-01-02T00:00:00Z"
 
         [[proxy-index]]
         url = "{proxy}/simple/"

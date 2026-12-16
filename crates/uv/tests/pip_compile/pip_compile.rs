@@ -3528,6 +3528,35 @@ fn compile_exclude_newer() -> Result<()> {
     Ok(())
 }
 
+/// The same file can enable the preview feature and supply a pip-specific cutoff.
+#[test]
+fn compile_exclude_newer_package_date_without_offset() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("tqdm")?;
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv]
+        preview-features = ["local-date-exclude-newer"]
+
+        [tool.uv.pip.exclude-newer-package]
+        tqdm = "2024-01-01"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .env("TZ", "UTC")
+        .arg("requirements.in"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The `exclude-newer` value `2024-01-01` in your configuration has no UTC offset.
+
+    hint: Use `2024-01-02T00:00:00Z` to keep this cutoff.
+    ");
+
+    Ok(())
+}
+
 /// Test per-package exclude-newer functionality
 #[test]
 fn compile_exclude_newer_package() -> Result<()> {

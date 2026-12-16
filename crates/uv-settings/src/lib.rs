@@ -16,11 +16,14 @@ use uv_configuration::{
     ProjectBuildBackend, RequiredVersion, RequirementsInput, RequirementsInputError,
 };
 use uv_dirs::{system_config_file, user_config_dir};
-use uv_distribution_types::{IndexUrlError, Origin, SupportedVariantProperties};
+use uv_distribution_types::{
+    IndexUrlError, MissingExcludeNewerOffset, Origin, SupportedVariantProperties,
+};
 use uv_flags::EnvironmentFlags;
 use uv_fs::Simplified;
 use uv_normalize::{GroupName, PackageName};
 use uv_pep440::Version;
+use uv_preview::{Preview, PreviewFeature};
 use uv_python_types::PythonArchitecture;
 use uv_redacted::SafeUrl;
 use uv_static::{EnvVars, InvalidEnvironmentVariable, parse_boolish_environment_variable};
@@ -157,6 +160,43 @@ impl FilesystemOptions {
     /// Convert the [`FilesystemOptions`] into [`Options`].
     pub fn into_options(self) -> Options {
         self.0
+    }
+
+    /// Validate the configured cutoffs before command-line and environment overrides are applied.
+    pub fn validate_exclude_newer(
+        &mut self,
+        preview: Preview,
+    ) -> Result<(), MissingExcludeNewerOffset> {
+        let require_offset = preview.is_enabled(PreviewFeature::LocalDateExcludeNewer);
+        let options = &mut self.0.top_level;
+        let top_level = (
+            &mut options.exclude_newer,
+            options.exclude_newer_package.as_deref_mut(),
+        );
+        let pip = self.0.pip.as_mut().map(|pip| {
+            (
+                &mut pip.exclude_newer,
+                pip.exclude_newer_package.as_deref_mut(),
+            )
+        });
+        let indexes = options.index.iter_mut().flatten().map(|index| {
+            (
+                &mut index.exclude_newer,
+                Some(&mut index.exclude_newer_package),
+            )
+        });
+
+        for (global, packages) in iter::once(top_level).chain(pip).chain(indexes) {
+            if let Some(global) = global {
+                global.validate_offset(require_offset)?;
+            }
+            if let Some(packages) = packages {
+                for cutoff in packages.values_mut() {
+                    cutoff.validate_offset(require_offset)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the [`FilesystemOptions`] relative to the given root directory.
