@@ -352,21 +352,10 @@ impl HashStrategy {
             let (digests, rejected_algorithm) =
                 parse_declared_hashes(digests, requirement.hashes(), requirement, mode)?;
 
-            let digests = if let Some(constraint) = constraint_hashes.get(&id) {
-                // A hashless duplicate must not replace earlier requirement hashes with the
-                // constraint's hashes.
-                if digests.is_empty() && requirement_hashes.contains_key(&id) {
-                    continue;
-                }
-                combine_constraint_hashes(&id, digests, constraint, requirement, mode)?
-            } else {
-                digests
-            };
-
             // Under `--require-hashes`, every requirement needs a hash from the requirement or a
             // constraint.
             if digests.is_empty() {
-                if mode.is_require() {
+                if mode.is_require() && !constraint_hashes.contains_key(&id) {
                     if let Some(algorithm) = rejected_algorithm {
                         return Err(HashStrategyError::InsecureHashAlgorithm(
                             requirement.to_string(),
@@ -382,6 +371,11 @@ impl HashStrategy {
                 continue;
             }
 
+            let digests = if let Some(constraint) = constraint_hashes.get(&id) {
+                combine_constraint_hashes(&id, digests, constraint, requirement, mode)?
+            } else {
+                digests
+            };
             merge_hashes(&mut requirement_hashes, id, digests, requirement)?;
         }
 
