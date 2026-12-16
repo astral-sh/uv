@@ -1712,7 +1712,7 @@ pub async fn resolve_environment(
         printer,
     )
     .await?
-    .0)
+    .resolution)
 }
 
 /// Sync a [`PythonEnvironment`] with a set of resolved requirements.
@@ -2112,7 +2112,7 @@ pub async fn update_environment(
     )
     .await
     {
-        Ok((resolution, hasher)) => (Resolution::from(resolution), hasher),
+        Ok(result) => (Resolution::from(result.resolution), result.hasher),
         Err(err) => return Err(err.into()),
     };
     // Sync the environment.

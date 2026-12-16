@@ -61,7 +61,7 @@ use uv_resolve_operations::locked_requirements::{
     LockedRequirements, read_pylock_toml_requirements, read_requirements_txt,
 };
 use uv_resolve_operations::loggers::DefaultResolveLogger;
-use uv_resolve_operations::{resolution_markers, resolution_tags};
+use uv_resolve_operations::{ResolveResult, resolution_markers, resolution_tags};
 
 /// Resolve a set of requirements into a set of pinned versions.
 #[expect(clippy::fn_params_excessive_bools)]
@@ -559,7 +559,7 @@ pub async fn pip_compile(
         .build();
 
     // Resolve the requirements.
-    let mut resolution = match uv_resolve_operations::resolve(
+    let ResolveResult { mut resolution, .. } = uv_resolve_operations::resolve(
         requirements,
         constraints,
         overrides,
@@ -591,12 +591,7 @@ pub async fn pip_compile(
         printer,
     )
     .await
-    {
-        Ok((resolution, _)) => resolution,
-        Err(err) => {
-            return Err(UvError::from(err).into());
-        }
-    };
+    .map_err(UvError::from)?;
 
     if generate_hashes && preview.is_enabled(PreviewFeature::ArtifactHashFiltering) {
         resolution.retain_allowed_distribution_hashes(&build_options);

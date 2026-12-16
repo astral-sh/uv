@@ -91,6 +91,15 @@ pub async fn read_constraints(
     )
 }
 
+/// The result of resolving a set of requirements.
+#[derive(Debug)]
+pub struct ResolveResult {
+    /// The resolved dependency graph.
+    pub resolution: ResolverOutput,
+    /// The hash strategy to use when installing the resolved distributions.
+    pub hasher: HashStrategy,
+}
+
 /// Resolve a set of requirements, similar to running `pip compile`.
 pub async fn resolve(
     mut requirements: Vec<UnresolvedRequirementSpecification>,
@@ -122,7 +131,7 @@ pub async fn resolve(
     recorder: Option<ResolutionRecorder>,
     logger: Box<dyn ResolveLogger>,
     printer: Printer,
-) -> Result<(ResolverOutput, HashStrategy), Error> {
+) -> Result<ResolveResult, Error> {
     let start = std::time::Instant::now();
     let database = DistributionDatabase::new(
         client,
@@ -361,7 +370,7 @@ pub async fn resolve(
 
     logger.on_complete(resolution.len(), start, printer)?;
 
-    Ok((resolution, hasher))
+    Ok(ResolveResult { resolution, hasher })
 }
 
 /// Report any diagnostics on resolved distributions.

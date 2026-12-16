@@ -582,7 +582,7 @@ pub async fn pip_install(
         )
         .await
         {
-            Ok((graph, hasher)) => (Resolution::from(graph), hasher),
+            Ok(result) => (Resolution::from(result.resolution), result.hasher),
             Err(err) => {
                 return Err(UvError::from(err).into());
             }
