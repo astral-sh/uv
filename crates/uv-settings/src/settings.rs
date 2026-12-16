@@ -282,8 +282,16 @@ pub struct TlsOptions {
     /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
     /// `"webpki"` can restore trust in roots removed from the system store.
     ///
-    /// This setting takes precedence over `system-certs` in the same file. A higher-priority
-    /// configuration file replaces the entire selection.
+    /// Within a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs)
+    /// and `system-certs` over the deprecated [`native-tls`](#native-tls).
+    ///
+    /// If any file sets `tls-ca-store`, the highest-priority file that sets any of these
+    /// three options determines the entire selection. For example, `system-certs = true`
+    /// or `native-tls = true` in the project's `uv.toml` overrides `tls-ca-store = "webpki"`
+    /// in the user's `uv.toml`.
+    ///
+    /// If no file sets `tls-ca-store`, `system-certs` takes precedence over `native-tls`
+    /// even when `system-certs` comes from a lower-priority file.
     #[option(
         default = "\"webpki\"",
         value_type = "str | list[str]",
@@ -298,6 +306,8 @@ pub struct TlsOptions {
     ///
     /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
     /// certificates from the platform's native certificate store instead.
+    ///
+    /// See [`tls-ca-store`](#tls-ca-store) for how uv resolves conflicting settings.
     #[option(
         default = "false",
         value_type = "bool",
@@ -313,6 +323,8 @@ pub struct TlsOptions {
     /// certificates from the platform's native certificate store instead.
     ///
     /// (Deprecated: use `system-certs` instead.)
+    ///
+    /// See [`tls-ca-store`](#tls-ca-store) for how uv resolves conflicting settings.
     #[deprecated(note = "use `system-certs` instead")]
     #[option(
         default = "false",
