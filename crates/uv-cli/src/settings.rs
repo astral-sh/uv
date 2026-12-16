@@ -1,6 +1,6 @@
 //! Resolve command settings from CLI arguments, environment variables, and configuration files.
 
-use std::env::VarError;
+use std::env::{VarError, current_dir};
 use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -4994,7 +4994,13 @@ impl PublishSettings {
                 .keyring_provider
                 .combine(keyring_provider)
                 .unwrap_or_default(),
-            check_url: args.check_url.combine(check_url),
+            // `--check-url` and `UV_PUBLISH_CHECK_URL` are parsed before `--directory` takes
+            // effect, so resolve local paths again in the new working directory.
+            check_url: args
+                .check_url
+                .map(|url| url.relative_to(&current_dir()?))
+                .transpose()?
+                .combine(check_url),
             index: args.index,
             index_locations: environment.resolve_index_locations(indexes)?,
         })
