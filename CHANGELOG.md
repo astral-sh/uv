@@ -6,7 +6,7 @@ Released on 2026-12-16.
 
 ### Enhancements
 
-- Choose bundled roots, system roots, or both with `--tls-ca-store` ([astral-sh/uv#23895](https://github.com/astral-sh/uv/pull/23895))
+- Allow selection of bundled TLS roots, system TLS roots, or both with `--tls-ca-store` ([astral-sh/uv#23895](https://github.com/astral-sh/uv/pull/23895))
 - Use PEP 832 `.venv` redirect files without enabling a preview feature ([astral-sh/uv#23814](https://github.com/astral-sh/uv/pull/23814))
 - Show shell setup commands as hints when installed Python or tool executables are missing from `PATH` ([astral-sh/uv#23913](https://github.com/astral-sh/uv/pull/23913), [astral-sh/uv#23914](https://github.com/astral-sh/uv/pull/23914))
 - Suggest `--active` when the active virtual environment does not match the project environment ([astral-sh/uv#23910](https://github.com/astral-sh/uv/pull/23910))
