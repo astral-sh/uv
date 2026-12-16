@@ -132,6 +132,27 @@ fn python_install() {
 
 #[cfg(unix)]
 #[test]
+fn python_install_warn_path() {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_latest_python_versions()
+        .with_managed_python_dirs()
+        .with_empty_python_install_mirror();
+
+    uv_snapshot!(context.filters(), context.python_install()
+        .arg("3.12")
+        .env_remove(EnvVars::PATH), @r#"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.[LATEST] in [TIME]
+     + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
+    warning: `[BIN]/` is not on your PATH
+      hint: To use installed Python executables, run `export PATH="[BIN]/:$PATH"` or `uv python update-shell`.
+    "#);
+}
+
+#[cfg(unix)]
+#[test]
 fn python_uninstall_removal_failure() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[])
         .with_filtered_python_keys()
