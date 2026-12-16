@@ -2537,6 +2537,49 @@ async fn lock_sdist_url_locked_build_dependency_hash_mismatch() -> Result<()> {
     Ok(())
 }
 
+/// A frozen install must use the declared digest, even if a different wheel was on disk at lock time.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_wheel_file_url_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-1.0.0-py3-none-any.whl");
+    let url = SafeUrl::from_file_path(&wheel)
+        .map_err(|()| anyhow!("wheel path is not a valid file URL"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok @ {url}#sha256=0000000000000000000000000000000000000000000000000000000000000000"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-1.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+
+    hint: `ok` (v1.0.0) was included because `project` (v0.1.0) depends on `ok`
+    ");
+    Ok(())
+}
+
 /// Relocking retains a local wheel's hash for installation unless explicitly upgraded.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -3528,6 +3571,60 @@ async fn lock_source_archive_url_equivalent_subdirectory_locked_hash_mismatch() 
     );
     assert_eq!(context.read("uv.lock"), locked);
 
+    Ok(())
+}
+
+/// The first lock must check the URL hash before importing the archive's build backend.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_sdist_file_url_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let archive = context.temp_dir.child("demo_pkg-1.0.0.tar.gz");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let bytes = generate_source_archive(
+        &"demo-pkg".parse()?,
+        &"1.0.0".parse()?,
+        "",
+        Some(sentinel.path()),
+    )?;
+    archive.write_binary(&bytes)?;
+    let url = SafeUrl::from_file_path(archive.path())
+        .map_err(|()| anyhow!("source archive path is not a valid file URL"))?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let wrong = "0".repeat(64);
+    let context = context.with_filter((digest.clone(), "[HASH]"));
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    let manifest = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg @ {url}#sha256={wrong}"]
+    "#};
+    pyproject.write_str(&manifest)?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+      cause: Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:[HASH]
+    ");
+    assert!(!sentinel.exists());
+    assert!(!context.temp_dir.child("uv.lock").exists());
+
+    pyproject.write_str(&manifest.replace(&wrong, &digest))?;
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert!(sentinel.exists());
     Ok(())
 }
 

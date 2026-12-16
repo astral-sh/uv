@@ -384,9 +384,9 @@ fn get_hashes(
         }
     }
 
-    // 3. Reuse a direct URL's declared hash when collecting hashes without validation.
+    // 3. Reuse the declared hash of a remote or local archive when collecting hashes.
     if let Some(url) = url
-        && let ParsedUrl::Archive(_) = &url.parsed_url
+        && let ParsedUrl::Archive(_) | ParsedUrl::Path(_) = &url.parsed_url
         && hasher.output() != HashOutput::None
         && hasher.expected_for_url(&url.verbatim).is_empty()
         && let Some(hashes) = parse_url_hashes(&url.verbatim)
