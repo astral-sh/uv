@@ -4,11 +4,9 @@
 
 Released on 2026-12-17.
 
-uv 0.14.0 introduces several changes to improve correctness, performance, and compatibility, described below. Many of these changes have been marked as breaking out of an abundance of caution.
+uv 0.14.0 enables content-addressed caching by default, reducing the disk space used by uv's cache. We've also made several changes to improve the reproducibility of installs and removed a number of deprecated options.
 
 **We expect most users to be able to upgrade without making changes.**
-
-This release also stabilizes the content-addressed-cache preview feature. uv now shares identical files across cached wheels by default, reducing disk usage.
 
 There are no breaking changes to the configuration of the `uv build` backend. If your [build-system](https://docs.astral.sh/uv/concepts/build-backend/) table includes an upper bound on uv_build, update it to allow uv_build 0.14, e.g., uv_build>=0.13.0,<0.15.
 
