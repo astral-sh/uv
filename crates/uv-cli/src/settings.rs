@@ -1,6 +1,6 @@
 //! Resolve command settings from CLI arguments, environment variables, and configuration files.
 
-use std::env::VarError;
+use std::env::{VarError, current_dir};
 use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -5001,7 +5001,7 @@ impl PublishSettings {
             // effect, so resolve local paths again in the new working directory.
             check_url: args
                 .check_url
-                .map(IndexUrl::relative_to_cwd)
+                .map(|url| url.relative_to(&current_dir()?))
                 .transpose()?
                 .combine(check_url),
             index: args.index,

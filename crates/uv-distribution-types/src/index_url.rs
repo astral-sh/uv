@@ -56,24 +56,18 @@ impl IndexUrl {
         Ok(Self::from(url))
     }
 
-    /// Resolve a local index relative to the given root directory.
+    /// Resolve a local index relative to `root_dir` using the original path, since parsing
+    /// may have made it absolute in a different working directory.
     pub fn relative_to(self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        self.resolve_path(Some(root_dir))
-    }
-
-    /// Resolve a local index relative to the current working directory.
-    pub fn relative_to_cwd(self) -> Result<Self, IndexUrlError> {
-        // Let the OS resolve drive-relative paths like `C:simple` on Windows.
-        // Joining them to an explicit working directory leaves them relative.
-        self.resolve_path(None)
-    }
-
-    /// Reparse the original path, since parsing may have made it absolute in another directory.
-    fn resolve_path(self, root_dir: Option<&Path>) -> Result<Self, IndexUrlError> {
         if let Self::Path(ref url) = self
             && let Some(given) = url.given()
         {
-            return Self::parse(given, root_dir);
+            // Joining a drive-relative path like `C:simple` to an absolute directory leaves
+            // it relative. Let Windows resolve it against the drive's working directory.
+            if cfg!(windows) && root_dir.join(given).is_relative() {
+                return Self::from_str(given);
+            }
+            return Self::parse(given, Some(root_dir));
         }
         Ok(self)
     }
