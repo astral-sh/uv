@@ -52,6 +52,7 @@ fn list_empty_json() {
 /// Both variable names can be set for mixed uv versions, and an explicit environment false
 /// overrides the configured system setting.
 #[test]
+#[cfg(feature = "test-python")]
 fn list_system_python_env() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context
