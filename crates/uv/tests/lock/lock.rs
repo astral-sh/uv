@@ -34356,7 +34356,8 @@ async fn lock_keyring_credentials_always_authenticate_unsupported_mode() -> Resu
         .env(EnvVars::PATH, venv_bin_path(&keyring_context.venv)), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    warning: Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`; upgrade to `keyring>=v25.2.1` or provide a username
+    warning: Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`
+      hint: Upgrade to `keyring>=v25.2.1` or provide a username.
     error: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/iniconfig/
       cause: Missing credentials for: http://[LOCALHOST]/basic-auth/simple/iniconfig/
     ");
