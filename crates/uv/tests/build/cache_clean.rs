@@ -48,6 +48,34 @@ fn clean_untagged_directory() -> Result<()> {
     Ok(())
 }
 
+/// A forced clean must remove a truncated tag so cache initialization can recreate it.
+#[tokio::test]
+async fn clean_force_invalid_tag() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_file_counts()
+        .with_filtered_sizes_and_units();
+    let tag = context.cache_dir.child("CACHEDIR.TAG");
+    tag.write_str("Signature:")?;
+
+    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: [CACHE_DIR]/
+    Removed [N] files ([SIZE])
+    ");
+    assert_path_missing(tag);
+
+    Cache::from_path(context.cache_dir.path()).init().await?;
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: [CACHE_DIR]/
+    Removed [N] files ([SIZE])
+    ");
+    assert!(has_cachedir_tag(&context.cache_dir)?);
+    Ok(())
+}
+
 /// A symlink to another cache's valid tag must not authorize cleanup.
 #[cfg(unix)]
 #[test]
