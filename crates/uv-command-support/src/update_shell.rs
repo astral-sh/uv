@@ -8,6 +8,8 @@ use owo_colors::OwoColorize;
 use tracing::debug;
 
 use uv_fs::Simplified;
+#[cfg(windows)]
+use uv_shell::PathUpdate;
 use uv_shell::{ConfigurationUpdate, Shell, update_configuration_file};
 
 use crate::ExitStatus;
@@ -22,19 +24,33 @@ pub async fn update_shell(executable_directory: &Path, printer: Printer) -> Resu
 
     #[cfg(windows)]
     {
-        if uv_shell::prepend_path(executable_directory)? {
-            writeln!(
-                printer.stderr(),
-                "Updated PATH to include executable directory {}",
-                executable_directory.simplified_display().cyan()
-            )?;
-            writeln!(printer.stderr(), "Restart your shell to apply changes")?;
-        } else {
-            writeln!(
-                printer.stderr(),
-                "Executable directory {} is already in PATH",
-                executable_directory.simplified_display().cyan()
-            )?;
+        match uv_shell::prepend_path(executable_directory)? {
+            PathUpdate::Updated => {
+                writeln!(
+                    printer.stderr(),
+                    "Updated PATH to include executable directory {}",
+                    executable_directory.simplified_display().cyan()
+                )?;
+                writeln!(printer.stderr(), "Restart your shell to apply changes")?;
+            }
+            PathUpdate::AlreadyInPath => {
+                writeln!(
+                    printer.stderr(),
+                    "Executable directory {} is already in PATH",
+                    executable_directory.simplified_display().cyan()
+                )?;
+            }
+            PathUpdate::RestartRequired(scope) => {
+                writeln!(
+                    printer.stderr(),
+                    "Executable directory {} is already in your {scope} PATH, but not in the PATH of this session",
+                    executable_directory.simplified_display().cyan()
+                )?;
+                writeln!(
+                    printer.stderr(),
+                    "Restart your shell or application to apply changes"
+                )?;
+            }
         }
 
         return Ok(ExitStatus::Success);
