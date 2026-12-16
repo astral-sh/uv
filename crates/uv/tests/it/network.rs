@@ -1847,6 +1847,60 @@ fn oversized_streaming_sdist() {
     ");
 }
 
+/// A hashless wheel is downloaded during export even when no installation is requested.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[test]
+fn oversized_wheel_during_pylock_export() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (server, _guard) = streaming_server(|_| {
+        hyper::Response::builder().body(delayed_body(
+            Bytes::from_static(b"ab"),
+            Duration::from_mins(1),
+        ))
+    });
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["example"]
+    "#})?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "example"
+        version = "1.0.0"
+        source = {{ registry = "{server}/simple" }}
+        wheels = [{{ url = "{server}/example-1.0.0-py3-none-any.whl", size = 1 }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "example" }}]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--frozen", "--format", "pylock.toml"])
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to download `http://[LOCALHOST]/example-1.0.0-py3-none-any.whl` to compute missing hashes
+      cause: Size mismatch: expected 1 byte, but downloaded more
+    ");
+    Ok(())
+}
+
 #[test]
 fn direct_url_content_length_mismatch() -> Result<()> {
     let context = uv_test::test_context!("3.12");
