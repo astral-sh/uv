@@ -5,19 +5,39 @@ use same_file::is_same_file;
 
 use crate::InterpreterError;
 
-/// A path to a Python environment directory or interpreter executable that Python and the
-/// filesystem resolve consistently.
+/// A path to an environment directory or interpreter executable that selects the same
+/// environment for uv and Python.
+///
+/// On Unix, suppose `link` is a symlink to `other/child`. The filesystem follows `link`
+/// before resolving `..`, so `link/../env` refers to `other/env`. When invoked as
+/// `link/../env/bin/python`, CPython collapses `link/..` first and looks for
+/// `env/pyvenv.cfg`. As a result, `uv sync` could create `other/env` and later install
+/// packages into `env` based on the interpreter's `sys.prefix`.
+///
+/// Environment creation and interpreter queries require this type so uv resolves the
+/// ambiguity before either operation. If uv creates `other/env`, it invokes
+/// `other/env/bin/python`, so CPython finds `other/env/pyvenv.cfg`.
 #[derive(Debug, Clone)]
 pub struct PythonEnvironmentPath(PathBuf);
 
 impl PythonEnvironmentPath {
-    /// Prefer an existing virtual environment. For a new environment, follow symlinks before
-    /// resolving `..` so the destination agrees with other filesystem operations.
+    /// Resolve `path` to an environment directory or interpreter executable.
+    ///
+    /// Return `path` unchanged on non-Unix platforms or when the filesystem and Python
+    /// agree through the last `..`. Otherwise, compute both paths without `..` and look
+    /// for `pyvenv.cfg` at each environment root without running Python.
+    ///
+    /// If only one virtual environment exists, return the path to it. If neither exists
+    /// or both paths refer to the same environment, return the filesystem path. If the
+    /// paths identify distinct environments, return [`InterpreterError::AmbiguousPath`].
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
         Self::with_env_var(path.into(), None)
     }
 
-    /// Include the environment variable that selected this path in any disambiguation hint.
+    /// Resolve `path` as in [`Self::new`], optionally naming the variable that supplied it.
+    ///
+    /// On ambiguity, the hint suggests setting `variable` to one of the two explicit
+    /// paths. If `variable` is `None`, the hint suggests replacing `path` directly.
     pub fn with_env_var(
         path: PathBuf,
         variable: Option<&'static str>,
@@ -73,7 +93,10 @@ impl PythonEnvironmentPath {
     }
 }
 
-/// Locate `pyvenv.cfg` for an environment directory or its interpreter without running Python.
+/// Return the virtual environment root if it contains `pyvenv.cfg`.
+///
+/// For an executable such as `env/bin/python`, check its grandparent `env`. Following
+/// the executable symlink to the base interpreter would lose the environment's location.
 fn virtualenv_root(path: &Path) -> Option<&Path> {
     let root = if path.is_file() {
         path.parent()?.parent()?
