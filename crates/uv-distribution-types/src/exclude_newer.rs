@@ -76,20 +76,50 @@ impl Hinted for MissingExcludeNewerOffset {
     }
 }
 
+/// An absolute cutoff. Lockfiles and tool receipts store the resolved timestamp,
+/// so comparison and hashing use only that timestamp.
+#[derive(Clone, Eq)]
+pub struct ExcludeNewerTimestamp {
+    timestamp: Timestamp,
+    /// Keep the original local date or datetime for diagnostics until the merged
+    /// preview settings determine whether to warn or reject it.
+    local_input: Option<Box<str>>,
+}
+
+impl std::fmt::Debug for ExcludeNewerTimestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.timestamp.fmt(f)
+    }
+}
+
+impl PartialEq for ExcludeNewerTimestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+    }
+}
+
+impl PartialOrd for ExcludeNewerTimestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExcludeNewerTimestamp {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.timestamp.cmp(&other.timestamp)
+    }
+}
+
+impl std::hash::Hash for ExcludeNewerTimestamp {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.timestamp.hash(state);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExcludeNewerValue {
     /// An absolute timestamp.
-    Absolute(Timestamp),
-    /// A date or datetime configured without a UTC offset.
-    ///
-    /// The same file can enable `local-date-exclude-newer`, so we wait until
-    /// settings are merged to decide whether to warn or reject the value.
-    /// Both diagnostics quote `input` and suggest `timestamp` as the UTC
-    /// equivalent of the cutoff calculated in the local time zone.
-    LocalDate {
-        input: Box<str>,
-        timestamp: Timestamp,
-    },
+    Absolute(ExcludeNewerTimestamp),
     /// A span used to compute a timestamp relative to the current time.
     Relative(ExcludeNewerSpan),
 }
@@ -105,7 +135,7 @@ impl ExcludeNewerValue {
     /// time on each call.
     pub fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Absolute(timestamp) | Self::LocalDate { timestamp, .. } => *timestamp,
+            Self::Absolute(cutoff) => cutoff.timestamp,
             Self::Relative(span) => {
                 let now = current_time();
                 now.checked_sub(span.0.abs())
@@ -117,14 +147,17 @@ impl ExcludeNewerValue {
     /// Return the [`ExcludeNewerSpan`], if any.
     pub fn span(&self) -> Option<&ExcludeNewerSpan> {
         match self {
-            Self::Absolute(_) | Self::LocalDate { .. } => None,
+            Self::Absolute(_) => None,
             Self::Relative(span) => Some(span),
         }
     }
 
     /// Create a new [`ExcludeNewerValue`] from an absolute timestamp.
     pub fn absolute(timestamp: Timestamp) -> Self {
-        Self::Absolute(timestamp)
+        Self::Absolute(ExcludeNewerTimestamp {
+            timestamp,
+            local_input: None,
+        })
     }
 
     /// Create a new [`ExcludeNewerValue`] from a relative span.
@@ -170,7 +203,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerValue {
         }
 
         match Cutoff::deserialize(deserializer)? {
-            Cutoff::String(value) => Self::parse(&value).map_err(serde::de::Error::custom),
+            Cutoff::String(value) => value.parse().map_err(serde::de::Error::custom),
             Cutoff::Table { timestamp, span } => Ok(match span {
                 Some(span) => Self::relative(span),
                 None => Self::absolute(timestamp),
@@ -181,7 +214,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerValue {
 
 impl From<Timestamp> for ExcludeNewerValue {
     fn from(timestamp: Timestamp) -> Self {
-        Self::Absolute(timestamp)
+        Self::absolute(timestamp)
     }
 }
 
@@ -237,20 +270,6 @@ impl FromStr for ExcludeNewerValue {
     type Err = String;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        // CLI and environment values skip `validate_offset`, so normalize local dates here.
-        // Lockfiles and tool receipts store these cutoffs as absolute timestamps. Derived
-        // equality treats `LocalDate` and `Absolute` as distinct even when the timestamps match.
-        let value = Self::parse(input)?;
-        if let Self::LocalDate { timestamp, .. } = value {
-            Ok(Self::absolute(timestamp))
-        } else {
-            Ok(value)
-        }
-    }
-}
-
-impl ExcludeNewerValue {
-    fn parse(input: &str) -> Result<Self, String> {
         if let Ok(timestamp) = input.parse::<Timestamp>() {
             return Ok(Self::absolute(timestamp));
         }
@@ -266,10 +285,10 @@ impl ExcludeNewerValue {
                             "`{input}` parsed to date `{date}`, but could not be converted to a timestamp: {err}",
                         )
                     })?;
-                return Ok(Self::LocalDate {
-                    input: input.into(),
+                return Ok(Self::Absolute(ExcludeNewerTimestamp {
                     timestamp,
-                });
+                    local_input: Some(input.into()),
+                }));
             }
             Err(err) => err,
         };
@@ -356,17 +375,18 @@ pub enum ExcludeNewerOverride {
 }
 
 impl ExcludeNewerOverride {
-    /// Normalize accepted local dates to the absolute timestamps used in lockfiles and tool receipts.
+    /// Warn or fail when a configured cutoff was given without a UTC offset.
     pub fn validate_offset(
         &mut self,
         require_offset: bool,
     ) -> Result<(), MissingExcludeNewerOffset> {
         if let Self::Enabled(value) = self
-            && let ExcludeNewerValue::LocalDate { input, timestamp } = value.as_ref()
+            && let ExcludeNewerValue::Absolute(cutoff) = value.as_mut()
+            && let Some(input) = cutoff.local_input.take()
         {
             let err = MissingExcludeNewerOffset {
-                input: input.clone(),
-                timestamp: *timestamp,
+                input,
+                timestamp: cutoff.timestamp,
             };
             if require_offset {
                 return Err(err);
@@ -376,7 +396,6 @@ impl ExcludeNewerOverride {
                 "Pass `--preview-features local-date-exclude-newer` to turn this warning into an error.",
             );
             warn_user_once_with_chain!(&err, hints);
-            **value = ExcludeNewerValue::absolute(*timestamp);
         }
         Ok(())
     }
@@ -449,7 +468,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerOverride {
             where
                 E: serde::de::Error,
             {
-                ExcludeNewerValue::parse(v)
+                ExcludeNewerValue::from_str(v)
                     .map(ExcludeNewerOverride::from)
                     .map_err(E::custom)
             }

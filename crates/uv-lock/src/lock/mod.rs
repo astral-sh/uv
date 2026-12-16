@@ -6864,10 +6864,7 @@ impl From<ExcludeNewerWire> for ExcludeNewer {
 impl From<ExcludeNewer> for ExcludeNewerWire {
     fn from(exclude_newer: ExcludeNewer) -> Self {
         let (timestamp, span) = match exclude_newer.global {
-            Some(
-                ExcludeNewerValue::Absolute(timestamp)
-                | ExcludeNewerValue::LocalDate { timestamp, .. },
-            ) => (Some(timestamp), None),
+            Some(value @ ExcludeNewerValue::Absolute(_)) => (Some(value.timestamp()), None),
             Some(ExcludeNewerValue::Relative(span)) => (None, Some(span)),
             None => (None, None),
         };

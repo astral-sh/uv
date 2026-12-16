@@ -2529,7 +2529,7 @@ impl From<ToolOptions> for ToolOptionsWire {
         let (exclude_newer, exclude_newer_span) = match &value.exclude_newer {
             Some(ExcludeNewerOverride::Disabled) => (Some(ExcludeNewerOverride::Disabled), None),
             Some(ExcludeNewerOverride::Enabled(value)) => match value.as_ref() {
-                ExcludeNewerValue::Absolute(_) | ExcludeNewerValue::LocalDate { .. } => {
+                ExcludeNewerValue::Absolute(_) => {
                     (Some(ExcludeNewerOverride::Enabled(value.clone())), None)
                 }
                 ExcludeNewerValue::Relative(span) => (
