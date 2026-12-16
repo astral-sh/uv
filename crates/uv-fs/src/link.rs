@@ -387,6 +387,14 @@ where
     Ok(state.mode)
 }
 
+fn warn_copy_fallback(link: &str) {
+    warn_user_once!(
+        "Failed to {link} files, falling back to a full copy. This may lead to degraded performance.\n\
+         If the cache and target directories are on different filesystems, {link}ing may not be supported.";
+        hint: "If this is intentional, set `UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning"
+    );
+}
+
 /// Dispatch a single file to the appropriate linking strategy based on the current state.
 ///
 /// Returns the (possibly updated) state for the next file. When a strategy fails, it
@@ -667,11 +675,7 @@ where
                         target.display(),
                         err
                     );
-                    warn_user_once!(
-                        "Failed to hardlink files; falling back to full copy. This may lead to degraded performance.\n         \
-                        If the cache and target directories are on different filesystems, hardlinking may not be supported.\n         \
-                        If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning."
-                    );
+                    warn_copy_fallback("hardlink");
                     link_file(path, target, state.next_mode(), options)
                 }
             } else {
@@ -726,11 +730,7 @@ where
                         target.display(),
                         err
                     );
-                    warn_user_once!(
-                        "Failed to symlink files; falling back to full copy. This may lead to degraded performance.\n         \
-                        If the cache and target directories are on different filesystems, symlinking may not be supported.\n         \
-                        If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning."
-                    );
+                    warn_copy_fallback("symlink");
                     link_file(path, target, state.next_mode(), options)
                 }
             } else {
@@ -817,11 +817,7 @@ fn atomic_hardlink_overwrite(
             "Failed to hardlink `{}` to temp location, falling back to copy",
             src.display()
         );
-        warn_user_once!(
-            "Failed to hardlink files; falling back to full copy. This may lead to degraded performance.\n         \
-            If the cache and target directories are on different filesystems, hardlinking may not be supported.\n         \
-            If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning."
-        );
+        warn_copy_fallback("hardlink");
         let state = state.next_mode();
         atomic_copy_overwrite(src, dst)?;
         Ok(state)
@@ -860,11 +856,7 @@ fn atomic_symlink_overwrite(
             "Failed to symlink `{}` to temp location, falling back to copy",
             src.display()
         );
-        warn_user_once!(
-            "Failed to symlink files; falling back to full copy. This may lead to degraded performance.\n         \
-            If the cache and target directories are on different filesystems, symlinking may not be supported.\n         \
-            If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning."
-        );
+        warn_copy_fallback("symlink");
         let state = state.next_mode();
         atomic_copy_overwrite(src, dst)?;
         Ok(state)
