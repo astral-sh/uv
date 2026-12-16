@@ -281,6 +281,9 @@ impl TestClient {
                 expected_hint,
                 "unexpected system certificate hint in {rendered:?} for {error:?}"
             );
+            if expected_hint {
+                assert!(rendered.contains("--no-native-tls"), "{rendered}");
+            }
             let _ = server_task.await;
         })
         .await;
