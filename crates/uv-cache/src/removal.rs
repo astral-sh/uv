@@ -318,6 +318,8 @@ fn set_not_readonly(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
 
+    // Clearing the read-only attribute lets us delete the file on Windows without changing
+    // its ACL. On Unix, `set_readonly(false)` would make the file world-writable.
     #[expect(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
 
@@ -326,8 +328,11 @@ fn set_not_readonly(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Windows can deny deletion of a read-only file. On Unix, changing the file's permissions
-/// cannot grant permission to unlink it and can affect files outside the cache through links.
+/// Like [`fs_err::remove_file`], but if Windows denies deletion of a read-only file, clear
+/// the read-only attribute and retry.
+///
+/// On Unix, changing the file's permissions cannot grant permission to unlink it and can
+/// affect files outside the cache through symlinks and hard links.
 #[cfg(windows)]
 fn remove_file(path: &Path) -> io::Result<()> {
     match fs_err::remove_file(path) {
