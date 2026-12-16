@@ -801,7 +801,7 @@ fn python_find_venv() {
     [PYTHON-3.11]
 
     ----- stderr -----
-    warning: The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead.
+    warning: The `UV_SYSTEM_PYTHON` environment variable is deprecated and will be removed in a future release. Use `UV_PIP_SYSTEM_PYTHON` instead.
     ");
 
     // The legacy value is not parsed when the new variable is set.
