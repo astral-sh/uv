@@ -14501,13 +14501,17 @@ fn sync_script() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     Using script environment at: [CACHE_DIR]/environments-[VERSION]/script-[HASH]
-    error: `uv sync --locked` requires a script lockfile; run `uv lock --script script.py` to lock the script
+    error: Unable to find lockfile for Python script, but `--locked` was provided
+
+    hint: To create a lockfile, run `uv lock --script script.py`
     ");
 
     uv_snapshot!(context.filters(), context.sync().arg("--script").arg("script.py").arg("--frozen"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
+    error: Unable to find lockfile for Python script, but `--frozen` was provided
+
+    hint: To create a lockfile, run `uv lock --script script.py`
     ");
 
     Ok(())
@@ -14564,7 +14568,10 @@ fn sync_frozen_script_index_config_file_hint() -> Result<()> {
 #[test]
 fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("script.py").write_str(indoc! {r#"
+    context
+        .temp_dir
+        .child("example script.py")
+        .write_str(indoc! {r#"
         # /// script
         # requires-python = ">=3.13"
         # dependencies = []
@@ -14573,22 +14580,24 @@ fn sync_frozen_script_lockfile_before_environment() -> Result<()> {
 
     // Report the missing lockfile before checking the requested Python.
     uv_snapshot!(context.filters(), context.sync()
-        .args(["--script", "script.py", "--frozen", "--python", "3.12", "--offline"]), @"
+        .args(["--script", "example script.py", "--frozen", "--python", "3.12", "--offline"]), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: `uv sync --frozen` requires a script lockfile; run `uv lock --script script.py` to lock the script
+    error: Unable to find lockfile for Python script, but `--frozen` was provided
+
+    hint: To create a lockfile, run `uv lock --script 'example script.py'`
     ");
 
     // A malformed lockfile also fails before creating an environment.
     context
         .temp_dir
-        .child("script.py.lock")
+        .child("example script.py.lock")
         .write_str(indoc! {r"
         version = 1
         revision = 4
     "})?;
     uv_snapshot!(context.filters(), context.sync()
-        .args(["--script", "script.py", "--frozen", "--python", "3.12", "--offline"]), @"
+        .args(["--script", "example script.py", "--frozen", "--python", "3.12", "--offline"]), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to parse `uv.lock`

@@ -328,7 +328,11 @@ pub async fn run(
                 LockCheck::Disabled => frozen.map(MissingLockfileSource::Frozen),
             };
             if let Some(source) = source {
-                return Err(UvError::from(LockError::MissingScriptLockfile(source)).into());
+                return Err(UvError::from(LockError::MissingScriptLockfile(
+                    source,
+                    script.as_script().map(|script| script.path.clone()),
+                ))
+                .into());
             }
 
             // Preserve constraints for `--with` even when the script omits `dependencies`.
