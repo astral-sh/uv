@@ -657,8 +657,11 @@ pub async fn install(
                         extra_build_variables,
                     }),
                 ) {
-                    let updates =
-                        satisfied.requested_marker_updates(&site_packages, installer_metadata)?;
+                    let updates = satisfied.requested_marker_updates(
+                        &site_packages,
+                        Modifications::Exact,
+                        installer_metadata,
+                    )?;
                     update_requested_markers(&updates)?;
 
                     // Then we're done! Though we might need to update the receipt.
