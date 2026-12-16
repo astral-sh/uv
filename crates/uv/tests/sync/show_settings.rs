@@ -3930,6 +3930,50 @@ fn index_by_name_with_directory(argument: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn break_system_packages_env_false_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("[pip]\nbreak-system-packages = true")?;
+
+    let mut command = add_shared_args(context.pip_install());
+    command.args(["--show-settings", "anyio"]);
+    let configured = capture_uv_snapshot!(context.filters(), &mut command);
+    diff_uv_snapshot!(context.filters(), &configured, command.env(EnvVars::UV_BREAK_SYSTEM_PACKAGES, "false"), @"
+    ...
+                 },
+             ),
+             groups: [],
+    -        break_system_packages: true,
+    +        break_system_packages: false,
+             target: None,
+             prefix: None,
+             index_strategy: FirstIndex,
+    ...
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn break_system_packages_invalid_env() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let mut command = context.pip_uninstall();
+    command
+        .args(["--show-settings", "-qq", "anyio"])
+        .env(EnvVars::UV_BREAK_SYSTEM_PACKAGES, "invalid");
+
+    uv_snapshot!(context.filters(), &mut command, @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_BREAK_SYSTEM_PACKAGES` with invalid value `invalid`: expected a boolish value
+    ");
+
+    command.arg("--no-break-system-packages").assert().success();
+}
+
 /// Verify hashes by default.
 #[test]
 #[cfg_attr(

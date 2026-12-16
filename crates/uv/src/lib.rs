@@ -54,7 +54,7 @@ use uv_requirements::{GroupsSpecification, RequirementsSource};
 use uv_requirements_txt::RequirementsTxtRequirement;
 use uv_scripts::{Pep723Error, Pep723Item, Pep723Script};
 use uv_settings::{Combine, EnvironmentOptions, FilesystemOptions, Options};
-use uv_static::EnvVars;
+use uv_static::{EnvVars, InvalidEnvironmentVariable};
 use uv_threads::{RAYON_PARALLELISM, min_stack_size};
 use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
@@ -3112,7 +3112,9 @@ where
         Err(err) => {
             let error = match err.downcast::<UvError>() {
                 Ok(error) => error,
-                Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
+                Err(err) if err.is::<ArgumentError>() || err.is::<InvalidEnvironmentVariable>() => {
+                    UvError::argument(err)
+                }
                 Err(err) => UvError::unexpected(err),
             };
             diagnostics::write_command_error(

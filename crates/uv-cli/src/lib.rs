@@ -6617,18 +6617,13 @@ pub struct HashCheckingArgs {
 #[derive(Args)]
 #[group(skip)]
 pub struct BreakSystemPackagesArgs {
-    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
+    /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation [env: UV_BREAK_SYSTEM_PACKAGES=]
     ///
     /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
     /// environments, when installing into Python installations that are managed by an external
     /// package manager, like `apt`. It should be used with caution, as such Python installations
     /// explicitly recommend against modifications by other package managers (like uv or `pip`).
-    #[arg(
-        long,
-        env = EnvVars::UV_BREAK_SYSTEM_PACKAGES,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        overrides_with("no_break_system_packages")
-    )]
+    #[arg(long, overrides_with("no_break_system_packages"))]
     break_system_packages: bool,
 
     #[arg(long, overrides_with("break_system_packages"))]

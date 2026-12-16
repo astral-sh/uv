@@ -12,6 +12,7 @@ use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requir
 use uv_normalize::PackageName;
 use uv_python_types::SystemPythonRequest;
 use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
+use uv_static::parse_boolish_environment_variable;
 use uv_warnings::owo_colors::OwoColorize;
 
 use crate::{
@@ -54,6 +55,19 @@ pub(crate) fn flag(yes: bool, no: bool, name: &str) -> anyhow::Result<Option<boo
             )));
         }
     }
+}
+
+/// Either spelling of a CLI flag overrides its environment default.
+pub(crate) fn flag_with_env(
+    yes: bool,
+    no: bool,
+    name: &str,
+    env_var: &'static str,
+) -> anyhow::Result<Option<bool>> {
+    if let Some(value) = flag(yes, no, name)? {
+        return Ok(Some(value));
+    }
+    Ok(parse_boolish_environment_variable(env_var)?)
 }
 
 /// The `--system` and `--no-system` flags.

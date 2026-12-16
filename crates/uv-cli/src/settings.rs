@@ -72,8 +72,9 @@ use crate::{
     ExportArgs, FormatArgs, HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs,
     RegistryClientArgs, ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
-        Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
-        resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
+        Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, flag_with_env,
+        resolve_flag, resolve_flag_pair, resolver_installer_options, resolver_options,
+        upgrade_options,
     },
 };
 
@@ -4302,10 +4303,11 @@ impl HashCheckingArgs {
 
 impl BreakSystemPackagesArgs {
     fn resolve(self) -> Result<Option<bool>> {
-        flag(
+        flag_with_env(
             self.break_system_packages,
             self.no_break_system_packages,
             "break-system-packages",
+            EnvVars::UV_BREAK_SYSTEM_PACKAGES,
         )
     }
 }

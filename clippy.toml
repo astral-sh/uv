@@ -13,6 +13,7 @@ doc-valid-idents = [
   "CycloneDX",
   "SemVer",
   "AArch64",
+  "UV_BREAK_SYSTEM_PACKAGES",
   "UV_DEV",
   "UV_FROZEN",
   "UV_INIT_BUILD_BACKEND",
