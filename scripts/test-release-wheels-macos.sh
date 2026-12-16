@@ -8,7 +8,8 @@ trap 'rm -rf "$virtual_environment"' EXIT
 
 python -m venv "$virtual_environment"
 python=("$virtual_environment/bin/python")
-# Run pip under `x86_64` Python so it accepts Intel wheels on the ARM runner.
+# Run `pip` with the `x86_64` slice of Python on the ARM runner so its supported
+# tags include the Intel wheels.
 if [[ "$wheel_directory" == *x86_64-apple-darwin ]]; then
   python=(arch -x86_64 "$virtual_environment/bin/python")
 fi
