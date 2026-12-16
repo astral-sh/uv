@@ -43,7 +43,8 @@ impl HttpStatusError {
             Ok(body) => (body, status_error),
             Err(err) => (String::new(), Some(err)),
         };
-        // A redirect URL or HTTP/1 reason phrase can contain the bearer token.
+        // A redirect URL or HTTP reason phrase can echo the bearer token, so omit the source
+        // error if its message contains the token.
         let source =
             source.filter(|err| bearer_token.is_none_or(|token| !err.to_string().contains(token)));
         let message = body.trim();
