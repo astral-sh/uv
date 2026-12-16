@@ -12071,3 +12071,92 @@ fn conflicting_extras_with_environment_dependent_dependency() -> Result<()> {
 
     Ok(())
 }
+
+/// Re-locking with `-P` must preserve the persisted `resolution-markers` order when conflicting
+/// groups have Python-version sub-forks.
+/// See: <https://github.com/astral-sh/uv/issues/23838>.
+#[test]
+fn upgrade_package_preserves_conflicting_group_fork_order() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.shared.versions."1.0.0"]
+        sdist = false
+
+        [packages.shared.versions."2.0.0"]
+        sdist = false
+
+        [packages.dep.versions."1.0.0"]
+        sdist = false
+
+        [packages.dep.versions."2.0.0"]
+        sdist = false
+
+        [packages.dep.versions."3.0.0"]
+        sdist = false
+        "#,
+    )?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "shared>=1.0.0",
+            "dep>=1.0.0",
+        ]
+
+        [dependency-groups]
+        compat-lowest = [
+            "shared==1.0.0",
+            "dep==1.0.0 ; python_version < '3.13'",
+            "dep==2.0.0 ; python_version >= '3.13'",
+        ]
+
+        [tool.uv]
+        package = false
+        conflicts = [[{ group = "main" }, { group = "compat-lowest" }]]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-build"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 6 packages in [TIME]
+    ");
+
+    let initial_lock = context.read("uv.lock");
+    assert!(initial_lock.contains("name = \"shared\"\nversion = \"1.0.0\""));
+    assert!(initial_lock.contains("name = \"shared\"\nversion = \"2.0.0\""));
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-build")
+        .arg("-P")
+        .arg("shared"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 6 packages in [TIME]
+    ");
+
+    let upgraded_lock = context.read("uv.lock");
+    assert_eq!(upgraded_lock, initial_lock);
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-build")
+        .arg("--locked"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 6 packages in [TIME]
+    ");
+
+    Ok(())
+}

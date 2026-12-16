@@ -69,6 +69,24 @@ pub struct ResolverEnvironment {
     kind: Kind,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InitialForks {
+    /// Initial forks from configured environments (e.g., `[tool.uv] environments`),
+    /// which are ordered according to the resolver's fork strategy and resolution mode.
+    Environments(Arc<[MarkerTree]>),
+    /// Initial forks loaded from an existing lockfile's `resolution-markers`, whose order was
+    /// already settled by the previous resolution and should be preserved.
+    Locked(Arc<[MarkerTree]>),
+}
+
+impl InitialForks {
+    fn markers(&self) -> &[MarkerTree] {
+        match self {
+            Self::Environments(markers) | Self::Locked(markers) => markers,
+        }
+    }
+}
+
 /// The specific kind of resolver environment.
 ///
 /// Note that it is explicitly intended that this type remain unexported from
@@ -98,7 +116,7 @@ enum Kind {
         /// Note that this may be empty, which means resolution should begin
         /// with no forks. Or equivalently, a single fork whose marker
         /// expression matches all marker environments.
-        initial_forks: Arc<[MarkerTree]>,
+        initial_forks: InitialForks,
         /// The markers associated with this resolver fork.
         markers: MarkerTree,
         /// Conflicting group inclusions.
@@ -155,12 +173,40 @@ impl ResolverEnvironment {
     /// but has no specific guarantees around it).
     pub fn universal(initial_forks: Vec<MarkerTree>) -> Self {
         let kind = Kind::Universal {
-            initial_forks: initial_forks.into(),
+            initial_forks: InitialForks::Environments(initial_forks.into()),
             markers: MarkerTree::TRUE,
             include: Arc::new(crate::FxHashbrownSet::default()),
             exclude: Arc::new(crate::FxHashbrownSet::default()),
         };
         Self { kind }
+    }
+
+    /// Create a universal resolver environment seeded with forks persisted in an
+    /// existing lockfile.
+    ///
+    /// Unlike [`ResolverEnvironment::universal`], the given fork order is
+    /// preserved as-is instead of being re-ordered by the fork strategy, so
+    /// re-resolving against a lockfile stays consistent with its saved forks.
+    pub fn universal_from_lock(initial_forks: Vec<MarkerTree>) -> Self {
+        let kind = Kind::Universal {
+            initial_forks: InitialForks::Locked(initial_forks.into()),
+            markers: MarkerTree::TRUE,
+            include: Arc::new(crate::FxHashbrownSet::default()),
+            exclude: Arc::new(crate::FxHashbrownSet::default()),
+        };
+        Self { kind }
+    }
+
+    /// Returns `true` if initial forks should be ordered according to the
+    /// resolver's fork strategy and resolution mode.
+    pub(crate) fn should_sort_initial_forks(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Universal {
+                initial_forks: InitialForks::Environments(_),
+                ..
+            }
+        )
     }
 
     /// Returns the marker environment corresponding to this resolver
@@ -266,7 +312,7 @@ impl ResolverEnvironment {
                 let mut markers = *lhs;
                 markers = markers.and(rhs);
                 let kind = Kind::Universal {
-                    initial_forks: Arc::clone(initial_forks),
+                    initial_forks: initial_forks.clone(),
                     markers,
                     include: Arc::clone(include),
                     exclude: Arc::clone(exclude),
@@ -328,7 +374,7 @@ impl ResolverEnvironment {
                     }
                 }
                 let kind = Kind::Universal {
-                    initial_forks: Arc::clone(initial_forks),
+                    initial_forks: initial_forks.clone(),
                     markers: *markers,
                     include: Arc::new(include),
                     exclude: Arc::new(exclude),
@@ -359,6 +405,7 @@ impl ResolverEnvironment {
         else {
             return Ok(vec![init]);
         };
+        let initial_forks = initial_forks.markers();
         if initial_forks.is_empty() {
             return Ok(vec![init]);
         }

@@ -390,17 +390,21 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let mut preferences = self.preferences.clone();
         let mut forked_states = self.env.initial_forked_states(state)?;
 
-        // Apply the same Python-bound scheduling used for dependency-created forks. Since states
-        // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
-        // higher Python bounds last for `requires-python`. There's no `cmp_upper_bounds` tiebreak
-        // here: it counts upper-bounded specifiers among a fork's dependencies, which an initial
-        // state doesn't have yet.
-        match (self.options.fork_strategy, self.options.resolution_mode) {
-            (ForkStrategy::Fewest, _) | (_, ResolutionMode::Lowest) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
-            }
-            (ForkStrategy::RequiresPython, _) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
+        // Apply the same Python-bound scheduling used for dependency-created forks to configured
+        // environments. Forks loaded from an existing lockfile keep their persisted order so
+        // partial re-resolutions remain consistent with the lockfile. Since states are popped from
+        // the end of the stack, sort lower Python bounds last for `fewest` and higher Python
+        // bounds last for `requires-python`. There's no `cmp_upper_bounds` tiebreak here: it
+        // counts upper-bounded specifiers among a fork's dependencies, which an initial state
+        // doesn't have yet.
+        if self.env.should_sort_initial_forks() {
+            match (self.options.fork_strategy, self.options.resolution_mode) {
+                (ForkStrategy::Fewest, _) | (_, ResolutionMode::Lowest) => {
+                    forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
+                }
+                (ForkStrategy::RequiresPython, _) => {
+                    forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
+                }
             }
         }
         let mut forked_states: Vec<_> = forked_states
