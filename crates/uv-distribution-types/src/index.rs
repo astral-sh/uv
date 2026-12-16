@@ -692,7 +692,7 @@ impl Index {
 
     /// Resolve the index relative to the given root directory.
     pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        self.url = self.url.resolve_path(Some(root_dir))?;
+        self.url = self.url.relative_to(root_dir)?;
         Ok(self)
     }
 

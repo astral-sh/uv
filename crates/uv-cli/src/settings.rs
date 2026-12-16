@@ -4998,11 +4998,10 @@ impl PublishSettings {
                 .combine(keyring_provider)
                 .unwrap_or_default(),
             // `--check-url` and `UV_PUBLISH_CHECK_URL` are parsed before `--directory` takes
-            // effect. Parse local paths again in the new working directory so Windows can
-            // resolve drive-relative paths like `C:simple` too.
+            // effect, so resolve local paths again in the new working directory.
             check_url: args
                 .check_url
-                .map(|url| url.resolve_path(None))
+                .map(IndexUrl::relative_to_cwd)
                 .transpose()?
                 .combine(check_url),
             index: args.index,
