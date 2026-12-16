@@ -4108,7 +4108,6 @@ fn preview_features() {
     +            CheckCommand,
     +            PackagedInit,
     +            CentralizedProjectEnvs,
-    +            VenvRedirectFiles,
     +            ToolInstallLocks,
     +            WorkspaceListScripts,
     +            IndexHashAlgorithm,
@@ -5015,6 +5014,18 @@ fn offline_env_false_overrides_config() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// `uv lock` shares resolver settings with `uv sync` but never installs packages.
+#[test]
+fn lock_ignores_compile_bytecode() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .lock()
+        .arg("--show-settings")
+        .env(EnvVars::UV_COMPILE_BYTECODE, "invalid")
+        .assert()
+        .success();
 }
 
 #[test]

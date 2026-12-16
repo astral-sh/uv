@@ -24,7 +24,9 @@ use uv_normalize::{ExtraName, PackageName, PipGroupName};
 use uv_pep508::Requirement;
 use uv_preview::{MaybePreviewFeature, Preview};
 use uv_pypi_types::{SupportedEnvironments, VerbatimParsedUrl};
-use uv_python_types::{PythonDownloadMirrors, PythonDownloads, PythonPreference, PythonVersion};
+use uv_python_types::{
+    PythonDownloadMirrors, PythonDownloads, PythonPreference, PythonVersion, SystemPythonRequest,
+};
 use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
 use uv_workspace::pyproject::{
@@ -1479,7 +1481,8 @@ pub struct PipOptions {
             system = true
         "#
     )]
-    pub system: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    pub system: Option<SystemPythonRequest>,
     /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
     ///
     /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)

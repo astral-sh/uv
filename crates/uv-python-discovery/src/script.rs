@@ -22,8 +22,8 @@ use uv_python_types::{
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
-use uv_static::EnvVars;
 use uv_warnings::{warn_user, warn_user_once};
+use uv_workspace::ProjectEnvironmentSelection;
 
 use crate::PythonDownloadReporter;
 use crate::PythonRequestSource;
@@ -128,26 +128,7 @@ impl ScriptInterpreter {
     /// Return the expected virtual environment path for the [`Pep723ItemRef`].
     ///
     /// If `--active` is set, the active virtual environment will be preferred.
-    ///
-    /// See: [`uv_workspace::Workspace::environment_selection`].
     pub fn root(script: Pep723ItemRef<'_>, active: ActiveEnvironment, cache: &Cache) -> PathBuf {
-        /// Resolve the `VIRTUAL_ENV` variable, if any.
-        fn from_virtual_env_variable() -> Option<PathBuf> {
-            let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
-
-            if value.is_empty() {
-                return None;
-            }
-
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                return Some(path);
-            }
-
-            // Resolve the path relative to current directory.
-            Some(CWD.join(path))
-        }
-
         // Determine the stable path to the script environment in the cache.
         let cache_env = {
             let entry = match script {
@@ -177,7 +158,7 @@ impl ScriptInterpreter {
         };
 
         // If `--active` is set, prefer the active virtual environment.
-        if let Some(from_virtual_env) = from_virtual_env_variable() {
+        if let Some(from_virtual_env) = ProjectEnvironmentSelection::active_path() {
             if !uv_fs::is_same_file_allow_missing(&from_virtual_env, &cache_env).unwrap_or(false) {
                 match active {
                     ActiveEnvironment::Prefer => {

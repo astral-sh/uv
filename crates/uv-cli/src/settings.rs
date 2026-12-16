@@ -39,7 +39,8 @@ use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::SupportedEnvironments;
 use uv_python_types::{
-    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
+    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion,
+    SystemPythonRequest, Target,
 };
 use uv_redacted::SafeUrl;
 use uv_settings::{
@@ -67,12 +68,12 @@ use crate::{
     VersionArgs, VersionBumpSpec, VersionFormat,
 };
 use crate::{
-    AuthorFrom, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs, ExportArgs, FormatArgs,
-    HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs, RegistryClientArgs,
-    ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
+    AuthorFrom, BreakSystemPackagesArgs, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs,
+    ExportArgs, FormatArgs, HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs,
+    RegistryClientArgs, ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
-        Flag, FlagSource, IntoPipOptions, check_conflicts, flag, resolve_flag, resolve_flag_pair,
-        resolver_installer_options, upgrade_options,
+        Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
+        resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
     },
 };
 
@@ -1593,7 +1594,7 @@ pub struct PythonFindSettings {
     pub show_version: bool,
     pub resolve_links: bool,
     pub no_project: bool,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub python_downloads_json_url: Option<String>,
 }
 
@@ -1639,7 +1640,7 @@ impl PythonFindSettings {
             no_project,
             // Script discovery uses the script's environment, not the interpreter search mode.
             system: if script.is_some() {
-                false
+                SystemPythonRequest::default()
             } else {
                 resolve_system_python(system, no_system)?.unwrap_or_default()
             },
@@ -3491,18 +3492,11 @@ impl PipSyncSettings {
             group,
             installer,
             refresh,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             allow_empty_requirements,
@@ -3546,15 +3540,11 @@ impl PipSyncSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: resolve_system_python(system, no_system)?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     allow_empty_requirements: flag(
                         allow_empty_requirements,
                         no_allow_empty_requirements,
@@ -3630,18 +3620,11 @@ impl PipInstallSettings {
             no_deps,
             deps,
             group,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             build,
@@ -3751,11 +3734,7 @@ impl PipInstallSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: resolve_system_python(system, no_system)?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
                     strict: flag(strict, no_strict, "strict")?,
@@ -3765,8 +3744,8 @@ impl PipInstallSettings {
                     no_deps: flag(no_deps, deps, "deps")?,
                     python_version,
                     python_platform,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
@@ -3802,7 +3781,6 @@ impl PipUninstallSettings {
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             dry_run,
@@ -3817,11 +3795,7 @@ impl PipUninstallSettings {
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
                     system: resolve_system_python(system, no_system)?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
                     keyring_provider,
@@ -4121,13 +4095,7 @@ impl BuildSettings {
             force_pep517,
             clear,
             build_constraints,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             build_logs,
             no_build_logs,
             create_gitignore,
@@ -4181,8 +4149,8 @@ impl BuildSettings {
             ),
             build_constraints_from_workspace,
             hash_checking: HashCheckingMode::from_args(
-                flag(require_hashes, no_require_hashes, "require-hashes")?,
-                flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                hash_checking.require_hashes()?,
+                hash_checking.verify_hashes()?,
             ),
             python: python.and_then(Maybe::into_option),
             refresh: Refresh::try_from(refresh)?,
@@ -4299,14 +4267,14 @@ impl VenvSettings {
 }
 
 /// Resolve the interpreter search mode from CLI flags and the environment.
-fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<bool>> {
-    if let Some(value) = flag(system, no_system, "system")? {
+fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<SystemPythonRequest>> {
+    if let Some(value) = (SystemPythonArgs { system, no_system }).resolve()? {
         return Ok(Some(value));
     }
 
     // Ignore the old name when the new one is set so mixed uv versions can share both.
     if let Some(value) = parse_boolish_environment_variable(EnvVars::UV_PIP_SYSTEM_PYTHON)? {
-        return Ok(Some(value));
+        return Ok(Some(value.into()));
     }
 
     let legacy = parse_boolish_environment_variable(EnvVars::UV_SYSTEM_PYTHON)?;
@@ -4315,7 +4283,31 @@ fn resolve_system_python(system: bool, no_system: bool) -> Result<Option<bool>> 
             "The `UV_SYSTEM_PYTHON` environment variable is deprecated. Use `UV_PIP_SYSTEM_PYTHON` instead."
         );
     }
-    Ok(legacy)
+    Ok(legacy.map(SystemPythonRequest::from))
+}
+
+impl HashCheckingArgs {
+    fn require_hashes(&self) -> Result<Option<bool>> {
+        flag(
+            self.require_hashes,
+            self.no_require_hashes,
+            "require-hashes",
+        )
+    }
+
+    fn verify_hashes(&self) -> Result<Option<bool>> {
+        flag(self.verify_hashes, self.no_verify_hashes, "verify-hashes")
+    }
+}
+
+impl BreakSystemPackagesArgs {
+    fn resolve(self) -> Result<Option<bool>> {
+        flag(
+            self.break_system_packages,
+            self.no_break_system_packages,
+            "break-system-packages",
+        )
+    }
 }
 
 /// Resolve the `uv pip` build-hash policy from CLI, environment, and configuration settings.
@@ -4352,7 +4344,8 @@ fn resolve_resolver_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverSettings> {
-    Ok(resolve_resolver_installer_settings(args.into(), build, filesystem, environment)?.resolver)
+    let options = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
+    Ok(combine_resolver_installer_settings(options, filesystem, environment)?.resolver)
 }
 
 /// Resolve the [`ResolverInstallerSettings`] from CLI, environment, and filesystem options.
@@ -4442,7 +4435,7 @@ pub struct PipSettings {
     pub index_options: PipIndexOptions,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub extras: ExtrasSpecification,
     pub groups: Vec<PipGroupName>,
     pub break_system_packages: bool,

@@ -10,8 +10,11 @@ use uv_platform::{Arch, Libc, Os};
 
 use crate::Error;
 use crate::MissingPythonHint;
+use crate::ProjectEnvironmentDiscovery;
 use crate::discovery::find_best_python_installation;
-use crate::discovery::find_python_installation;
+use crate::discovery::{
+    find_python_installation, find_python_installation_with_project_environment,
+};
 use uv_python_interpreter::{EnvironmentNotFound, Interpreter, PythonEnvironment};
 use uv_python_managed::downloads::{
     DownloadResult, ManagedPythonDownload, ManagedPythonDownloadList, Reporter,
@@ -102,7 +105,8 @@ impl PythonInstallation {
         download_list: &ManagedPythonDownloadList,
         cache: &Cache,
     ) -> Result<Self, Error> {
-        let installation = Self::find_existing(request, environments, preference, arch, cache)?;
+        let installation =
+            Self::find_existing(request, environments, preference, arch, None, cache)?;
         installation.warn_if_outdated_prerelease(request, download_list);
         Ok(installation)
     }
@@ -113,13 +117,15 @@ impl PythonInstallation {
         environments: EnvironmentPreference,
         preference: PythonPreference,
         arch: Option<PythonArchitecture>,
+        project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
         cache: &Cache,
     ) -> Result<Self, Error> {
-        Ok(find_python_installation(
+        Ok(find_python_installation_with_project_environment(
             request,
             environments,
             preference,
             arch,
+            project_environment,
             cache,
         )??)
     }
@@ -182,7 +188,7 @@ impl PythonInstallation {
     ) -> Result<Self, Error> {
         let request = request.unwrap_or(&PythonRequest::Default);
 
-        let err = match Self::find_existing(request, environments, preference, arch, cache) {
+        let err = match Self::find_existing(request, environments, preference, arch, None, cache) {
             Ok(installation) => {
                 installation
                     .download_and_warn_if_outdated_prerelease(

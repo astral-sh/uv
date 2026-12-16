@@ -703,6 +703,58 @@ fn virtual_dependency_group() {
     ");
 }
 
+/// A workspace member uses the selected interpreter even when both `.venv` paths point elsewhere.
+#[test]
+fn python_find_centralized_project_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin();
+    let workspace = context.temp_dir.child("project");
+    let member = workspace.child("member");
+    member.create_dir_all()?;
+    workspace.child("pyproject.toml").write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["member"]
+    "#})?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.11"
+    "#})?;
+
+    context
+        .venv()
+        .current_dir(&member)
+        .args(["--python", "3.11"])
+        .assert()
+        .success();
+    context
+        .venv()
+        .current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs"])
+        .args(["--python", "3.12"])
+        .assert()
+        .success();
+    uv_fs::replace_symlink(member.child(".venv"), workspace.child(".venv"))?;
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .args(["--preview-features", "centralized-project-envs", "--project"])
+        .arg(member.path()), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/[PYTHON]
+    "#);
+    // An explicit request still filters the selected interpreter.
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&workspace)
+        .args(["--preview-features", "centralized-project-envs", "3.11"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [PYTHON-3.11]
+    "#);
+    Ok(())
+}
+
 #[test]
 fn python_find_venv() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
@@ -867,19 +919,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     let redirect = context.temp_dir.child(".venv");
     redirect.write_str("external\r\n")?;
 
-    // A redirect is usable without enabling preview.
     uv_snapshot!(context.filters(), context.python_find(), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    [TEMP_DIR]/external/[BIN]/[PYTHON]
-
-    ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
-    ");
-
-    // Enabling the feature silences the warning.
-    uv_snapshot!(context.filters(), context.python_find()
-        .arg("--preview-features").arg("venv-redirect-files"), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/external/[BIN]/[PYTHON]
@@ -897,7 +937,6 @@ fn python_find_venv_redirect_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_list().env_remove(EnvVars::VIRTUAL_ENV), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Using Python 3.12.[X] environment at: external
     ");
 
@@ -906,8 +945,7 @@ fn python_find_venv_redirect_file() -> Result<()> {
     child.create_dir_all()?;
     context.venv().arg("other").assert().success();
     child.child(".venv").write_str("../other\n")?;
-    uv_snapshot!(context.filters(), context.python_find()
-        .current_dir(&child).arg("--preview-features").arg("venv-redirect-files"), @"
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&child), @"
     exit_code: 0 (success)
     ----- stdout -----
     [TEMP_DIR]/other/[BIN]/[PYTHON]

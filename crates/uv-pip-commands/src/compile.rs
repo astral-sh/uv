@@ -36,7 +36,7 @@ use uv_python_discovery::PythonInstallation;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
-    PythonVersion, VersionRequest,
+    PythonVersion, SystemPythonRequest, VersionRequest,
 };
 use uv_requirements::{
     GroupsSpecification, RequirementsSource, RequirementsSpecification, is_pylock_toml,
@@ -125,7 +125,7 @@ pub async fn pip_compile(
     annotation_style: AnnotationStyle,
     link_mode: LinkMode,
     mut python: Option<String>,
-    system: bool,
+    system: SystemPythonRequest,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
     concurrency: Concurrency,

@@ -6,9 +6,13 @@ use predicates::prelude::predicate;
 use serde_json::json;
 use std::process::Command;
 
+#[cfg(unix)]
+use uv_cache::Cache;
 use uv_cache::CacheBucket;
 use uv_fs::Simplified;
 use uv_fs::cachedir::ensure_cachedir_tag;
+#[cfg(unix)]
+use uv_python_discovery::ProjectEnvironmentCache;
 use uv_python_interpreter::virtualenv_python_executable;
 use uv_static::EnvVars;
 #[cfg(unix)]
@@ -64,8 +68,9 @@ fn sync_centralized_env() -> Result<()> {
 
     fs_err::remove_dir_all(link.path())?;
 
-    // Reuses the cache entry without recreating `.venv`.
+    // The active environment matches the cached selection even without `.venv`.
     uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::VIRTUAL_ENV, &target)
         .arg("--dry-run")
         .arg("--preview-features")
         .arg("centralized-project-envs"), @r#"
@@ -101,6 +106,15 @@ fn sync_centralized_env_switch_python() -> Result<()> {
         assert_snapshot!(link_312.portable_display(), @"[CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]");
     });
 
+    // Without `.venv`, prefer the selected 3.12 over the first Python on PATH (3.11).
+    fs_err::remove_dir_all(context.temp_dir.child(".venv"))?;
+    context
+        .sync()
+        .args(["--preview-features", "centralized-project-envs"])
+        .assert()
+        .success();
+    assert_link_target(context.temp_dir.child(".venv"), &link_312);
+
     context
         .sync()
         .arg("--preview-features")
@@ -113,6 +127,23 @@ fn sync_centralized_env_switch_python() -> Result<()> {
     insta::with_settings!({ filters => context.filters() }, {
         assert_snapshot!(link_311.portable_display(), @"[CACHE_DIR]/environments-[VERSION]/project-cp3.11.[X]-[HASH]");
     });
+
+    // Warn when the active environment matches the stale link but differs from the cache selection.
+    uv_fs::replace_symlink(&link_312, context.temp_dir.child(".venv"))?;
+    uv_snapshot!(context.filters(), context.run()
+        .args(["--preview-features", "centralized-project-envs", "python", "--version"])
+        .env(EnvVars::VIRTUAL_ENV, &link_312), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Python 3.11.[X]
+
+    ----- stderr -----
+    warning: `VIRTUAL_ENV=[CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]` does not match the project environment path `[CACHE_DIR]/environments-[VERSION]/project-cp3.11.[X]-[HASH]` and will be ignored
+      hint: Use `--active` to target the active environment instead
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    "#);
+    assert_link_target(context.temp_dir.child(".venv"), &link_311);
 
     // The original environment is reused, not recreated.
     uv_snapshot!(context.filters(), context.sync()
@@ -656,7 +687,6 @@ fn sync_replaces_cached_venv_redirect_without_removing_target() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
     Removed link to project environment at: .venv
     Creating virtual environment at: .venv
@@ -694,7 +724,6 @@ fn sync_venv_redirect_file() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
@@ -705,7 +734,6 @@ fn sync_venv_redirect_file() -> Result<()> {
 
     // Activation of the selected environment does not produce a mismatch warning.
     uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
         .env(EnvVars::VIRTUAL_ENV, context.temp_dir.child("external").path()), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -714,9 +742,7 @@ fn sync_venv_redirect_file() -> Result<()> {
     ");
 
     // Changing interpreter rebuilds the target without replacing the redirect file.
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
-        .arg("--python").arg("3.11"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
@@ -768,9 +794,7 @@ fn sync_symlinked_venv_redirect_file() -> Result<()> {
         .child(".venv")
         .symlink_to_file("shared/redirect")?;
 
-    uv_snapshot!(context.filters(), context.sync()
-        .arg("--preview-features").arg("venv-redirect-files")
-        .arg("--python").arg("3.11"), @"
+    uv_snapshot!(context.filters(), context.sync().arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Using CPython 3.11.[X] interpreter at: [PYTHON-3.11]
@@ -804,7 +828,6 @@ fn sync_venv_redirect_file_override() -> Result<()> {
         .env(EnvVars::VIRTUAL_ENV, context.temp_dir.child("environments/external").path()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Using `.venv` redirect files is experimental and may change without warning. Pass `--preview-features venv-redirect-files` to disable this warning.
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
@@ -812,7 +835,7 @@ fn sync_venv_redirect_file_override() -> Result<()> {
     // An explicit override rebuilds its target even when centralized environments are enabled.
     uv_snapshot!(context.filters(), context.sync()
         .env(EnvVars::UV_PROJECT_ENVIRONMENT, "environments/redirect")
-        .arg("--preview-features").arg("venv-redirect-files,centralized-project-envs")
+        .arg("--preview-features").arg("centralized-project-envs")
         .arg("--python").arg("3.11"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -845,8 +868,7 @@ fn sync_invalid_venv_redirect_file() -> Result<()> {
     Resolved 1 package in [TIME]
     ");
 
-    uv_snapshot!(context.filters(), context.sync().arg("--preview-features")
-        .arg("venv-redirect-files"), @"
+    uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: Project virtual environment directory `[TEMP_DIR]/missing` cannot be used because no `pyvenv.cfg` file was found
@@ -967,6 +989,34 @@ fn sync_centralized_env_local_environment_removal_failure_is_not_fatal() -> Resu
 
     assert!(pyvenv_cfg.is_file());
     assert!(context.cache_bucket(CacheBucket::Environments).is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_centralized_env_read_only_cache_bucket() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_filter((r"-[a-f0-9]{16}\b", "-[HASH]"));
+    write_project(&context, ">=3.12", &[])?;
+    context
+        .sync()
+        .args(["--preview-features", "centralized-project-envs"])
+        .assert()
+        .success();
+
+    let cache = Cache::from_path(context.cache_dir.path());
+    let current =
+        ProjectEnvironmentCache::new(context.temp_dir.path(), Some("project"), &cache).current();
+    fs_err::remove_file(current.path())?;
+    let _guard = ReadOnlyDirectoryGuard::new(current.dir())?;
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--preview-features", "centralized-project-envs"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to record the selected project environment at `[CACHE_DIR]/environments-[VERSION]/project-current-[HASH]`
+      cause: failed to symlink file from [CACHE_DIR]/environments-[VERSION]/project-current-[HASH] to project-cp3.12.[X]-[HASH]: Permission denied (os error 13)
+    "#);
+    assert_path_missing(current.path());
     Ok(())
 }
 
