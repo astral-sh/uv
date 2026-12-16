@@ -153,39 +153,16 @@ impl VerbatimUrl {
         input: &str,
         root_dir: Option<&Path>,
     ) -> Result<Self, VerbatimUrlError> {
-        let url = match split_scheme(input) {
-            Some((scheme, ..)) => {
-                if Scheme::parse(scheme).is_some() {
-                    // Ex) `https://pypi.org/simple`
-                    Self::parse_url(input)?
-                } else {
-                    // The drive prefix in `C:simple` makes `Path::join` discard the base,
-                    // leaving the path relative. Let `std::path::absolute` resolve it against
-                    // the working directory on `C:`, even when uv's working directory is on
-                    // `D:`. Windows uses `C:\` if no working directory is set for `C:`.
-                    // See <https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#traditional-dos-paths>.
-                    #[cfg(windows)]
-                    let root_dir = root_dir.filter(|root| root.join(input).is_absolute());
-
-                    if let Some(root_dir) = root_dir {
-                        Self::from_path_with_fragment(input, Some(root_dir))?
-                    } else {
-                        let absolute_path = std::path::absolute(input)
-                            .map_err(|err| VerbatimUrlError::Absolute(input.to_string(), err))?;
-                        Self::from_path_with_fragment(absolute_path, None)?
-                    }
-                }
-            }
-            None => {
-                // Ex) `/Users/user/index`
-                if let Some(root_dir) = root_dir {
-                    Self::from_path_with_fragment(input, Some(root_dir))?
-                } else {
-                    let absolute_path = std::path::absolute(input)
-                        .map_err(|err| VerbatimUrlError::Absolute(input.to_string(), err))?;
-                    Self::from_path_with_fragment(absolute_path, None)?
-                }
-            }
+        let url = if let Some((scheme, _)) = split_scheme(input)
+            && Scheme::parse(scheme).is_some()
+        {
+            Self::parse_url(input)?
+        } else if let Some(root_dir) = root_dir {
+            Self::from_path_with_fragment(input, Some(root_dir))?
+        } else {
+            let absolute_path = std::path::absolute(input)
+                .map_err(|err| VerbatimUrlError::Absolute(input.to_string(), err))?;
+            Self::from_path_with_fragment(absolute_path, None)?
         };
         Ok(url.with_given(input))
     }
@@ -203,7 +180,17 @@ impl VerbatimUrl {
         let path = if path.is_absolute() {
             Cow::Borrowed(path)
         } else {
-            Cow::Owned(base_dir.as_ref().join(path))
+            let mut path = base_dir.as_ref().join(path);
+            // The drive prefix in `C:foo` makes `Path::join` discard the base, leaving the
+            // path relative. Let Windows resolve it against the working directory on `C:`,
+            // even when uv's working directory is on `D:`. Windows uses `C:\` if no working
+            // directory is set for `C:`.
+            // See <https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#traditional-dos-paths>.
+            if cfg!(windows) && path.is_relative() {
+                path = std::path::absolute(&path)
+                    .map_err(|err| VerbatimUrlError::Absolute(path.display().to_string(), err))?;
+            }
+            Cow::Owned(path)
         };
 
         let path = normalize_absolute_path(&path)
