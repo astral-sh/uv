@@ -1633,6 +1633,45 @@ async fn dry_run_does_not_upload() {
     );
 }
 
+/// Python's `tarfile` omits the NUL terminator when a group name fills the 32-byte header field.
+#[cfg(feature = "test-python")]
+#[test]
+fn dry_run_sdist_with_full_group_name() {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes();
+    let sdist = context.temp_dir.child("example-1.0.tar.gz");
+    context
+        .python_command()
+        .arg("-c")
+        .arg(indoc! {r#"
+            import io
+            import sys
+            import tarfile
+
+            data = b"Metadata-Version: 2.3\nName: example\nVersion: 1.0\n"
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.PAX_FORMAT) as archive:
+                info = tarfile.TarInfo("example-1.0/PKG-INFO")
+                info.size = len(data)
+                info.gname = "g" * 32
+                archive.addfile(info, io.BytesIO(data))
+        "#})
+        .arg(sdist.path())
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.publish()
+        .arg("--dry-run")
+        .arg("--publish-url")
+        .arg("https://test.pypi.org/legacy/")
+        .arg("--token")
+        .arg("dummy")
+        .arg(sdist.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checking 1 file against https://test.pypi.org/legacy/
+    Checking example-1.0.tar.gz ([SIZE]B)
+    ");
+}
+
 /// An unavailable check URL takes precedence over a later invalid distribution.
 #[tokio::test]
 async fn dry_run_mixed_failures() -> anyhow::Result<()> {
