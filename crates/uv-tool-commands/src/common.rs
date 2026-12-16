@@ -965,35 +965,24 @@ pub(crate) fn warn_malformed_tool(name: &PackageName) {
 }
 
 fn warn_out_of_path(executable_directory: &Path) {
-    // If the executable directory isn't on the user's PATH, warn.
-    if !Shell::contains_path(executable_directory) {
-        if let Some(shell) = Shell::from_env() {
-            if let Some(command) = shell.prepend_path(executable_directory) {
-                if shell.supports_update() {
-                    warn_user_once!(
-                        "`{}` is not on your PATH. To use installed tools, run `{}` or `{}`.",
-                        executable_directory.simplified_display().cyan(),
-                        command.green(),
-                        "uv tool update-shell".green()
-                    );
-                } else {
-                    warn_user_once!(
-                        "`{}` is not on your PATH. To use installed tools, run `{}`.",
-                        executable_directory.simplified_display().cyan(),
-                        command.green()
-                    );
-                }
-            } else {
-                warn_user_once!(
-                    "`{}` is not on your PATH. To use installed tools, add the directory to your PATH.",
-                    executable_directory.simplified_display().cyan(),
-                );
-            }
-        } else {
-            warn_user_once!(
-                "`{}` is not on your PATH. To use installed tools, add the directory to your PATH.",
-                executable_directory.simplified_display().cyan(),
-            );
-        }
+    if Shell::contains_path(executable_directory) {
+        return;
     }
+
+    let hint = if let Some(shell) = Shell::from_env()
+        && let Some(command) = shell.prepend_path(executable_directory)
+    {
+        if shell.supports_update() {
+            format!(
+                "To use installed tools, run `{}` or `{}`",
+                command.green(),
+                "uv tool update-shell".green()
+            )
+        } else {
+            format!("To use installed tools, run `{}`", command.green())
+        }
+    } else {
+        "To use installed tools, add the directory to your PATH".to_string()
+    };
+    warn_user_once!("`{}` is not on your PATH", executable_directory.simplified_display().cyan(); hint: hint);
 }

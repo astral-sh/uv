@@ -7,7 +7,7 @@ use std::iter;
 
 use owo_colors::{AnsiColors, DynColor, OwoColorize};
 
-use line_wrap::{get_wrap_width, wrap_text};
+use line_wrap::{get_wrap_width, wrap_hint, wrap_text};
 
 /// An error that may carry user-facing hints.
 ///
@@ -407,7 +407,7 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
 
     if nested_hints {
         for hint in hints {
-            let wrapped = wrap_text(hint, width, "  hint: ".len());
+            let wrapped = wrap_hint(hint, width, "  hint: ".len());
             writeln!(&mut stream, "  {HintPrefix} {}", wrapped.trim())?;
         }
     } else if !hints.is_empty() {
@@ -419,6 +419,8 @@ pub fn write_error_chain_with_options<C: DynColor + Copy, W: fmt::Write>(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use anyhow::anyhow;
     use indoc::indoc;
     use insta::{assert_debug_snapshot, assert_snapshot};
@@ -840,6 +842,28 @@ mod tests {
                   - Second item
           hint: Second hint.
         ");
+    }
+
+    #[test]
+    fn wrap_warning_hint_around_commands() -> fmt::Result {
+        let mut output = String::new();
+        let hint = r#"To use installed tools, run `export PATH="/home/Some User/Tool Directory/bin:$PATH"` or `uv tool update-shell`"#;
+        write_error_chain_with_options(
+            anyhow!("Directory is missing from PATH").as_ref(),
+            &Hints::from(hint),
+            ErrorOptions::default()
+                .with_level("warning")
+                .with_nested_hints()
+                .with_width_override(44)
+                .with_stream(&mut output),
+        )?;
+        assert_snapshot!(anstream::adapter::strip_str(&output), @r#"
+        warning: Directory is missing from PATH
+          hint: To use installed tools, run
+                `export PATH="/home/Some User/Tool Directory/bin:$PATH"`
+                or `uv tool update-shell`
+        "#);
+        Ok(())
     }
 
     #[test]
