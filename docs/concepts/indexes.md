@@ -257,6 +257,16 @@ Named indexes referenced via `tool.uv.sources` must be defined within the projec
 file; indexes provided via the command-line, environment variables, or user-level configuration will
 not be recognized.
 
+!!! note
+
+    In a workspace, a member can reference an index defined in its own `pyproject.toml` or in the
+    workspace root's `pyproject.toml`. If both define an index with the same name, the member's
+    definition takes precedence.
+
+    However, per-index settings such as `cache-control` and `ignore-error-codes` are read from
+    the workspace configuration. To apply these settings, define the index at the workspace root,
+    even if only one member uses it.
+
 If an index is marked as both `default = true` and `explicit = true`, it will be treated as an
 explicit index (i.e., only usable via `tool.uv.sources`) while also removing PyPI as the default
 index.
