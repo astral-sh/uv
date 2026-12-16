@@ -147,7 +147,7 @@ fn python_install_warn_path() {
     Installed Python 3.12.[LATEST] in [TIME]
      + cpython-3.12.[LATEST]-[PLATFORM] (python3.12)
     warning: `[BIN]/` is not on your PATH
-      hint: To use installed Python executables, run `export PATH="[BIN]/:$PATH"` or `uv python update-shell`.
+      hint: To use installed Python executables, run `export PATH="[BIN]/:$PATH"` or `uv python update-shell`
     "#);
 }
 

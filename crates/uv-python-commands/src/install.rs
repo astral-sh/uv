@@ -1303,18 +1303,18 @@ fn warn_if_not_on_path(bin: &Path) {
     {
         if shell.supports_update() {
             format!(
-                "To use installed Python executables, run `{}` or `{}`.",
+                "To use installed Python executables, run `{}` or `{}`",
                 command.green(),
                 "uv python update-shell".green()
             )
         } else {
             format!(
-                "To use installed Python executables, run `{}`.",
+                "To use installed Python executables, run `{}`",
                 command.green()
             )
         }
     } else {
-        "To use installed Python executables, add the directory to your PATH.".to_string()
+        "To use installed Python executables, add the directory to your PATH".to_string()
     };
     warn_user!("`{}` is not on your PATH", bin.simplified_display().cyan(); hint: hint);
 }
