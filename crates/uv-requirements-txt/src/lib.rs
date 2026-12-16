@@ -526,7 +526,7 @@ impl RequirementsTxt {
                             warn_user!(
                                 "Ignoring unsupported option from stdin: `{flag}`",
                                 flag = flag.green();
-                                hint: format!("Pass `{}` on the command line instead.", flag.green()),
+                                hint: format!("Pass `{}` on the command line instead", flag.green()),
                             );
                         } else {
                             warn_user!(
@@ -541,7 +541,7 @@ impl RequirementsTxt {
                                 "Ignoring unsupported option in `{path}`: `{flag}`",
                                 path = requirements_txt.user_display().cyan(),
                                 flag = flag.green();
-                                hint: format!("Pass `{}` on the command line instead.", flag.green()),
+                                hint: format!("Pass `{}` on the command line instead", flag.green()),
                             );
                         } else {
                             warn_user!(
