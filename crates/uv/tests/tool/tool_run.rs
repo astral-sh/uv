@@ -154,34 +154,22 @@ fn tool_run_at_version() {
 
 #[test]
 fn tool_run_no_binary_package_env_var() {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_exe_suffix()
-        .with_tool_dirs();
-    let bin_dir = context.temp_dir.child("bin");
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let links = context.workspace_root.join("test/links");
 
-    context
-        .tool_install()
-        .arg("pytest")
-        .env(EnvVars::PATH, bin_dir.as_os_str())
-        .assert()
-        .success();
-
+    // Only a wheel is available, so a fresh resolution must fail.
     uv_snapshot!(context.filters(), context.tool_run()
-        .arg("pytest")
-        .arg("--version")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "iniconfig"), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    pytest 8.1.1
-
+        .args(["--offline", "--no-index", "--find-links"])
+        .arg(links)
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "simple-launcher")
+        .arg("simple_launcher"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 4 packages in [TIME]
-     + iniconfig==2.0.0
-     + packaging==24.0
-     + pluggy==1.4.0
-     + pytest==8.1.1
+    error: No solution found when resolving tool dependencies
+      cause: Because simple-launcher==0.1.0 has no source distribution and only simple-launcher==0.1.0 is available, we can conclude that all versions of simple-launcher cannot be used.
+             And because you require simple-launcher, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `simple-launcher` because using pre-built wheels is disabled for `simple-launcher` (i.e., with `--no-binary-package simple-launcher`)
     ");
 }
 
@@ -922,8 +910,8 @@ fn tool_run_reuses_cached_build_with_no_build() {
     ");
 }
 
-/// `basic-package` is installed only in the isolated build environment. A
-/// restriction on it can change whether the tool can be built at all.
+/// A restriction on a build dependency can prevent a fresh build without
+/// preventing execution of the installed tool.
 #[test]
 fn tool_run_checks_build_dependencies() -> Result<()> {
     let context = uv_test::test_context!("3.13")
@@ -991,7 +979,7 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
     fs_err::remove_file(site_packages.join("simple_launcher-0.1.0.dist-info/uv_build.json"))?;
 
     uv_snapshot!(context.filters(), context.tool_run()
-        .args(["--offline", "--no-cache", "--from", "./tool"])
+        .args(["--offline", "--no-cache", "--isolated", "--from", "./tool"])
         .args(["--no-build-package", "a"])
         .args(["--no-binary-package", "basic-package"])
         .arg("simple_launcher"), @r"
@@ -1021,25 +1009,20 @@ fn tool_run_checks_build_dependencies() -> Result<()> {
         .child("tools/simple-launcher/uv-receipt.toml")
         .write_str(&toml::to_string(&receipt)?)?;
 
-    // Match the receipt's wheel exception for `c` so only the conflict
-    // on the isolated build dependency prevents reuse.
+    // The conflict changes the next build, but this invocation needs no build.
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--from", "./tool"])
         .args(["--no-binary", "--no-build-package", "a", "--no-build-package", "c"])
         .arg("simple_launcher"), @r"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to build `simple-launcher @ file://[TEMP_DIR]/tool`
-      cause: Failed to install requirements from `build-system.requires`
-      cause: A path dependency points to a wheel which conflicts with `--no-binary`: file://[TEMP_DIR]/tool/basic_package-0.1.0-py3-none-any.whl
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
     ");
 
     Ok(())
 }
 
-/// Without installer metadata, even a prebuilt wheel is indistinguishable
-/// from a tool with dependencies that were only installed during a build.
+/// Running an installed tool needs no build, even when its installer metadata is missing.
 #[test]
 fn tool_run_without_installer_metadata() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -1056,9 +1039,9 @@ fn tool_run_without_installer_metadata() {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-binary-package", "basic-package"])
         .arg("simple_launcher"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
     ");
 }
 
@@ -1443,16 +1426,16 @@ fn tool_run_reuses_legacy_build_exception() -> Result<()> {
     // The upgrade changed the saved rules but left the wheel installed.
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--no-config", "--offline", "--no-cache", "--no-binary", "simple_launcher"]), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
     ");
 
     Ok(())
 }
 
-/// The CLI overrides the file's reset, so adding an environment restriction
-/// must leave both bans on `dep` in effect for installation and reuse.
+/// The CLI overrides the file's reset. Record the resulting conflict for
+/// future upgrades without requiring a new installation to run the tool.
 #[test]
 fn tool_run_reuses_cli_build_default() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1511,16 +1494,15 @@ fn tool_run_checks_installed_tool_source() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_run()
         .args(["--offline", "--no-cache", "--no-binary-package", "simple-launcher"])
         .arg("simple_launcher"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
     ");
     Ok(())
 }
 
-/// Older installers recorded only the CLI restriction. The additional rule
-/// from the environment still allows the tool's wheel, but its dependency
-/// has no record of whether it was built from source.
+/// A change to build flags alone must not replace a directly installed
+/// tool with a different wheel of the same name from `--find-links`.
 #[test]
 fn tool_run_does_not_resolve_direct_tool_by_name() -> Result<()> {
     let context = uv_test::test_context!("3.13").with_tool_dirs();
@@ -1546,9 +1528,9 @@ fn tool_run_does_not_resolve_direct_tool_by_name() -> Result<()> {
         .args(["--no-build-package", "basic-package"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
         .arg("simple_launcher"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from simple-launcher!
     ");
 
     uv_snapshot!(context.filters(), context.tool_run()
@@ -1557,25 +1539,23 @@ fn tool_run_does_not_resolve_direct_tool_by_name() -> Result<()> {
         .args(["--no-build-package", "basic-package"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "simple-launcher")
         .arg("--from")
-        .arg(&filename)
+        .arg(links.join("simple_launcher-0.1.0-py3-none-any.whl"))
         .arg("simple_launcher"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Hello from simple-launcher!
+    Hi from the simple launcher!
 
     ----- stderr -----
-    Resolved 2 packages in [TIME]
-    Prepared 2 packages in [TIME]
-    Installed 2 packages in [TIME]
-     + basic-package==0.1.0
-     + simple-launcher==1.0 (from file://[TEMP_DIR]/simple_launcher-1.0-py3-none-any.whl)
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
     ");
 
     Ok(())
 }
 
-/// A conflict in a receipt can hide an isolated build dependency. Even with
-/// matching options, that uncertainty can't justify changing the tool's source.
+/// A conflict for an unused package cannot affect an installed tool.
 #[test]
 fn tool_run_does_not_switch_sources_on_build_conflict() -> Result<()> {
     let context = uv_test::test_context!("3.13").with_tool_dirs();
@@ -1601,9 +1581,9 @@ fn tool_run_does_not_switch_sources_on_build_conflict() -> Result<()> {
         .args(["--no-build", "--no-build-package", "unused"])
         .args(["--no-binary-package", "unused"])
         .arg("simple_launcher"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from simple-launcher!
     ");
 
     Ok(())
@@ -1640,8 +1620,8 @@ fn tool_run_reuses_legacy_package_exclusions() {
     ");
 }
 
-/// Naming a package in both lists closes an exception to the global wheel ban.
-/// The installed wheel no longer qualifies for reuse.
+/// Closing a wheel exception affects future installs. Running an existing
+/// tool doesn't require installing that wheel again.
 #[test]
 fn tool_run_changed_build_exception() {
     let context = uv_test::test_context!("3.12").with_tool_dirs();
@@ -1664,9 +1644,9 @@ fn tool_run_changed_build_exception() {
         .args(["--offline", "--no-cache", "--no-binary"])
         .args(["--no-build-package", "simple-launcher"])
         .args(["--no-binary-package", "simple-launcher", "simple_launcher"]), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Cannot reuse the installed tool `simple-launcher` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
     ");
 }
 

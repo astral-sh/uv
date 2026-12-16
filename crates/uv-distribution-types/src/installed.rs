@@ -364,21 +364,6 @@ impl InstalledDist {
         }
     }
 
-    /// A direct wheel URL identifies a prebuilt wheel. For registry packages,
-    /// a missing `uv_build.json` is ambiguous since older installers can omit
-    /// it even when building from source.
-    pub fn is_prebuilt_wheel(&self) -> bool {
-        if let InstalledDistKind::Url(dist) = &self.kind
-            && let DirectUrl::ArchiveUrl { url, .. } = dist.direct_url.as_ref()
-        {
-            return dist.build_info.is_none()
-                && Path::new(url.path())
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"));
-        }
-        false
-    }
-
     /// Read the `direct_url.json` file from a `.dist-info` directory.
     fn read_direct_url(path: &Path) -> Result<Option<(DirectUrl, SafeUrl)>, InstalledDistError> {
         let path = path.join("direct_url.json");

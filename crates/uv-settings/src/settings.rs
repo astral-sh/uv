@@ -9,10 +9,10 @@ use uv_cache_info::CacheKey;
 use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
-    BuildOptions, CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy,
-    IndexStrategy, KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage,
-    ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost,
-    TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
+    CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
+    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
+    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
+    Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -2934,7 +2934,7 @@ impl ToolBuildDefaults {
 impl ToolOptions {
     /// Packages on both lists under a single global ban. Older versions
     /// ignore the global ban's own list and treat these names as exceptions.
-    pub fn overlapping_build_rules(&self) -> BTreeSet<PackageName> {
+    fn overlapping_build_rules(&self) -> BTreeSet<PackageName> {
         if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package)
             && matches!(
                 (self.no_build, self.no_binary),
@@ -2950,16 +2950,15 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Separate package restrictions from the settings that must match exactly
-    /// before `uvx` can reuse a tool environment.
-    pub fn split_package_options(mut self) -> (Self, BuildOptions) {
-        let build = BuildOptions::from_args(
-            self.no_binary.take(),
-            self.no_binary_package.take().unwrap_or_default(),
-            self.no_build.take(),
-            self.no_build_package.take().unwrap_or_default(),
-        );
-        (self, build)
+    /// Return the settings that must match before `uvx` can reuse a tool environment.
+    #[must_use]
+    pub fn into_reuse_options(mut self) -> Self {
+        // Running an installed tool does not build or install distributions.
+        self.no_build = None;
+        self.no_build_package = None;
+        self.no_binary = None;
+        self.no_binary_package = None;
+        self
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
