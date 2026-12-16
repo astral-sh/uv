@@ -7022,6 +7022,7 @@ pub struct ReinstallArgs {
     reinstall_package: Vec<PackageName>,
 }
 
+/// Whether to compile Python files to bytecode after installation.
 #[derive(Args, Default)]
 #[group(skip)]
 pub struct CompileBytecodeArgs {
@@ -7054,6 +7055,15 @@ pub struct CompileBytecodeArgs {
         help_heading = "Installer options"
     )]
     no_compile_bytecode: bool,
+}
+
+impl From<PythonInstallCompileBytecodeArgs> for CompileBytecodeArgs {
+    fn from(args: PythonInstallCompileBytecodeArgs) -> Self {
+        Self {
+            compile_bytecode: args.compile_bytecode,
+            no_compile_bytecode: args.no_compile_bytecode,
+        }
+    }
 }
 
 /// Arguments that are used by commands that need to install (but not resolve) packages.

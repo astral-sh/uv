@@ -58,10 +58,10 @@ use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDe
 use crate::comma::CommaSeparatedRequirements;
 use crate::{
     AddArgs, AuditArgs, AuditCommonArgs, AuditOutputFormat, AuthLoginArgs, AuthLogoutArgs,
-    AuthTokenArgs, ColorChoice, DependencyConstraintsArgs, ExternalCommand, GlobalArgs, InitArgs,
-    ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs, PipFreezeArgs,
-    PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs, PipTreeArgs,
-    PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
+    AuthTokenArgs, ColorChoice, CompileBytecodeArgs, DependencyConstraintsArgs, ExternalCommand,
+    GlobalArgs, InitArgs, ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs,
+    PipFreezeArgs, PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs,
+    PipTreeArgs, PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
     PythonListArgs, PythonListFormat, PythonPinArgs, PythonUninstallArgs, PythonUpgradeArgs,
     RemoveArgs, RunArgs, SyncArgs, SyncFormat, ToolAuditArgs, ToolDirArgs, ToolInstallArgs,
     ToolListArgs, ToolRunArgs, ToolUninstallArgs, TreeArgs, TreeFormat, UpgradeArgs, VenvArgs,
@@ -1538,12 +1538,10 @@ impl PythonInstallSettings {
             },
             install_mirrors,
             default,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .is_enabled()
+                .unwrap_or_default(),
         })
     }
 }
@@ -1609,12 +1607,10 @@ impl PythonUpgradeSettings {
             reinstall,
             default,
             bin,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .is_enabled()
+                .unwrap_or_default(),
         })
     }
 }
