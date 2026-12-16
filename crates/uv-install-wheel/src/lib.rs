@@ -16,15 +16,15 @@ use uv_pypi_types::{MetadataError, Scheme};
 
 pub use install::{InstallerMetadata, install_wheel, installed_dist_info_path};
 pub use linker::{InstallState, LinkMode};
-pub use record::RecordEntry;
+pub use record::{RecordEntry, read_record, read_record_into_iter};
+pub use requested::PreparedRequestedUpdate;
 pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninstall_wheel};
-pub use wheel::{
-    WheelFile, read_record, read_record_into_iter, reserved_script_name, validate_and_heal_record,
-};
+pub use wheel::{WheelFile, reserved_script_name, validate_and_heal_record};
 
 mod install;
 mod linker;
 mod record;
+mod requested;
 mod script;
 mod uninstall;
 mod wheel;

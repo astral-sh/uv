@@ -17,6 +17,7 @@ use std::io::Read;
 use encoding_rs_io::DecodeReaderBytes;
 #[cfg(target_os = "linux")]
 use rustix::fs::{AtFlags, CWD as RUSTIX_CWD, StatxFlags, statx};
+pub use tempfile::TempPath;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
@@ -26,9 +27,9 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 pub use crate::locked_file::*;
-#[cfg(feature = "tokio")]
-use crate::named_temp_file::tempfile_in_with_permissions;
-pub use crate::named_temp_file::{NamedTempFile, PersistError, tempfile_in};
+pub use crate::named_temp_file::{
+    NamedTempFile, PersistError, tempfile_in, tempfile_in_with_permissions,
+};
 pub use crate::path::*;
 pub use crate::read::ValidatedReader;
 pub use crate::space::{PhysicalSpaceError, physical_space, supports_fine_grained_accounting};
@@ -753,6 +754,14 @@ pub fn persist_with_retry_sync(
     from: NamedTempFile,
     to: impl AsRef<Path>,
 ) -> Result<(), std::io::Error> {
+    persist_path_with_retry_sync(from.into_temp_path(), to)
+}
+
+/// Persist a closed temporary file, retrying transient errors on Windows.
+pub fn persist_path_with_retry_sync(
+    from: TempPath,
+    to: impl AsRef<Path>,
+) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
         use backon::BlockingRetryable;
@@ -761,20 +770,15 @@ pub fn persist_with_retry_sync(
         // some backoff.
         //
         // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
-        let to = to.as_ref();
+        let to = verbatim_path(to.as_ref());
 
-        // the `NamedTempFile` `persist` method consumes `self`, and returns it back inside the Error in case of `PersistError`
-        // https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist
-        // So we will update the `from` optional value in safe and borrow-checker friendly way every retry
-        // Allows us to use the NamedTempFile inside a FnMut closure used for backoff::retry
+        // `persist` consumes the path and returns it on failure so we can retry.
         let mut from = Some(from);
         let persist = || {
-            // Needed because we cannot move out of `from`, a captured variable in an `FnMut` closure, and then pass it to the async move block
-            if let Some(file) = from.take() {
-                file.persist(to).map_err(|err| {
+            if let Some(path) = from.take() {
+                path.persist(&to).map_err(|err| {
                     let error_message = err.to_string();
-                    // Set back the NamedTempFile returned back by the Error
-                    from = Some(err.file);
+                    from = Some(err.path);
                     PersistRetryError::Persist(error_message)
                 })
             } else {
@@ -798,7 +802,7 @@ pub fn persist_with_retry_sync(
             .call();
 
         match persisted {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(PersistRetryError::Persist(error_message)) => Err(std::io::Error::other(format!(
                 "Failed to persist temporary file to `{}`: {}",
                 to.display(),

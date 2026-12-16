@@ -28,7 +28,7 @@ pub fn tempfile_in(path: &Path) -> io::Result<NamedTempFile> {
 /// On Unix, the umask can further restrict the initial permissions. Set the final permissions
 /// after writing when replacing an existing file whose mode must be retained.
 /// Without explicit permissions, use the defaults from [`tempfile_in`].
-pub(crate) fn tempfile_in_with_permissions(
+pub fn tempfile_in_with_permissions(
     path: &Path,
     permissions: Option<Permissions>,
 ) -> io::Result<NamedTempFile> {
@@ -42,6 +42,11 @@ pub(crate) fn tempfile_in_with_permissions(
 }
 
 impl NamedTempFile {
+    /// Close the file, keeping its path until it is persisted or dropped.
+    pub fn into_temp_path(self) -> tempfile::TempPath {
+        self.0.into_temp_path()
+    }
+
     #[expect(clippy::disallowed_types, reason = "tempfile exposes a std::fs::File")]
     pub fn as_file(&self) -> &std::fs::File {
         self.0.as_file()

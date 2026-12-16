@@ -25,7 +25,8 @@ use uv_shell::escape_posix_for_single_quotes;
 use uv_trampoline_builder::windows_script_launcher;
 use uv_warnings::warn_user_once;
 
-use crate::record::RecordEntry;
+use crate::record::{RecordEntry, read_record, write_record};
+use crate::requested::remove_requested_entries;
 use crate::script::{EntryPoints, Script};
 use crate::{Error, FormatError, Layout};
 
@@ -879,10 +880,7 @@ pub(crate) fn install_data(
     Ok(())
 }
 
-/// Write the content to a file and add the hash to the RECORD list
-///
-/// We still the path in the absolute path to the site packages and the relative path in the
-/// site packages because we must only record the relative path in RECORD
+/// Write a file under `site_packages` and record its relative path and hash in `RECORD`.
 fn write_file_recorded(
     site_packages: &Path,
     relative_path: &Path,
@@ -897,23 +895,8 @@ fn write_file_recorded(
 
     uv_fs::write_atomic_sync(site_packages.join(relative_path), content.as_ref())?;
 
-    let hash = Sha256::new().chain_update(content.as_ref()).finalize();
-    let encoded_hash = format!("sha256={}", BASE64URL_NOPAD.encode(&hash));
-    record.push(RecordEntry {
-        path: relative_path.portable_display().to_string(),
-        hash: Some(encoded_hash),
-        size: Some(content.as_ref().len() as u64),
-    });
+    record.push(RecordEntry::from_bytes(relative_path, content.as_ref()));
     Ok(())
-}
-
-/// Remove all entries referring to this distribution's marker, including absolute paths.
-fn remove_requested_entries(record: &mut Vec<RecordEntry>, site_packages: &Path, relative: &Path) {
-    record.retain(|entry| {
-        !entry.path.ends_with("REQUESTED")
-            || uv_fs::normalize_path(site_packages.join(&entry.path))
-                != uv_fs::normalize_path(site_packages.join(relative))
-    });
 }
 
 /// Write installer metadata to the wheel's `.dist-info` directory and update its `RECORD` entries.
@@ -993,54 +976,6 @@ fn get_relocatable_executable(
     } else {
         executable
     })
-}
-
-/// Reads the record file
-/// <https://www.python.org/dev/peps/pep-0376/#record>
-pub fn read_record_into_iter(
-    record: impl Read,
-) -> impl Iterator<Item = Result<RecordEntry, Error>> {
-    csv::ReaderBuilder::new()
-        .has_headers(false)
-        .escape(Some(b'"'))
-        .from_reader(record)
-        .into_deserialize()
-        .map(|entry| {
-            let entry: RecordEntry = entry?;
-            Ok(RecordEntry {
-                // selenium uses absolute paths for some reason
-                path: entry.path.trim_start_matches('/').to_string(),
-                ..entry
-            })
-        })
-}
-
-pub fn read_record(record: impl Read) -> Result<Vec<RecordEntry>, Error> {
-    read_record_into_iter(record).collect()
-}
-
-pub(crate) fn write_record(
-    site_packages: &Path,
-    dist_info_prefix: &str,
-    mut record: Vec<RecordEntry>,
-) -> Result<(), Error> {
-    // A file relocated from `.data` can link the installed RECORD back to the wheel cache.
-    // Write a new file in the same directory so we can replace the link atomically.
-    let dist_info = site_packages.join(format!("{dist_info_prefix}.dist-info"));
-    let temp_file = uv_fs::tempfile_in(&dist_info)?;
-    let mut record_writer = csv::WriterBuilder::new()
-        .has_headers(false)
-        .escape(b'"')
-        .from_writer(temp_file);
-    record.sort();
-    for entry in record {
-        record_writer.serialize(entry)?;
-    }
-    let temp_file = record_writer
-        .into_inner()
-        .map_err(csv::IntoInnerError::into_error)?;
-    persist_with_retry_sync(temp_file, dist_info.join("RECORD"))?;
-    Ok(())
 }
 
 /// Validate the RECORD and heal missing or invalid RECORD files.
@@ -1261,7 +1196,7 @@ impl RenameOrCopy {
 #[cfg(test)]
 mod test {
     use std::assert_matches;
-    use std::io::{self, BufReader, Cursor, ErrorKind, Seek};
+    use std::io::{BufReader, Cursor, ErrorKind, Seek};
     use std::path::Path;
 
     use anyhow::Result;
@@ -1404,37 +1339,6 @@ mod test {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn record_io_error_is_unexpected() {
-        let error = csv::Error::from(io::Error::from(ErrorKind::PermissionDenied));
-        assert!(!Error::RecordCsv(error).is_user_failure());
-    }
-
-    #[test]
-    fn record_with_absolute_paths() {
-        let record: &str = indoc! {"
-            /selenium/__init__.py,sha256=l8nEsTP4D2dZVula_p4ZuCe8AGnxOq7MxMeAWNvR0Qc,811
-            /selenium/common/exceptions.py,sha256=oZx2PS-g1gYLqJA_oqzE4Rq4ngplqlwwRBZDofiqni0,9309
-            selenium-4.1.0.dist-info/METADATA,sha256=jqvBEwtJJ2zh6CljTfTXmpF1aiFs-gvOVikxGbVyX40,6468
-            selenium-4.1.0.dist-info/RECORD,,
-        "};
-
-        let entries = read_record(&mut record.as_bytes()).unwrap();
-        let expected = [
-            "selenium/__init__.py",
-            "selenium/common/exceptions.py",
-            "selenium-4.1.0.dist-info/METADATA",
-            "selenium-4.1.0.dist-info/RECORD",
-        ]
-        .map(ToString::to_string)
-        .to_vec();
-        let actual = entries
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect::<Vec<String>>();
-        assert_eq!(expected, actual);
     }
 
     #[test]
