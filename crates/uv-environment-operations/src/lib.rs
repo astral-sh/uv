@@ -2200,7 +2200,7 @@ pub fn detect_conflicts(
 
 fn requirements_setting_hint(setting: &str) -> String {
     format!(
-        "Pass `--{setting}` on the command line or set `{setting}` in `uv.toml` or `pyproject.toml`."
+        "Pass `--{setting}` on the command line or set `{setting}` in `uv.toml` or `pyproject.toml`"
     )
 }
 

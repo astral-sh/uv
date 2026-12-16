@@ -3173,9 +3173,9 @@ fn run_requirements_txt_arguments() -> Result<()> {
      + foo==1.0.0 (from file://[TEMP_DIR]/)
      + typing-extensions==4.10.0
     warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
-      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`.
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
     warning: Ignoring `--only-binary` setting from requirements file
-      hint: Pass `--no-build` on the command line or set `no-build` in `uv.toml` or `pyproject.toml`.
+      hint: Pass `--no-build` on the command line or set `no-build` in `uv.toml` or `pyproject.toml`
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
