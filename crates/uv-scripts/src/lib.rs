@@ -296,7 +296,7 @@ impl Pep723Script {
                 // `uv run` without `--script` when the file doesn't end in `.py`.
                 if !regex::regex!(r"\buv\b").is_match(&shebang) {
                     warn_user!(
-                        "If you execute {} directly, it might ignore its inline metadata.",
+                        "If you execute `{}` directly, it might ignore its inline metadata.",
                         file.to_string_lossy().cyan();
                         hint: format!(
                             "Consider replacing its shebang with `{}`.",
