@@ -4576,6 +4576,30 @@ fn requirements_txt_script_no_config() -> Result<()> {
     Ok(())
 }
 
+/// With `--all-extras`, there is no explicit extra name to report in the script error.
+#[cfg(feature = "test-universal")]
+#[test]
+fn requirements_txt_script_all_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let script = context.temp_dir.child("script.py");
+    script.write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.11"
+        # dependencies = []
+        # ///
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.export().arg("--script").arg(script.path()).arg("--all-extras"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved in [TIME]
+    error: PEP 723 scripts do not support optional dependencies, but `--all-extras` was specified
+    ");
+
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn requirements_txt_script() -> Result<()> {

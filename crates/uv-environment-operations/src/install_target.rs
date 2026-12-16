@@ -657,13 +657,10 @@ impl<'lock> InstallTarget<'lock> {
                 }
             }
             Self::Script { .. } => {
-                // We shouldn't get here if the list is empty so we can assume it isn't
-                let extra = extras
-                    .explicit_names()
-                    .next()
-                    .expect("non-empty extras")
-                    .clone();
-                return Err(EnvironmentError::MissingExtraScript(extra));
+                return match extras.explicit_names().next() {
+                    Some(extra) => Err(EnvironmentError::MissingExtraScript(extra.clone())),
+                    None => Err(EnvironmentError::AllExtrasScript),
+                };
             }
         }
 
