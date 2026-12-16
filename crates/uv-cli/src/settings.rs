@@ -5001,15 +5001,13 @@ impl PublishSettings {
             (args.username, args.password)
         };
 
-        let attestations = args.attestations.combine(attestations);
         let attestations = if args.no_attestations {
             Attestations::Never
+        } else if let Some(attestations) = args.attestations.combine(attestations) {
+            attestations
         } else if uv_preview::is_enabled(PreviewFeature::PypiAttestations) {
-            attestations.unwrap_or_default()
+            Attestations::Automatic
         } else {
-            if attestations.is_some_and(|policy| policy != Attestations::Never) {
-                bail!("Generating attestations requires `--preview-features pypi-attestations`");
-            }
             Attestations::Never
         };
 

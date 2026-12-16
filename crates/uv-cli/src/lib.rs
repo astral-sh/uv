@@ -7455,8 +7455,7 @@ pub struct PublishArgs {
     ///
     /// Signing sends the filename and digest to Sigstore's public instance and records the
     /// signing identity and signature in its public transparency log.
-    // TODO: Unhide this flag when `pypi-attestations` leaves preview.
-    #[arg(long, hide = true, env = EnvVars::UV_PUBLISH_ATTESTATIONS)]
+    #[arg(long, env = EnvVars::UV_PUBLISH_ATTESTATIONS)]
     pub attestations: Option<Attestations>,
 
     /// Attempt to use `keyring` for authentication for remote requirements files.

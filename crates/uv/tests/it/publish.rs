@@ -1358,8 +1358,6 @@ async fn trusted_publishing_dry_run() {
 
     uv_snapshot!(context.filters(), context.publish()
         .arg("--dry-run")
-        .arg("--preview-features")
-        .arg("pypi-attestations")
         .arg("--attestations")
         .arg("always")
         .arg("--trusted-publishing")
@@ -1714,8 +1712,6 @@ fn dry_run_reports_all_errors() {
 fn required_attestations_with_trusted_publishing_disabled() {
     let context = uv_test::test_context_with_versions!(&[]);
     uv_snapshot!(context.filters(), context.publish()
-        .arg("--preview-features")
-        .arg("pypi-attestations")
         .arg("--attestations")
         .arg("always")
         .arg("--trusted-publishing")
@@ -1742,8 +1738,6 @@ async fn required_attestations_report_trusted_publishing_error() {
         .await;
 
     uv_snapshot!(context.filters(), context.publish()
-        .arg("--preview-features")
-        .arg("pypi-attestations")
         .arg("--attestations")
         .arg("always")
         .arg("--publish-url")
@@ -1774,8 +1768,6 @@ async fn publish_attestations_missing_sigstore_token() {
         .await;
 
     uv_snapshot!(context.filters(), context.publish()
-        .arg("--preview-features")
-        .arg("pypi-attestations")
         .arg("--attestations")
         .arg("always")
         .arg("--publish-url")
