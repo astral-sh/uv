@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.13.16
+
+Released on 2026-12-16.
+
+### Enhancements
+
+- Write the PEP 838 `python-version` field to `pyvenv.cfg` ([astral-sh/uv#20569](https://github.com/astral-sh/uv/pull/20569))
+- Install wheels without a `RECORD` file by generating one from the extracted files ([astral-sh/uv#23634](https://github.com/astral-sh/uv/pull/23634))
+- Nest hints beneath their warning chains ([astral-sh/uv#22087](https://github.com/astral-sh/uv/pull/22087))
+- Show suggested `--from` commands as hints in `uv tool run` provider warnings ([astral-sh/uv#23899](https://github.com/astral-sh/uv/pull/23899))
+- Format Python pin advice as a standard diagnostic hint ([astral-sh/uv#22085](https://github.com/astral-sh/uv/pull/22085))
+- Use consistent hyphen bullets for package lists in file-conflict warnings ([astral-sh/uv#23896](https://github.com/astral-sh/uv/pull/23896))
+
+### Python
+
+- Add CPython 3.16.0a3 ([astral-sh/uv#23883](https://github.com/astral-sh/uv/pull/23883))
+
+### Preview features
+
+- Configure supported wheel variant properties for target environments with `--variants-target` ([astral-sh/uv#23527](https://github.com/astral-sh/uv/pull/23527))
+- Prevent universal tool resolution from selecting build-requirement wheels for another platform with `tool-install-locks` enabled ([astral-sh/uv#23742](https://github.com/astral-sh/uv/pull/23742))
+
+### Performance
+
+- Avoid repeated platform detection when installing binaries for `uv format` and `uv check` ([astral-sh/uv#23738](https://github.com/astral-sh/uv/pull/23738))
+- Avoid stalling other operations during slow temporary-file moves on Windows ([astral-sh/uv#23871](https://github.com/astral-sh/uv/pull/23871))
+
+### Bug fixes
+
+- Validate URL hashes for build dependencies selected by Python-version markers on pre-release interpreters ([astral-sh/uv#23745](https://github.com/astral-sh/uv/pull/23745))
+- Evaluate reversed compatible-release comparisons in environment markers correctly ([astral-sh/uv#23741](https://github.com/astral-sh/uv/pull/23741))
+- Avoid process lookup errors when an `uv run` child exits during Ctrl-C handling on Unix ([astral-sh/uv#23602](https://github.com/astral-sh/uv/pull/23602))
+- Wait for `uv run` children to finish after Ctrl+Break on Windows ([astral-sh/uv#23734](https://github.com/astral-sh/uv/pull/23734))
+- Accept a trailing comma in PEP 440 version specifiers ([astral-sh/uv#23775](https://github.com/astral-sh/uv/pull/23775))
+- Preserve indentation after explicit line breaks in top-level diagnostics ([astral-sh/uv#22084](https://github.com/astral-sh/uv/pull/22084))
+- Remove blank lines between consecutive hints in errors and warnings ([astral-sh/uv#23894](https://github.com/astral-sh/uv/pull/23894))
+- Remove duplicated bullets from `uv tool run` provider warnings ([astral-sh/uv#23898](https://github.com/astral-sh/uv/pull/23898))
+
+### Documentation
+
+- Clarify how `uv pip` treats the base Conda environment ([astral-sh/uv#23796](https://github.com/astral-sh/uv/pull/23796))
+- Document how uv combines `SSL_CERT_FILE` and `SSL_CERT_DIR` ([astral-sh/uv#23864](https://github.com/astral-sh/uv/pull/23864))
+
 ## 0.13.15
 
 Released on 2026-12-12.
