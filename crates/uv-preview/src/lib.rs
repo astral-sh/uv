@@ -263,9 +263,13 @@ pub enum PreviewFeature {
     /// environment. These conflicts can cause imports to depend on installation order, even when
     /// the packages have different distribution names.
     DetectModuleConflicts,
-    /// uv installs packages after their dependencies within each batch of wheels. Independent
-    /// packages can still install concurrently. See
-    /// [installation order](../reference/package-installer.md#installation-order) for details.
+    /// By default, uv installs wheels concurrently. If `app` depends on `lib` and both provide
+    /// the same console script, either package can overwrite the other's script.
+    ///
+    /// With `install-ordered`, uv installs each package after its dependencies in the same batch,
+    /// so `lib` installs first and the script from `app` takes precedence. Independent packages
+    /// can still install concurrently, but waiting for dependencies can slow down installation.
+    /// See [installation order](../reference/package-installer.md#installation-order) for details.
     InstallOrdered,
     /// The `uv format` command formats Python code with Ruff, downloading the formatter when
     /// needed. It can also check formatting with `--check` or show proposed changes with `--diff`;
