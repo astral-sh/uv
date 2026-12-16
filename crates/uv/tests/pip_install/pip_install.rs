@@ -12796,6 +12796,159 @@ fn requested_metadata() {
     assert!(!context.read(idna.join("RECORD")).contains("/REQUESTED,"));
 }
 
+/// A direct requirement can already be installed as a transitive dependency.
+#[test]
+fn requested_metadata_already_installed() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("anyio==3.0.0").assert().success();
+
+    let idna = context.site_packages().join("idna-3.6.dist-info");
+    let marker = idna.join("REQUESTED");
+    let record = idna.join("RECORD");
+    assert!(!marker.exists());
+
+    // Updating RECORD should preserve absolute paths and leave hardlinked copies alone.
+    let original = "/usr/bin/idna,,\nidna-3.6.dist-info/RECORD,,\n";
+    fs::write(&record, original)?;
+    let linked = context.temp_dir.child("RECORD");
+    fs::hard_link(&record, &linked)?;
+
+    // We still evaluate environment markers when we skip resolution.
+    context
+        .pip_install()
+        .args(["--no-index", "anyio", "idna; python_version < '3'"])
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    context
+        .pip_install()
+        .arg("idna")
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1")
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--no-index", "--check", "idna"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would update installer metadata
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--no-index", "idna"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    assert!(marker.is_file());
+    assert_eq!(context.read(&linked), original);
+    assert_snapshot!(context.read(&record), @"
+    /usr/bin/idna,,
+    idna-3.6.dist-info/RECORD,,
+    idna-3.6.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+    ");
+
+    Ok(())
+}
+
+/// Installing `a` and `c` promotes `c` and preserves the earlier request for `b`.
+#[test]
+fn requested_metadata_with_new_package() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1.0.0"]
+        requires = ["b"]
+
+        [packages.b.versions."1.0.0"]
+        requires = ["c"]
+
+        [packages.c.versions."1.0.0"]
+    "#})?;
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("b").assert().success();
+
+    let site_packages = context.site_packages();
+    let b = site_packages.join("b-1.0.0.dist-info/REQUESTED");
+    let c = site_packages.join("c-1.0.0.dist-info/REQUESTED");
+
+    assert!(b.is_file());
+    assert!(!c.exists());
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["a", "c"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
+    ");
+
+    assert!(b.is_file());
+    assert!(c.is_file());
+
+    Ok(())
+}
+
+/// `pip sync` can promote a dependency without reinstalling it.
+#[test]
+fn exact_requested_metadata() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("cffi").assert().success();
+
+    let pycparser = context.site_packages().join("pycparser-2.21.dist-info");
+    let marker = pycparser.join("REQUESTED");
+    let record = pycparser.join("RECORD");
+    let original = context.read(&record);
+    assert!(!marker.exists());
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str("cffi\npycparser\n")?;
+
+    context
+        .pip_sync()
+        .arg("requirements.txt")
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1")
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--check", "requirements.txt"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Would update installer metadata
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    uv_snapshot!(context.filters(), context.pip_sync().arg("requirements.txt"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Checked 2 packages in [TIME]
+    ");
+
+    let promoted = context.read(&record);
+    let entry = "pycparser-2.21.dist-info/REQUESTED,";
+    assert!(marker.is_file());
+    assert_eq!(promoted.matches(entry).count(), 1);
+
+    Ok(())
+}
+
 /// Ensure that `UV_NO_INSTALLER_METADATA` env var is respected.
 #[test]
 fn respect_no_installer_metadata_env_var() {

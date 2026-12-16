@@ -23,9 +23,12 @@ use uv_distribution_types::{
     SupportedVariantProperties, VersionOrUrlRef,
 };
 use uv_fs::{CWD, Simplified, normalize_path_under};
-use uv_install_wheel::{FormatError, LinkMode, installed_dist_info_path, read_record_into_iter};
+use uv_install_wheel::{
+    FormatError, LinkMode, PreparedRequestedUpdate, installed_dist_info_path, read_record_into_iter,
+};
 use uv_installer::{
-    InstallationStrategy, PackageChanges, Planner, Preparer, RequestedPackages, SitePackages,
+    InstallationStrategy, PackageChanges, Plan, Planner, Preparer, RequestedMarkerUpdate,
+    RequestedPackages, SitePackages,
 };
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -59,6 +62,15 @@ enum ChangeEventKind {
     Installed,
     /// The package was reinstalled without changing versions.
     Reinstalled,
+    /// Only the installer metadata changed. Report the specific action in JSON.
+    #[serde(untagged)]
+    MetadataUpdated(MetadataChange),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MetadataChange {
+    RequestedMarkerAdded,
 }
 
 #[derive(Debug, Clone)]
@@ -197,11 +209,20 @@ impl Changelog {
         Self::from_local(installed, Vec::new())
     }
 
+    fn with_requested_marker_updates(mut self, updates: Vec<RequestedMarkerUpdate>) -> Self {
+        self.changes
+            .extend(updates.into_iter().map(|update| ChangeEvent {
+                dist: ChangedDist::Local(update.dist.into()),
+                kind: ChangeEventKind::MetadataUpdated(MetadataChange::RequestedMarkerAdded),
+            }));
+        self
+    }
+
     /// Iterate over the names of packages added, removed, or replaced with a different version.
     pub fn changed_packages(&self) -> impl Iterator<Item = &PackageName> {
         self.changes.iter().filter_map(|change| match change.kind {
             ChangeEventKind::Installed | ChangeEventKind::Uninstalled => Some(change.dist.name()),
-            ChangeEventKind::Reinstalled => None,
+            ChangeEventKind::Reinstalled | ChangeEventKind::MetadataUpdated(_) => None,
         })
     }
 
@@ -215,7 +236,9 @@ impl Changelog {
 
     /// Return whether any distributions were installed, uninstalled, or reinstalled.
     pub fn has_package_changes(&self) -> bool {
-        !self.changes.is_empty()
+        self.changes
+            .iter()
+            .any(|change| !matches!(change.kind, ChangeEventKind::MetadataUpdated(_)))
     }
 }
 
@@ -229,7 +252,7 @@ pub enum BytecodeCompilation {
 
 /// An installation plan and the time required to create it.
 pub struct InstallationPlan {
-    plan: PackageChanges,
+    plan: Plan,
     requested: RequestedPackages,
     elapsed: Duration,
 }
@@ -257,7 +280,7 @@ impl InstallationPlan {
     ) -> Result<Self, Error> {
         let start = Instant::now();
         let requested = RequestedPackages::from_resolution(resolution, installer_metadata);
-        let plan = Planner::new(resolution, modifications)
+        let plan = Planner::new(resolution, modifications, &requested)
             .build(
                 site_packages,
                 installation,
@@ -283,16 +306,16 @@ impl InstallationPlan {
         })
     }
 
-    /// Return whether the installation can finish without loading package sources.
+    /// Return whether only installer metadata needs to be checked or updated.
     pub fn can_finish_locally(
         &self,
         compile: Option<BytecodeCompilation>,
         dry_run: DryRun,
     ) -> bool {
-        self.plan.is_empty() && (compile.is_none() || dry_run.enabled())
+        self.plan.packages.is_empty() && (compile.is_none() || dry_run.enabled())
     }
 
-    /// Report that the environment already satisfies the resolution.
+    /// Finish a check or metadata update without loading package sources.
     pub fn finish_locally(
         self,
         resolution: &Resolution,
@@ -302,14 +325,41 @@ impl InstallationPlan {
         printer: Printer,
     ) -> Result<Changelog, Error> {
         debug_assert!(self.can_finish_locally(compile, dry_run));
-        logger.on_check(resolution.len(), self.start(), printer, dry_run)?;
-        Ok(Changelog::default())
+        finish_satisfied(
+            resolution.len(),
+            self.start(),
+            self.plan.requested_marker_updates,
+            logger,
+            dry_run,
+            printer,
+        )
     }
 
     fn start(&self) -> Instant {
         let now = Instant::now();
         now.checked_sub(self.elapsed).unwrap_or(now)
     }
+}
+
+/// Report or apply marker changes when all requirements are already satisfied.
+pub fn finish_satisfied(
+    count: usize,
+    start: Instant,
+    requested_marker_updates: Vec<RequestedMarkerUpdate>,
+    logger: &dyn InstallLogger,
+    dry_run: DryRun,
+    printer: Printer,
+) -> Result<Changelog, Error> {
+    if dry_run.enabled() && !requested_marker_updates.is_empty() {
+        let plan = Plan {
+            requested_marker_updates,
+            ..Plan::default()
+        };
+        return report_dry_run(dry_run, plan, start, logger, printer);
+    }
+    update_requested_markers(&requested_marker_updates)?;
+    logger.on_check(count, start, printer, dry_run)?;
+    Ok(Changelog::default().with_requested_marker_updates(requested_marker_updates))
 }
 
 /// Install a set of requirements into the current environment.
@@ -412,11 +462,15 @@ impl InstallationPlan {
             return report_dry_run(dry_run, plan, start, logger.as_ref(), printer);
         }
 
+        // Validate retained packages' records before changing any packages.
+        let prepared = PreparedMetadata::prepare(&plan.requested_marker_updates)?;
+
         // Partition into two sets: those that require build isolation, and those that disable it. This
         // is effectively a heuristic to make `--no-build-isolation` work "more often" by way of giving
         // `--no-build-isolation` packages "access" to the rest of the environment.
-        let (isolated_phase, shared_phase) =
-            plan.partition(|name| build_dispatch.build_isolation().is_isolated(Some(name)));
+        let (isolated_phase, shared_phase) = plan
+            .packages
+            .partition(|name| build_dispatch.build_isolation().is_isolated(Some(name)));
 
         let has_isolated_phase = !isolated_phase.is_empty();
         let has_shared_phase = !shared_phase.is_empty();
@@ -491,7 +545,11 @@ impl InstallationPlan {
             }
         }
 
-        let changelog = Changelog::from_local(installs, uninstalls);
+        // Only update retained distributions after both installation phases succeed.
+        prepared.apply()?;
+
+        let changelog = Changelog::from_local(installs, uninstalls)
+            .with_requested_marker_updates(plan.requested_marker_updates);
 
         logger.on_complete(&changelog, printer, dry_run)?;
 
@@ -633,6 +691,36 @@ impl InstallPhase {
     }
 }
 
+/// Apply marker changes when no packages need to be installed or removed.
+pub fn update_requested_markers(updates: &[RequestedMarkerUpdate]) -> Result<(), Error> {
+    PreparedMetadata::prepare(updates)?.apply()
+}
+
+struct PreparedMetadata<'a>(Vec<(&'a InstalledDist, PreparedRequestedUpdate)>);
+
+impl<'a> PreparedMetadata<'a> {
+    fn prepare(updates: &'a [RequestedMarkerUpdate]) -> Result<Self, Error> {
+        let mut prepared = Vec::with_capacity(updates.len());
+        for update in updates {
+            if let Some(record) = PreparedRequestedUpdate::prepare(update.dist.install_path(), true)
+                .with_context(|| format!("Failed to update `REQUESTED` for {}", update.dist))?
+            {
+                prepared.push((&update.dist, record));
+            }
+        }
+        Ok(Self(prepared))
+    }
+
+    fn apply(self) -> Result<(), Error> {
+        for (dist, record) in self.0 {
+            record
+                .apply()
+                .with_context(|| format!("Failed to update `REQUESTED` for {dist}"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Execute one installation phase.
 async fn execute_plan(
     plan: PackageChanges,
@@ -759,7 +847,7 @@ async fn execute_plan(
 /// Report on the results of a dry-run installation.
 fn report_dry_run(
     dry_run: DryRun,
-    plan: PackageChanges,
+    plan: Plan,
     start: std::time::Instant,
     logger: &dyn InstallLogger,
     printer: Printer,
@@ -769,7 +857,7 @@ fn report_dry_run(
         remote,
         reinstalls,
         extraneous,
-    } = plan;
+    } = plan.packages;
 
     // Download, build, and unzip any missing distributions.
     let wheels = if remote.is_empty() {
@@ -803,11 +891,12 @@ fn report_dry_run(
             .map(|dist| ChangedDist::Local(dist.into())),
     );
 
-    let changelog = Changelog::new(installed, uninstalled);
+    let changelog = Changelog::new(installed, uninstalled)
+        .with_requested_marker_updates(plan.requested_marker_updates);
 
     logger.on_complete(&changelog, printer, dry_run)?;
 
-    if matches!(dry_run, DryRun::Check) {
+    if matches!(dry_run, DryRun::Check) && changelog.has_package_changes() {
         return Err(Error::OutdatedEnvironment(Box::new(changelog)));
     }
 

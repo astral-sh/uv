@@ -13,7 +13,7 @@ use crate::record::{RecordEntry, record_entries, write_record_entries};
 use crate::{Error, FormatError};
 
 /// Return whether the installed wheel's `REQUESTED` marker needs to change.
-fn needs_requested_update(dist_info: &Path, requested: bool) -> Result<bool, Error> {
+pub fn needs_requested_update(dist_info: &Path, requested: bool) -> Result<bool, Error> {
     let present = match fs::symlink_metadata(dist_info.join("REQUESTED")) {
         Ok(metadata) if metadata.is_file() => true,
         Ok(_) => return Ok(false),
