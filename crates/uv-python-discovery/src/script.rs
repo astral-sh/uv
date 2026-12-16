@@ -191,9 +191,10 @@ impl ScriptInterpreter {
                     ActiveEnvironment::Ignore => {}
                     ActiveEnvironment::Warn => {
                         warn_user_once!(
-                            "`VIRTUAL_ENV={}` does not match the script environment path `{}` and will be ignored; use `--active` to target the active environment instead",
+                            "`VIRTUAL_ENV={}` does not match the script environment path `{}` and will be ignored",
                             from_virtual_env.user_display(),
-                            cache_env.user_display()
+                            cache_env.user_display();
+                            hint: "Use `--active` to target the active environment instead",
                         );
                     }
                 }
