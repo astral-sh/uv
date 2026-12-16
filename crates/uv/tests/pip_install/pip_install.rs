@@ -9260,9 +9260,59 @@ async fn find_links_uppercase_html() -> Result<()> {
     Ok(())
 }
 
-/// Treat an incorrect wheel size from the Simple API as advisory.
+/// An index can report zero when it doesn't know the wheel's size.
 #[tokio::test]
-async fn registry_wheel_size_is_advisory() -> Result<()> {
+async fn registry_wheel_zero_size() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-1000.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(filename, &wheel, None, json!({ "size": 0 }))
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==1000.0.0")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    ");
+    Ok(())
+}
+
+/// A valid wheel may be smaller than the download limit advertised by the index.
+#[tokio::test]
+async fn registry_wheel_shorter_than_advertised() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-1000.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(filename, &wheel, None, json!({ "size": wheel.len() + 1 }))
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==1000.0.0")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    ");
+    Ok(())
+}
+
+/// The index supplies the correct hash and separate metadata, but the wheel has the wrong size.
+#[tokio::test]
+async fn registry_wheel_size_mismatch() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = PackageServer::new(&"tqdm".parse()?).await;
     let wheel_filename = "tqdm-1000.0.0-py3-none-any.whl";
@@ -9271,11 +9321,13 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
         .join("test/links")
         .join(wheel_filename);
 
+    let wheel = context.read_bytes(wheel_path);
+    let hash = hex::encode(Sha256::digest(&wheel));
     server
         .serve_with(
             wheel_filename,
-            &context.read_bytes(wheel_path),
-            None,
+            &wheel,
+            Some(&hash),
             json!({ "size": 1, "core-metadata": true }),
         )
         .await;
@@ -9294,15 +9346,56 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
         .arg("tqdm==1000.0.0")
         .arg("--index-url")
         .arg(server.index_url()), @"
-    exit_code: 0 (success)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + tqdm==1000.0.0
-    "
-    );
+    error: Failed to download `tqdm==1000.0.0`
+      cause: Size mismatch: expected 1 byte, but downloaded more
+    ");
+    context
+        .cache_bucket(CacheBucket::Archive)
+        .assert(predicate::path::missing());
 
+    Ok(())
+}
+
+/// Ignoring an incorrect sdist size still requires the advertised hash to match.
+#[tokio::test]
+async fn registry_sdist_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-999.0.0.tar.gz";
+    let sdist = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(
+            filename,
+            &sdist,
+            Some(&"0".repeat(64)),
+            json!({ "size": 1 }),
+        )
+        .await;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&formatdoc! {r#"
+            [[index]]
+            url = "{}"
+            default = true
+            ignore-file-sizes = true
+        "#, server.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg("tqdm==999.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Hash mismatch for `tqdm==999.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:89fa05cffa7f457658373b85de302d24d0c205ceda2819a8739e324b75e9430b
+    ");
     Ok(())
 }
 

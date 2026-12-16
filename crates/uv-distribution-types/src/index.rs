@@ -272,9 +272,10 @@ pub struct Index {
     pub ignore_error_codes: Option<Vec<SerializableStatusCode>>,
     /// Ignore the file sizes advertised by this index.
     ///
-    /// Set this to `true` to omit file sizes from this index when generating
-    /// `pylock.toml`. This does not affect the sizes recorded in `uv.lock`
-    /// or the checks performed when installing from `pylock.toml`.
+    /// By default, uv uses the size advertised by the index or recorded in
+    /// `uv.lock` to limit wheel and source distribution downloads. Set this to
+    /// `true` to disable the limit for this index and omit the sizes when
+    /// generating `pylock.toml`. Hash verification is unaffected.
     ///
     /// ```toml
     /// [[tool.uv.index]]

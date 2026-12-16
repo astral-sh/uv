@@ -1713,6 +1713,37 @@ fn oversized_streaming_wheel() -> Result<()> {
     Ok(())
 }
 
+/// Hitting the download limit in the middle of a gzip stream should report the size mismatch.
+#[cfg(feature = "test-python")]
+#[test]
+fn oversized_streaming_sdist() {
+    let context = uv_test::test_context!("3.12");
+    let filename = "tqdm-999.0.0.tar.gz";
+    let sdist =
+        Bytes::from(context.read_bytes(context.workspace_root.join("test/links").join(filename)));
+    let (server, _guard) = streaming_server(move |request| {
+        if request.uri().path() == "/tqdm/" {
+            let index = format!(r#"<a href="/{filename}" data-size="100">{filename}</a>"#);
+            return hyper::Response::builder()
+                .header(CONTENT_TYPE, "text/html")
+                .body(http_body_util::Full::new(Bytes::from(index)).boxed());
+        }
+        hyper::Response::builder().body(delayed_body(sdist.slice(..101), Duration::from_mins(1)))
+    });
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("tqdm==999.0.0")
+        .arg("--index-url").arg(server)
+        .env(EnvVars::UV_HTTP_TIMEOUT, "1")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Size mismatch: expected 100 bytes, but downloaded more
+    ");
+}
+
 #[test]
 fn direct_url_content_length_mismatch() -> Result<()> {
     let context = uv_test::test_context!("3.12");

@@ -2576,7 +2576,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             _ => None,
         };
 
-        let reader = BoundedDownload::new(reader, expected_size);
+        let download_limit = match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) => {
+                dist.download_limit(self.build_context.locations())
+            }
+            _ => expected_size,
+        };
+        let reader = BoundedDownload::new(reader, download_limit);
         let archive = ValidatedSourceArchive::extract(
             reader.compat(),
             source,

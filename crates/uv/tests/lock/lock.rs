@@ -13582,6 +13582,70 @@ async fn lock_core_metadata_hash() -> Result<()> {
     Ok(())
 }
 
+/// Changing the download limit for an index does not require a new lockfile.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_index_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"ok".parse()?).await;
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    let hash = hex::encode(Sha256::digest(&wheel));
+    server
+        .serve_with(
+            filename,
+            &wheel,
+            Some(&hash),
+            json!({ "size": 1, "core-metadata": true }),
+        )
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{filename}.metadata")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
+            Metadata-Version: 2.1
+            Name: ok
+            Version: 1.0.0
+        "}))
+        .mount(server.mock_server())
+        .await;
+
+    let pyproject = formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok==1.0.0"]
+
+        [[tool.uv.index]]
+        name = "internal"
+        url = "{}"
+        default = true
+    "#, server.index_url()};
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&pyproject)?;
+    context.lock().assert().success();
+    let original = context.read("uv.lock");
+
+    pyproject_toml.write_str(&format!("{pyproject}ignore-file-sizes = true\n"))?;
+    context.sync().arg("--locked").assert().success();
+
+    // Re-resolve with the opt-out enabled to check that the index size is still recorded.
+    context.lock().arg("--refresh").assert().success();
+    assert_eq!(context.read("uv.lock"), original);
+
+    pyproject_toml.write_str(&pyproject)?;
+    context.reset_venv();
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download `ok==1.0.0`
+      cause: Size mismatch: expected 1 byte, but downloaded more
+
+    hint: `ok` (v1.0.0) was included because `project` (v0.1.0) depends on `ok`
+    ");
+    Ok(())
+}
+
 /// Lock with an index that advertises multiple hashes, then require SHA256 for that index.
 /// The CPython 3.12 wheel only advertises SHA512 and is excluded by `requires-python`.
 #[cfg(feature = "test-universal")]
