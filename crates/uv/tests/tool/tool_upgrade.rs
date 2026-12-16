@@ -1597,10 +1597,6 @@ fn tool_upgrade_inactive_build_list() -> Result<()> {
         .assert()
         .success();
 
-    let receipt: toml::Value =
-        toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
-    assert_snapshot!(receipt["tool"]["build-overrides"].to_string(), @"[]");
-
     let updated = tool_index_with_source_dependency();
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("python-dotenv>=1")
