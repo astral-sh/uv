@@ -301,11 +301,7 @@ impl IntoPipOptions for ResolverArgs {
             config_settings_package,
             build_isolation:
                 PackageBuildIsolationArgs {
-                    build_isolation:
-                        BuildIsolationArgs {
-                            no_build_isolation,
-                            build_isolation,
-                        },
+                    build_isolation,
                     no_build_isolation_package,
                 },
             exclude_newer:
@@ -348,7 +344,7 @@ impl IntoPipOptions for ResolverArgs {
                     .into_iter()
                     .collect::<PackageConfigSettings>()
             }),
-            no_build_isolation: flag(no_build_isolation, build_isolation, "build-isolation")?,
+            no_build_isolation: build_isolation.resolve()?,
             no_build_isolation_package: Some(no_build_isolation_package),
             exclude_newer,
             exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
@@ -382,11 +378,7 @@ impl IntoPipOptions for InstallerArgs {
                 },
             config_setting,
             config_settings_package,
-            build_isolation:
-                BuildIsolationArgs {
-                    no_build_isolation,
-                    build_isolation,
-                },
+            build_isolation,
             exclude_newer:
                 PackageExcludeNewerArgs {
                     exclude_newer: ExcludeNewerArgs { exclude_newer },
@@ -413,7 +405,7 @@ impl IntoPipOptions for InstallerArgs {
                     .into_iter()
                     .collect::<PackageConfigSettings>()
             }),
-            no_build_isolation: flag(no_build_isolation, build_isolation, "build-isolation")?,
+            no_build_isolation: build_isolation.resolve()?,
             exclude_newer,
             exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
             link_mode,
@@ -592,6 +584,17 @@ pub(crate) fn resolver_installer_options(
     })
 }
 
+impl BuildIsolationArgs {
+    /// Resolve whether to disable build isolation.
+    fn resolve(self) -> anyhow::Result<Option<bool>> {
+        flag(
+            self.no_build_isolation,
+            self.build_isolation,
+            "build-isolation",
+        )
+    }
+}
+
 impl CompileBytecodeArgs {
     fn resolve(self) -> anyhow::Result<Option<bool>> {
         flag(
@@ -630,11 +633,7 @@ pub(crate) fn resolver_options(
         config_settings_package,
         build_isolation:
             PackageBuildIsolationArgs {
-                build_isolation:
-                    BuildIsolationArgs {
-                        no_build_isolation,
-                        build_isolation,
-                    },
+                build_isolation,
                 no_build_isolation_package,
             },
         exclude_newer:
@@ -688,7 +687,7 @@ pub(crate) fn resolver_options(
                 .collect::<PackageConfigSettings>()
         }),
         build_isolation: BuildIsolation::from_args(
-            flag(no_build_isolation, build_isolation, "build-isolation")?,
+            build_isolation.resolve()?,
             no_build_isolation_package,
         ),
         require_build_hashes: flag(
