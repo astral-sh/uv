@@ -183,7 +183,8 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
 pub(super) fn classify_metadata_error(
     error: uv_client::Error,
 ) -> Result<MetadataUnavailable, uv_client::Error> {
-    // Propagate transfer errors to avoid rejecting a usable candidate.
+    // A failed transfer leaves the candidate's compatibility unknown. Propagate the error
+    // so the resolver doesn't treat a network failure as a reason to reject this version.
     if !error.is_user_failure() {
         return Err(error);
     }
