@@ -18,8 +18,8 @@ pub(crate) fn patch_dylib_install_name(dylib: PathBuf) -> Result<(), Error> {
         let template = dylib.with_extension("tbd.in");
         match fs::read_to_string(&template) {
             Ok(contents) => return install_stub(&dylib, &stub, &contents),
-            // Older python-build-standalone builds ship neither file. A missing template
-            // next to an existing stub is a repair failure, so leave the dylib alone.
+            // Older builds ship neither file, so fall back to `install_name_tool` only
+            // when both are absent. If a stub exists, report the missing template.
             Err(err) if err.kind() == ErrorKind::NotFound && !has_stub => {}
             Err(err) => return Err(err.into()),
         }
@@ -50,8 +50,9 @@ pub(crate) fn patch_dylib_install_name(dylib: PathBuf) -> Result<(), Error> {
     Ok(())
 }
 
-/// Apple linkers prefer a text-based stub alongside the dylib for `-lpython` searches.
-/// The stub's install name is recorded in the consumer, which loads the real dylib at runtime.
+/// Set the stub's install name to the dylib's absolute path. For flags like `-lpython3.12`,
+/// Apple's linker prefers the stub over the adjacent dylib, so it records that path in the
+/// executable even when the dylib's own install name starts with `@rpath`.
 fn install_stub(dylib: &Path, stub: &Path, template: &str) -> Result<(), Error> {
     let install_name = template
         .lines()

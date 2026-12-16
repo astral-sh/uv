@@ -2604,7 +2604,8 @@ fn python_install_patch_dylib() {
         .with_filtered_python_keys()
         .with_managed_python_dirs();
 
-    // Builds without a linker stub template need the dylib rewrite even in preview.
+    // The 3.13.1 build predates `.tbd.in` templates, so `uv` must set the install
+    // name on the dylib itself even in preview.
     context
         .python_install()
         .arg("--preview")
@@ -2637,7 +2638,8 @@ fn python_install_patch_dylib() {
     "###);
 }
 
-/// A subsequent install without preview should not invalidate the library's signature.
+/// Rewriting the dylib on a repeat install could invalidate its signature, so check
+/// that only the stub contains the absolute install name after running without preview.
 #[cfg(target_os = "macos")]
 #[test]
 fn python_install_tbd() -> anyhow::Result<()> {
