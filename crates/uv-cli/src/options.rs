@@ -6,7 +6,7 @@ use anyhow::bail;
 
 use uv_cache::Refresh;
 use uv_configuration::{
-    BuildIsolation, CompileBytecodeRequest, ExcludeNewerPackage, PrereleaseMode, PrereleasePackage,
+    BuildIsolation, CompileBytecode, ExcludeNewerPackage, PrereleaseMode, PrereleasePackage,
     Reinstall, Upgrade,
 };
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
@@ -594,13 +594,13 @@ pub(crate) fn resolver_installer_options(
 }
 
 impl CompileBytecodeArgs {
-    pub(crate) fn resolve(self) -> anyhow::Result<Option<CompileBytecodeRequest>> {
+    pub(crate) fn resolve(self) -> anyhow::Result<Option<CompileBytecode>> {
         let enabled = flag(
             self.compile_bytecode,
             self.no_compile_bytecode,
             "compile-bytecode",
         )?;
-        Ok(enabled.map(CompileBytecodeRequest::from))
+        Ok(enabled.map(CompileBytecode::from))
     }
 }
 

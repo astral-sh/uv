@@ -15,7 +15,7 @@ use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_configuration::{CompileBytecodeRequest, Concurrency, PythonUpgrade, PythonUpgradeSource};
+use uv_configuration::{CompileBytecode, Concurrency, PythonUpgrade, PythonUpgradeSource};
 use uv_errors::{Hint, Hints};
 use uv_fs::Simplified;
 use uv_platform::{Arch, Libc};
@@ -257,7 +257,7 @@ pub async fn install(
     python_arch: Option<PythonArchitecture>,
     python_downloads: PythonDownloads,
     config_discovery: ConfigDiscovery,
-    compile_bytecode: CompileBytecodeRequest,
+    compile_bytecode: CompileBytecode,
     concurrency: &Concurrency,
     cache: &Cache,
     preview: Preview,
