@@ -56,7 +56,11 @@ pub(crate) fn flag(yes: bool, no: bool, name: &str) -> anyhow::Result<Option<boo
     }
 }
 
-/// The `--system` and `--no-system` flags, which have command-specific help and conflicts.
+/// The `--system` and `--no-system` flags.
+///
+/// Each command defines these flags in `clap` to customize their help text and conflicts.
+/// For example, `uv venv` hides both flags and `uv python find` rejects them with `--script`.
+/// Commands use this type to share the resolution logic after parsing.
 pub(crate) struct SystemPythonArgs {
     pub(crate) system: bool,
     pub(crate) no_system: bool,
