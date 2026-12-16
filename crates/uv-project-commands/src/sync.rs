@@ -517,8 +517,8 @@ pub async fn sync(
                 && !member.pyproject_toml().is_package(!is_required_member)
             {
                 warn_user!(
-                    "Skipping installation of entry points (`project.scripts`) for package `{}` because this project is not packaged; to install entry points, set `tool.uv.package = true` or define a `build-system`",
-                    name
+                    "Skipping installation of entry points (`project.scripts`) for package `{name}` because this project is not packaged";
+                    hint: "To install entry points, set `tool.uv.package = true` or define a `build-system`.",
                 );
             }
         }
