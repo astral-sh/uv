@@ -6980,6 +6980,7 @@ fn pep_751_ignore_file_sizes() -> Result<()> {
         version = "1.0.0"
         source = { registry = "https://other.example.com/simple" }
         sdist = { url = "https://other.example.com/other-1.0.0.tar.gz", size = 3, hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+        wheels = [{ url = "https://other.example.com/other-1.0.0-py3-none-any.whl", size = 0, hash = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }]
 
         [[package]]
         name = "project"
@@ -7008,6 +7009,7 @@ fn pep_751_ignore_file_sizes() -> Result<()> {
     version = "1.0.0"
     index = "https://other.example.com/simple"
     sdist = { url = "https://other.example.com/other-1.0.0.tar.gz", size = 3, hashes = { sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" } }
+    wheels = [{ url = "https://other.example.com/other-1.0.0-py3-none-any.whl", hashes = { sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } }]
     "#);
 
     Ok(())

@@ -639,9 +639,12 @@ impl<'a> IndexLocations {
 
     /// Return the usable size of a file advertised by this canonical index.
     pub fn file_size(&self, url: &IndexUrl, file: &File) -> Option<u64> {
-        file.size.filter(|_| {
-            self.index_for_url(url)
-                .is_none_or(|index| !index.ignore_file_sizes)
+        // A distribution cannot be empty, so treat zero as an unknown size.
+        file.size.filter(|&size| {
+            size != 0
+                && self
+                    .index_for_url(url)
+                    .is_none_or(|index| !index.ignore_file_sizes)
         })
     }
 
