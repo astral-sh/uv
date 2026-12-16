@@ -56,8 +56,8 @@ def get_publishable_crates(cargo: list[str]) -> list[Crate]:
     for package in metadata["packages"]:
         if package["id"] not in workspace_member_ids:
             continue
-        # Cargo represents `publish = false` as an empty list. Check for that exact value
-        # so packages with no publish restriction remain eligible.
+        # `cargo metadata` reports `[]` for `publish = false` and `null` for an unrestricted
+        # crate. Check for `[]` explicitly because both values are falsy in Python.
         if package.get("publish") == []:
             continue
         crates.append(Crate(name=package["name"], version=package["version"]))
