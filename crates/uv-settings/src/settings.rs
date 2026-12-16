@@ -1219,6 +1219,9 @@ pub struct ResolverInstallerSchema {
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
     ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
+    ///
     /// Set to `false` to disable `exclude-newer`.
     #[option(
         default = "None",
@@ -1238,6 +1241,9 @@ pub struct ResolverInstallerSchema {
     /// Durations do not respect semantics of the local time zone and are always resolved to a fixed
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
+    ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
     ///
     /// Set a package to `false` to exempt it from the global [`exclude-newer`](#exclude-newer)
     /// constraint entirely.
@@ -2103,6 +2109,9 @@ pub struct PipOptions {
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
     ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
+    ///
     /// Set to `false` to disable `exclude-newer`.
     #[option(
         default = "None",
@@ -2121,6 +2130,9 @@ pub struct PipOptions {
     /// Durations do not respect semantics of the local time zone and are always resolved to a fixed
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
+    ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
     ///
     /// Set a package to `false` to exempt it from the global [`exclude-newer`](#exclude-newer)
     /// constraint entirely.

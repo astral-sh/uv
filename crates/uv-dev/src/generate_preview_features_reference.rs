@@ -275,6 +275,12 @@ mod tests {
         machine-readable output for use by other tools. The JSON schemas are experimental and may
         change without warning; enabling this feature silences the preview warning.
 
+        ### `local-date-exclude-newer` {#local-date-exclude-newer}
+
+        In configuration files, `exclude-newer` and `exclude-newer-package` reject dates and
+        datetimes without a UTC offset. The command line and `UV_EXCLUDE_NEWER` still accept
+        local dates and use the system time zone.
+
         ### `lock-without-metadata` {#lock-without-metadata}
 
         uv omits the `package.metadata` tables from `uv.lock`, except for remote URL and Git
