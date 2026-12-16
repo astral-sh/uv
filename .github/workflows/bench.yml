@@ -57,8 +57,9 @@ jobs:
 
       - name: "Build benchmarks"
         run: |
-          # Run `cargo metadata --locked` first because `cargo-codspeed` can update the
-          # lockfile before forwarding `--locked`.
+          # `cargo-codspeed` resolves metadata before forwarding `--locked` to Cargo.
+          # Run `cargo metadata --locked` first to catch a stale lockfile before
+          # `cargo-codspeed` can update it.
           cargo metadata --locked --format-version 1 > /dev/null
           uv run --only-dev cargo codspeed build --locked -m walltime --profile profiling -p uv-bench --bench uv --bench workspace_discovery --bench git_fetch --bench uv_pep508 --bench uv_settings
 
@@ -182,8 +183,9 @@ jobs:
 
       - name: "Build benchmarks"
         run: |
-          # Run `cargo metadata --locked` first because `cargo-codspeed` can update the
-          # lockfile before forwarding `--locked`.
+          # `cargo-codspeed` resolves metadata before forwarding `--locked` to Cargo.
+          # Run `cargo metadata --locked` first to catch a stale lockfile before
+          # `cargo-codspeed` can update it.
           cargo metadata --locked --format-version 1 > /dev/null
           uv run --only-dev cargo codspeed build --locked --profile profiling -p uv-bench
 
