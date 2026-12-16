@@ -3,6 +3,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "rayon")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
@@ -80,10 +82,29 @@ pub fn link_dir<F>(
 where
     F: Fn(&Path) -> bool,
 {
-    match options.mode {
-        LinkMode::Clone => clone_dir(src, dst, options),
-        mode => walk_and_link(src, dst, mode, options),
+    LinkTree { src, dst, options }.link(|_, _| false)
+}
+
+/// Link a directory using the current Rayon pool to process independent subdirectories.
+/// Falls back to [`link_dir`] when called outside a multi-worker pool.
+#[cfg(feature = "rayon")]
+pub fn link_dir_parallel<F>(
+    src: &Path,
+    dst: &Path,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkMode, LinkError>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    if rayon_core::current_thread_index().is_none() || rayon_core::current_num_threads() == 1 {
+        return link_dir(src, dst, options);
     }
+    let tree = LinkTree { src, dst, options };
+    let error = OnceLock::new();
+    let mode = rayon_core::scope(|scope| {
+        tree.link(|path, state| tree.try_spawn(scope, path, state, &error))
+    })?;
+    error.into_inner().map_or(Ok(mode), Err)
 }
 
 /// Directory-level locks for concurrent copy operations.
@@ -320,71 +341,103 @@ pub enum LinkError {
     Io(#[from] io::Error),
 }
 
-/// Clone a directory tree using copy-on-write.
-///
-/// On macOS with APFS, tries to clone the entire directory in a single syscall.
-/// On all platforms, falls through to [`walk_and_link`] for per-file linking with
-/// automatic fallback.
-fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
-    // On macOS, try to clone the entire directory in one syscall.
-    #[cfg(target_os = "macos")]
-    {
-        match try_clone_dir_recursive(src, dst, options) {
-            Ok(()) => return Ok(LinkMode::Clone),
-            Err(e) => {
-                debug!(
-                    "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
-                    src.display(),
-                    dst.display(),
-                    e
-                );
-            }
-        }
-    }
-
-    walk_and_link(src, dst, LinkMode::Clone, options)
+/// Source, destination, and options shared by all walks of the same tree.
+struct LinkTree<'a, 'options, F> {
+    src: &'a Path,
+    dst: &'a Path,
+    options: &'a LinkOptions<'options, F>,
 }
 
-/// Walk a directory tree and link each file using the given starting [`LinkMode`].
-///
-/// The [`LinkState`] tracks the active strategy and automatically falls back via
-/// [`LinkState::next_mode`] as needed.
-fn walk_and_link<F>(
-    src: &Path,
-    dst: &Path,
-    mode: LinkMode,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkMode, LinkError>
+impl<F> LinkTree<'_, '_, F>
 where
     F: Fn(&Path) -> bool,
 {
-    let mut state = LinkState::new(mode);
-
-    for entry in WalkDir::new(src) {
-        let entry = entry.map_err(|err| LinkError::WalkDir {
-            path: src.to_path_buf(),
-            err,
-        })?;
-
-        let path = entry.path();
-        let relative = path.strip_prefix(src).expect("walkdir starts with root");
-        let target = dst.join(relative);
-
-        if entry.file_type().is_dir() {
-            fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
-                path: target.clone(),
-                err,
-            })?;
-            continue;
+    fn link(&self, schedule: impl Fn(&Path, LinkState) -> bool) -> Result<LinkMode, LinkError> {
+        // On macOS, try to clone the entire directory in one syscall.
+        #[cfg(target_os = "macos")]
+        if self.options.mode == LinkMode::Clone {
+            match try_clone_dir_recursive(self.src, self.dst, self.options) {
+                Ok(()) => return Ok(LinkMode::Clone),
+                Err(err) => {
+                    debug!(
+                        "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
+                        self.src.display(),
+                        self.dst.display(),
+                        err
+                    );
+                }
+            }
         }
-
-        state = link_file(path, &target, state, options)?;
+        self.walk(self.src, LinkState::new(self.options.mode), schedule)
     }
 
-    Ok(state.mode)
+    fn walk(
+        &self,
+        dir: &Path,
+        mut state: LinkState,
+        schedule: impl Fn(&Path, LinkState) -> bool,
+    ) -> Result<LinkMode, LinkError> {
+        let mut walk = WalkDir::new(dir)
+            .follow_root_links(dir == self.src)
+            .into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry.map_err(|err| LinkError::WalkDir {
+                path: self.src.to_path_buf(),
+                err,
+            })?;
+            // Subdirectories can share the link mode once it has succeeded or reached
+            // the end of the fallback chain.
+            if entry.file_type().is_dir()
+                && entry.depth() > 0
+                && (state.attempt == LinkAttempt::Subsequent || state.mode == LinkMode::Copy)
+                && schedule(entry.path(), state)
+            {
+                walk.skip_current_dir();
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(self.src)
+                .expect("walkdir starts with root");
+            let target = self.dst.join(relative);
+            if entry.file_type().is_dir() {
+                fs_err::create_dir_all(&target)
+                    .map_err(|err| LinkError::CreateDir { path: target, err })?;
+            } else {
+                state = link_file(path, &target, state, self.options)?;
+            }
+        }
+        Ok(state.mode)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn try_spawn<'scope>(
+        &'scope self,
+        scope: &rayon_core::Scope<'scope>,
+        path: &Path,
+        state: LinkState,
+        error: &'scope OnceLock<LinkError>,
+    ) -> bool
+    where
+        F: Sync,
+    {
+        // Expose one subtree at a time for other workers to steal. Walk inline while the
+        // current worker already has work queued.
+        if rayon_core::current_thread_has_pending_tasks() == Some(true) {
+            return false;
+        }
+        let path = path.to_owned();
+        scope.spawn(move |scope| {
+            if error.get().is_some() {
+                return;
+            }
+            let schedule = |path: &Path, state| self.try_spawn(scope, path, state, error);
+            if let Err(err) = self.walk(&path, state, schedule) {
+                let _ = error.set(err);
+            }
+        });
+        true
+    }
 }
 
 /// Dispatch a single file to the appropriate linking strategy based on the current state.
@@ -954,6 +1007,26 @@ mod tests {
             fs_err::read_to_string(root.join("subdir/nested.txt")).unwrap(),
             "nested content"
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn test_parallel_subdirectory_error() -> Result<(), LinkError> {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        let conflict = dst.path().join("subdir");
+        fs_err::create_dir(src.path().join("subdir"))?;
+        fs_err::write(&conflict, "file")?;
+
+        let pool = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("thread pool should be available");
+        let result = pool.install(|| {
+            link_dir_parallel(src.path(), dst.path(), &LinkOptions::new(LinkMode::Copy))
+        });
+        assert_matches!(result, Err(LinkError::CreateDir { path, .. }) if path == conflict);
+        Ok(())
     }
 
     #[test]

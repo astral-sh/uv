@@ -11,6 +11,8 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
+#[cfg(feature = "rayon")]
+use uv_fs::link::link_dir_parallel;
 use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
@@ -23,6 +25,8 @@ pub use uv_fs::link::LinkMode;
 /// Shared state for concurrent wheel installations.
 #[derive(Debug, Default)]
 pub struct InstallState {
+    #[cfg(feature = "rayon")]
+    parallel_linking: bool,
     /// Directory-level locks to prevent concurrent write corruption.
     locks: CopyLocks,
     /// Top level files and directories in site-packages, stored as relative path, and wheels they
@@ -36,9 +40,21 @@ impl InstallState {
     /// Create a new `InstallState` with the given preview settings.
     pub fn new(preview: Preview) -> Self {
         Self {
+            #[cfg(feature = "rayon")]
+            parallel_linking: false,
             locks: CopyLocks::default(),
             site_packages_paths: Mutex::new(FxHashMap::default()),
             preview,
+        }
+    }
+
+    /// Allow workers in the current Rayon pool to link subdirectories of a wheel concurrently.
+    #[must_use]
+    #[cfg(feature = "rayon")]
+    pub fn with_parallel_linking(self, enabled: bool) -> Self {
+        Self {
+            parallel_linking: enabled,
+            ..self
         }
     }
 
@@ -267,6 +283,12 @@ pub(crate) fn link_wheel_files(
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
+    #[cfg(feature = "rayon")]
+    let link_dir = if state.parallel_linking {
+        link_dir_parallel
+    } else {
+        link_dir
+    };
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
     if used_link_mode == LinkMode::Clone {

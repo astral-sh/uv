@@ -55,6 +55,7 @@ self-replace = { workspace = true }
 
 [features]
 clap = ["uv-fs/clap"]
+rayon = ["uv-fs/rayon"]
 schemars = ["uv-fs/schemars"]
 
 [dev-dependencies]
