@@ -7,8 +7,8 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_command_support::Printer;
 use uv_configuration::{
-    Concurrency, DependencyGroups, DependencyGroupsWithDefaults, DryRun, ExtrasSpecification,
-    ExtrasSpecificationWithDefaults, InstallOptions, Modifications, Reinstall,
+    CompileBytecodeRequest, Concurrency, DependencyGroups, DependencyGroupsWithDefaults, DryRun,
+    ExtrasSpecification, ExtrasSpecificationWithDefaults, InstallOptions, Modifications, Reinstall,
 };
 use uv_dispatch::UniversalState;
 use uv_distribution_types::{Dist, InstalledDist, Name, ResolvedDist};
@@ -77,7 +77,7 @@ pub(super) async fn collect_environment(
             extra_build_variables: &settings.extra_build_variables,
             exclude_newer: &settings.exclude_newer,
             link_mode: settings.link_mode,
-            compile_bytecode: false,
+            compile_bytecode: CompileBytecodeRequest::default(),
             reinstall: &reinstall,
             build_options: &settings.build_options,
             sources: settings.sources.clone(),

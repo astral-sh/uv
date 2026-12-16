@@ -486,7 +486,7 @@ async fn upgrade_tool(
             } else {
                 UpgradeOutcome::UpgradeDependencies
             };
-            let environment = if plan_is_empty && !settings.compile_bytecode {
+            let environment = if plan_is_empty && !settings.compile_bytecode.is_enabled() {
                 environment.into_environment()
             } else {
                 sync_environment(
