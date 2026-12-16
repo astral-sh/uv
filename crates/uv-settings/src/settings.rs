@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uv_cache_info::CacheKey;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
-    CompileBytecode, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
+    CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
     KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
     Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
     Upgrade, serialize_exclude_newer_package_with_spans,
@@ -574,7 +574,7 @@ pub struct InstallerOptions {
     config_settings: Option<ConfigSettings>,
     exclude_newer: Option<ExcludeNewerOverride>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<CompileBytecode>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     reinstall: Option<Reinstall>,
     build_isolation: Option<BuildIsolation>,
     no_build: Option<bool>,
@@ -700,7 +700,7 @@ pub struct ResolverInstallerOptions {
     pub exclude_newer_package: Option<ExcludeNewerPackage>,
     pub link_mode: Option<LinkMode>,
     pub torch_backend: Option<TorchMode>,
-    pub compile_bytecode: Option<CompileBytecode>,
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     pub no_sources: Option<bool>,
     pub no_sources_package: Option<Vec<PackageName>>,
     pub upgrade: Option<Upgrade>,
@@ -1232,7 +1232,7 @@ pub struct ResolverInstallerSchema {
         "#
     )]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
-    pub compile_bytecode: Option<CompileBytecode>,
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     /// Ignore the `tool.uv.sources` table when resolving dependencies. Used to lock against the
     /// standards-compliant, publishable package metadata, as opposed to using any local or Git
     /// sources.
@@ -2187,7 +2187,7 @@ pub struct PipOptions {
         "#
     )]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
-    pub compile_bytecode: Option<CompileBytecode>,
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     /// Require a matching hash for each requirement.
     ///
     /// Hash-checking mode is all or nothing. If enabled, _all_ requirements must be provided
@@ -2384,7 +2384,7 @@ pub struct ToolOptions {
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
     #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
-    compile_bytecode: Option<CompileBytecode>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
@@ -2425,7 +2425,7 @@ pub struct ToolOptionsWire {
     #[serde(serialize_with = "serialize_exclude_newer_package_with_spans")]
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<CompileBytecode>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
@@ -2683,7 +2683,7 @@ struct OptionsWire {
     exclude_newer: Option<ExcludeNewerOverride>,
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<CompileBytecode>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     upgrade: Option<bool>,

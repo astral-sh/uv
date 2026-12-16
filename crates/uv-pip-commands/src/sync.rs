@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    BreakSystemPackagesRequest, BuildIsolation, BuildOptions, CompileBytecode, Concurrency,
+    BreakSystemPackagesRequest, BuildIsolation, BuildOptions, CompileBytecodeRequest, Concurrency,
     Constraints, DryRun, ExtrasSpecification, HashCheckingMode, IndexStrategy, KeyringProviderType,
     Modifications, NoSources, PipInstallFormat, Reinstall, TargetTriple, Upgrade,
 };
@@ -65,7 +65,7 @@ pub async fn pip_sync(
     groups: &GroupsSpecification,
     reinstall: Reinstall,
     link_mode: LinkMode,
-    compile_bytecode: CompileBytecode,
+    compile_bytecode: CompileBytecodeRequest,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,
     index_options: PipIndexOptions,
