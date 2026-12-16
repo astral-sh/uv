@@ -89,6 +89,30 @@ impl fmt::Display for Warning<'_> {
 
 impl Error for Warning<'_> {}
 
+// Match ordinary warnings in one step. Forward the original tokens because parsing
+// `name = value` as an expression hides the named argument from `format_args!`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __warn_user {
+    ($plain:ident, $chain:ident, [$($args:tt)*] $($arg:expr),* $(,)?) => {
+        $crate::$plain!(@plain $($args)*)
+    };
+    ($plain:ident, $chain:ident, [$($args:tt)*] $($rest:tt)*) => {
+        $crate::__warn_user!(@hint $chain, [] $($args)*)
+    };
+    (@hint $chain:ident, [$($args:tt)*] ; hint: $hint:expr $(,)?) => {{
+        use $crate::owo_colors::OwoColorize as _;
+
+        $crate::$chain!(
+            &$crate::Warning(format_args!($($args)*)),
+            $crate::Hints::from($hint),
+        )
+    }};
+    (@hint $chain:ident, [$($args:tt)*] $next:tt $($rest:tt)*) => {
+        $crate::__warn_user!(@hint $chain, [$($args)* $next] $($rest)*)
+    };
+}
+
 /// Warn a user, if warnings are enabled.
 ///
 /// Use `; hint:` to attach a suggestion to the warning. The hint can be a string or [`Hints`].
@@ -99,15 +123,7 @@ impl Error for Warning<'_> {}
 /// ```
 #[macro_export]
 macro_rules! warn_user {
-    ($fmt:literal $(, $arg:expr)*; hint: $hint:expr $(,)?) => {{
-        use $crate::owo_colors::OwoColorize as _;
-
-        $crate::warn_user_with_chain!(
-            &$crate::Warning(format_args!($fmt $(, $arg)*)),
-            $crate::Hints::from($hint),
-        )
-    }};
-    ($($arg:tt)*) => {{
+    (@plain $($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
 
@@ -117,6 +133,9 @@ macro_rules! warn_user {
             eprintln!("{}{} {formatted}", "warning".yellow().bold(), ":".bold());
         }
     }};
+    ($($arg:tt)*) => {
+        $crate::__warn_user!(warn_user, warn_user_with_chain, [$($arg)*] $($arg)*)
+    };
 }
 
 /// Warn a user with an error and its cause chain, if warnings are enabled.
@@ -153,15 +172,7 @@ pub static WARNINGS: LazyLock<Mutex<FxHashSet<String>>> = LazyLock::new(Mutex::d
 /// message and any hints. Accepts the same arguments as [`warn_user!`].
 #[macro_export]
 macro_rules! warn_user_once {
-    ($fmt:literal $(, $arg:expr)*; hint: $hint:expr $(,)?) => {{
-        use $crate::owo_colors::OwoColorize as _;
-
-        $crate::warn_user_once_with_chain!(
-            &$crate::Warning(format_args!($fmt $(, $arg)*)),
-            $crate::Hints::from($hint),
-        )
-    }};
-    ($($arg:tt)*) => {{
+    (@plain $($arg:tt)*) => {{
         use $crate::anstream::eprintln;
         use $crate::owo_colors::OwoColorize;
 
@@ -174,6 +185,9 @@ macro_rules! warn_user_once {
             }
         }
     }};
+    ($($arg:tt)*) => {
+        $crate::__warn_user!(warn_user_once, warn_user_once_with_chain, [$($arg)*] $($arg)*)
+    };
 }
 
 /// Warn a user once with an error and its cause chain, if warnings are enabled.
@@ -278,6 +292,18 @@ mod tests {
           hint: Try another backend.
         ");
         Ok(())
+    }
+
+    #[test]
+    fn warn_user_with_named_arguments_and_hint() {
+        warn_user!(
+            "Ignoring `{path}`", path = "requirements.txt".cyan();
+            hint: "Pass the option on the command line.",
+        );
+        warn_user_once!(
+            "Ignoring `{}` in `{path}`", "--pre".green(), path = "requirements.txt";
+            hint: "Pass the option on the command line.",
+        );
     }
 
     #[test]
