@@ -229,9 +229,7 @@ impl InstallState {
 
         let packages = file_wheels
             .iter()
-            .map(|(wheel_filename, _file_len)| {
-                format!("* {} ({})", wheel_filename.name, wheel_filename)
-            })
+            .map(|(wheel, _)| format!("- {} ({wheel})", wheel.name))
             .join("\n");
         warn_user!(
             "The file `{}` is provided by more than one package, \
