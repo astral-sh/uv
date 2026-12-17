@@ -32718,6 +32718,62 @@ fn lock_fork_strategy_with_python_environments() -> Result<()> {
     Ok(())
 }
 
+/// Partial re-resolution with `--upgrade-package` must preserve the persisted fork order in
+/// `uv.lock` so a conflicting group with Python sub-forks does not get solved ahead of an earlier
+/// group and leak its pinned version into it.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_upgrade_package_preserves_conflicting_group_fork_order() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("fork/fork-strategy-conflict-upgrade.toml");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.11"
+        dependencies = [
+            "a>=1.0.0",
+            "b>=1.0.0",
+        ]
+
+        [dependency-groups]
+        compat-lowest = [
+            "a==1.0.0",
+            "b==1.0.0; python_version < '3.13'",
+            "b==2.0.0; python_version >= '3.13'",
+        ]
+
+        [tool.uv]
+        package = false
+        conflicts = [[{ group = "main" }, { group = "compat-lowest" }]]
+    "#})?;
+
+    context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .assert()
+        .success();
+    let initial_lock = context.read("uv.lock");
+
+    context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--upgrade-package")
+        .arg("a")
+        .assert()
+        .success();
+    let upgraded_lock = context.read("uv.lock");
+
+    assert_eq!(upgraded_lock, initial_lock);
+    Ok(())
+}
+
 /// Correctly narrow the Python requirement when upper bounds are present.
 ///
 /// See: <https://github.com/astral-sh/uv/issues/6911>

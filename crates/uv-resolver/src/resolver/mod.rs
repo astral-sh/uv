@@ -73,7 +73,9 @@ pub(crate) use crate::resolver::availability::{
 use crate::resolver::batch_prefetch::BatchPrefetcher;
 use crate::resolver::derivation::DerivationChainBuilder;
 pub use crate::resolver::environment::ResolverEnvironment;
-use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requirement};
+use crate::resolver::environment::{
+    InitialForkOrder, fork_by_marker, fork_version_by_python_requirement,
+};
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
@@ -413,18 +415,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
         }
 
-        // Apply the same Python-bound scheduling used for dependency-created forks. Since states
-        // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
-        // higher Python bounds last for `requires-python`. There's no `cmp_upper_bounds` tiebreak
-        // here: it counts upper-bounded specifiers among a fork's dependencies, which an initial
-        // state doesn't have yet.
-        match (self.options.fork_strategy, self.options.resolution_mode) {
-            (ForkStrategy::Fewest, _) | (_, ResolutionMode::Lowest) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
+        // Apply the same Python-bound scheduling used for dependency-created forks when initial
+        // forks come from configured `environments`. Lockfile `resolution-markers` already encode
+        // the resolved fork order across conflicting groups and Python sub-forks, so preserve them.
+        // Since states are popped from the end of the stack, sort lower Python bounds last for
+        // `fewest` and higher Python bounds last for `requires-python`. There's no
+        // `cmp_upper_bounds` tiebreak here: it counts upper-bounded specifiers among a fork's
+        // dependencies, which an initial state doesn't have yet.
+        match self.env.initial_fork_order() {
+            InitialForkOrder::Strategy => {
+                match (self.options.fork_strategy, self.options.resolution_mode) {
+                    (ForkStrategy::Fewest, _) | (_, ResolutionMode::Lowest) => {
+                        forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
+                    }
+                    (ForkStrategy::RequiresPython, _) => {
+                        forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
+                    }
+                }
             }
-            (ForkStrategy::RequiresPython, _) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
-            }
+            InitialForkOrder::Preserve => {}
         }
         let mut forked_states: Vec<_> = forked_states
             .into_iter()
