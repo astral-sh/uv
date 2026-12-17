@@ -153,13 +153,8 @@ ADD https://astral.sh/uv/0.13.17/install.sh /uv-installer.sh
 On Linux, uv uses
 [bundled Mozilla roots](../../concepts/authentication/certificates.md#certificate-authority-stores)
 by default.
-
-!!! note
-
-    A future release will prefer the system certificate authority (CA) store on Linux,
-    matching uv's behavior on macOS and Windows. Use the
-    [`system-certs-default`](../../concepts/preview.md#system-certs-default) preview feature
-    to try the new default in your image.
+However, a future release may prefer the system certificate authority (CA) store on Linux,
+matching uv's behavior on macOS and Windows. We recommend being explicit about your choice of CA.
 
 Common base images such as `ubuntu:24.04` and `debian:trixie-slim` can lack a system CA store.
 This also affects `ghcr.io/astral-sh/uv:debian-slim`, which is based on `debian:trixie-slim`.
