@@ -1140,6 +1140,36 @@ pub struct RequirementsTxtFileError {
     error: RequirementsTxtParserError,
 }
 
+impl RequirementsTxtFileError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match &self.error {
+            RequirementsTxtParserError::Subfile { source, .. } => source.is_user_failure(),
+            #[cfg(feature = "http")]
+            RequirementsTxtParserError::ClientBuild(_, error) => error.is_user_failure(),
+            #[cfg(feature = "http")]
+            RequirementsTxtParserError::Reqwest(..) => false,
+            RequirementsTxtParserError::Io(_)
+            | RequirementsTxtParserError::Url { .. }
+            | RequirementsTxtParserError::FileUrl { .. }
+            | RequirementsTxtParserError::RequirementsInput { .. }
+            | RequirementsTxtParserError::VerbatimUrl { .. }
+            | RequirementsTxtParserError::UrlConversion(_)
+            | RequirementsTxtParserError::UnsupportedUrl(_)
+            | RequirementsTxtParserError::MissingRequirementPrefix(_)
+            | RequirementsTxtParserError::NonEditable { .. }
+            | RequirementsTxtParserError::NoBinary { .. }
+            | RequirementsTxtParserError::OnlyBinary { .. }
+            | RequirementsTxtParserError::UnnamedConstraint { .. }
+            | RequirementsTxtParserError::EditableConstraint { .. }
+            | RequirementsTxtParserError::Parser { .. }
+            | RequirementsTxtParserError::UnsupportedRequirement { .. }
+            | RequirementsTxtParserError::Pep508 { .. }
+            | RequirementsTxtParserError::ParsedUrl { .. } => false,
+        }
+    }
+}
+
 /// Error parsing requirements.txt, error disambiguation
 #[derive(Debug)]
 pub enum RequirementsTxtParserError {

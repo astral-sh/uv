@@ -401,7 +401,9 @@ pub async fn add(
         None,
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(ResolveError::Requirements)
+    .map_err(UvError::from)?;
 
     // Initialize any shared state.
     let state = PlatformState::default();

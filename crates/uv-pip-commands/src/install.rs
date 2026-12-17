@@ -173,7 +173,8 @@ pub async fn pip_install(
         Some(groups),
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     override_dependencies.extend(overrides_from_workspace);
 
@@ -207,7 +208,8 @@ pub async fn pip_install(
     // Read build constraints.
     let build_constraints = Constraints::from_specifications(
         uv_resolve_operations::read_constraints(build_constraints, &client_builder)
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_iter()
             .chain(build_constraints_from_workspace.iter().cloned()),
     );

@@ -118,7 +118,9 @@ pub async fn install(
             };
             Some(
                 RequirementsSpecification::from_source(&source, &client_builder)
-                    .await?
+                    .await
+                    .map_err(operations::Error::Requirements)
+                    .map_err(UvError::from)?
                     .requirements,
             )
         }
@@ -159,7 +161,9 @@ pub async fn install(
     .into_interpreter();
 
     let receipt_build_constraints =
-        operations::read_constraints(build_constraints, &client_builder).await?;
+        operations::read_constraints(build_constraints, &client_builder)
+            .await
+            .map_err(UvError::from)?;
     let build_constraints =
         Constraints::from_specifications(receipt_build_constraints.iter().cloned());
 
@@ -383,7 +387,9 @@ pub async fn install(
         None,
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(operations::Error::Requirements)
+    .map_err(UvError::from)?;
 
     // Resolve the `--from` and `--with` requirements.
     let requirements = {

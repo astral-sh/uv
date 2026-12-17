@@ -60,6 +60,7 @@ use uv_requirements::{
     RequirementsSource, RequirementsSpecification, script_extra_build_requires,
     script_specification,
 };
+use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
 use uv_resolver::{DependencyMode, Preference};
 use uv_scripts::{Pep723Error, Pep723Item, Pep723Metadata, Pep723Script};
@@ -847,8 +848,10 @@ pub async fn run(
     let spec = if requirements.is_empty() {
         None
     } else {
-        let spec =
-            RequirementsSpecification::from_simple_sources(&requirements, &client_builder).await?;
+        let spec = RequirementsSpecification::from_simple_sources(&requirements, &client_builder)
+            .await
+            .map_err(ResolveError::Requirements)
+            .map_err(UvError::from)?;
 
         Some(spec)
     };

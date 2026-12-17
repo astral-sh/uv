@@ -289,6 +289,33 @@ fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
     Ok(())
 }
 
+/// Remote requirements need an HTTP client before the registry client is built.
+#[cfg(all(feature = "test-python", target_os = "linux"))]
+#[test]
+fn empty_ssl_cert_file_remote_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .arg("https://localhost/requirements.txt")
+        .arg("--no-index")
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Error while accessing remote requirements file: https://localhost/requirements.txt
+      cause: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
 /// A missing CA store is a user error even when wrapped in `LockError`.
 #[cfg(all(
     feature = "test-python",

@@ -57,6 +57,7 @@ use uv_workspace::pyproject::ExtraBuildDependencies;
 use uv_command_support::Printer;
 use uv_command_support::{ExitStatus, OutputStyle, OutputWriter, UvError};
 use uv_python_discovery::PythonDownloadReporter;
+use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::locked_requirements::{
     LockedRequirements, read_pylock_toml_requirements, read_requirements_txt,
 };
@@ -233,7 +234,9 @@ pub async fn pip_compile(
         Some(&groups),
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(ResolveError::Requirements)
+    .map_err(UvError::from)?;
 
     override_dependencies.extend(overrides_from_workspace);
 
@@ -262,7 +265,8 @@ pub async fn pip_compile(
     // Read build constraints.
     let build_constraints = Constraints::from_specifications(
         uv_resolve_operations::read_constraints(build_constraints, &client_builder)
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_iter()
             .chain(build_constraints_from_workspace),
     );
