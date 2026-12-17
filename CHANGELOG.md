@@ -146,6 +146,14 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   To keep checking the same index across uv versions, pass its absolute path via `--check-url` or `UV_PUBLISH_CHECK_URL`.
 
+- **Reject invalid dependency and Python version specifiers** ([astral-sh/uv#23678](https://github.com/astral-sh/uv/pull/23678))
+
+  Previously, uv repaired some invalid specifiers in package metadata. For example, uv interpreted `torch (>=1.9.*)` in `Requires-Dist` as `torch>=1.9` and `>=3.9.*` in `Requires-Python` as `>=3.9`.
+
+  Like [pip 24.1](https://pip.pypa.io/en/stable/news/#v24-1b1), uv now skips distributions with invalid `Requires-Dist` specifiers during resolution. uv also skips distributions with invalid `Requires-Python` specifiers. As a result, a pinned version that uv previously installed may now be unavailable.
+
+  You cannot opt out of this behavior. If your pin is affected, update it to a version with valid metadata or relax the pin so uv can select another version.
+
 - **Limit nesting in environment markers** ([astral-sh/uv#23654](https://github.com/astral-sh/uv/pull/23654))
 
   Previously, deeply nested parentheses in a PEP 508 environment marker could cause uv to overflow the stack and crash. Now, uv rejects markers with more than 32 levels of nested parentheses. This limit does not apply to the number of conditions joined by `and` or `or`.
