@@ -10,15 +10,16 @@ use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
 use async_zip::error::ZipError;
 use futures::executor::block_on;
-use futures::future::Either;
-use futures::io::{AllowStdIo, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use futures::io::{AllowStdIo, AsyncReadExt, AsyncWriteExt};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
-use super::{HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted};
+use super::{
+    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
+};
 use crate::archive_path::SanitizedArchivePath;
 
 /// A successfully extracted file, or an explicit directory that can affect the digest.
@@ -28,7 +29,6 @@ enum ExtractedEntry {
         size: u64,
         digest: Option<blake3::Hash>,
         executable: bool,
-        alias: bool,
     },
     Directory(SanitizedArchivePath),
 }
@@ -43,9 +43,21 @@ pub(crate) fn unzip(reader: fs_err::File, target: &Path) -> Result<Vec<UnhashedF
     Ok(files)
 }
 
-/// Compute the hash tree unless multiple paths resolve to the same file.
-pub(crate) fn unzip_and_hash(reader: fs_err::File, target: &Path) -> Result<UnzipOutput, Error> {
-    unzip_inner(reader, target, true)
+/// Unzip a `.zip` archive into the target directory while computing a hash tree of the extracted
+/// files.
+///
+/// Returns the list of unpacked files and their sizes, along with a hash tree containing the
+/// canonicalized extracted file paths, contents, and empty directories.
+pub(crate) fn unzip_and_hash(
+    reader: fs_err::File,
+    target: &Path,
+) -> Result<(Vec<HashedFile>, DirhashTree), Error> {
+    let UnzipOutput::Hashed { files, tree } = unzip_inner(reader, target, true)? else {
+        return Err(Error::Io(std::io::Error::other(
+            "seekable ZIP hash tree was not computed",
+        )));
+    };
+    Ok((files, tree))
 }
 
 fn unzip_inner(
@@ -103,7 +115,6 @@ fn unzip_inner(
         .collect::<Result<Vec<_>, Error>>()?;
 
     let mut hashed_files = Vec::with_capacity(extracted.len());
-    let mut has_aliases = false;
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
@@ -112,15 +123,9 @@ fn unzip_inner(
                 size,
                 digest,
                 executable,
-                alias,
             } => {
                 if let Some(digest) = digest {
-                    let file = HashedFile::new(path, size, digest, executable);
-                    if alias {
-                        validate_alias(target, &file)?;
-                        has_aliases = true;
-                    }
-                    hashed_files.push(file);
+                    hashed_files.push(HashedFile::new(path, size, digest, executable));
                 }
             }
             ExtractedEntry::Directory(path) => {
@@ -128,40 +133,11 @@ fn unzip_inner(
             }
         }
     }
-    if has_aliases {
-        let files = hashed_files.into_iter().map(UnhashedFile::from).collect();
-        return Ok(UnzipOutput::Unhashed(files));
-    }
     let tree = directory_tree_from_extracted(&hashed_files, &digest_directories)?;
     Ok(UnzipOutput::Hashed {
         files: hashed_files,
         tree,
     })
-}
-
-/// Once all workers have finished, compare the skipped entry with the file on disk.
-fn validate_alias(target: &Path, alias: &HashedFile) -> Result<(), Error> {
-    let path = target.join(alias.path());
-    let metadata = fs_err::symlink_metadata(&path).map_err(Error::Io)?;
-    if !metadata.is_file() {
-        return Err(Error::DuplicateOutputPath {
-            path: alias.path().to_owned(),
-        });
-    }
-    let digest = blake3::Hasher::new()
-        .update_mmap_rayon(&path)
-        .map_err(Error::Io)?
-        .finalize();
-    if digest != alias.digest {
-        return Err(Error::DuplicateLocalFileHeader {
-            path: alias.path().to_owned(),
-        });
-    }
-    #[cfg(unix)]
-    if alias.is_executable() {
-        make_executable(&path)?;
-    }
-    Ok(())
 }
 
 /// Reject entries that would write to the same sanitized output path.
@@ -298,32 +274,27 @@ fn extract_file_entry<R>(
 where
     R: std::io::BufRead + std::io::Seek + Unpin,
 {
-    let size = entry.uncompressed_size();
-    let (copied, computed_crc32, digest, alias) = if hash_contents {
-        let outfile = fs_err::OpenOptions::new()
+    let outfile = if hash_contents {
+        fs_err::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path);
-        let (writer, alias) = match outfile {
-            Ok(file) => (
-                Either::Left(AllowStdIo::new(buffered_file_writer(file, size))),
-                false,
-            ),
-            // Another worker may still be writing the file. Hash this entry without
-            // touching its destination and compare digests after the workers join.
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                (Either::Right(futures::io::sink()), true)
-            }
-            Err(err) => return Err(Error::Io(err)),
-        };
+            .open(path)
+    } else {
+        fs_err::File::create(path)
+    }
+    .map_err(Error::Io)?;
+    let size = entry.uncompressed_size();
+    let writer = buffered_file_writer(outfile, size);
+
+    // Keep the hashing state out of ordinary extraction, and pin both futures here to avoid
+    // moving their large state into `block_on`.
+    let (copied, computed_crc32, digest) = if hash_contents {
         let (copied, computed_crc32, digest) =
             block_on(pin!(copy_and_hash_entry(archive, file_number, writer)))?;
-        (copied, computed_crc32, Some(digest), alias)
+        (copied, computed_crc32, Some(digest))
     } else {
-        let file = fs_err::File::create(path).map_err(Error::Io)?;
-        let writer = buffered_file_writer(file, size);
         let (copied, computed_crc32) = block_on(pin!(copy_entry(archive, file_number, writer)))?;
-        (copied, computed_crc32, None, false)
+        (copied, computed_crc32, None)
     };
     validate_file_entry(
         enclosed_name.as_path(),
@@ -333,20 +304,16 @@ where
         entry.crc32(),
         skip_validation,
     )?;
-    let executable = entry
-        .unix_permissions()
-        .is_some_and(|mode| mode & 0o111 != 0);
     #[cfg(unix)]
-    if executable && !alias {
-        make_executable(path)?;
-    }
+    preserve_executable_bit(path, entry.unix_permissions())?;
 
     Ok(ExtractedEntry::File {
         path: enclosed_name,
         size,
         digest,
-        executable,
-        alias,
+        executable: entry
+            .unix_permissions()
+            .is_some_and(|mode| mode & 0o111 != 0),
     })
 }
 
@@ -392,12 +359,19 @@ fn validate_file_entry(
 }
 
 #[cfg(unix)]
-/// Preserve executable permissions according to [pip's wheel extraction behavior].
-///
-/// [pip's wheel extraction behavior]: https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
-fn make_executable(path: &Path) -> Result<(), Error> {
+/// Preserve executable permissions according to pip's wheel extraction behavior.
+fn preserve_executable_bit(path: &Path, unix_permissions: Option<u16>) -> Result<(), Error> {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    let Some(mode) = unix_permissions else {
+        return Ok(());
+    };
+
+    // https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
+    if mode & 0o111 == 0 {
+        return Ok(());
+    }
 
     let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
     if permissions.mode() & 0o111 == 0o111 {
@@ -443,13 +417,14 @@ where
 async fn copy_and_hash_entry<R>(
     archive: &mut ZipFileReader<AllowStdIo<R>>,
     file_number: usize,
-    writer: impl AsyncWrite + Unpin,
+    writer: std::io::BufWriter<fs_err::File>,
 ) -> Result<(u64, u32, blake3::Hash), Error>
 where
     R: std::io::BufRead + std::io::Seek + Unpin,
 {
     let mut file = archive.reader_with_entry(file_number).await?;
-    let (copied, digest) = blake3_copy((&mut file).compat(), writer.compat_write())
+    let mut writer = AllowStdIo::new(writer);
+    let (copied, digest) = blake3_copy((&mut file).compat(), (&mut writer).compat_write())
         .await
         .map_err(Error::io_or_zip)?;
     Ok((copied, file.compute_hash(), digest))

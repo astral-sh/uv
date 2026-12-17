@@ -75,18 +75,12 @@ impl UnhashedFile {
     }
 }
 
-impl From<HashedFile> for UnhashedFile {
-    fn from(file: HashedFile) -> Self {
-        Self::new(file.path.into_path_buf(), file.size)
-    }
-}
-
 /// A file extracted from an archive, along with its content-addressing metadata.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HashedFile {
     path: SanitizedArchivePath,
     size: u64,
-    pub(super) digest: blake3::Hash,
+    digest: blake3::Hash,
     executable: bool,
 }
 

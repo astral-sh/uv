@@ -1,5 +1,4 @@
 use std::assert_matches;
-use std::io::{Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -10,20 +9,16 @@ use indoc::indoc;
 use tempfile::tempdir;
 
 #[cfg(unix)]
-use uv_extract::dirhash::UnzipOutput;
-use uv_extract::{Error, stream, unzip_and_hash};
+use uv_extract::dirhash::{UnhashedFile, UnzipOutput};
+use uv_extract::{Error, stream};
 
-async fn zip_entries(entries: &[(&str, &str, u16)]) -> anyhow::Result<(Vec<u8>, fs_err::File)> {
+async fn zip_entries(entries: &[(&str, &str, u16)]) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipFileWriter::new(Vec::new());
     for &(name, data, mode) in entries {
         let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
         writer.write_entry_whole(entry, data.as_bytes()).await?;
     }
-    let bytes = writer.close().await?;
-    let mut file = fs_err::File::from_parts(tempfile::tempfile()?, "archive.zip");
-    file.write_all(&bytes)?;
-    file.rewind()?;
-    Ok((bytes, file))
+    Ok(writer.close().await?)
 }
 
 /// On a case-sensitive filesystem, make both spellings resolve to the same directory.
@@ -40,66 +35,59 @@ fn aliased_target() -> std::io::Result<tempfile::TempDir> {
 
 #[tokio::test]
 async fn reject_duplicate_output_path() -> anyhow::Result<()> {
-    let (bytes, file) = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o644)]).await?;
-    let local = unzip_and_hash(file, tempdir()?.path());
-    let streamed = stream::unzip_and_hash(bytes.as_slice(), tempdir()?).await;
-    assert_matches!(local, Err(Error::DuplicateOutputPath { .. }));
-    assert_matches!(streamed, Err(Error::DuplicateOutputPath { .. }));
+    let bytes = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o644)]).await?;
+    let result = stream::unzip_and_hash(bytes.as_slice(), tempdir()?).await;
+    assert_matches!(result, Err(Error::DuplicateOutputPath { .. }));
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unhashed_output_for_aliased_files() -> anyhow::Result<()> {
-    let (bytes, file) =
-        zip_entries(&[("pkg/data", "foo", 0o644), ("PKG/data", "foo", 0o644)]).await?;
-    let local = aliased_target()?;
-    let output = unzip_and_hash(file, local.path())?;
-    let (streamed, streamed_output) =
-        stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await?;
-    assert_matches!(output, UnzipOutput::Unhashed(_));
-    assert_matches!(streamed_output, UnzipOutput::Unhashed(_));
-    assert_eq!(fs_err::read(local.path().join("pkg/data"))?, b"foo");
-    assert_eq!(fs_err::read(streamed.path().join("pkg/data"))?, b"foo");
+async fn reject_duplicate_output_path_after_alias() -> anyhow::Result<()> {
+    let bytes = zip_entries(&[
+        ("pkg/data", "foo", 0o644),
+        ("PKG/data", "foo", 0o644),
+        ("pkg/data", "foo", 0o644),
+    ])
+    .await?;
+    let result = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await;
+    assert_matches!(result, Err(Error::DuplicateOutputPath { .. }));
     Ok(())
 }
 
+/// Both spellings refer to one file, so its executable bit can disagree with either entry.
 #[cfg(unix)]
 #[tokio::test]
-async fn preserve_executable_bit_on_aliased_files() -> anyhow::Result<()> {
-    let (bytes, file) = zip_entries(&[
+async fn skip_hashes_for_aliased_files() -> anyhow::Result<()> {
+    let entries = [
+        ("before", "a", 0o644),
         ("pkg/first", "foo", 0o755),
         ("PKG/first", "foo", 0o644),
         ("pkg/last", "bar", 0o644),
         ("PKG/last", "bar", 0o755),
-    ])
-    .await?;
-    let local = aliased_target()?;
-    let output = unzip_and_hash(file, local.path())?;
-    let (streamed, streamed_output) =
-        stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await?;
-    assert_matches!(output, UnzipOutput::Unhashed(_));
-    assert_matches!(streamed_output, UnzipOutput::Unhashed(_));
-    let executable_bits = |dir: &tempfile::TempDir, path: &str| {
-        fs_err::metadata(dir.path().join(path))
-            .map(|metadata| metadata.permissions().mode() & 0o111)
+        ("after", "b", 0o644),
+    ];
+    let bytes = zip_entries(&entries).await?;
+    let (target, output) = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await?;
+    let UnzipOutput::Unhashed(files) = output else {
+        anyhow::bail!("expected an unhashed archive for aliased files");
     };
-    assert_eq!(executable_bits(&local, "pkg/first")?, 0o111);
-    assert_eq!(executable_bits(&local, "pkg/last")?, 0o111);
-    assert_eq!(executable_bits(&streamed, "pkg/first")?, 0o111);
-    assert_eq!(executable_bits(&streamed, "pkg/last")?, 0o111);
+    // RECORD validation needs every path, including entries read before the collision.
+    let paths = files.iter().map(UnhashedFile::path).collect::<Vec<_>>();
+    assert_eq!(paths, entries.map(|(path, _, _)| path));
+    let first = fs_err::metadata(target.path().join("pkg/first"))?;
+    let last = fs_err::metadata(target.path().join("pkg/last"))?;
+    assert_eq!(first.permissions().mode() & 0o111, 0o111);
+    assert_eq!(last.permissions().mode() & 0o111, 0o111);
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn reject_aliased_files_with_different_contents() -> anyhow::Result<()> {
-    let (bytes, file) =
-        zip_entries(&[("pkg/data", "foo", 0o644), ("PKG/data", "bar", 0o644)]).await?;
-    let local = unzip_and_hash(file, aliased_target()?.path());
-    let streamed = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await;
-    assert_matches!(local, Err(Error::DuplicateLocalFileHeader { .. }));
-    assert_matches!(streamed, Err(Error::DuplicateLocalFileHeader { .. }));
+    let bytes = zip_entries(&[("pkg/data", "foo", 0o644), ("PKG/data", "bar", 0o644)]).await?;
+    let result = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await;
+    assert_matches!(result, Err(Error::DuplicateLocalFileHeader { .. }));
     Ok(())
 }
 

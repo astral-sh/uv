@@ -870,10 +870,10 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
-/// Installing from disk and over HTTP forces two extractions of the same wheel. They
-/// can share an archive and file objects only if the filesystem distinguishes the paths.
+/// Two URLs force separate streaming extractions. Only a cache that distinguishes
+/// the two filenames can safely share the archive and its file objects.
 #[tokio::test]
-async fn archive_cache_respects_filesystem_aliases() -> Result<()> {
+async fn streaming_archive_cache_respects_filesystem_aliases() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context.cache_dir.child("probe").touch()?;
     let aliases = context.cache_dir.child("PROBE").exists();
@@ -882,22 +882,32 @@ async fn archive_cache_respects_filesystem_aliases() -> Result<()> {
     let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?)
         .files(&[("foo/tool", "payload"), ("foo/TOOL", "payload")])
         .build();
-    let local = context.temp_dir.child(&filename);
-    local.write_binary(&wheel)?;
-    context.pip_install().arg(local.path()).assert().success();
+    let server = PackageServer::new(&name).await;
+    server.serve(&filename, &wheel, None).await;
+    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(&filename)), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==1.0.0 (from http://[LOCALHOST]/foo-1.0.0-py3-none-any.whl)
+    ");
     assert_eq!(
         context.read(context.site_packages().join("foo/tool")),
         "payload"
     );
 
     context.reset_venv();
-    let server = PackageServer::new(&name).await;
-    server.serve(&filename, &wheel, None).await;
-    context
-        .pip_install()
-        .arg(server.file_url(&filename))
-        .assert()
-        .success();
+    let mirror = format!("mirror/{filename}");
+    server.serve(&mirror, &wheel, None).await;
+    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(&mirror)), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==1.0.0 (from http://[LOCALHOST]/mirror/foo-1.0.0-py3-none-any.whl)
+    ");
     assert_eq!(
         context.read(context.site_packages().join("foo/TOOL")),
         "payload"

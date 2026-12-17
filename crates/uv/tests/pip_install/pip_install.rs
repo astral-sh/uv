@@ -30,7 +30,7 @@ use wiremock::{
 };
 
 use uv_cache::CacheBucket;
-use uv_extract::dirhash::{ArchiveDigest, UnzipOutput, dirhash_path};
+use uv_extract::dirhash::{ArchiveDigest, dirhash_path};
 use uv_fs::{PortablePath, Simplified};
 use uv_install_wheel::validate_and_heal_record;
 use uv_python_interpreter::PyVenvConfiguration;
@@ -19970,13 +19970,8 @@ fn handle_record_mismatches() -> Result<()> {
 
     // Healing changes the extracted tree, so the archive ID must reflect the repaired RECORD.
     let extracted = context.temp_dir.join("foo-extracted");
-    let UnzipOutput::Hashed {
-        files: hashed_files,
-        tree: unhealed_tree,
-    } = uv_extract::unzip_and_hash(File::open(&repacked_wheel)?, &extracted)?
-    else {
-        anyhow::bail!("expected a hash tree for a wheel with unique paths");
-    };
+    let (hashed_files, unhealed_tree) =
+        uv_extract::unzip_and_hash(File::open(&repacked_wheel)?, &extracted)?;
     let unhealed_digest = ArchiveDigest::new(unhealed_tree.hash(), &hashed_files);
     assert!(
         validate_and_heal_record(

@@ -58,7 +58,8 @@ impl WheelExtractor {
         reader: fs_err::File,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
         let files = if self.content_addressed {
-            uv_extract::unzip_and_hash(reader, self.temp_dir.path())?
+            let (files, tree) = uv_extract::unzip_and_hash(reader, self.temp_dir.path())?;
+            UnzipOutput::Hashed { files, tree }
         } else {
             let files = uv_extract::unzip(reader, self.temp_dir.path())?;
             UnzipOutput::Unhashed(files)
