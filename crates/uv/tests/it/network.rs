@@ -1305,7 +1305,8 @@ async fn wheel_metadata_range_not_found() {
     ");
 }
 
-/// A failed metadata read must abort resolution even if uv could skip the index candidate.
+/// A timeout while reading the metadata entry should trigger a retry and abort
+/// resolution if it persists, even if uv could skip the index candidate.
 #[cfg(feature = "test-python")]
 #[tokio::test]
 async fn index_wheel_metadata_read_timeout() {
@@ -1335,11 +1336,12 @@ async fn index_wheel_metadata_read_timeout() {
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
         .arg("build-tag==1.0.0")
         .arg("--index-url")
-        .arg(server)
-        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+        .arg(server), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+    error: Request failed after 1 retry in [TIME]
+      cause: Failed to read metadata: http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl
+      cause: Failed to read `build_tag-1.0.0.dist-info/METADATA` from wheel
       cause: Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT (current value: [TIME]).
     ");
 }
