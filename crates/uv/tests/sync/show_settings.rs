@@ -5640,6 +5640,104 @@ fn pip_build_cli_overrides_environment() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn build_policy_package_lists_extend_environment_and_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync()).arg("--show-settings")
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["configured-binary"]
+        no-build-package = ["configured-build"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "cli-binary other-binary"])
+        .args(["--no-build-package", "cli-build"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "env-binary")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env-build"), @r#"
+    ...
+         settings: ResolverInstallerSettings {
+             resolver: ResolverSettings {
+                 build_options: BuildOptions {
+    -                no_binary: None,
+    -                no_build: None,
+    +                no_binary: Packages(
+    +                    [
+    +                        PackageName(
+    +                            "cli-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "other-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "env-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "configured-binary",
+    +                        ),
+    +                    ],
+    +                ),
+    +                no_build: Packages(
+    +                    [
+    +                        PackageName(
+    +                            "cli-build",
+    +                        ),
+    +                        PackageName(
+    +                            "env-build",
+    +                        ),
+    +                        PackageName(
+    +                            "configured-build",
+    +                        ),
+    +                    ],
+    +                ),
+                 },
+                 config_setting: ConfigSettings(
+                     {},
+    ...
+    "#);
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn build_policy_package_lists_clear_environment_and_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "kept"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["configured-binary"]
+        no-build-package = ["configured-build"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "discarded", "--no-binary-package", ":none:,kept"])
+        .args(["--no-build-package", ":none:"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "env-binary")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env-build"), @"");
+
+    Ok(())
+}
+
 /// Track the interactions between `upgrade` and `upgrade-package` across the `uv pip` CLI and a
 /// configuration file.
 #[test]

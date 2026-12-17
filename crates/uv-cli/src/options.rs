@@ -589,9 +589,9 @@ pub(crate) fn upgrade_options(
 }
 
 /// Construct the [`ResolverInstallerOptions`] from the [`ResolverInstallerArgs`] and [`BuildOptionsArgs`].
-pub(crate) fn resolver_installer_options(
+pub(crate) fn resolver_installer_options<const ALLOW_RESET: bool>(
     resolver_installer_args: ResolverInstallerArgs,
-    build_args: BuildOptionsArgs,
+    build_args: &BuildOptionsArgs<ALLOW_RESET>,
     configured_indexes: &[Index],
 ) -> anyhow::Result<ResolverInstallerOptions> {
     let (resolver, reinstall, compile_bytecode) = resolver_installer_args.into_parts();
@@ -627,9 +627,9 @@ impl CompileBytecodeArgs {
     }
 }
 
-pub(crate) fn resolver_options(
+pub(crate) fn resolver_options<const ALLOW_RESET: bool>(
     resolver_args: ResolverArgs,
-    build_args: BuildOptionsArgs,
+    build_args: &BuildOptionsArgs<ALLOW_RESET>,
     configured_indexes: &[Index],
 ) -> anyhow::Result<ResolverInstallerOptions> {
     let ResolverArgs {
@@ -670,17 +670,6 @@ pub(crate) fn resolver_options(
         },
     } = resolver_args;
 
-    let BuildOptionsArgs {
-        no_build,
-        build,
-        no_build_package,
-        no_binary,
-        binary,
-        no_binary_package,
-        require_build_hashes,
-        no_require_build_hashes,
-    } = build_args;
-
     ResolverInstallerOptions {
         indexes: index_args.resolve(configured_indexes)?,
         upgrade: Upgrade::from_args(
@@ -713,8 +702,8 @@ pub(crate) fn resolver_options(
             no_build_isolation_package,
         ),
         require_build_hashes: flag(
-            require_build_hashes,
-            no_require_build_hashes,
+            build_args.require_build_hashes,
+            build_args.no_require_build_hashes,
             "require-build-hashes",
         )?,
         extra_build_dependencies: None,
@@ -723,18 +712,10 @@ pub(crate) fn resolver_options(
         exclude_newer_package: exclude_newer_package.map(ExcludeNewerPackage::from_iter),
         link_mode,
         compile_bytecode: None,
-        no_build: flag(no_build, build, "build")?,
-        no_build_package: if no_build_package.is_empty() {
-            None
-        } else {
-            Some(no_build_package)
-        },
-        no_binary: flag(no_binary, binary, "binary")?,
-        no_binary_package: if no_binary_package.is_empty() {
-            None
-        } else {
-            Some(no_binary_package)
-        },
+        no_build: flag(build_args.no_build, build_args.build, "build")?,
+        no_build_package: None,
+        no_binary: flag(build_args.no_binary, build_args.binary, "binary")?,
+        no_binary_package: None,
         no_sources: if no_sources { Some(true) } else { None },
         no_sources_package: if no_sources_package.is_empty() {
             None
