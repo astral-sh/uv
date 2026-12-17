@@ -194,10 +194,6 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 - Fall back to GitHub when a managed CPython download from the primary mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
 - Retry timeouts while streaming wheel metadata ([astral-sh/uv#23992](https://github.com/astral-sh/uv/pull/23992))
 
-### Other changes
-
-- Group CA-store and custom-certificate selections under `certificates` in `uv --show-settings` ([astral-sh/uv#23801](https://github.com/astral-sh/uv/pull/23801))
-
 ## 0.13.17
 
 Released on 2026-12-16.
