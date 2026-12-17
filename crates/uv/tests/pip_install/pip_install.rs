@@ -4514,6 +4514,43 @@ fn install_no_build_env_overrides_configured_no_binary() -> Result<()> {
     Ok(())
 }
 
+/// A source-only exception in the user configuration cannot lift a project build ban.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn install_project_no_build_overrides_user_no_binary() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+    let xdg = assert_fs::TempDir::new()?;
+    xdg.child("uv/uv.toml").write_str(indoc! {r#"
+        [pip]
+        no-binary = [":all:", "a"]
+    "#})?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r"
+        [pip]
+        no-build = true
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::XDG_CONFIG_HOME, xdg.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
 /// `--no-binary :all:` sets a new default without restoring the source-only
 /// exception for `a` that `UV_NO_BINARY=0` clears.
 #[test]
@@ -4539,6 +4576,110 @@ fn install_no_binary_all_with_environment_reset() {
     ");
 
     context.assert_not_installed("a");
+}
+
+/// A project wheel ban and a user build ban name the same package. Passing
+/// `--no-build` cannot make that package's wheel eligible for installation.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn install_no_build_with_conflicting_configuration_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [pip]
+        no-binary = ["a"]
+    "#})?;
+    context
+        .user_config_dir
+        .child("uv/uv.toml")
+        .write_str(indoc! {r#"
+        [pip]
+        only-binary = ["a"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-build")
+        .arg("a"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for `a` (i.e., with `--no-binary-package a`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
+/// A top-level build restriction can conflict with a wheel restriction in `[pip]`.
+/// Adding `--no-build` must not make the wheel eligible.
+#[test]
+fn install_no_build_with_conflicting_configuration_sections() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["a"]
+
+        [pip]
+        no-binary = ["a"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--no-build", "a"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for `a` (i.e., with `--no-binary-package a`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
+}
+
+/// A wheel requirement in `requirements.txt` can conflict with a wheel ban in `uv.toml`.
+#[test]
+fn install_no_build_with_conflicting_requirements_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        [pip]
+        no-binary = ["a"]
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str(indoc! {"
+        --only-binary a
+        a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--no-build", "-r", "requirements.txt"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for `a` (i.e., with `--no-binary-package a`)
+    ");
+
+    context.assert_not_installed("a");
+    Ok(())
 }
 
 /// A global build ban cannot enable a wheel for a package explicitly denied both formats.
@@ -4697,9 +4838,9 @@ fn install_only_binary_conflicts_with_requirements_no_binary() -> Result<()> {
 }
 
 #[test]
-fn install_no_binary_conflicts_with_configured_only_binary() -> Result<()> {
+fn install_no_binary_overrides_configured_only_binary() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = PackseServer::new("wheels/only-wheels.toml");
+    let server = PackseServer::new("wheels/no-wheels.toml");
     context.temp_dir.child("uv.toml").write_str(indoc! {r#"
         [pip]
         only-binary = ["a"]
@@ -4708,20 +4849,18 @@ fn install_no_binary_conflicts_with_configured_only_binary() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--index-url")
         .arg(server.index_url())
-        .arg("--no-binary")
+        .args(["--no-binary", "a"])
         .arg("a")
-        .arg("a")
-        .env(EnvVars::UV_NO_BINARY, "1"), @"
-    exit_code: 1 (failure)
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"
+    exit_code: 0 (success)
     ----- stderr -----
-    error: No solution found when resolving dependencies
-      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
-             And because you require a, we can conclude that your requirements are unsatisfiable.
-
-    hint: A source distribution is required for `a` because using pre-built wheels is disabled for all packages (i.e., with `--no-binary`)
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
     ");
 
-    context.assert_not_installed("a");
+    context.assert_installed("a", "1.0.0");
     Ok(())
 }
 

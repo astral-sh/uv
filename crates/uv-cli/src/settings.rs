@@ -4542,14 +4542,15 @@ impl PipSettings {
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Result<Self> {
+        let (options, mut build_config) = filesystem
+            .map(FilesystemOptions::into_pip_options)
+            .unwrap_or_default();
         let Options {
             top_level,
             pip,
             install_mirrors: filesystem_install_mirrors,
             ..
-        } = filesystem
-            .map(FilesystemOptions::into_options)
-            .unwrap_or_default();
+        } = options;
 
         let PipOptions {
             python,
@@ -4566,9 +4567,9 @@ impl PipSettings {
             index_strategy,
             torch_backend,
             keyring_provider,
-            no_build,
-            no_binary,
-            only_binary,
+            no_build: _,
+            no_binary: _,
+            only_binary: _,
             no_build_isolation,
             require_build_hashes: _,
             no_build_isolation_package,
@@ -4648,10 +4649,10 @@ impl PipSettings {
             upgrade_package: top_level_upgrade_package,
             reinstall: top_level_reinstall,
             reinstall_package: top_level_reinstall_package,
-            no_build: top_level_no_build,
-            no_build_package: top_level_no_build_package,
-            no_binary: top_level_no_binary,
-            no_binary_package: top_level_no_binary_package,
+            no_build: _,
+            no_build_package: _,
+            no_binary: _,
+            no_binary_package: _,
             exclude_newer_package: top_level_exclude_newer_package,
             torch_backend: top_level_torch_backend,
             require_build_hashes: _,
@@ -4740,45 +4741,9 @@ impl PipSettings {
 
         // Apply resets before merging layers. For example, `--only-binary :none:`
         // cancels a `[pip]` build ban before it can mask `no-binary-package`.
-        let reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
-        let reset_build =
+        let mut reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
+        let mut reset_build =
             args.no_build == Some(false) || cli_only_binary.contains(&PackageNameSpecifier::None);
-        let use_binary_config = !reset_binary && env_no_binary != Some(false);
-        let use_build_config = !reset_build && env_no_build != Some(false);
-
-        let no_binary = no_binary.unwrap_or_default();
-        let only_binary = only_binary.unwrap_or_default();
-        let top_level = BuildOptions::new(
-            if use_binary_config && !no_binary.contains(&PackageNameSpecifier::None) {
-                NoBinary::from_pip_config(
-                    top_level_no_binary,
-                    top_level_no_binary_package.unwrap_or_default(),
-                )
-            } else {
-                NoBinary::default()
-            },
-            if use_build_config && !only_binary.contains(&PackageNameSpecifier::None) {
-                NoBuild::from_pip_config(
-                    top_level_no_build,
-                    top_level_no_build_package.unwrap_or_default(),
-                )
-            } else {
-                NoBuild::default()
-            },
-        );
-        let pip = BuildOptions::new(
-            if use_binary_config {
-                NoBinary::from_pip_args(no_binary)
-            } else {
-                NoBinary::default()
-            },
-            if use_build_config {
-                NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default())
-            } else {
-                NoBuild::default()
-            },
-        );
-
         let env_binary_packages = environment.no_binary_package.filter(|_| !reset_binary);
         let env_build_packages = environment.no_build_package.filter(|_| !reset_build);
         let env = BuildOptions::new(
@@ -4789,6 +4754,55 @@ impl PipSettings {
             NoBinary::from_pip_args(cli_no_binary),
             NoBuild::from_pip_args(cli_only_binary, args.no_build.unwrap_or_default()),
         );
+        reset_binary |= env_no_binary == Some(false);
+        reset_build |= env_no_build == Some(false);
+
+        // All `[pip]` sections outrank all top-level settings. Within each section
+        // read the project, user and system files in that order. A `:none:` in a
+        // higher-priority file resets that list in all lower-priority settings.
+        let mut pip = Vec::with_capacity(build_config.len());
+        let mut use_no_build = true;
+        for file in &mut build_config {
+            let no_binary = file
+                .no_binary
+                .take()
+                .filter(|_| !reset_binary)
+                .unwrap_or_default();
+            let only_binary = file
+                .only_binary
+                .take()
+                .filter(|_| !reset_build)
+                .unwrap_or_default();
+            // `no-build` is a scalar, so only the first file that sets it counts.
+            let no_build = !reset_build && use_no_build && file.no_build == Some(true);
+            use_no_build &= file.no_build.is_none();
+            reset_binary |= no_binary.contains(&PackageNameSpecifier::None);
+            reset_build |= only_binary.contains(&PackageNameSpecifier::None);
+            pip.push(BuildOptions::new(
+                NoBinary::from_pip_args(no_binary),
+                NoBuild::from_pip_args(only_binary, no_build),
+            ));
+        }
+
+        // The first top-level boolean wins. A lower-priority `false` cannot
+        // clear package lists when a higher-priority file sets `true`.
+        let mut top_level = Vec::with_capacity(build_config.len());
+        let mut no_binary = reset_binary.then_some(false);
+        let mut no_build = reset_build.then_some(false);
+        for file in build_config {
+            no_binary = no_binary.or(file.top_level_no_binary);
+            no_build = no_build.or(file.top_level_no_build);
+            top_level.push(BuildOptions::new(
+                NoBinary::from_pip_config(
+                    no_binary,
+                    file.top_level_no_binary_package.unwrap_or_default(),
+                ),
+                NoBuild::from_pip_config(
+                    no_build,
+                    file.top_level_no_build_package.unwrap_or_default(),
+                ),
+            ));
+        }
         let build_options = PipBuildOptions {
             cli,
             environment: env,
