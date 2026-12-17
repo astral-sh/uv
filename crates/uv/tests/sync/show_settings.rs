@@ -20,11 +20,11 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-        // `--show-settings` includes the CA store even in tests unrelated to TLS. macOS and
-        // Windows default to the system store, and on Linux `--preview` changes the default
-        // from bundled to system. Pin the store so those snapshots and diffs are the same
-        // on all three platforms. Tests of the default or a config file remove this override.
-        .env(EnvVars::UV_SYSTEM_CERTS, "0")
+        // `--show-settings` includes the CA store for every command. Pin the system store
+        // to match the default on macOS and Windows and keep `--preview` from changing
+        // unrelated snapshots on Linux. Tests of the default or a configured store remove
+        // this override.
+        .env(EnvVars::UV_SYSTEM_CERTS, "1")
         .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
@@ -57,7 +57,7 @@ fn show_settings_returns_before_running_commands() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -196,7 +196,7 @@ fn pip_compile_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -413,7 +413,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -610,7 +610,7 @@ fn pip_install_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -808,7 +808,7 @@ fn lock_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -942,7 +942,7 @@ fn version_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -1091,7 +1091,7 @@ fn tool_install_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
