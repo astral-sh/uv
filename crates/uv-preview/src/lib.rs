@@ -482,6 +482,8 @@ pub enum PreviewFeature {
     /// datetimes without a UTC offset. The command line and `UV_EXCLUDE_NEWER` still accept
     /// local dates and use the system time zone.
     LocalDateExcludeNewer,
+    /// Enables [system certificates](../concepts/authentication/certificates.md) by default on Linux.
+    SystemCertsDefault,
 }
 
 impl Display for PreviewFeature {

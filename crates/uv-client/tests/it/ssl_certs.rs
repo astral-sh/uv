@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
+#[cfg(target_os = "linux")]
+use uv_client::Connectivity;
 use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder, TlsCaStores};
 use uv_distribution_types::IndexUrl;
 use uv_errors::{ErrorOptions, Hinted, write_error_chain_with_options};
@@ -925,6 +927,22 @@ async fn test_mtls_without_client_cert() -> Result<()> {
         .expect_mtls_connect_fails(&cert)
         .await;
     Ok(())
+}
+
+/// Resolving local packages offline must work in Linux images without a CA bundle.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_offline_without_system_roots() -> Result<()> {
+    let bundle = NamedTempFile::new()?;
+    let settings = client().ssl_cert_file(bundle.path());
+    async_with_vars(settings.ssl_vars(), async {
+        BaseClientBuilder::default()
+            .connectivity(Connectivity::Offline)
+            .with_tls_ca_stores(TlsCaStores::System)
+            .build()?;
+        Ok(())
+    })
+    .await
 }
 
 /// When `system_certs` is enabled, `SSL_CERT_FILE` still overrides the
