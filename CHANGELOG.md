@@ -4,9 +4,9 @@
 
 Released on 2026-12-17.
 
-uv 0.14.0 enables [content-addressed caching](https://docs.astral.sh/uv/concepts/cache/#dependency-caching) by default, reducing the disk space used by uv's cache. We've also made several changes to improve the reproducibility of installs and removed a number of deprecated options.
+As uv matures, we're increasingly focused on making its behavior consistent and predictable. Since we released [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0) in October, we've accumulated a number of changes that improve correctness, security, and reproducibility. With this release, we've also realized our long-standing goal of making uv's cache content-addressed, which provides significant space savings at scale.
 
-**We expect most users to be able to upgrade without making changes.**
+As in previous releases, we've marked many of these changes as breaking out of an abundance of caution. **We expect most users to be able to upgrade without making changes.**
 
 ### Breaking changes
 
