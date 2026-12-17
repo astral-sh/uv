@@ -151,11 +151,7 @@ impl RetriableError for Error {
         0
     }
 
-    /// Returns `true` if trying an alternative URL makes sense after this error.
-    ///
-    /// HTTP-level failures (4xx, 5xx) and connection-level failures return `true`.
-    /// Hash mismatches, extraction failures, and similar post-download errors return `false`
-    /// because switching to a different host would not fix them.
+    /// Try another URL for download failures, but not for invalid archives or hash mismatches.
     fn should_try_next_url(&self) -> bool {
         match self {
             // There are two primary reasons to try an alternative URL:
@@ -165,6 +161,10 @@ impl RetriableError for Error {
             Self::NetworkError(..)
             | Self::NetworkMiddlewareError(..)
             | Self::NetworkErrorWithRetries { .. } => true,
+            // When streaming, both the extractor and the hasher read from the HTTP response.
+            Self::ExtractError(..) | Self::HashExhaustion(_) => {
+                uv_extract::is_transport_error(self)
+            }
             // `Io` uses `#[error(transparent)]`, so `source()` delegates to the inner error's
             // own source rather than returning the `io::Error` itself. We must unwrap it
             // explicitly so that `retryable_on_request_failure` can inspect the io error kind.
@@ -1188,7 +1188,6 @@ mod tests {
 
     use std::collections::HashSet;
 
-    #[cfg(target_arch = "aarch64")]
     use test_case::test_case;
 
     use uv_platform::{Arch, Libc, Os, Platform};
@@ -1505,15 +1504,22 @@ mod tests {
         assert!(!err.should_try_next_url());
     }
 
-    /// A local filesystem error during extraction (e.g. permission denied writing to disk) is not
-    /// a network failure — a different URL would produce the same outcome.
-    #[test]
-    fn test_should_try_next_url_extract_error_filesystem() {
+    /// A truncated archive can produce an unexpected EOF even if the entire response arrived.
+    #[test_case(io::ErrorKind::TimedOut, true; "timeout")]
+    #[test_case(io::ErrorKind::UnexpectedEof, false; "truncated_archive")]
+    #[test_case(io::ErrorKind::PermissionDenied, false; "filesystem")]
+    fn test_should_try_next_url_extract_error(kind: io::ErrorKind, expected: bool) {
         let err = Error::ExtractError(
             "archive.tar.gz".to_string(),
-            uv_extract::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, "")),
+            uv_extract::Error::Io(kind.into()),
         );
-        assert!(!err.should_try_next_url());
+        assert_eq!(err.should_try_next_url(), expected);
+    }
+
+    #[test]
+    fn test_should_try_next_url_hash_exhaustion_timeout() {
+        let err = Error::HashExhaustion(io::ErrorKind::TimedOut.into());
+        assert!(err.should_try_next_url());
     }
 
     /// A generic IO error from a local filesystem operation (e.g. permission denied on cache
