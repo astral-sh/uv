@@ -16,7 +16,7 @@ mod vendor;
 static REPLACEMENT_CHARACTER: &str = "\u{FFFD}";
 
 /// Select `async-zip` when validation is disabled because `zip-codec` always checks framing.
-pub(crate) fn zip_reader_backend() -> ZipBackend {
+pub fn zip_reader_backend() -> ZipBackend {
     match ZipBackend::current() {
         ZipBackend::ZipCodec if insecure_no_validate() => ZipBackend::AsyncZip,
         backend => backend,
@@ -24,7 +24,7 @@ pub(crate) fn zip_reader_backend() -> ZipBackend {
 }
 
 /// Open a ZIP archive with uv's validation policy.
-pub(crate) async fn open_zip<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
+pub async fn open_zip<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(
     reader: R,
 ) -> Result<ZipArchive<R>, DecodeError> {
     // Info-ZIP includes timestamps and ownership metadata in wheels such as PyTorch's.

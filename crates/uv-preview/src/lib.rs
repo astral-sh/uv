@@ -504,7 +504,7 @@ pub enum PreviewFeature {
     LocalDateExcludeNewer,
     /// Enables [system certificates](../concepts/authentication/certificates.md) by default on Linux.
     SystemCertsDefault,
-    /// Use `zip-codec` for ZIP extraction, zipapp detection, and wheel builds.
+    /// Use `zip-codec` for ZIP extraction, zipapp detection, wheel builds, and wheel metadata reads.
     /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
     /// The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
     /// and later, where `zipimport` supports ZIP64.

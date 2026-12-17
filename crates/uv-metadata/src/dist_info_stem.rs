@@ -30,6 +30,10 @@ impl<'a> DistInfoStem<'a> {
         Ok(Self(stem))
     }
 
+    pub(crate) fn into_owned(self) -> DistInfoStem<'static> {
+        DistInfoStem(Cow::Owned(self.0.into_owned()))
+    }
+
     /// Return the original directory stem, without the `.dist-info` suffix.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
