@@ -246,7 +246,7 @@ mod test {
     fn test_clones_have_independent_buffers_and_positions() -> std::io::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let path = temp_dir.path().join("archive.zip");
-        let contents: Vec<u8> = (0..=255).cycle().take(2 * BUFFER_SIZE + 17).collect();
+        let contents: Vec<u8> = (0..=255).cycle().take(2 * BUFFER_SIZE + 32).collect();
         fs_err::write(&path, &contents)?;
         let mut reader = CloneableSeekableReader::new(fs_err::File::open(path)?);
 
@@ -263,10 +263,10 @@ mod test {
         assert_eq!(output, contents[13..20]);
 
         // Filling a clone's buffer must not disturb the original reader's next refill.
-        cloned.seek(SeekFrom::Start((BUFFER_SIZE + 3) as u64))?;
+        cloned.seek(SeekFrom::Start((BUFFER_SIZE + 13) as u64))?;
         assert_eq!(
             cloned.fill_buf()?,
-            &contents[BUFFER_SIZE + 3..2 * BUFFER_SIZE + 3]
+            &contents[BUFFER_SIZE + 13..2 * BUFFER_SIZE + 13]
         );
         let mut remainder = Vec::new();
         reader.read_to_end(&mut remainder)?;
