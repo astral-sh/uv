@@ -1718,13 +1718,12 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
         // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
         // Keep the wheel's entire `.dist-info` directory private to the archive.
         .filter(|file| {
-            let path = file.path();
-            let in_dist_info = path
+            !file
+                .path()
                 .parent()
                 .and_then(|parent| parent.iter().next())
                 .and_then(|root| Path::new(root).extension())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"));
-            !in_dist_info && !path.ends_with("RECORD")
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
         })
         .map(|file| {
             let id = ArchiveFileId::from_digest(&file.object_digest_hex());

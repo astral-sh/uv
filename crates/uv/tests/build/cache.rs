@@ -1005,7 +1005,6 @@ fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> R
         })
         .collect::<Vec<_>>();
     let mut expected = [
-        "binary_payload/RECORD",
         "binary_payload-0.1.0.dist-info/METADATA",
         "binary_payload-0.1.0.dist-info/RECORD",
         "binary_payload-0.1.0.dist-info/WHEEL",
@@ -1075,12 +1074,12 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
         ("binary_payload/native.pyd", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/tool", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/large.dat", large_file.as_slice()),
-        // Give the private files the same bytes as a shared object to test link identity.
         ("binary_payload/RECORD", BINARY_PAYLOAD_CONTENTS),
         (
             "binary_payload/nested.dist-info/data",
             BINARY_PAYLOAD_CONTENTS,
         ),
+        // Give the private files the same bytes as a shared object to test link identity.
         (
             "binary_payload-0.1.0.dist-info/ignored.so",
             BINARY_PAYLOAD_CONTENTS,
