@@ -1710,13 +1710,21 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
     }
 }
 
-/// Share extracted files other than `RECORD` while keeping the unpublished archive complete.
+/// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
     initialize_rayon_once();
     let targets = files
         .par_iter()
-        // Keep RECORD private, since it may have been healed after hashing.
-        .filter(|file| !file.path().ends_with("RECORD"))
+        // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
+        // Keep the wheel's entire `.dist-info` directory private to the archive.
+        .filter(|file| {
+            !file
+                .path()
+                .parent()
+                .and_then(|parent| parent.iter().next())
+                .and_then(|root| Path::new(root).extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
+        })
         .map(|file| {
             let id = ArchiveFileId::from_digest(&file.object_digest_hex());
             (archive.join(file.path()), cache.archive_file(&id))

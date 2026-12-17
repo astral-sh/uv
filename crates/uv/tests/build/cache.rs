@@ -675,7 +675,7 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
 }
 
 #[test]
-fn all_files_except_record_use_archive_file_store_local_serial() -> Result<()> {
+fn only_payload_files_use_archive_file_store_local_serial() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");
     let wheel = binary_payload_wheel(&context)?;
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
@@ -694,34 +694,17 @@ fn all_files_except_record_use_archive_file_store_local_serial() -> Result<()> {
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/0c/0c8d68fa16e023b913e926be9b281c5a133c33291b3e60a54c310376f5602a45
     [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
     [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
     [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
-    [CACHE_DIR]/files-[VERSION]/92/920a0fbc7cd79a94ab2adabfaa8b93804bf6e3e858c454d45958cc9902554248
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
     [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
-    let paths = context.cache_files(CacheBucket::Archive)?;
-    let shared_paths = paths
-        .iter()
-        .filter(|path| {
-            objects
-                .iter()
-                .any(|object| uv_fs::is_same_file_allow_missing(path, object) == Some(true))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let paths = paths
-        .into_iter()
-        .filter(|path| !path.ends_with("RECORD"))
-        .collect::<Vec<_>>();
-    assert_eq!(shared_paths, paths);
-    Ok(())
+    assert_private_archive_files(&context, &objects)
 }
 
 #[test]
-fn all_files_except_record_use_archive_file_store_local_concurrent() -> Result<()> {
+fn only_payload_files_use_archive_file_store_local_concurrent() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("4");
     let wheel = binary_payload_wheel(&context)?;
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
@@ -740,34 +723,17 @@ fn all_files_except_record_use_archive_file_store_local_concurrent() -> Result<(
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/0c/0c8d68fa16e023b913e926be9b281c5a133c33291b3e60a54c310376f5602a45
     [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
     [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
     [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
-    [CACHE_DIR]/files-[VERSION]/92/920a0fbc7cd79a94ab2adabfaa8b93804bf6e3e858c454d45958cc9902554248
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
     [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
-    let paths = context.cache_files(CacheBucket::Archive)?;
-    let shared_paths = paths
-        .iter()
-        .filter(|path| {
-            objects
-                .iter()
-                .any(|object| uv_fs::is_same_file_allow_missing(path, object) == Some(true))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let paths = paths
-        .into_iter()
-        .filter(|path| !path.ends_with("RECORD"))
-        .collect::<Vec<_>>();
-    assert_eq!(shared_paths, paths);
-    Ok(())
+    assert_private_archive_files(&context, &objects)
 }
 
 #[tokio::test]
-async fn all_files_except_record_use_archive_file_store_streaming_serial() -> Result<()> {
+async fn only_payload_files_use_archive_file_store_streaming_serial() -> Result<()> {
     let server = PackageServer::new(&"binary-payload".parse()?).await;
     let filename = "binary_payload-0.1.0-py3-none-any.whl";
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");
@@ -791,34 +757,17 @@ async fn all_files_except_record_use_archive_file_store_streaming_serial() -> Re
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/0c/0c8d68fa16e023b913e926be9b281c5a133c33291b3e60a54c310376f5602a45
     [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
     [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
     [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
-    [CACHE_DIR]/files-[VERSION]/92/920a0fbc7cd79a94ab2adabfaa8b93804bf6e3e858c454d45958cc9902554248
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
     [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
-    let paths = context.cache_files(CacheBucket::Archive)?;
-    let shared_paths = paths
-        .iter()
-        .filter(|path| {
-            objects
-                .iter()
-                .any(|object| uv_fs::is_same_file_allow_missing(path, object) == Some(true))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let paths = paths
-        .into_iter()
-        .filter(|path| !path.ends_with("RECORD"))
-        .collect::<Vec<_>>();
-    assert_eq!(shared_paths, paths);
-    Ok(())
+    assert_private_archive_files(&context, &objects)
 }
 
 #[tokio::test]
-async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -> Result<()> {
+async fn only_payload_files_use_archive_file_store_streaming_concurrent() -> Result<()> {
     let server = PackageServer::new(&"binary-payload".parse()?).await;
     let filename = "binary_payload-0.1.0-py3-none-any.whl";
     let context = uv_test::test_context!("3.12").with_concurrent_installs("4");
@@ -842,30 +791,13 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/0c/0c8d68fa16e023b913e926be9b281c5a133c33291b3e60a54c310376f5602a45
     [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
     [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
     [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
-    [CACHE_DIR]/files-[VERSION]/92/920a0fbc7cd79a94ab2adabfaa8b93804bf6e3e858c454d45958cc9902554248
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
     [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
-    let paths = context.cache_files(CacheBucket::Archive)?;
-    let shared_paths = paths
-        .iter()
-        .filter(|path| {
-            objects
-                .iter()
-                .any(|object| uv_fs::is_same_file_allow_missing(path, object) == Some(true))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let paths = paths
-        .into_iter()
-        .filter(|path| !path.ends_with("RECORD"))
-        .collect::<Vec<_>>();
-    assert_eq!(shared_paths, paths);
-    Ok(())
+    assert_private_archive_files(&context, &objects)
 }
 
 /// Installing the same wheel from another path forces a fresh extraction. If the cached
@@ -1031,7 +963,7 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     ");
 
     let archive_files = context.cache_files(CacheBucket::Files)?;
-    assert_eq!(archive_files.len(), 7);
+    assert_eq!(archive_files.len(), 5);
 
     let target = context.temp_dir.child("fallback-target");
     uv_snapshot!(context.filters(), context.pip_install()
@@ -1054,6 +986,35 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
         BINARY_PAYLOAD_CONTENTS,
     );
 
+    Ok(())
+}
+
+fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {
+    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+        .next()
+        .transpose()?
+        .context("missing cached archive")?
+        .path();
+    let private_files = context
+        .cache_files(CacheBucket::Archive)?
+        .into_iter()
+        .filter(|path| {
+            !objects
+                .iter()
+                .any(|object| uv_fs::is_same_file_allow_missing(path, object) == Some(true))
+        })
+        .collect::<Vec<_>>();
+    let mut expected = [
+        "binary_payload-0.1.0.dist-info/METADATA",
+        "binary_payload-0.1.0.dist-info/RECORD",
+        "binary_payload-0.1.0.dist-info/WHEEL",
+        "binary_payload-0.1.0.dist-info/ignored.so",
+        "binary_payload-0.1.0.dist-info/licenses/LICENSE",
+        "other.DiSt-InFo/record",
+    ]
+    .map(|path| archive.join(path));
+    expected.sort();
+    assert_eq!(private_files, expected);
     Ok(())
 }
 
@@ -1083,7 +1044,11 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
         binary_payload/native.pyd,,
         binary_payload/tool,,
         binary_payload/large.dat,,
+        binary_payload/RECORD,,
+        binary_payload/nested.dist-info/data,,
         binary_payload-0.1.0.dist-info/ignored.so,,
+        binary_payload-0.1.0.dist-info/licenses/LICENSE,,
+        other.DiSt-InFo/record,,
         binary_payload-0.1.0.dist-info/METADATA,,
         binary_payload-0.1.0.dist-info/WHEEL,,
         binary_payload-0.1.0.dist-info/RECORD,,
@@ -1109,10 +1074,21 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
         ("binary_payload/native.pyd", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/tool", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/large.dat", large_file.as_slice()),
+        ("binary_payload/RECORD", BINARY_PAYLOAD_CONTENTS),
+        (
+            "binary_payload/nested.dist-info/data",
+            BINARY_PAYLOAD_CONTENTS,
+        ),
+        // Give the private files the same bytes as a shared object to test link identity.
         (
             "binary_payload-0.1.0.dist-info/ignored.so",
             BINARY_PAYLOAD_CONTENTS,
         ),
+        (
+            "binary_payload-0.1.0.dist-info/licenses/LICENSE",
+            BINARY_PAYLOAD_CONTENTS,
+        ),
+        ("other.DiSt-InFo/record", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload-0.1.0.dist-info/METADATA", METADATA),
         ("binary_payload-0.1.0.dist-info/WHEEL", WHEEL),
         ("binary_payload-0.1.0.dist-info/RECORD", RECORD),
