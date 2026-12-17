@@ -1037,7 +1037,8 @@ async fn get_or_create_environment(
         None,
         client_builder,
     )
-    .await?;
+    .await
+    .map_err(ToolError::ReadRequirements)?;
     let exclusions = Excludes::from_entries(spec.excludes.iter().cloned());
 
     // Resolve the `--from` and `--with` requirements.
