@@ -585,7 +585,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
             let mut queue = queue.clone();
             let mut reachability = conflict_reachability;
 
-            // Include extras activated by root groups when traversing transitive dependencies.
+            // Root groups can activate extras and also depend on which extras are active.
+            // Follow each candidate under its fork marker during discovery, then select
+            // the concrete package once all activated extras are known.
             for (_, dependency) in root_groups.clone() {
                 for extra in &dependency.extras {
                     let key = (&dependency.name, extra);
@@ -594,16 +596,16 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     }
                 }
                 for package in self.lock().packages_for_name(&dependency.name) {
-                    if !package.fork_marker().evaluate_no_extras(marker_env) {
-                        continue;
+                    // A root group can require a workspace member even with `--only-group`.
+                    if self.lock().is_workspace_member(package)
+                        && !activated_projects.contains(&package.name())
+                    {
+                        activated_projects.push(package.name());
                     }
                     let index = self.lock().by_id[&package.id];
+                    let marker = package.fork_marker();
                     for extra in iter::once(None).chain(dependency.extras.iter().map(Some)) {
-                        if add_reachability(
-                            &mut reachability,
-                            (index, extra),
-                            UniversalMarker::TRUE,
-                        ) {
+                        if add_reachability(&mut reachability, (index, extra), marker) {
                             queue.push_back((index, extra));
                         }
                     }
@@ -700,7 +702,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
             let root_name = &dependency.name;
             let dist = self
                 .lock()
-                .find_by_markers(root_name, |marker| marker.evaluate_no_extras(marker_env))
+                .find_by_markers(root_name, |marker| {
+                    marker.evaluate_activated(marker_env, &activated)
+                })
                 .map_err(|_| LockErrorKind::MultipleRootPackages {
                     name: root_name.clone(),
                 })?
