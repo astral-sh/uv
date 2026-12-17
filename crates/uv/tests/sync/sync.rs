@@ -12002,6 +12002,42 @@ fn sync_no_sources_missing_member() -> Result<()> {
     Ok(())
 }
 
+/// Both paths are missing, so resolving from the index requires both exclusions.
+#[test]
+fn sync_no_sources_package_cli_and_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("simple/dependency-groups.toml");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig", "sniffio"]
+
+        [tool.uv.sources]
+        iniconfig = { path = "iniconfig" }
+        sniffio = { path = "sniffio" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .args(["--no-sources-package", "iniconfig"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "sniffio"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + iniconfig==2.0.0
+     + sniffio==1.3.1
+    ");
+
+    Ok(())
+}
+
 /// Test `--no-sources-package` with sync to selectively disable sources.
 #[test]
 #[cfg(feature = "test-git")]

@@ -1280,6 +1280,7 @@ fn tool_install_baseline() {
             receipt_lists: ToolReceiptLists {
                 build_restrictions: None,
                 wheel_restrictions: None,
+                source_exclusions: None,
             },
         },
         force: false,
@@ -5643,6 +5644,22 @@ fn tls_ca_store_invalid_env_store() {
 }
 
 #[test]
+fn pip_no_sources_package_cli_and_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .args(["--show-settings", "a", "b"])
+            .args(["--no-sources-package", "a", "--no-sources-package", "b"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "a", "b"])
+        .args(["--no-sources-package", "a"])
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "a b"), @"");
+}
+
+#[test]
 fn sync_build_packages_combine_cli_and_environment() {
     let context = uv_test::test_context!("3.12");
     let baseline = capture_uv_snapshot!(
@@ -5674,13 +5691,15 @@ fn tool_upgrade_package_environment() {
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_upgrade())
         .args(["--show-settings", "demo"])
         .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b"), @r#"
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b")
+        .env(EnvVars::UV_NO_SOURCES_PACKAGE, "c"), @r#"
     ...
              no_binary_package: None,
          },
          environment: PackageEnvironment {
     -        no_binary_package: None,
     -        no_build_package: None,
+    -        no_sources_package: None,
     +        no_binary_package: Some(
     +            [
     +                PackageName(
@@ -5692,6 +5711,13 @@ fn tool_upgrade_package_environment() {
     +            [
     +                PackageName(
     +                    "a",
+    +                ),
+    +            ],
+    +        ),
+    +        no_sources_package: Some(
+    +            [
+    +                PackageName(
+    +                    "c",
     +                ),
     +            ],
     +        ),

@@ -6,11 +6,13 @@ use serde::Deserialize;
 use toml_edit::{Array, Item, Table, Value, value};
 
 use uv_configuration::ExcludeDependency;
-use uv_distribution_types::{NameRequirementSpecification, Requirement};
+use uv_distribution_types::{Name, NameRequirementSpecification, Requirement, RequirementSource};
 use uv_fs::{PortablePath, Simplified};
+use uv_installer::SitePackages;
 use uv_macros::DeserializeUntagged;
 use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
+use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::PythonRequest;
 use uv_settings::{
     ToolBuildDefaults, ToolBuildMetadata, ToolBuildRules, ToolOptions, ToolOptionsWire,
@@ -71,6 +73,8 @@ struct ToolWire {
     build_overrides: BTreeSet<PackageName>,
     #[serde(flatten)]
     build_metadata: ToolBuildMetadata,
+    #[serde(default)]
+    additional_source_exclusions: BTreeSet<PackageName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -86,6 +90,9 @@ enum RequirementWire {
 
 impl From<Tool> for ToolWire {
     fn from(tool: Tool) -> Self {
+        let additional_source_exclusions = tool
+            .build_defaults
+            .additional_source_exclusions(&tool.options);
         let (options, build_metadata) = tool.build_defaults.receipt_options(tool.options);
         Self {
             requirements: tool
@@ -101,6 +108,7 @@ impl From<Tool> for ToolWire {
             entrypoints: tool.entrypoints,
             options,
             build_metadata,
+            additional_source_exclusions,
             reset_no_build: tool.build_defaults.reset_no_build,
             reset_no_binary: tool.build_defaults.reset_no_binary,
             explicit_no_build_package: tool.build_defaults.rules.no_build_package,
@@ -124,7 +132,11 @@ impl TryFrom<ToolWire> for Tool {
             },
             ..ToolBuildDefaults::default()
         };
-        let options = build_defaults.effective_options(tool.options, &tool.build_metadata);
+        let options = build_defaults.effective_options(
+            tool.options,
+            &tool.build_metadata,
+            tool.additional_source_exclusions,
+        );
 
         Ok(Self {
             requirements: tool
@@ -244,6 +256,47 @@ impl Tool {
             build_defaults,
             ..self
         }
+    }
+
+    /// Only an unconditional archive requirement pins the tool directly.
+    /// A marker or override can leave the choice to a project's `tool.uv.sources`.
+    pub fn direct_archive_name(&self) -> Option<&PackageName> {
+        let tool = self.requirements.first()?;
+        if !tool.marker.is_true() || self.overrides.iter().any(|rule| rule.name == tool.name) {
+            return None;
+        }
+        match &tool.source {
+            RequirementSource::Path { .. } | RequirementSource::Url { .. } => Some(&tool.name),
+            RequirementSource::Registry { .. }
+            | RequirementSource::Directory { .. }
+            | RequirementSource::GitDirectory { .. }
+            | RequirementSource::GitPath { .. } => None,
+        }
+    }
+
+    /// Older upgraders need all exclusions unless we can rule out source
+    /// builds. Isolated build dependencies can be absent from the installation.
+    pub(crate) fn prepare_source_exclusions(
+        &mut self,
+        environment: &PythonEnvironment,
+    ) -> Result<(), crate::Error> {
+        let additional = self
+            .build_defaults
+            .additional_source_exclusions(&self.options);
+        if !additional.is_empty() {
+            let packages = SitePackages::from_environment(environment).map_err(|err| {
+                crate::Error::EnvironmentRead(environment.root().to_path_buf(), err.to_string())
+            })?;
+            let direct = self.direct_archive_name();
+            if packages.iter().any(|dist| {
+                (Some(dist.name()) != direct && additional.contains(dist.name()))
+                    || !dist.is_prebuilt_wheel()
+            }) {
+                self.build_defaults
+                    .use_effective_source_exclusions(&self.options);
+            }
+        }
+        Ok(())
     }
 
     /// Returns the TOML table for this tool.
@@ -389,6 +442,9 @@ impl Tool {
             table.insert("reset-no-binary", value(true));
         }
         let (options, metadata) = self.build_defaults.receipt_options(self.options.clone());
+        let additional_source_exclusions = self
+            .build_defaults
+            .additional_source_exclusions(&self.options);
         let rules = &self.build_defaults.rules;
         for (key, names) in [
             ("explicit-no-build-package", &rules.no_build_package),
@@ -403,6 +459,10 @@ impl Tool {
                 "additional-wheel-restrictions",
                 &metadata.additional_wheel_restrictions,
             ),
+            (
+                "additional-source-exclusions",
+                &additional_source_exclusions,
+            ),
         ] {
             if !names.is_empty() {
                 table.insert(
@@ -412,17 +472,14 @@ impl Tool {
             }
         }
 
-        if self.options != ToolOptions::default()
-            || self.build_defaults.reset_no_build
-            || self.build_defaults.reset_no_binary
-        {
-            let serialized =
-                serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
-            let Value::InlineTable(serialized) = serialized else {
-                return Err(toml_edit::ser::Error::Custom(
-                    "Expected an inline table".to_string(),
-                ));
-            };
+        let serialized =
+            serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
+        let Value::InlineTable(serialized) = serialized else {
+            return Err(toml_edit::ser::Error::Custom(
+                "Expected an inline table".to_string(),
+            ));
+        };
+        if !serialized.is_empty() {
             table.insert("options", Item::Table(serialized.into_table()));
         }
 

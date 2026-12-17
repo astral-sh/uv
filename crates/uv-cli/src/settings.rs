@@ -50,7 +50,8 @@ use uv_settings::{
     PackageEnvironment, PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption,
     PublishOptions, PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions,
     ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings, TlsCaStore,
-    ToolBuildDefaults, ToolReceiptLists, resolve_build_hash_checking, resolve_prerelease,
+    ToolBuildDefaults, ToolReceiptLists, normalize_package_names, resolve_build_hash_checking,
+    resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -1087,7 +1088,7 @@ impl ToolInstallSettings {
         let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
         let receipt_lists =
             ToolReceiptLists::from_inputs(&args, &environment.packages, None, &defaults);
-        let defaults = defaults.with_build_environment(&environment.packages);
+        let defaults = defaults.with_package_environment(&environment.packages);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
         let rules = args.build_rules(&defaults);
@@ -4450,7 +4451,7 @@ fn combine_resolver_installer_options(
 ) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
     let defaults = resolver_installer_build_defaults(&args, filesystem, environment);
-    args.combine_with_defaults(defaults.with_build_environment(&environment.packages))
+    args.combine_with_defaults(defaults.with_package_environment(&environment.packages))
 }
 
 /// A global CLI flag can supersede a file reset. Resolve it before adding
@@ -4471,7 +4472,7 @@ fn configured_resolver_installer_options(
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     filesystem_resolver_installer_options(filesystem, environment)
-        .with_build_environment(&environment.packages)
+        .with_package_environment(&environment.packages)
 }
 
 fn filesystem_resolver_installer_options(
@@ -4498,9 +4499,6 @@ fn apply_resolver_installer_env_defaults(
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
-    options.no_sources_package = options
-        .no_sources_package
-        .or(environment.no_sources_package.clone());
     options
 }
 
@@ -4734,9 +4732,6 @@ impl PipSettings {
         let reinstall = reinstall.combine(top_level_reinstall);
         let reinstall_package = reinstall_package.combine(top_level_reinstall_package);
         let torch_backend = torch_backend.combine(top_level_torch_backend);
-        let args_no_sources_package = args
-            .no_sources_package
-            .or(environment.no_sources_package.clone());
 
         // Keep all CLI indexes ahead of file-based indexes, including the legacy URL options.
         let indexes = IndexOptions {
@@ -4988,9 +4983,12 @@ impl PipSettings {
                 .unwrap_or_default(),
             sources: NoSources::from_args(
                 args.no_sources.combine(no_sources),
-                args_no_sources_package
-                    .combine(no_sources_package)
-                    .unwrap_or_default(),
+                normalize_package_names(
+                    args.no_sources_package
+                        .combine(environment.packages.no_sources_package)
+                        .combine(no_sources_package),
+                )
+                .unwrap_or_default(),
             ),
             strict: args.strict.combine(strict).unwrap_or_default(),
             upgrade: Upgrade::from_args(

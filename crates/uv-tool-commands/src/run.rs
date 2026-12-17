@@ -22,14 +22,15 @@ use uv_configuration::{
 };
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    IndexCapabilities, IndexUrl, InstalledDist, Name, NameRequirementSpecification, Requirement,
-    RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
+    IndexCapabilities, IndexUrl, InstalledDist, InstalledDistKind, Name,
+    NameRequirementSpecification, Requirement, RequirementSource, UnresolvedRequirement,
+    UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifier, VersionSpecifiers};
-use uv_pep508::MarkerTree;
+use uv_pep508::{MarkerTree, RequirementOrigin};
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
@@ -750,8 +751,11 @@ fn reusable_site_packages(
     receipt: &Tool,
     requirement: &Requirement,
     options: ToolOptions,
+    project_requires_tool: bool,
 ) -> anyhow::Result<Option<SitePackages>> {
-    if options.into_reuse_options() != receipt.options().clone().into_reuse_options() {
+    let (options, sources) = options.into_reuse_options();
+    let (saved, saved_sources) = receipt.options().clone().into_reuse_options();
+    if options != saved {
         return Ok(None);
     }
 
@@ -765,7 +769,43 @@ fn reusable_site_packages(
         Err(_) => return Ok(None),
     };
 
-    Ok(Some(packages))
+    if sources == saved_sources {
+        return Ok(Some(packages));
+    }
+
+    // A project dependency on the tool can select a different source.
+    let direct = receipt
+        .direct_archive_name()
+        .filter(|_| !project_requires_tool);
+    let compatible = packages.iter().all(|dist| {
+        let name = dist.name();
+        dist.is_prebuilt_wheel()
+            && (Some(name) == direct
+                || sources.for_package(name) == saved_sources.for_package(name))
+    });
+    if compatible {
+        return Ok(Some(packages));
+    }
+
+    if !requirement.source.is_empty() {
+        return Ok(None);
+    }
+
+    // Resolving a bare name can run an unrelated package. A project source
+    // or override can supply a URL even when the receipt names a registry
+    // requirement, so check both the receipt and the installed distribution.
+    if let Some(requested) = receipt.requirements().first()
+        && matches!(requested.source, RequirementSource::Registry { .. })
+        && let [installed] = packages.get_packages(&requirement.name).as_slice()
+        && matches!(installed.kind, InstalledDistKind::Registry(_))
+    {
+        return Ok(None);
+    }
+
+    bail!(
+        "Cannot reuse the installed tool `{}` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name",
+        requirement.name
+    )
 }
 
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.
@@ -1104,6 +1144,15 @@ async fn get_or_create_environment(
     .await?
     .requirements;
 
+    let markers = resolution_markers(None, python_platform.as_ref(), &interpreter);
+    let project_requires_tool = resolved.requirements.iter().any(|dependency| {
+        matches!(dependency.origin, Some(RequirementOrigin::Project(..)))
+            && tool
+                .as_ref()
+                .is_some_and(|tool| dependency.name == tool.name)
+            && dependency.evaluate_markers(Some(&markers), &[])
+    });
+
     // Check reuse against the full specification, including script overrides.
     // The resolved requirements already include the source trees' dependencies.
     let spec = RequirementsSpecification {
@@ -1153,6 +1202,7 @@ async fn get_or_create_environment(
                     &receipt,
                     requirement,
                     options,
+                    project_requires_tool,
                 )? {
                     let ResolverInstallerSettings {
                         resolver:
@@ -1173,8 +1223,6 @@ async fn get_or_create_environment(
                     )
                     .into_inner();
 
-                    // Determine the markers and tags to use for the resolution.
-                    let markers = resolution_markers(None, python_platform.as_ref(), &interpreter);
                     let tags = resolution_tags(None, python_platform.as_ref(), &interpreter)?;
 
                     // Check if the installed packages meet the requirements.

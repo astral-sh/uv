@@ -10,9 +10,9 @@ use uv_client::TlsCaStores;
 use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
     CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
-    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
-    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
-    Upgrade, serialize_exclude_newer_package_with_spans,
+    KeyringProviderType, NoSources, PackageNameSpecifier, PrereleaseMode, PrereleasePackage,
+    ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost,
+    TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
@@ -751,7 +751,7 @@ pub struct ResolverInstallerOptions {
 
 /// Keep the first occurrence of each package. Older versions of `uvx` compare
 /// the order of the package names in the receipt with the command line.
-fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
+pub fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<PackageName>> {
     let mut packages = packages.filter(|names| !names.is_empty())?;
     let mut seen = BTreeSet::new();
     packages.retain(|name| seen.insert(name.clone()));
@@ -781,7 +781,7 @@ pub struct ToolBuildRules {
 impl ResolverInstallerOptions {
     /// Apply file resets before adding package restrictions from the environment.
     #[must_use]
-    pub fn with_build_environment(mut self, environment: &PackageEnvironment) -> Self {
+    pub fn with_package_environment(mut self, environment: &PackageEnvironment) -> Self {
         if let Some(names) = &environment.no_build_package {
             if self.no_build == Some(false) {
                 self.no_build = None;
@@ -796,6 +796,10 @@ impl ResolverInstallerOptions {
             }
             self.no_binary_package = Some(names.clone()).combine(self.no_binary_package);
         }
+        self.no_sources_package = environment
+            .no_sources_package
+            .clone()
+            .combine(self.no_sources_package);
         self
     }
 
@@ -868,6 +872,7 @@ impl ResolverInstallerOptions {
         let mut options = self.combine(defaults);
         options.no_build_package = normalize_package_names(options.no_build_package);
         options.no_binary_package = normalize_package_names(options.no_binary_package);
+        options.no_sources_package = normalize_package_names(options.no_sources_package);
         options
     }
 
@@ -2641,6 +2646,7 @@ pub struct ToolOptionsWire {
 pub struct ToolReceiptLists {
     build_restrictions: Option<Vec<PackageName>>,
     wheel_restrictions: Option<Vec<PackageName>>,
+    source_exclusions: Option<Vec<PackageName>>,
 }
 
 impl ToolReceiptLists {
@@ -2677,6 +2683,13 @@ impl ToolReceiptLists {
                         || defaults.no_binary != Some(false)
                         || environment.no_binary_package.is_none()
                 }),
+            ),
+            source_exclusions: receipt_package_list(
+                args.no_sources_package
+                    .clone()
+                    .or_else(|| environment.no_sources_package.clone()),
+                saved.and_then(|lists| lists.source_exclusions.clone()),
+                defaults.no_sources_package.clone(),
             ),
         }
     }
@@ -2730,6 +2743,7 @@ impl ToolReceiptLists {
             normalize_package_names(self.build_restrictions.filter(|_| no_build != Some(false)));
         self.wheel_restrictions =
             normalize_package_names(self.wheel_restrictions.filter(|_| no_binary != Some(false)));
+        self.source_exclusions = normalize_package_names(self.source_exclusions);
         self
     }
 }
@@ -2782,6 +2796,25 @@ fn additional_packages(
 }
 
 impl ToolBuildDefaults {
+    /// Older versions of `uvx` ignore `UV_NO_SOURCES_PACKAGE` when the CLI
+    /// supplies a list. Store any additional names separately for upgrades.
+    pub fn additional_source_exclusions(&self, options: &ToolOptions) -> BTreeSet<PackageName> {
+        if options.no_sources.is_some() {
+            return BTreeSet::new();
+        }
+        additional_packages(
+            options.no_sources_package.as_deref(),
+            self.receipt_lists.source_exclusions.as_deref(),
+        )
+    }
+
+    /// An older updater also needs the exclusions that affect installed packages.
+    pub fn use_effective_source_exclusions(&mut self, options: &ToolOptions) {
+        self.receipt_lists
+            .source_exclusions
+            .clone_from(&options.no_sources_package);
+    }
+
     /// An inherited ban on wheels must not grant permission to build from source
     /// when an upgrade adds a global build ban, and vice versa. Keep both bans
     /// for names added only by merging the environment on a previous invocation.
@@ -2892,6 +2925,7 @@ impl ToolBuildDefaults {
         &mut self,
         mut wire: ToolOptionsWire,
         metadata: &ToolBuildMetadata,
+        additional_source_exclusions: BTreeSet<PackageName>,
     ) -> ToolOptions {
         let conflicts = &metadata.build_conflicts;
         if self.reset_no_build {
@@ -2904,6 +2938,7 @@ impl ToolBuildDefaults {
         self.receipt_lists = ToolReceiptLists {
             build_restrictions: options.no_build_package.take(),
             wheel_restrictions: options.no_binary_package.take(),
+            source_exclusions: options.no_sources_package.take(),
         };
         let mut lists = self.receipt_lists.clone();
         // Filter only the lists used for compatibility. The resolver still
@@ -2924,9 +2959,16 @@ impl ToolBuildDefaults {
                 }
             }
         }
+        if !additional_source_exclusions.is_empty() {
+            lists
+                .source_exclusions
+                .get_or_insert_default()
+                .extend(additional_source_exclusions);
+        }
         let effective = lists.into_effective(options.no_build, options.no_binary, conflicts);
         options.no_build_package = effective.build_restrictions;
         options.no_binary_package = effective.wheel_restrictions;
+        options.no_sources_package = effective.source_exclusions;
         options
     }
 }
@@ -2950,15 +2992,24 @@ impl ToolOptions {
         BTreeSet::new()
     }
 
-    /// Return the settings that must match before `uvx` can reuse a tool environment.
-    #[must_use]
-    pub fn into_reuse_options(mut self) -> Self {
+    /// Separate source exclusions from the settings that must match exactly
+    /// before `uvx` can reuse a tool environment.
+    pub fn into_reuse_options(mut self) -> (Self, NoSources) {
+        // Compare exclusions by name without changing the order in the receipt.
+        if let Some(names) = &mut self.no_sources_package {
+            names.sort_unstable();
+            names.dedup();
+        }
         // Running an installed tool does not build or install distributions.
         self.no_build = None;
         self.no_build_package = None;
         self.no_binary = None;
         self.no_binary_package = None;
-        self
+        let sources = NoSources::from_args(
+            self.no_sources.take(),
+            self.no_sources_package.take().unwrap_or_default(),
+        );
+        (self, sources)
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
@@ -3105,7 +3156,7 @@ impl ToolOptionsWire {
             link_mode: value.link_mode,
             compile_bytecode: value.compile_bytecode,
             no_sources: value.no_sources,
-            no_sources_package: value.no_sources_package,
+            no_sources_package: lists.source_exclusions,
             no_build: value.no_build,
             no_build_package: lists.build_restrictions,
             no_binary: value.no_binary,
