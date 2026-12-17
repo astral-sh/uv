@@ -123,7 +123,7 @@ impl Hinted for NoSystemCertificates {
     fn hints(&self) -> Hints<'_> {
         if env::var_os(EnvVars::SSL_CERT_FILE).is_some_and(|path| path.is_empty()) {
             return Hints::from(
-                "Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store.",
+                "`SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.",
             );
         }
 
@@ -145,9 +145,7 @@ impl Hinted for NoSystemCertificates {
             }
         };
         Hints::from(format!(
-            "{install_hint} To trust bundled Mozilla roots, remove any `--system-certs` or \
-             `--tls-ca-store` flags, then use `--tls-ca-store bundled` or set \
-             `UV_TLS_CA_STORE=bundled`."
+            "{install_hint} To trust bundled Mozilla roots, use `--tls-ca-store bundled`."
         ))
     }
 }

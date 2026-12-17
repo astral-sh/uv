@@ -1000,11 +1000,7 @@ async fn test_empty_system_certs_hint() -> Result<()> {
         };
         // The package installation advice depends on the test host's os-release file.
         assert!(
-            hint.ends_with(
-                "To trust bundled Mozilla roots, remove any `--system-certs` or \
-                 `--tls-ca-store` flags, then use `--tls-ca-store bundled` or set \
-                 `UV_TLS_CA_STORE=bundled`."
-            ),
+            hint.ends_with("To trust bundled Mozilla roots, use `--tls-ca-store bundled`."),
             "missing the bundled certificate alternative in {hint:?}"
         );
 

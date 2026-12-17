@@ -280,7 +280,7 @@ fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
       cause: builder error
       cause: unexpected error: No CA certificates were loaded from the system
 
-    hint: Unset `SSL_CERT_FILE` and try again. Its empty value prevents uv from loading the system CA store.
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
     ");
     Ok(())
 }
