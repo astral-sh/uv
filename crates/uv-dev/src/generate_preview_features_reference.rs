@@ -381,6 +381,17 @@ mod tests {
         See [installing Python executables](./python-versions.md#installing-python-executables) for
         details about the installation location and handling of existing executables.
 
+        ### `python-install-tbd` {#python-install-tbd}
+
+        On macOS, uv installs a text-based linker stub (`.tbd`) when a managed CPython build
+        includes a `.tbd.in` template (in python-build-standalone 20261215 and newer).
+        The linker uses the stub to record the absolute path to `libpython` in programs that
+        embed Python, leaving the library and its code signature intact. Builds without a
+        template still require `install_name_tool`.
+
+        Once installed, the stub remains in use even if the feature is disabled. To switch
+        back, run `uv python install --reinstall` without the feature enabled.
+
         ### `reject-dynamic-version-exact` {#reject-dynamic-version-exact}
 
         uv rejects overrides and exclusions scoped to an exact version of a local package whose
