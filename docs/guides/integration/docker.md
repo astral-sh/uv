@@ -148,6 +148,50 @@ Or, with the installer:
 ADD https://astral.sh/uv/0.13.17/install.sh /uv-installer.sh
 ```
 
+### TLS certificates
+
+On Linux, uv uses
+[bundled Mozilla roots](../../concepts/authentication/certificates.md#certificate-authority-stores)
+by default. A future release will prefer the system certificate authority (CA) store on Linux,
+matching uv's behavior on macOS and Windows.
+
+!!! note
+
+    Use the [`system-certs-default`](../../concepts/preview.md#system-certs-default) preview
+    feature to try the new default in your image.
+
+Common base images such as `ubuntu:24.04` and `debian:trixie-slim` can lack a system CA store.
+This also affects `ghcr.io/astral-sh/uv:debian-slim`, which is based on `debian:trixie-slim`.
+If uv reports `No CA certificates were loaded from the system`, choose which roots to trust
+in the stage that runs uv.
+
+To use uv's bundled roots without installing a CA bundle, set `UV_TLS_CA_STORE=bundled`.
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/astral-sh/uv:debian-slim
+ENV UV_TLS_CA_STORE=bundled
+```
+
+To use the system store on Ubuntu or Debian, install `ca-certificates` before running uv.
+
+```dockerfile title="Dockerfile"
+FROM ubuntu:24.04
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENV UV_TLS_CA_STORE=system
+```
+
+If your Alpine image lacks a CA bundle, install `ca-certificates` with `apk`.
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/astral-sh/uv:alpine
+RUN apk add --no-cache ca-certificates
+ENV UV_TLS_CA_STORE=system
+```
+
+For a `scratch` image, use uv's bundled roots by setting `UV_TLS_CA_STORE=bundled`.
+
 ### Installing a project
 
 If you're using uv to manage your project, you can copy it into the image and install it:
