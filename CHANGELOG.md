@@ -96,11 +96,11 @@ uv 0.14.0 enables [content-addressed caching](https://docs.astral.sh/uv/concepts
 
 - **Remove the deprecated `native-tls` options** ([astral-sh/uv#23800](https://github.com/astral-sh/uv/pull/23800), [astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
 
-  Previously, uv accepted both `native-tls` and `system-certs` following the rename in [uv 0.11.0](https://github.com/astral-sh/uv/releases/tag/0.11.0). Now, uv rejects `--native-tls` and `--no-native-tls`, ignores `UV_NATIVE_TLS`, and no longer recognizes the `native-tls` setting.
+  Previously, uv accepted `native-tls` as an alias for `system-certs`. The `native-tls` options have been deprecated since [uv 0.11.0](https://github.com/astral-sh/uv/releases/tag/0.11.0). Now, uv rejects `--native-tls` and `--no-native-tls`, ignores `UV_NATIVE_TLS`, and no longer recognizes the `native-tls` setting.
 
   Replace `--native-tls` with `--tls-ca-store system` and `--no-native-tls` with `--tls-ca-store bundled`. Use the same values for the `UV_TLS_CA_STORE` environment variable and the `tls-ca-store` setting in configuration files.
 
-  While we recommend using `tls-ca-store`, you may want to use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting for compatibility with uv versions before [0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17).
+  While we recommend using `tls-ca-store`, you may want to use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting for compatibility with versions before [uv 0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17).
 
 - **Require a valid cache tag before cleaning or pruning** ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609), [astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
 
@@ -172,13 +172,13 @@ uv 0.14.0 enables [content-addressed caching](https://docs.astral.sh/uv/concepts
 
   You cannot opt out of this behavior. To shorten the chain, replace an `include-group` entry with the requirements and includes from the referenced group.
 
-- **Remove `--virtual` from `uv init`** ([astral-sh/uv#23804](https://github.com/astral-sh/uv/pull/23804))
+- **Remove the deprecated `--virtual` flag from `uv init`** ([astral-sh/uv#23804](https://github.com/astral-sh/uv/pull/23804))
 
   Previously, `uv init --virtual example` created a project without a build system. Now, `uv init` rejects the `--virtual` flag, which has been deprecated since [uv 0.4.0](https://github.com/astral-sh/uv/releases/tag/0.4.0).
 
   Use [`uv init --no-package`](https://docs.astral.sh/uv/concepts/projects/init/#creating-a-project-without-a-build-system) instead.
 
-- **Remove `--system` and `--no-system` from `uv venv`** ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
+- **Remove the deprecated `--system` and `--no-system` flags from `uv venv`** ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
 
   Previously, `uv venv` accepted `--system` and `--no-system` but warned that they had no effect. Now, `uv venv` rejects both flags, which have been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
 
