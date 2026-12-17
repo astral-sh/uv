@@ -2602,11 +2602,21 @@ impl Lock {
                     .filter(|fork_markers| !fork_markers.is_disjoint(dist.marker))
                     .copied()
                     .collect::<Vec<_>>();
-                canonicalize_universal_markers(
-                    &fork_markers,
-                    &requires_python,
-                    ForkMarkerPolicy::PreferPep508,
-                )
+                // A non-project root records group requirements by name, without a
+                // versioned edge. Keep the conflict conditions that distinguish two
+                // versions selected in the same Python and platform environment.
+                let policy = if dist.marker.has_conflict_marker()
+                    && manifest
+                        .dependency_groups
+                        .values()
+                        .flatten()
+                        .any(|requirement| &requirement.name == dist.name())
+                {
+                    ForkMarkerPolicy::PreserveConflicts
+                } else {
+                    ForkMarkerPolicy::PreferPep508
+                };
+                canonicalize_universal_markers(&fork_markers, &requires_python, policy)
             } else {
                 vec![]
             };
