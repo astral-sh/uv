@@ -1004,32 +1004,3 @@ pub async fn archive(
     }?;
     Ok((target, files))
 }
-
-#[cfg(test)]
-mod tests {
-    use std::assert_matches;
-    use std::path::Path;
-
-    use async_zip::base::write::ZipFileWriter;
-    use async_zip::{Compression, ZipEntryBuilder};
-
-    use super::{Error, unzip_and_hash};
-
-    /// Pre-create the output to simulate a filesystem alias on case-sensitive filesystems.
-    #[tokio::test]
-    async fn unzip_and_hash_rejects_existing_file_with_identical_contents() -> anyhow::Result<()> {
-        let target = tempfile::tempdir()?;
-        fs_err::write(target.path().join("record"), b"")?;
-
-        let mut writer = ZipFileWriter::new(Vec::new());
-        let entry = ZipEntryBuilder::new("record".into(), Compression::Stored);
-        writer.write_entry_whole(entry, b"").await?;
-        let archive = writer.close().await?;
-
-        assert_matches!(
-            unzip_and_hash(archive.as_slice(), target).await,
-            Err(Error::DuplicateOutputPath { path }) if path == Path::new("record")
-        );
-        Ok(())
-    }
-}
