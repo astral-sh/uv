@@ -4,58 +4,61 @@
 
 Released on 2026-12-17.
 
+uv 0.14.0 strengthens download and cache safety, changes certificate defaults, and removes deprecated options.
+
+**We expect most users to be able to upgrade without making changes.**
+
 ### Breaking changes
 
-- Bound distribution downloads to index advertised or locked sizes ([#23972](https://github.com/astral-sh/uv/pull/23972))
-- Limit parenthesis nesting in PEP 508 markers ([#23654](https://github.com/astral-sh/uv/pull/23654))
-- Limit recursion when expanding dependency group includes ([#23679](https://github.com/astral-sh/uv/pull/23679))
-- Match PyPI's wheel script entry point name checks ([#23558](https://github.com/astral-sh/uv/pull/23558))
-- Remove deprecated `native-tls` options ([#23800](https://github.com/astral-sh/uv/pull/23800))
-- Remove tokio-tar backend ([#23375](https://github.com/astral-sh/uv/pull/23375))
-- Require `--refresh` to downgrade the lockfile revision ([#23607](https://github.com/astral-sh/uv/pull/23607))
-- Require a valid cache tag before removing cache contents ([#23609](https://github.com/astral-sh/uv/pull/23609))
-- Require script lockfiles for `UV_LOCKED` and `UV_FROZEN` in `uv run` ([#23795](https://github.com/astral-sh/uv/pull/23795))
-- Respect pip build policy environment variables ([#23794](https://github.com/astral-sh/uv/pull/23794))
+- Use the system certificate store by default on macOS and Windows ([astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
+- Limit distribution downloads to sizes advertised by indexes or recorded in lockfiles ([astral-sh/uv#23972](https://github.com/astral-sh/uv/pull/23972))
+- Reject invalid `exclude-newer` and `exclude-newer-package` configuration instead of ignoring the settings ([astral-sh/uv#23469](https://github.com/astral-sh/uv/pull/23469))
+- Require a valid `CACHEDIR.TAG` before cleaning or pruning a nonempty cache directory unless `--force` is used ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609))
+- Require `--refresh` before rewriting a lockfile with an older revision ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
+- Honor pip build policies from `UV_NO_BUILD`, `UV_NO_BINARY`, and their per-package counterparts ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794))
+- Require script lockfiles when `UV_LOCKED` or `UV_FROZEN` is set for `uv run --script` ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
+- Reject wheel console and GUI script names that PyPI would reject ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
+- Reject PEP 508 markers nested more than 32 levels deep ([astral-sh/uv#23654](https://github.com/astral-sh/uv/pull/23654))
+- Reject dependency-group includes nested more than 32 levels deep ([astral-sh/uv#23679](https://github.com/astral-sh/uv/pull/23679))
+- Always use `tar-codec` for tar archives and remove the legacy tar backend ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
+- Remove the deprecated `native-tls` aliases in favor of `system-certs` and `tls-ca-store` ([astral-sh/uv#23800](https://github.com/astral-sh/uv/pull/23800))
+- Remove the deprecated `--python-fetch` option; use `--no-python-downloads` or `UV_PYTHON_DOWNLOADS` instead ([astral-sh/uv#23806](https://github.com/astral-sh/uv/pull/23806))
+- Remove `uv init --virtual`; use `uv init --no-package` instead ([astral-sh/uv#23804](https://github.com/astral-sh/uv/pull/23804))
+- Remove the deprecated global `--isolated` option; use `--no-config` instead ([astral-sh/uv#23805](https://github.com/astral-sh/uv/pull/23805))
+- Remove the ineffective `--system` and `--no-system` options from `uv venv` ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
 
 ### Enhancements
 
-- Allow ignoring index advertised file sizes when generating `pylock.toml` ([#23971](https://github.com/astral-sh/uv/pull/23971))
-- Improve byte size formatting in `pylock.toml` size mismatch messages ([#23960](https://github.com/astral-sh/uv/pull/23960))
-- Stop oversized downloads early when installing from `pylock.toml` ([#23961](https://github.com/astral-sh/uv/pull/23961))
-- Stop oversized resumable wheel downloads early when installing from `pylock.toml` ([#23964](https://github.com/astral-sh/uv/pull/23964))
+- Allow indexes with incorrect advertised sizes to disable download limits and omit sizes from generated `pylock.toml` files with `ignore-file-sizes` ([astral-sh/uv#23971](https://github.com/astral-sh/uv/pull/23971))
+- Stop streaming and resumable `pylock.toml` downloads as soon as they exceed the locked size ([astral-sh/uv#23961](https://github.com/astral-sh/uv/pull/23961), [astral-sh/uv#23964](https://github.com/astral-sh/uv/pull/23964))
+- Suggest recovery steps when the selected system certificate store is unavailable ([astral-sh/uv#23656](https://github.com/astral-sh/uv/pull/23656))
+- Warn when persistent `exclude-newer` settings use dates or datetimes without a UTC offset ([astral-sh/uv#23892](https://github.com/astral-sh/uv/pull/23892))
+- Show human-readable byte counts in `pylock.toml` size mismatch errors ([astral-sh/uv#23960](https://github.com/astral-sh/uv/pull/23960))
+
+### Preview features
+
+- Use the system certificate store by default on Linux with `system-certs-default` ([astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
+- Deduplicate identical extracted wheels and files by default, stabilizing the content-addressed cache ([astral-sh/uv#23819](https://github.com/astral-sh/uv/pull/23819))
+- Reject persistent `exclude-newer` settings without a UTC offset with `local-date-exclude-newer` ([astral-sh/uv#23892](https://github.com/astral-sh/uv/pull/23892))
+
+### Performance
+
+- Avoid downloading or building unnamed requirements excluded by their environment markers ([astral-sh/uv#23967](https://github.com/astral-sh/uv/pull/23967))
 
 ### Bug fixes
 
-- Fall back to GitHub when a CPython download fails mid-stream ([#23975](https://github.com/astral-sh/uv/pull/23975))
-- Fix marker evaluation when `platform_release` is unknown on macOS ([#23965](https://github.com/astral-sh/uv/pull/23965))
-- Fork on explicit index markers by default in workspace locks ([#23937](https://github.com/astral-sh/uv/pull/23937))
-- Remove invalid cache tags during `uv cache clean --force` ([#23944](https://github.com/astral-sh/uv/pull/23944))
-- Retry timeouts when streaming wheel metadata ([#23992](https://github.com/astral-sh/uv/pull/23992))
+- Evaluate markers correctly when `platform_release` is unknown for a targeted macOS environment ([astral-sh/uv#23965](https://github.com/astral-sh/uv/pull/23965))
+- Select explicit indexes for each matching environment in workspace locks ([astral-sh/uv#23937](https://github.com/astral-sh/uv/pull/23937))
+- Resolve relative `uv publish --check-url` paths against `--directory` ([astral-sh/uv#23943](https://github.com/astral-sh/uv/pull/23943))
+- Fall back to GitHub when a managed CPython download from the primary mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
+- Remove invalid cache tags during `uv cache clean --force` so later cache operations can recreate them ([astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
+- Retry timeouts while streaming wheel metadata ([astral-sh/uv#23992](https://github.com/astral-sh/uv/pull/23992))
 
 ### Other changes
 
-- Clarify that `UV_SYSTEM_PYTHON` will be removed in a future release ([#23917](https://github.com/astral-sh/uv/pull/23917))
-- Default to system certificates on macOS and Windows, preview on Linux ([#23655](https://github.com/astral-sh/uv/pull/23655))
-- Explain how to recover from a missing system CA store ([#23656](https://github.com/astral-sh/uv/pull/23656))
-- Group TLS certificate settings in `CertificateSettings` ([#23801](https://github.com/astral-sh/uv/pull/23801))
-- Mark already-installed direct requirements as `REQUESTED` ([#23879](https://github.com/astral-sh/uv/pull/23879))
-- Mark direct project dependencies as `REQUESTED` during sync ([#23877](https://github.com/astral-sh/uv/pull/23877))
-- Refactor installation planning and change tracking ([#23926](https://github.com/astral-sh/uv/pull/23926))
-- Reject invalid `exclude-newer` values in `pyproject.toml` ([#23469](https://github.com/astral-sh/uv/pull/23469))
-- Remove `--system` and `--no-system` from `uv venv` ([#23815](https://github.com/astral-sh/uv/pull/23815))
-- Remove `--virtual` from `uv init` ([#23804](https://github.com/astral-sh/uv/pull/23804))
-- Remove stale `REQUESTED` markers during exact installs ([#23880](https://github.com/astral-sh/uv/pull/23880))
-- Remove the deprecated `--python-fetch` option ([#23806](https://github.com/astral-sh/uv/pull/23806))
-- Remove the deprecated global `--isolated` flag ([#23805](https://github.com/astral-sh/uv/pull/23805))
-- Rename `UV_SYSTEM_PYTHON` to `UV_PIP_SYSTEM_PYTHON` ([#23810](https://github.com/astral-sh/uv/pull/23810))
-- Respect `--directory` for relative `uv publish --check-url` paths ([#23943](https://github.com/astral-sh/uv/pull/23943))
-- Show `uv lock --script` as a hint when `uv run` requires a lockfile ([#23797](https://github.com/astral-sh/uv/pull/23797))
-- Skip name discovery for requirements excluded by their markers ([#23967](https://github.com/astral-sh/uv/pull/23967))
-- Stabilize the content-addressed cache ([#23819](https://github.com/astral-sh/uv/pull/23819))
-- Support updating `REQUESTED` on installed wheels ([#23878](https://github.com/astral-sh/uv/pull/23878))
-- Use ext4 for the hardlink limit test on Linux ([#23852](https://github.com/astral-sh/uv/pull/23852))
-- Warn on local dates in config files, error in preview ([#23892](https://github.com/astral-sh/uv/pull/23892))
-- Write `REQUESTED` only for direct requirements when installing wheels ([#23876](https://github.com/astral-sh/uv/pull/23876))
+- Add `UV_PIP_SYSTEM_PYTHON` and deprecate `UV_SYSTEM_PYTHON`, which will be removed in a future release ([astral-sh/uv#23810](https://github.com/astral-sh/uv/pull/23810), [astral-sh/uv#23917](https://github.com/astral-sh/uv/pull/23917))
+- Record `REQUESTED` only for direct requirements, add it when installed packages become direct, and remove stale markers during exact installs ([astral-sh/uv#23876](https://github.com/astral-sh/uv/pull/23876), [astral-sh/uv#23877](https://github.com/astral-sh/uv/pull/23877), [astral-sh/uv#23878](https://github.com/astral-sh/uv/pull/23878), [astral-sh/uv#23879](https://github.com/astral-sh/uv/pull/23879), [astral-sh/uv#23880](https://github.com/astral-sh/uv/pull/23880))
+- Group CA-store and custom-certificate selections under `certificates` in `uv --show-settings` ([astral-sh/uv#23801](https://github.com/astral-sh/uv/pull/23801))
 
 ## 0.13.17
 
