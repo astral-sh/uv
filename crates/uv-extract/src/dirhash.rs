@@ -424,6 +424,16 @@ impl DirhashTree {
         }
     }
 
+    /// Iterate over the names of the immediate subdirectories in this tree.
+    pub fn directories(&self) -> impl Iterator<Item = &str> {
+        self.children
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                DirhashEntry::Directory(_) => Some(name.as_str()),
+                DirhashEntry::File(_) => None,
+            })
+    }
+
     /// Compute the root dirhash of the assembled tree.
     ///
     /// This method is idempotent, and you can call it again after adding more files or updating
