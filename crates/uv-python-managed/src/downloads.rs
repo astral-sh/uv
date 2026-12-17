@@ -471,17 +471,23 @@ impl ManagedPythonDownload {
         if urls.is_empty() {
             return Err(Error::NoPythonDownloadUrlFound);
         }
-        fetch_with_url_fallback(&urls, *retry_policy, &format!("`{}`", self.key()), |url| {
-            self.fetch_from_url(
-                url,
-                client,
-                installation_dir,
-                scratch_dir,
-                reinstall,
-                reporter,
-                tar_backend,
-            )
-        })
+        fetch_with_url_fallback(
+            &urls,
+            *retry_policy,
+            &format!("`{}`", self.key()),
+            async |url, _| {
+                self.fetch_from_url(
+                    url,
+                    client,
+                    installation_dir,
+                    scratch_dir,
+                    reinstall,
+                    reporter,
+                    tar_backend,
+                )
+                .await
+            },
+        )
         .await
     }
 

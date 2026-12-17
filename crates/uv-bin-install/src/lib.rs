@@ -505,7 +505,7 @@ pub async fn find_matching_version(
         &manifest_urls,
         *retry_policy,
         &format!("manifest for `{binary}`"),
-        |url| {
+        async |url, _| {
             fetch_and_find_matching_version(
                 binary,
                 constraints,
@@ -514,6 +514,7 @@ pub async fn find_matching_version(
                 url,
                 client,
             )
+            .await
         },
     )
     .await
@@ -718,7 +719,7 @@ async fn bin_install_from_urls(
         download_urls,
         *retry_policy,
         &format!("`{binary}`"),
-        |url| {
+        async |url, _| {
             download_and_unpack(
                 binary,
                 version,
@@ -731,6 +732,7 @@ async fn bin_install_from_urls(
                 &cache_entry,
                 tar_backend,
             )
+            .await
         },
     )
     .await?;
@@ -967,7 +969,7 @@ mod tests {
         let retry_policy = client_builder.retry_policy();
         let client = client_builder.build().expect("failed to build base client");
 
-        fetch_with_url_fallback(urls, retry_policy, "manifest for `uv`", |url| {
+        fetch_with_url_fallback(urls, retry_policy, "manifest for `uv`", async |url, _| {
             fetch_and_find_matching_version(
                 Binary::Uv,
                 constraints,
@@ -976,6 +978,7 @@ mod tests {
                 url,
                 &client,
             )
+            .await
         })
         .await
     }

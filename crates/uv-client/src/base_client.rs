@@ -1260,9 +1260,9 @@ fn retry_policy(retries: u32, no_retry_delay: bool) -> ExponentialBackoff {
 
 /// Try a fallible async operation against each URL in order, with exponential backoff.
 ///
-/// URLs are tried in sequence without any backoff between them. Backoff is only applied after all
-/// URLs have been exhausted. On the next retry attempt the full URL list is tried again from the
-/// beginning.
+/// URLs are tried in sequence without backoff between them. When retrying the
+/// full list, we start again from the first URL. Retrying the full list and
+/// resuming an interrupted download in `attempt` share the same [`RetryState`].
 pub async fn fetch_with_url_fallback<T, E, F>(
     urls: &[SafeUrl],
     retry_policy: ExponentialBackoff,
@@ -1270,19 +1270,19 @@ pub async fn fetch_with_url_fallback<T, E, F>(
     mut attempt: F,
 ) -> Result<T, E>
 where
-    F: AsyncFnMut(SafeUrl) -> Result<T, E>,
+    F: AsyncFnMut(SafeUrl, &mut RetryState) -> Result<T, E>,
     E: RetriableError + From<SystemTimeError>,
 {
     let mut retry_state = RetryState::start(
         retry_policy,
-        // The last URL will trigger backoff if it fails.
-        urls.last().expect("urls must not be empty").clone(),
+        urls.first().expect("urls must not be empty").clone(),
     );
 
     'retry: loop {
         for (i, url) in urls.iter().enumerate() {
             let is_last = i == urls.len() - 1;
-            match attempt(url.clone()).await {
+            retry_state.set_url(url);
+            match attempt(url.clone(), &mut retry_state).await {
                 Ok(result) => return Ok(result),
                 Err(err) => {
                     if !is_last && err.should_try_next_url() {
