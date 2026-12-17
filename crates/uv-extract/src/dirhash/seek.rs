@@ -77,20 +77,10 @@ fn unzip_inner(
     let archive = block_on(ZipFileReader::new(AllowStdIo::new(
         CloneableSeekableReader::new(reader),
     )))?;
+    let mut link = link;
     if hash_contents {
-        validate_unique_output_paths(archive.file().entries())?;
+        validate_output_paths(archive.file().entries(), &mut link)?;
     }
-    // On NTFS, creating `file:stream` can modify `file` even with exclusive creation.
-    // Keep the whole wheel private during extraction if it may contain such entries.
-    #[cfg(windows)]
-    let link = link.filter(|_| {
-        archive.file().entries().iter().all(|entry| {
-            entry
-                .filename()
-                .as_str()
-                .is_ok_and(|name| !name.contains(':'))
-        })
-    });
 
     let directories = Mutex::new(FxHashSet::default());
     let skip_validation = insecure_no_validate();
@@ -155,10 +145,18 @@ fn unzip_inner(
 /// Reject entries that would write to the same sanitized output path.
 ///
 /// Duplicate paths can otherwise race to determine which contents are persisted or hashed.
-fn validate_unique_output_paths(entries: &[StoredZipEntry]) -> Result<(), Error> {
+fn validate_output_paths(
+    entries: &[StoredZipEntry],
+    link: &mut Option<&LinkExtractedFile<'_>>,
+) -> Result<(), Error> {
     let mut paths = FxHashSet::default();
     for (file_number, entry) in entries.iter().enumerate() {
         let file_name = entry_file_name(entry, file_number)?;
+        // NTFS streams can also be enabled on Unix mounts. Keep extraction
+        // private on every platform if an entry could address a shared fork.
+        if link.is_some() && crate::archive_path::may_name_stream(file_name) {
+            *link = None;
+        }
         let Ok(Some(path)) = SanitizedArchivePath::from_archive_member(file_name) else {
             continue;
         };
@@ -234,8 +232,9 @@ fn create_directory_once(
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
-    if directories.insert(path.to_path_buf()) {
+    if !directories.contains(path) {
         fs_err::create_dir_all(path).map_err(Error::Io)?;
+        directories.insert(path.to_path_buf());
     }
 
     Ok(())
@@ -560,13 +559,13 @@ mod tests {
     }
 
     /// An alternate stream must disable linking even for the base file.
-    #[cfg(windows)]
-    #[test]
-    fn alternate_stream_disables_linking() -> anyhow::Result<()> {
+    #[test_case::test_case("pkg/file:stream"; "alternate stream")]
+    #[test_case::test_case("pkg/file/..namedfork/rsrc"; "resource fork")]
+    fn alternate_stream_disables_linking(stream: &str) -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let wheel = dir.path().join("wheel.zip");
         let mut writer = ZipFileWriter::new(Vec::new());
-        for name in ["pkg/file", "pkg/file:stream"] {
+        for name in ["pkg/file", stream] {
             let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
             block_on(writer.write_entry_whole(entry, b"payload"))?;
         }
