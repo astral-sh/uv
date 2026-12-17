@@ -27,9 +27,6 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
   Previously, uv used its bundled Mozilla root certificates by default on all platforms. Now, uv uses the system certificate store by default on macOS and Windows. HTTPS requests can fail if the system store lacks a root certificate that uv previously trusted.
 
   On Linux, uv still defaults to the bundled roots because minimal containers are often missing system certificates. However, we are considering changing to the system CA store in the future. You can try that change today with `--preview-features system-certs-default`.
-
-  It is becoming increasingly security-critical to be Given recent incidents like [eMudhra](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576), it
-
   You can opt out by passing `--tls-ca-store bundled` or setting `UV_TLS_CA_STORE=bundled`. To select bundled roots in scripts that also run on older uv versions, set `UV_SYSTEM_CERTS=false`.
 
 - **Enforce download size limits for package indexes** ([astral-sh/uv#23972](https://github.com/astral-sh/uv/pull/23972), [astral-sh/uv#23971](https://github.com/astral-sh/uv/pull/23971))
