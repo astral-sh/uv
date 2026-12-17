@@ -189,6 +189,9 @@ jobs:
 
   integration-test-linux-armv7-on-aarch64:
     name: "armv7 on aarch64 linux"
+    # Skip this job because GitHub-hosted Arm64 runners no longer support native AArch32 execution.
+    # https://blog.github.com/changelog/2026-11-12-actions-for-arm32-linux-windows-retirement/
+    if: ${{ false }}
     timeout-minutes: 20
     runs-on: github-ubuntu-24.04-aarch64-4
     env:
