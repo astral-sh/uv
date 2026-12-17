@@ -10458,6 +10458,16 @@ fn no_build_error() -> Result<()> {
         .assert()
         .success();
 
+    // A redundant package entry in a global wheel ban must not re-enable builds.
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--frozen", "--no-build"])
+        .env(EnvVars::UV_NO_BINARY, "1")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Distribution `a==1.0.0 @ registry+http://[LOCALHOST]/simple/` can't be installed because it is marked as both `--no-binary` and `--no-build`
+    ");
+
     uv_snapshot!(context.filters(), context.sync().arg("--index-url").arg(server.index_url()).arg("--no-build-package").arg("a"), @"
     exit_code: 2 (failure)
     ----- stderr -----

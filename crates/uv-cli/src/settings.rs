@@ -23,7 +23,7 @@ use uv_configuration::{
     ExcludeNewerPackage, ExportFormat, ExtrasSpecification, ForkStrategy, GitLfsSetting,
     HashCheckingMode, IndexStrategy, InitKind, InitProjectKind, InstallOptions,
     KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild, NoSources,
-    Override, PackageNameSpecifier, PackageOverride, PipCompileFormat, Prerelease,
+    Override, PackageNameSpecifier, PackageOverride, PipBuildOptions, PipCompileFormat, Prerelease,
     ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
     RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
     TrustedPublishing, Upgrade, VersionControlSystem,
@@ -4353,10 +4353,11 @@ fn resolve_pip_build_hash_checking(
     )
 }
 
-/// Return whether the CLI overrides the defaults for `--no-binary` or `--only-binary`.
+/// Return whether the CLI sets the default for packages it doesn't name.
 ///
-/// `:all:` and `:none:` replace the defaults from the environment and configuration.
-/// Package names alone extend them.
+/// For example, `--no-binary foo` leaves `UV_NO_BINARY` in effect for other packages.
+/// `--no-binary :all:` disables wheels by default and `--no-binary :none:` allows them
+/// by default. Only `:none:` also clears earlier entries in the list.
 fn overrides_pip_build_defaults(specifiers: &[PackageNameSpecifier]) -> bool {
     specifiers.iter().any(|specifier| match specifier {
         PackageNameSpecifier::All | PackageNameSpecifier::None => true,
@@ -4364,56 +4365,18 @@ fn overrides_pip_build_defaults(specifiers: &[PackageNameSpecifier]) -> bool {
     })
 }
 
-fn resolve_pip_no_binary(
-    no_binary: Option<Vec<PackageNameSpecifier>>,
-    environment_packages: Option<Vec<PackageName>>,
-    configured: NoBinary,
-) -> Result<NoBinary> {
-    let Some(specifiers) = no_binary else {
-        return Ok(configured);
-    };
-    // With `UV_NO_BINARY_PACKAGE=foo`, `--no-binary bar` keeps the wheel ban for `foo`,
-    // but `--no-binary :none:,bar` clears it. Check for the reset before
-    // `NoBinary::from_pip_args` turns both arguments into the same list.
-    let defaults = if overrides_pip_build_defaults(&specifiers) {
-        NoBinary::default()
-    } else {
-        match parse_boolish_environment_variable(EnvVars::UV_NO_BINARY)? {
-            Some(true) => NoBinary::all(),
-            Some(false) => NoBinary::default(),
-            None => NoBinary::from_args(None, environment_packages.unwrap_or_default())
-                .combine(configured),
-        }
-    };
-    Ok(NoBinary::from_pip_args(specifiers).combine(defaults))
-}
-
-fn resolve_pip_no_build(
-    no_build: Option<bool>,
-    only_binary: Option<Vec<PackageNameSpecifier>>,
-    environment_packages: Option<Vec<PackageName>>,
-    configured: NoBuild,
-) -> Result<NoBuild> {
-    if let Some(no_build) = no_build {
-        return Ok(NoBuild::from_pip_args(
-            only_binary.unwrap_or_default(),
-            no_build,
-        ));
+/// Read `UV_NO_BUILD` or `UV_NO_BINARY` for `uv pip`.
+///
+/// For example, `--no-build` supplies the default, so `UV_NO_BUILD=invalid` can
+/// be ignored. But `UV_NO_BUILD=0` also clears the package names inherited from
+/// `UV_NO_BUILD_PACKAGE` and `no-build-package`. Return `Some(false)` so the caller
+/// applies that reset even when the CLI bans builds by default.
+fn pip_build_environment_default(name: &'static str, overridden: bool) -> Result<Option<bool>> {
+    match parse_boolish_environment_variable(name) {
+        Ok(Some(false)) => Ok(Some(false)),
+        _ if overridden => Ok(None),
+        value => Ok(value?),
     }
-    let Some(specifiers) = only_binary else {
-        return Ok(configured);
-    };
-    let defaults = if overrides_pip_build_defaults(&specifiers) {
-        NoBuild::default()
-    } else {
-        match parse_boolish_environment_variable(EnvVars::UV_NO_BUILD)? {
-            Some(true) => NoBuild::all(),
-            Some(false) => NoBuild::default(),
-            None => NoBuild::from_args(None, environment_packages.unwrap_or_default())
-                .combine(configured),
-        }
-    };
-    Ok(NoBuild::from_pip_args(specifiers, false).combine(defaults))
 }
 
 /// Return the indexes from the effective filesystem configuration.
@@ -4535,7 +4498,7 @@ pub struct PipSettings {
     pub build_isolation: BuildIsolation,
     pub extra_build_dependencies: ExtraBuildDependencies,
     pub extra_build_variables: ExtraBuildVariables,
-    pub build_options: BuildOptions,
+    pub build_options: PipBuildOptions,
     pub allow_empty_requirements: bool,
     pub strict: bool,
     pub dependency_mode: DependencyMode,
@@ -4734,19 +4697,6 @@ impl PipSettings {
             .unwrap_or_default();
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
-        let no_binary =
-            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(NoBinary::from_args(
-                top_level_no_binary,
-                top_level_no_binary_package.unwrap_or_default(),
-            ));
-        let no_build = NoBuild::from_pip_args(
-            only_binary.unwrap_or_default(),
-            no_build.unwrap_or_default(),
-        )
-        .combine(NoBuild::from_args(
-            top_level_no_build,
-            top_level_no_build_package.unwrap_or_default(),
-        ));
         let no_sources = no_sources.combine(top_level_no_sources);
         let no_sources_package = no_sources_package.combine(top_level_no_sources_package);
         let upgrade = upgrade.combine(top_level_upgrade);
@@ -4775,9 +4725,94 @@ impl PipSettings {
             find_links: args.find_links.combine(find_links),
             no_index: args.no_index.combine(no_index),
         };
+        let index_options = environment.pip_indexes(indexes)?;
+
+        let accepts_no_binary = args.no_binary.is_some();
+        let accepts_only_binary = args.only_binary.is_some();
+        let cli_no_binary = args.no_binary.unwrap_or_default();
+        let cli_only_binary = args.only_binary.unwrap_or_default();
+
+        let env_no_build = if accepts_only_binary {
+            pip_build_environment_default(
+                EnvVars::UV_NO_BUILD,
+                args.no_build.is_some() || overrides_pip_build_defaults(&cli_only_binary),
+            )?
+        } else {
+            None
+        };
+        let env_no_binary = if accepts_no_binary {
+            pip_build_environment_default(
+                EnvVars::UV_NO_BINARY,
+                overrides_pip_build_defaults(&cli_no_binary),
+            )?
+        } else {
+            None
+        };
+
+        // Apply resets before merging layers. For example, `--only-binary :none:`
+        // cancels a `[pip]` build ban before it can mask `no-binary-package`.
+        let reset_binary = cli_no_binary.contains(&PackageNameSpecifier::None);
+        let reset_build =
+            args.no_build == Some(false) || cli_only_binary.contains(&PackageNameSpecifier::None);
+        let use_binary_config = !reset_binary && env_no_binary != Some(false);
+        let use_build_config = !reset_build && env_no_build != Some(false);
+
+        let no_binary = no_binary.unwrap_or_default();
+        let only_binary = only_binary.unwrap_or_default();
+        let top_level = BuildOptions::new(
+            if use_binary_config && !no_binary.contains(&PackageNameSpecifier::None) {
+                NoBinary::from_pip_config(
+                    top_level_no_binary,
+                    top_level_no_binary_package.unwrap_or_default(),
+                )
+            } else {
+                NoBinary::default()
+            },
+            if use_build_config && !only_binary.contains(&PackageNameSpecifier::None) {
+                NoBuild::from_pip_config(
+                    top_level_no_build,
+                    top_level_no_build_package.unwrap_or_default(),
+                )
+            } else {
+                NoBuild::default()
+            },
+        );
+        let pip = BuildOptions::new(
+            if use_binary_config {
+                NoBinary::from_pip_args(no_binary)
+            } else {
+                NoBinary::default()
+            },
+            if use_build_config {
+                NoBuild::from_pip_args(only_binary, no_build.unwrap_or_default())
+            } else {
+                NoBuild::default()
+            },
+        );
+
+        let env_binary_packages = environment
+            .no_binary_package
+            .filter(|_| accepts_no_binary && !reset_binary);
+        let env_build_packages = environment
+            .no_build_package
+            .filter(|_| accepts_only_binary && !reset_build);
+        let env = BuildOptions::new(
+            NoBinary::from_pip_config(env_no_binary, env_binary_packages.unwrap_or_default()),
+            NoBuild::from_pip_config(env_no_build, env_build_packages.unwrap_or_default()),
+        );
+        let cli = BuildOptions::new(
+            NoBinary::from_pip_args(cli_no_binary),
+            NoBuild::from_pip_args(cli_only_binary, args.no_build.unwrap_or_default()),
+        );
+        let build_options = PipBuildOptions {
+            cli,
+            environment: env,
+            pip,
+            top_level,
+        };
 
         Ok(Self {
-            index_options: environment.pip_indexes(indexes)?,
+            index_options,
             extras: ExtrasSpecification::from_args(
                 args.extra.combine(extra).unwrap_or_default(),
                 args.no_extra.combine(no_extra).unwrap_or_default(),
@@ -4952,15 +4987,7 @@ impl PipSettings {
                 reinstall_package.unwrap_or_default(),
             ))
             .unwrap_or_default(),
-            build_options: BuildOptions::new(
-                resolve_pip_no_binary(args.no_binary, environment.no_binary_package, no_binary)?,
-                resolve_pip_no_build(
-                    args.no_build,
-                    args.only_binary,
-                    environment.no_build_package,
-                    no_build,
-                )?,
-            ),
+            build_options,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
