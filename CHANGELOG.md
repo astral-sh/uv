@@ -46,7 +46,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail when a dependency requires a source build, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel.
 
-  You can opt out for a single invocation by passing `--only-binary :none:` or `--build` to allow source builds, or `--no-binary :none:` to allow prebuilt wheels. Setting `UV_NO_BUILD=0` or `UV_NO_BINARY=0` also clears the corresponding restrictions from configuration and the environment. To keep the restrictions from your configuration files, unset the relevant environment variables when invoking `uv pip`.
+  You can opt out of the restrictions for an invocation with `--only-binary :none:` or `--build` to allow source builds, and `--no-binary :none:` to allow prebuilt wheels. Setting `UV_NO_BUILD=0` or `UV_NO_BINARY=0` also clears the corresponding restrictions from configuration and the environment. To keep the restrictions from your configuration files, unset the relevant environment variables when invoking `uv pip`.
 
   To enforce the same policy in scripts that also run on older versions of uv, use `--only-binary :all:` to disable source builds or `--no-binary :all:` to disable prebuilt wheels. Pass package names in place of `:all:` to restrict specific packages.
 
