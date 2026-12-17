@@ -2858,6 +2858,7 @@ async fn run_project(
                 project_dir,
                 args.format,
                 args.single_use,
+                args.default_group,
                 args.all_packages,
                 args.package,
                 args.prune,

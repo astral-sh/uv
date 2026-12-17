@@ -69,6 +69,8 @@ fn each_element_on_its_line_array(elements: impl Iterator<Item = impl Into<Value
 
 #[derive(Debug, thiserror::Error)]
 pub enum PylockTomlErrorKind {
+    #[error("Default group `{0}` is not available in the exported `pylock.toml`")]
+    UnavailableDefaultGroup(GroupName),
     #[error("The target environment is not supported by the lockfile")]
     IncompatibleEnvironment,
     #[error("Multiple active package entries found for `{0}`")]
@@ -790,10 +792,7 @@ impl<'lock> PylockToml {
     ) -> Result<Option<GroupName>, LockError> {
         // A member can inherit a public group like `dev` without enabling it by default.
         // Check which groups are selected on their owning projects before choosing a name.
-        if !Self::selected_groups(target, prune, groups)?
-            .iter()
-            .any(|group| groups.contains_because_default(group))
-        {
+        if Self::selected_groups(target, prune, groups)?.is_empty() {
             return Ok(None);
         }
 
@@ -821,7 +820,6 @@ impl<'lock> PylockToml {
     ) -> MarkerTree {
         let marker = MarkerTree::selected_group(group.clone());
         if let Some(default) = synthetic_default
-            && groups.contains_because_default(group)
             && target.includes_group(owner, group, groups)
         {
             marker.or(MarkerTree::selected_group(default.clone()))
@@ -925,8 +923,9 @@ impl<'lock> PylockToml {
 
     /// Construct a multi-use [`PylockToml`] with extras and groups selectable at install time.
     ///
-    /// `groups` supplies the target's default selection. Declared conflicts that could be
-    /// active together prevent export. Relative paths are based on `output_dir`.
+    /// `groups` supplies the default selection for this export. Explicitly named defaults
+    /// must be publicly selectable after pruning. Declared conflicts that could be active
+    /// together prevent export. Relative paths are based on `output_dir`.
     ///
     /// Returns an error if a selectable group excludes a Python version supported by the lock.
     pub fn from_lock_multi_use(
@@ -946,6 +945,11 @@ impl<'lock> PylockToml {
         let extras = Self::available_extras(target, prune, &all_groups)?;
         // Include inherited workspace groups even when they are not enabled by default.
         let dependency_groups = Self::selected_groups(target, prune, &all_groups)?;
+        for group in groups.explicit_names() {
+            if dependency_groups.binary_search(group).is_err() {
+                return Err(PylockTomlErrorKind::UnavailableDefaultGroup(group.clone()).into());
+            }
+        }
         let synthetic_default =
             Self::synthetic_default_group(target, prune, groups, &dependency_groups)?;
 
