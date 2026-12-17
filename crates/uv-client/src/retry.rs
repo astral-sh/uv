@@ -98,6 +98,11 @@ impl RetryState {
         }
     }
 
+    /// Sets the URL shown in retry logs.
+    pub(crate) fn set_url(&mut self, url: &SafeUrl) {
+        self.url.clone_from(url);
+    }
+
     /// The number of retries across all requests.
     ///
     /// Includes retries reported by the HTTP middleware.

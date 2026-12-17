@@ -13,6 +13,7 @@ pub use registry_client::{
     Connectivity, MetadataFormat, MetadataRangeRequest, RegistryClient, RegistryClientBuilder,
     SimpleDetailMetadata, SimpleDetailMetadatum, SimpleIndexMetadata, VersionFiles,
 };
+pub use resume::{ContentRangeBytes, DownloadResume};
 pub(crate) use retry::UvRetryMiddleware;
 pub use retry::{RetriableError, RetryState, retryable_on_request_failure};
 pub use rkyvutil::OwnedArchive;
@@ -30,6 +31,7 @@ mod linehaul;
 mod middleware;
 mod registry_client;
 mod remote_metadata;
+mod resume;
 mod retry;
 mod rkyvutil;
 mod tls;
