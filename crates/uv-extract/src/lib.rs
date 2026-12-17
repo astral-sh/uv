@@ -15,6 +15,9 @@ mod vendor;
 
 static REPLACEMENT_CHARACTER: &str = "\u{FFFD}";
 
+/// The decoder searches for the 22-byte end record before a possible ZIP comment.
+pub(crate) const ZIP_SUFFIX_SIZE: u64 = 22 + u16::MAX as u64;
+
 /// Select `async-zip` when validation is disabled because `zip-codec` always checks framing.
 pub fn zip_reader_backend() -> ZipBackend {
     match ZipBackend::current() {
