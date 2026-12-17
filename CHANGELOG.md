@@ -8,8 +8,6 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 **We expect most users to be able to upgrade without making changes.**
 
-The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now checks the names of console and GUI scripts when building wheels, as described below. If your `[build-system]` table requires `uv_build<0.14`, uv may need to download an older backend, which can cause offline builds to fail. To use the backend bundled with uv 0.14, update the requirement to allow it, e.g., `uv_build>=0.14.0,<0.15`.
-
 ### Breaking changes
 
 - **Use content-addressed caching by default** ([astral-sh/uv#23819](https://github.com/astral-sh/uv/pull/23819))
@@ -19,8 +17,6 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
   As a part of this change, uv now rejects wheels containing multiple entries for the same output path, even if the entries have identical contents.
 
   You cannot opt out of this check while ZIP validation is enabled. If you publish an affected wheel, remove the duplicate entries and rebuild it. If a dependency is affected, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
-
-  If you enabled `content-addressed-cache` explicitly, remove it from your list of preview features to avoid a warning.
 
   This stabilizes the `content-addressed-cache` preview feature.
 
@@ -42,7 +38,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   If you maintain an affected index, correct the advertised file sizes.
 
-  If you use an affected index, you can opt out of the size limit by setting `ignore-file-sizes = true` in its `[[tool.uv.index]]` entry in `pyproject.toml` or its `[[index]]` entry in `uv.toml`. In a workspace, configure the index at the workspace root, even if only one member uses it.
+  If you use an affected index, you can opt out of the size limit by setting `ignore-file-sizes = true` in its `[[tool.uv.index]]` entry in `pyproject.toml` or its `[[index]]` entry in `uv.toml`. In a workspace, uv reads this setting from the workspace root.
 
   Without this limit, an index can stall uv by sending data indefinitely. uv still verifies hashes, but it can only do so once the download finishes.
 
@@ -52,7 +48,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, `uv pip install`, `uv pip sync`, and `uv pip compile` ignored `UV_NO_BUILD` and `UV_NO_BINARY` and their per-package counterparts, `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`. Now, these commands honor the same environment variables as `uv sync` and `uv run`.
 
-  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail if uv needs to build a source distribution, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel. uv can still build editable requirements with `UV_NO_BUILD=1`.
+  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail if uv needs to build a source distribution, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel. Note that uv can still build local editable requirements with `UV_NO_BUILD=1`.
 
   You can opt out of the restrictions with `--only-binary :none:` to allow source builds or `--no-binary :none:` to allow prebuilt wheels.
 
@@ -74,7 +70,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   If you encounter this error, we recommend upgrading uv to a version that supports the newer revision and using a consistent version of uv across your team and CI.
 
-  To allow a downgrade, run `uv lock --refresh` for a project or `uv lock --script example.py --refresh` for a script. Passing `--refresh` to `uv run` does not allow a downgrade. The next time a newer version of uv writes the lockfile, it will raise the revision again.
+  You can opt out of this check by running `uv lock --refresh` for a project or `uv lock --script example.py --refresh` for a script. Passing `--refresh` to `uv run` does not allow a downgrade. The next time a newer version of uv writes the lockfile, it will raise the revision again.
 
 - **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
@@ -86,7 +82,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   uv cannot use a lockfile when reading a script from stdin or a URL. To lock the script, save it locally and run it from that file.
 
-  To run a script without requiring a lockfile, pass `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
+  You can opt out of this behavior by passing `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
 
 - **Reject invalid `exclude-newer` values in `pyproject.toml`** ([astral-sh/uv#23469](https://github.com/astral-sh/uv/pull/23469))
 
@@ -114,13 +110,23 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, if you accidentally set `UV_CACHE_DIR` to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
 
-  If this check fails, run `uv cache dir` and correct `UV_CACHE_DIR` if it points to the wrong directory. If you've confirmed the directory contains only uv's cache and the cache is not in use, you can skip the check with `--force`, e.g., `uv cache clean --force`.
+  If this check fails, run `uv cache dir` and correct `UV_CACHE_DIR` if it points to the wrong directory.
+
+  You can opt out of this check by passing `--force`, e.g., `uv cache clean --force`. First, confirm that the directory contains only uv's cache and that the cache is not in use.
 
 - **Reject invalid console and GUI script names in wheels** ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
 
   Previously, uv could install wheels with console or GUI script names that PyPI rejects, such as `foo+bar`. Now, uv checks script names when installing wheels and `uv_build` checks them when building wheels. Script names can contain only letters, numbers, `.`, `-`, and `_`. Names consisting entirely of periods are invalid.
 
   You cannot opt out of these checks. Rename the affected scripts, e.g., from `foo+bar` to `foo-bar`, and rebuild the wheel. If the wheel comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
+
+- **Resolve `uv_build` separately for projects that require an older backend** ([astral-sh/uv#24006](https://github.com/astral-sh/uv/pull/24006))
+
+  Previously, uv could use its [bundled build backend](https://docs.astral.sh/uv/concepts/build-backend/#bundled-build-backend) for projects that required an older, compatible version of `uv_build`. The new script name checks in `uv_build` 0.14 break that compatibility.
+
+  If your `[build-system]` table requires `uv_build<0.14`, uv may need to download an older backend, which can cause offline builds to fail.
+
+  To use the backend bundled with uv 0.14, update your `uv_build` requirement, e.g., `uv_build>=0.14.0,<0.15`.
 
 - **Write `REQUESTED` only for direct requirements** ([astral-sh/uv#23876](https://github.com/astral-sh/uv/pull/23876), [astral-sh/uv#23877](https://github.com/astral-sh/uv/pull/23877), [astral-sh/uv#23878](https://github.com/astral-sh/uv/pull/23878), [astral-sh/uv#23879](https://github.com/astral-sh/uv/pull/23879), [astral-sh/uv#23880](https://github.com/astral-sh/uv/pull/23880))
 
