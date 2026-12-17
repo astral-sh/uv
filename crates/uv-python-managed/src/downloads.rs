@@ -8,22 +8,21 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTimeError};
+use std::time::{Duration, SystemTimeError};
 use std::{env, io};
 use uv_python_types::{PythonDownloadRequest, PythonDownloadRequestError};
 
-use futures::TryStreamExt;
+use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use owo_colors::OwoColorize;
-use reqwest::Response;
-use reqwest_retry::RetryError;
+use reqwest::header::ACCEPT_ENCODING;
+use reqwest::{Response, StatusCode};
 use reqwest_retry::policies::ExponentialBackoff;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWriteExt, BufWriter, ReadBuf};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::either::Either;
 use tracing::{debug, instrument};
 use zstd::stream::read::Decoder;
 
@@ -31,8 +30,8 @@ use uv_cache::{Cache, CacheBucket};
 use uv_cache_key::cache_digest;
 use uv_client::{
     BaseClient, BaseClientBuilder, CacheControl, CachedClient, CachedClientError, ClientBuildError,
-    Connectivity, RetriableError, RetryState, WrappedReqwestError, fetch_with_url_fallback,
-    retryable_on_request_failure,
+    Connectivity, ContentRangeBytes, DownloadResume, RedirectClientWithMiddleware, RetriableError,
+    RetryState, WrappedReqwestError, fetch_with_url_fallback, retryable_on_request_failure,
 };
 use uv_distribution_filename::{ExtensionError, SourceDistExtension};
 use uv_extract::hash::Hasher;
@@ -131,21 +130,9 @@ pub enum Error {
 }
 
 impl RetriableError for Error {
-    // Return the number of retries that were made to complete this request before this error was
-    // returned.
-    //
-    // Note that e.g. 3 retries equates to 4 attempts.
     fn retries(&self) -> u32 {
-        // Unfortunately different variants of `Error` track retry counts in different ways. We
-        // could consider unifying the variants we handle here in `Error::from_reqwest_middleware`
-        // instead, but both approaches will be fragile as new variants get added over time.
+        // `RetryState::send` counts middleware retries even if the response body later fails.
         if let Self::NetworkErrorWithRetries { retries, .. } = self {
-            return *retries;
-        }
-        if let Self::NetworkMiddlewareError(_, anyhow_error) = self
-            && let Some(RetryError::WithRetries { retries, .. }) =
-                anyhow_error.downcast_ref::<RetryError>()
-        {
             return *retries;
         }
         0
@@ -453,8 +440,7 @@ impl ManagedPythonDownload {
     /// Download and extract a Python distribution, retrying on failure.
     ///
     /// For CPython without a user-configured mirror, the default Astral mirror is tried first.
-    /// Each attempt tries all URLs in sequence without backoff between them; backoff is only
-    /// applied after all URLs have been exhausted.
+    /// Resuming a transfer and retrying the full URL list share the same retry budget.
     #[instrument(skip_all, fields(download = % self.key()))]
     pub async fn fetch_with_retry(
         &self,
@@ -475,10 +461,11 @@ impl ManagedPythonDownload {
             &urls,
             *retry_policy,
             &format!("`{}`", self.key()),
-            async |url, _| {
+            async |url, retry_state| {
                 self.fetch_from_url(
                     url,
                     client,
+                    retry_state,
                     installation_dir,
                     scratch_dir,
                     reinstall,
@@ -496,6 +483,7 @@ impl ManagedPythonDownload {
         &self,
         url: SafeUrl,
         client: &BaseClient,
+        retry_state: &mut RetryState,
         installation_dir: &Path,
         scratch_dir: &Path,
         reinstall: bool,
@@ -525,8 +513,6 @@ impl ManagedPythonDownload {
         );
         let ext = SourceDistExtension::from_path(&filename)
             .map_err(|err| Error::MissingExtension(url.to_string(), err))?;
-
-        let temp_dir = tempfile::tempdir_in(scratch_dir).map_err(Error::DownloadDirError)?;
 
         let temp_dir = if let Some(python_builds_dir) =
             env::var_os(EnvVars::UV_PYTHON_CACHE_DIR).filter(|s| !s.is_empty())
@@ -569,6 +555,7 @@ impl ManagedPythonDownload {
                         self.download_archive(
                             &url,
                             client,
+                            retry_state,
                             reporter,
                             &python_builds_dir,
                             &target_cache_file,
@@ -585,6 +572,7 @@ impl ManagedPythonDownload {
                 };
 
             // Extract the downloaded archive into a temporary directory.
+            let temp_dir = tempfile::tempdir_in(scratch_dir).map_err(Error::DownloadDirError)?;
             self.extract_reader(
                 reader,
                 temp_dir,
@@ -599,22 +587,25 @@ impl ManagedPythonDownload {
         } else {
             // Avoid overlong log lines
             debug!("Downloading `{url}`");
-            debug!(
-                "Extracting `{filename}` to temporary location `{}`",
-                temp_dir.path().simplified_display()
-            );
-
-            let (reader, size) = read_url(&url, client).await?;
-            self.extract_reader(
-                reader,
-                temp_dir,
-                &filename,
-                ext,
-                size,
-                reporter,
-                Direction::Download,
-                tar_backend,
-            )
+            read_url(&url, client, retry_state, async |reader, size| {
+                let temp_dir =
+                    tempfile::tempdir_in(scratch_dir).map_err(Error::DownloadDirError)?;
+                debug!(
+                    "Extracting `{filename}` to temporary location `{}`",
+                    temp_dir.path().simplified_display()
+                );
+                self.extract_reader(
+                    reader,
+                    temp_dir,
+                    &filename,
+                    ext,
+                    size,
+                    reporter,
+                    Direction::Download,
+                    tar_backend,
+                )
+                .await
+            })
             .await?
         };
 
@@ -695,6 +686,7 @@ impl ManagedPythonDownload {
         &self,
         url: &SafeUrl,
         client: &BaseClient,
+        retry_state: &mut RetryState,
         reporter: Option<&dyn Reporter>,
         python_builds_dir: &Path,
         target_cache_file: &Path,
@@ -705,12 +697,11 @@ impl ManagedPythonDownload {
             target_cache_file.simplified_display()
         );
 
-        let (mut reader, size) = read_url(url, client).await?;
-        let temp_dir = tempfile::tempdir_in(python_builds_dir)?;
-        let temp_file = temp_dir.path().join("download");
-
-        // Download to a temporary file. We verify the hash when unpacking the file.
-        {
+        // Tokio can finish pending writes after we drop the file. Use a fresh file
+        // for the full response so those writes can't overwrite part of it.
+        let (_temp_dir, temp_file) = read_url(url, client, retry_state, async |reader, size| {
+            let temp_dir = tempfile::tempdir_in(python_builds_dir)?;
+            let temp_file = temp_dir.path().join("download");
             let mut archive_writer = BufWriter::new(fs_err::tokio::File::create(&temp_file).await?);
 
             // Download with or without progress bar.
@@ -723,12 +714,14 @@ impl ManagedPythonDownload {
                 .await?;
                 reporter.on_request_complete(Direction::Download, key);
             } else {
-                tokio::io::copy(&mut reader, &mut archive_writer).await?;
+                tokio::io::copy(reader, &mut archive_writer).await?;
             }
 
             archive_writer.flush().await?;
-        }
-        // Move the completed file into place, invalidating the `File` instance.
+            Ok((temp_dir, temp_file))
+        })
+        .await?;
+        // Move the completed file into place. We verify the hash when unpacking it.
         match rename_with_retry(&temp_file, target_cache_file).await {
             Ok(()) => {}
             Err(_) if target_cache_file.is_file() => {}
@@ -1036,24 +1029,6 @@ fn parse_json_downloads(
 }
 
 impl Error {
-    fn from_reqwest(
-        url: SafeUrl,
-        err: reqwest::Error,
-        retries: Option<u32>,
-        start: Instant,
-    ) -> Self {
-        let err = Self::NetworkError(url, WrappedReqwestError::from(err));
-        if let Some(retries) = retries {
-            Self::NetworkErrorWithRetries {
-                err: Box::new(err),
-                retries,
-                duration: start.elapsed(),
-            }
-        } else {
-            err
-        }
-    }
-
     fn from_reqwest_middleware(url: SafeUrl, err: reqwest_middleware::Error) -> Self {
         match err {
             reqwest_middleware::Error::Middleware(error) => {
@@ -1140,47 +1115,167 @@ where
     }
 }
 
-/// Convert a [`SafeUrl`] into an [`AsyncRead`] stream.
-async fn read_url(
+/// Read an archive as one continuous stream. If the server ignores a range request,
+/// the consumer must start over with the full response, discarding its partial output.
+async fn read_url<T>(
     url: &SafeUrl,
     client: &BaseClient,
-) -> Result<(impl AsyncRead + Unpin, Option<u64>), Error> {
+    retry_state: &mut RetryState,
+    mut consume: impl AsyncFnMut(&mut (dyn AsyncRead + Unpin), Option<u64>) -> Result<T, Error>,
+) -> Result<T, Error> {
     if url.scheme() == "file" {
-        // Loads downloaded distribution from the given `file://` URL.
         let path = url
             .to_file_path()
             .map_err(|()| Error::InvalidFileUrl(url.to_string()))?;
+        let mut reader = fs_err::tokio::File::open(&path).await?;
+        let size = reader.metadata().await?.len();
+        return consume(&mut reader, Some(size)).await;
+    }
 
-        let size = fs_err::tokio::metadata(&path).await?.len();
-        let reader = fs_err::tokio::File::open(&path).await?;
+    let client = client.for_host(url);
+    // The offset must count the same bytes the server uses for range requests.
+    let request = client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+    let mut response = retry_state
+        .send(request)
+        .await
+        .map_err(|err| Error::from_reqwest_middleware(url.clone(), err))?
+        .error_for_status()
+        .map_err(|err| Error::NetworkError(url.clone(), err.into()))?;
 
-        Ok((Either::Left(reader), Some(size)))
-    } else {
-        let start = Instant::now();
-        let response = client
-            .for_host(url)
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|err| Error::from_reqwest_middleware(url.clone(), err))?;
+    let size = response.content_length();
+    if let Some(resume) = DownloadResume::new(&response, size) {
+        let mut download = DownloadStream {
+            url,
+            client,
+            retry_state,
+            resume,
+            offset: 0,
+            range: None,
+            replacement: None,
+        };
+        let result = consume(&mut download.reader(response), size).await;
+        let Some(replacement) = download.replacement else {
+            return result;
+        };
+        response = replacement?;
+    }
 
-        let retry_count = response
-            .extensions()
-            .get::<reqwest_retry::RetryCount>()
-            .map(|retries| retries.value());
+    let size = response.content_length();
+    let stream = response
+        .bytes_stream()
+        .map_err(io::Error::other)
+        .into_async_read();
+    consume(&mut stream.compat(), size).await
+}
 
-        // Check the status code.
-        let response = response
-            .error_for_status()
-            .map_err(|err| Error::from_reqwest(url.clone(), err, retry_count, start))?;
+/// Keep the extractor, hasher, and progress reader alive across partial responses.
+struct DownloadStream<'a> {
+    url: &'a SafeUrl,
+    client: &'a RedirectClientWithMiddleware,
+    retry_state: &'a mut RetryState,
+    resume: DownloadResume,
+    offset: u64,
+    // Keep the original transport error across partial responses so the outer retry
+    // policy can restart the download if a later range is invalid.
+    range: Option<(ContentRangeBytes, reqwest::Error)>,
+    // A full response or an HTTP error belongs to the caller, not the partial archive reader.
+    replacement: Option<Result<Response, Error>>,
+}
 
-        let size = response.content_length();
-        let stream = response
-            .bytes_stream()
-            .map_err(io::Error::other)
-            .into_async_read();
+impl DownloadStream<'_> {
+    fn reader(&mut self, response: Response) -> impl AsyncRead + Unpin {
+        let stream = stream::try_unfold((self, response), async |(download, mut response)| {
+            loop {
+                let error = match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        download.offset += chunk.len() as u64;
+                        if download
+                            .range
+                            .as_ref()
+                            .is_some_and(|(range, _)| download.offset > range.last_byte + 1)
+                        {
+                            return Err(io::Error::other("Range response exceeded Content-Range"));
+                        }
+                        return Ok(Some((chunk, (download, response))));
+                    }
+                    Ok(None) => {
+                        let Some((range, error)) = download.range.take() else {
+                            return Ok(None);
+                        };
+                        if download.offset != range.last_byte + 1 {
+                            return Err(io::Error::other(
+                                "Range response shorter than Content-Range",
+                            ));
+                        }
+                        if download.offset == range.complete_length {
+                            return Ok(None);
+                        }
+                        // A server may limit the range. Fetch the remainder without spending a retry.
+                        error
+                    }
+                    Err(err) => {
+                        // The stalled response may occupy the last available HTTP/2 stream
+                        // on this connection. Release it before requesting the next range.
+                        drop(response);
+                        let start = download
+                            .range
+                            .as_ref()
+                            .map_or(0, |(range, _)| range.first_byte);
+                        if download.offset <= start {
+                            return Err(io::Error::other(err));
+                        }
+                        let Some(backoff) = download.retry_state.should_retry(&err, 0) else {
+                            return Err(io::Error::other(err));
+                        };
+                        download.retry_state.sleep_backoff(backoff).await;
+                        err
+                    }
+                };
+                let Some((resumed, range)) = download.request_range().await else {
+                    return Err(io::Error::other(error));
+                };
+                download.range = Some((range, error));
+                response = resumed;
+            }
+        });
+        Box::pin(stream).into_async_read().compat()
+    }
 
-        Ok((Either::Right(stream.compat()), size))
+    /// Only a matching partial response can continue the stream. Otherwise stop the
+    /// consumer so it discards its partial output before handling the new response.
+    async fn request_range(&mut self) -> Option<(Response, ContentRangeBytes)> {
+        debug!(
+            "Resuming download of `{}` at byte {}",
+            self.url, self.offset
+        );
+        let request = self
+            .resume
+            .request(self.client.get(self.url.clone()), self.offset);
+        let response = match self.retry_state.send(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                self.replacement = Some(Err(Error::NetworkError(self.url.clone(), err.into())));
+                return None;
+            }
+        };
+        if response.status() == StatusCode::OK {
+            self.replacement = Some(Ok(response));
+            return None;
+        }
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            return None;
+        }
+        if let Err(err) = response.error_for_status_ref() {
+            self.replacement = Some(Err(Error::NetworkError(
+                self.url.clone(),
+                err.without_url().into(),
+            )));
+            return None;
+        }
+        let range = self
+            .resume
+            .content_range(self.url, &response, self.offset)?;
+        Some((response, range))
     }
 }
 
