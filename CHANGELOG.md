@@ -100,7 +100,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   Replace `--native-tls` with `--tls-ca-store system` and `--no-native-tls` with `--tls-ca-store bundled`. Use the same values for the `UV_TLS_CA_STORE` environment variable and the `tls-ca-store` setting in configuration files.
 
-  While we recommend using `tls-ca-store`, for compatibility with uv versions before [0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17), you can still use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting.
+  While we recommend using `tls-ca-store`, you may want to use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting for compatibility with uv versions before [0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17).
 
 - **Require a valid cache tag before cleaning or pruning** ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609), [astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
 
