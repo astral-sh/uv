@@ -1649,7 +1649,7 @@ pub struct PythonFindSettings {
     pub resolve_links: bool,
     pub no_project: bool,
     pub system: SystemPythonRequest,
-    pub python_downloads_json_url: Option<String>,
+    pub install_mirrors: PythonInstallMirrors,
 }
 
 impl PythonFindSettings {
@@ -1679,14 +1679,6 @@ impl PythonFindSettings {
         .combine(environment.install_mirrors)
         .combine(filesystem_install_mirrors);
 
-        let PythonInstallMirrors {
-            python_install_mirror: _,
-            pypy_install_mirror: _,
-            graalpy_install_mirror: _,
-            pyodide_install_mirror: _,
-            python_downloads_json_url,
-        } = install_mirrors;
-
         Ok(Self {
             request,
             show_version,
@@ -1700,7 +1692,7 @@ impl PythonFindSettings {
                     .resolve()?
                     .unwrap_or_default()
             },
-            python_downloads_json_url,
+            install_mirrors,
         })
     }
 }
@@ -2930,6 +2922,7 @@ impl ExportSettings {
 /// The resolved settings to use for a `format` invocation.
 #[derive(Debug, Clone)]
 pub struct FormatSettings {
+    pub astral_mirror_url: Option<String>,
     pub ruff_path: Option<PathBuf>,
     pub check: bool,
     pub diff: bool,
@@ -2944,7 +2937,7 @@ impl FormatSettings {
     /// Resolve the [`FormatSettings`] from the CLI and filesystem configuration.
     pub fn resolve(
         args: FormatArgs,
-        _filesystem: Option<FilesystemOptions>,
+        filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Self {
         let FormatArgs {
@@ -2958,6 +2951,10 @@ impl FormatSettings {
         } = args;
 
         Self {
+            astral_mirror_url: environment
+                .install_mirrors
+                .combine(filesystem.map_or_default(|fs| fs.into_options().install_mirrors))
+                .astral_mirror_url,
             ruff_path: environment.ruff_path,
             check,
             diff,

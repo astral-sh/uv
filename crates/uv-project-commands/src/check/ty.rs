@@ -36,6 +36,7 @@ pub(super) async fn run(
     venv_path: Option<&Path>,
     python_version: Option<&Version>,
     exclude_newer: Option<jiff::Timestamp>,
+    astral_mirror_url: Option<&str>,
     show_version: bool,
     show_command: bool,
     client_builder: &BaseClientBuilder<'_>,
@@ -83,6 +84,7 @@ pub(super) async fn run(
                     Binary::Ty,
                     Some(&constraints),
                     exclude_newer,
+                    astral_mirror_url,
                     &ty_client,
                     &retry_policy,
                 )
@@ -97,7 +99,8 @@ pub(super) async fn run(
                 if exclude_newer.is_some() {
                     debug!("`--exclude-newer` is ignored for pinned version `{version}`");
                 }
-                let resolved = ResolvedVersion::from_version(Binary::Ty, version)?;
+                let resolved =
+                    ResolvedVersion::from_version(Binary::Ty, version, astral_mirror_url)?;
                 debug!("Using `ty=={}`", resolved.version);
                 resolved
             }
@@ -106,6 +109,7 @@ pub(super) async fn run(
                     Binary::Ty,
                     None,
                     exclude_newer,
+                    astral_mirror_url,
                     &ty_client,
                     &retry_policy,
                 )
@@ -119,6 +123,7 @@ pub(super) async fn run(
                     Binary::Ty,
                     Some(&constraints),
                     exclude_newer,
+                    astral_mirror_url,
                     &ty_client,
                     &retry_policy,
                 )

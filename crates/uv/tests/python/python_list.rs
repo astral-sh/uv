@@ -982,3 +982,55 @@ fn python_list_with_mirrors() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn python_list_with_astral_mirror() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_collapsed_whitespace()
+        .with_filter((
+            r"(https://astral\.example\.com/[^/]+/github/python-build-standalone/releases/download/).*"
+                .to_string(),
+            "$1[FILE-PATH]".to_string(),
+        ));
+
+    let user_config_dir = context.user_config_dir.child("uv");
+    user_config_dir.create_dir_all()?;
+    user_config_dir.child("uv.toml").write_str(indoc! {r#"
+        astral-mirror-url = "https://astral.example.com/user/"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.python_list()
+        .arg("cpython@3.10.19")
+        .arg("--show-urls")
+        .env_remove(EnvVars::UV_PYTHON_DOWNLOADS), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    cpython-3.10.19-[PLATFORM] https://astral.example.com/user/github/python-build-standalone/releases/download/[FILE-PATH]
+    ");
+
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        astral-mirror-url = "https://astral.example.com/project"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.python_list()
+        .arg("cpython@3.10.19")
+        .arg("--show-urls")
+        .env_remove(EnvVars::UV_PYTHON_DOWNLOADS), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    cpython-3.10.19-[PLATFORM] https://astral.example.com/project/github/python-build-standalone/releases/download/[FILE-PATH]
+    ");
+
+    uv_snapshot!(context.filters(), context.python_list()
+        .arg("cpython@3.10.19")
+        .arg("--show-urls")
+        .env(EnvVars::UV_ASTRAL_MIRROR_URL, "https://astral.example.com/env")
+        .env_remove(EnvVars::UV_PYTHON_DOWNLOADS), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    cpython-3.10.19-[PLATFORM] https://astral.example.com/env/github/python-build-standalone/releases/download/[FILE-PATH]
+    ");
+
+    Ok(())
+}

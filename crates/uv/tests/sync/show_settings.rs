@@ -135,6 +135,7 @@ fn show_settings_returns_before_running_commands() {
     +    global: false,
     +    rm: false,
     +    install_mirrors: PythonInstallMirrors {
+    +        astral_mirror_url: None,
     +        python_install_mirror: None,
     +        pypy_install_mirror: None,
     +        graalpy_install_mirror: None,
@@ -268,6 +269,7 @@ fn pip_compile_baseline() {
             },
             python: None,
             install_mirrors: PythonInstallMirrors {
+                astral_mirror_url: None,
                 python_install_mirror: None,
                 pypy_install_mirror: None,
                 graalpy_install_mirror: None,
@@ -681,6 +683,7 @@ fn pip_install_baseline() {
             },
             python: None,
             install_mirrors: PythonInstallMirrors {
+                astral_mirror_url: None,
                 python_install_mirror: None,
                 pypy_install_mirror: None,
                 graalpy_install_mirror: None,
@@ -849,6 +852,7 @@ fn lock_baseline() {
         script: None,
         python: None,
         install_mirrors: PythonInstallMirrors {
+            astral_mirror_url: None,
             python_install_mirror: None,
             pypy_install_mirror: None,
             graalpy_install_mirror: None,
@@ -989,6 +993,7 @@ fn version_baseline() {
         package: None,
         python: None,
         install_mirrors: PythonInstallMirrors {
+            astral_mirror_url: None,
             python_install_mirror: None,
             pypy_install_mirror: None,
             graalpy_install_mirror: None,
@@ -1247,6 +1252,7 @@ fn tool_install_baseline() {
         force: false,
         editable: false,
         install_mirrors: PythonInstallMirrors {
+            astral_mirror_url: None,
             python_install_mirror: None,
             pypy_install_mirror: None,
             graalpy_install_mirror: None,

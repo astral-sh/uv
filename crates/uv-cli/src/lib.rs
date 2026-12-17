@@ -5923,6 +5923,7 @@ impl PythonInstallArgs {
     #[must_use]
     fn install_mirrors(&self) -> PythonInstallMirrors {
         PythonInstallMirrors {
+            astral_mirror_url: None,
             python_install_mirror: self.mirror.clone(),
             pypy_install_mirror: self.pypy_mirror.clone(),
             graalpy_install_mirror: self.graalpy_mirror.clone(),
@@ -6006,6 +6007,7 @@ impl PythonUpgradeArgs {
     #[must_use]
     fn install_mirrors(&self) -> PythonInstallMirrors {
         PythonInstallMirrors {
+            astral_mirror_url: None,
             python_install_mirror: self.mirror.clone(),
             pypy_install_mirror: self.pypy_mirror.clone(),
             graalpy_install_mirror: self.graalpy_mirror.clone(),

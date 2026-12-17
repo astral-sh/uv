@@ -32,7 +32,10 @@ use uv_pep440::Version;
 use uv_preview::{Preview, PreviewFeature};
 use uv_python_types::PythonArchitecture;
 use uv_redacted::SafeUrl;
-use uv_static::{EnvVars, InvalidEnvironmentVariable, parse_boolish_environment_variable};
+use uv_static::{
+    EnvVars, InvalidEnvironmentVariable, astral_mirror_url_from_env,
+    parse_boolish_environment_variable,
+};
 use uv_torch::AmdGpuArchitecture;
 use uv_warnings::warn_user;
 
@@ -652,6 +655,7 @@ fn warn_uv_toml_masked_fields(options: &Options) {
             },
         install_mirrors:
             PythonInstallMirrors {
+                astral_mirror_url,
                 python_install_mirror,
                 pypy_install_mirror,
                 graalpy_install_mirror,
@@ -837,6 +841,9 @@ fn warn_uv_toml_masked_fields(options: &Options) {
     }
     if torch_backend.is_some() {
         masked_fields.push("torch-backend");
+    }
+    if astral_mirror_url.is_some() {
+        masked_fields.push("astral-mirror-url");
     }
     if python_install_mirror.is_some() {
         masked_fields.push("python-install-mirror");
@@ -1128,6 +1135,7 @@ impl EnvironmentOptions {
                 )?,
             },
             install_mirrors: PythonInstallMirrors {
+                astral_mirror_url: astral_mirror_url_from_env(),
                 python_install_mirror: parse_string_environment_variable(
                     EnvVars::UV_PYTHON_INSTALL_MIRROR,
                 )?,

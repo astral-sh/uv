@@ -25,6 +25,13 @@
         "$ref": "#/definitions/TrustedHost"
       }
     },
+    "astral-mirror-url": {
+      "description": "Base URL for the Astral release mirror.\n\nReplaces `https://releases.astral.sh` for CPython downloads, Ruff and ty metadata\nand downloads, and `uv self update`. uv preserves any path prefix and does not fall\nback to GitHub when a mirror is set.\n\n`UV_ASTRAL_MIRROR_URL` overrides this setting. More specific sources, such as\n`python-install-mirror` for CPython, take precedence over both.\n\n`uv self update` ignores project configuration. It reads this setting from user and\nsystem configuration or a file passed with `--config-file`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "attestations": {
       "description": "Control when to generate PEP 740 publish attestations.\n\nWith the `pypi-attestations` preview feature enabled, uv signs distributions by default\nwhen using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even\non other indexes, or `never` to upload only attestations that already exist.\n\nSigning sends the filename and digest to Sigstore's public instance and records the\nsigning identity and signature in its public transparency log.",
       "anyOf": [

@@ -1451,10 +1451,14 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     dry_run,
                 }),
         }) => {
+            let mirrors = environment
+                .install_mirrors
+                .combine(filesystem.map_or_default(|fs| fs.into_options().install_mirrors));
             commands::self_update(
                 target_version,
                 token,
                 dry_run,
+                mirrors.astral_mirror_url.as_deref(),
                 printer,
                 client_builder.subcommand(vec!["self".to_owned(), "update".to_owned()]),
             )
@@ -1943,6 +1947,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     globals.python_preference,
                     globals.python_arch,
                     globals.python_downloads,
+                    &args.install_mirrors,
                     config_discovery,
                     &cache,
                     printer,
@@ -1959,7 +1964,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     config_discovery,
                     globals.python_preference,
                     globals.python_arch,
-                    args.python_downloads_json_url.as_deref(),
+                    args.install_mirrors.python_downloads_json_url.as_deref(),
                     &client_builder.subcommand(vec!["python".to_owned(), "find".to_owned()]),
                     &cache,
                     &workspace_cache,
@@ -2870,6 +2875,7 @@ async fn run_project(
                 args.extra_args,
                 args.version,
                 args.exclude_newer,
+                args.astral_mirror_url.as_deref(),
                 args.show_version,
                 client_builder.subcommand(vec!["format".to_owned()]),
                 cache,

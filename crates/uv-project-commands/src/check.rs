@@ -762,6 +762,7 @@ pub async fn check(
         venv.as_ref().map(PythonEnvironment::root),
         python_version.as_ref(),
         exclude_newer,
+        install_mirrors.astral_mirror_url.as_deref(),
         show_version,
         show_command,
         &client_builder,
