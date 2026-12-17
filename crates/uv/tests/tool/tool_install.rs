@@ -22,7 +22,7 @@ use uv_fs::Simplified;
 use uv_static::EnvVars;
 
 use uv_test::packse::{PackseServer, WheelBuilder};
-use uv_test::{TestContext, copy_dir_ignore, site_packages_path, uv_snapshot};
+use uv_test::{TestContext, copy_dir_ignore, make_project, site_packages_path, uv_snapshot};
 
 #[cfg(feature = "test-git")]
 fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
@@ -66,6 +66,25 @@ fn tool_install_inaccessible_unnamed_requirement() -> Result<()> {
     ----- stderr -----
     error: Failed to inspect source distribution
       cause: failed to query metadata of file `[TEMP_DIR]/loop/source.tar.gz`: Too many levels of symbolic links
+    ");
+    Ok(())
+}
+
+/// A local path requires a registry client to resolve the tool name before installation.
+#[test]
+fn tool_install_unnamed_invalid_index_credentials() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    make_project(&context.temp_dir.join("tool"), "tool", "")?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./tool")
+        .args(["--index", "https://user:%FF@example.com/simple"])
+        .arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
     ");
     Ok(())
 }
@@ -6720,7 +6739,7 @@ fn tool_install_with_build_hashes() -> Result<()> {
                 .args(["--build-constraint", "constraints.txt", "--no-cache"])
                 .arg(preview)
                 .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-            exit_code: 2 (failure)
+            exit_code: 1 (failure)
             ----- stderr -----
             error: Failed to install requirements from `build-system.requires`
               cause: Failed to download `build-dependency==1.0.0`

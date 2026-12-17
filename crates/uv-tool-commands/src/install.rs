@@ -215,7 +215,8 @@ pub async fn install(
                 preview,
                 lfs,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .pop()
             .unwrap();
 
@@ -411,7 +412,8 @@ pub async fn install(
                 preview,
                 lfs,
             )
-            .await?,
+            .await
+            .map_err(UvError::from)?,
         );
         requirements
     };
@@ -468,7 +470,8 @@ pub async fn install(
         preview,
         lfs,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     // Resolve the excludes.
     let receipt_excludes = spec.excludes.clone();
@@ -806,7 +809,8 @@ pub async fn install(
                 printer,
                 preview,
             )
-            .await?;
+            .await
+            .map_err(UvError::from)?;
             if !changelog.has_package_changes()
                 && !settings.compile_bytecode.is_enabled()
                 && !request.is_latest()
@@ -989,7 +993,7 @@ pub async fn install(
                             Err(err) => return Err(UvError::from(err).into()),
                         }
                     }
-                    err => return Err(err.into()),
+                    err => return Err(UvError::from(err).into()),
                 },
             };
 
