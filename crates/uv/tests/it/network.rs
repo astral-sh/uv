@@ -259,6 +259,36 @@ where
     (server, shutdown_tx)
 }
 
+/// An empty `SSL_CERT_FILE` prevents the Linux verifier from discovering system roots.
+#[cfg(all(feature = "test-python", target_os = "linux"))]
+#[test]
+fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("tqdm")?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index")
+        .args(["--preview-features", "system-certs-default"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
 /// Invalid explicit certificate files disable the default trust roots rather than being ignored.
 #[tokio::test]
 async fn invalid_ssl_cert_file_warns_default_roots_are_disabled() {
