@@ -12524,6 +12524,50 @@ fn export_batch_invalid_selection() -> Result<()> {
     Ok(())
 }
 
+/// A missing wheel hash forces a frozen export to build a client for the selected output.
+#[test]
+fn export_batch_client_error() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
+        [packages.filelock.versions."3.13.1"]
+        sdist = false
+    "#})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["filelock"]
+    "#})?;
+    context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .assert()
+        .success();
+    context.temp_dir.child("batch.toml").write_str(indoc! {r#"
+        [[export]]
+        output-file = "pylock.toml"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--preview-features", "batch-export"])
+        .arg("--frozen")
+        .args(["--batch", "batch.toml"])
+        .args(["--index", "https://user:%FF@example.com/simple"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to export `[TEMP_DIR]/pylock.toml`
+      cause: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
+}
+
 #[test]
 fn export_batch_missing_package() -> Result<()> {
     let context = uv_test::test_context!("3.12");
