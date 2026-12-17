@@ -32,6 +32,11 @@ pub(crate) fn validate_archive_member_name(name: &str) -> Result<(), Error> {
         return Err(Error::EmptyFilename);
     }
 
+    // Printable ASCII never matches \p{C}, so most wheels don't need the Unicode regex.
+    if name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Ok(());
+    }
+
     match regex!(r"\p{C}").replace_all(name, REPLACEMENT_CHARACTER) {
         // No replacements mean no control characters.
         std::borrow::Cow::Borrowed(_) => Ok(()),
@@ -77,6 +82,7 @@ mod tests {
     #[test_case("control\x04code.py", false; "end_of_transmission")]
     #[test_case("backspace\x08code.py", false; "backspace")]
     #[test_case("delete\x7fcode.py", false; "delete")]
+    #[test_case("zero\u{200b}width.py", false; "zero_width_space")]
     fn test_validate_archive_member_name(name: &str, valid: bool) {
         assert_eq!(super::validate_archive_member_name(name).is_ok(), valid);
     }
