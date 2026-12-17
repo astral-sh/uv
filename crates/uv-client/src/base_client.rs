@@ -223,7 +223,7 @@ impl Default for BaseClientBuilder<'_> {
             keyring: KeyringProviderType::default(),
             preview: Preview::default(),
             allow_insecure_host: vec![],
-            tls_ca_stores: TlsCaStores::default_for_platform(Preview::default()),
+            tls_ca_stores: TlsCaStores::platform_default(Preview::default()),
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
@@ -805,7 +805,7 @@ pub enum TlsCaStores {
 
 impl TlsCaStores {
     /// Choose the default store when the user has not selected one.
-    pub fn default_for_platform(preview: Preview) -> Self {
+    pub fn platform_default(preview: Preview) -> Self {
         if cfg!(any(target_os = "macos", windows))
             || (cfg!(target_os = "linux") && preview.is_enabled(PreviewFeature::SystemCertsDefault))
         {

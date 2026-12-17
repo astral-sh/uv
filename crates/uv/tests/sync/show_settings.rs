@@ -5227,6 +5227,20 @@ fn system_certs_default_preview_feature() -> anyhow::Result<()> {
         @""
     );
 
+    // The global preview state does not include features from `uv.toml` until settings are resolved.
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("preview-features = [\"system-certs-default\"]\n")?;
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+
     let bundled = capture_uv_snapshot!(
         context.filters(),
         add_shared_args(context.command())

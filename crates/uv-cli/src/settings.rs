@@ -452,7 +452,7 @@ fn resolve_tls_ca_stores(
     Ok(environment
         .tls_ca_stores()?
         .or(configured)
-        .unwrap_or_else(|| TlsCaStores::default_for_platform(preview)))
+        .unwrap_or_else(|| TlsCaStores::platform_default(preview)))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.
