@@ -2320,7 +2320,8 @@
             "proxy-index",
             "pypi-attestations",
             "local-date-exclude-newer",
-            "system-certs-default"
+            "system-certs-default",
+            "zip-codec"
           ]
         },
         {

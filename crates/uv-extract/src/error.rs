@@ -6,6 +6,10 @@ use crate::validate_archive_member_name;
 
 #[derive(DebugNoInline, thiserror::Error)]
 pub enum Error {
+    #[error("Failed to decode ZIP archive")]
+    ZipCodec(#[from] zip_codec::DecodeError),
+    #[error("Unsupported ZIP member: {0}")]
+    UnsupportedZipMember(String),
     #[error("I/O operation failed during extraction")]
     Io(#[source] std::io::Error),
     #[error("Invalid zip file structure")]
