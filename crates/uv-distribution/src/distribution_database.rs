@@ -49,7 +49,7 @@ use uv_types::{BuildContext, BuildStack};
 use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
-use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor};
+use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shareable};
 use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
@@ -1407,9 +1407,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             .map_err(Error::CacheWrite)?;
 
         let file = file.into_std().await;
-        let mut extracted = tokio::task::spawn_blocking(move || extractor.extract_seekable(file))
-            .await?
-            .map_err(|err| Error::Extract(filename.to_string(), err))?;
+        let cache = self.build_context.cache().clone();
+        let mut extracted =
+            tokio::task::spawn_blocking(move || extractor.extract_seekable(file, &cache))
+                .await?
+                .map_err(|err| Error::Extract(filename.to_string(), err))?;
         let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
         // Before we make the wheel accessible by persisting it, ensure that the RECORD is
@@ -1579,14 +1581,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let mut extracted = tokio::task::spawn_blocking({
             let path = path.to_owned();
-            let root = self.build_context.cache().root().to_path_buf();
+            let cache = self.build_context.cache().clone();
             move || -> Result<_, Error> {
                 // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(&root, content_addressed_cache)
+                let extractor = WheelExtractor::new(cache.root(), content_addressed_cache)
                     .map_err(Error::CacheWrite)?;
                 let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
                 extractor
-                    .extract_seekable(reader)
+                    .extract_seekable(reader, &cache)
                     .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
             }
         })
@@ -1720,24 +1722,10 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
-    const MIN_FILE_SIZE: u64 = 1024;
-
     initialize_rayon_once();
     let targets = files
         .par_iter()
-        // Sharing tiny files like empty `__init__.py` files saves little space and can
-        // exhaust the filesystem's hardlink limit.
-        .filter(|file| file.size() >= MIN_FILE_SIZE)
-        // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
-        // Keep the wheel's entire `.dist-info` directory private to the archive.
-        .filter(|file| {
-            !file
-                .path()
-                .parent()
-                .and_then(|parent| parent.iter().next())
-                .and_then(|root| Path::new(root).extension())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
-        })
+        .filter(|file| !file.is_linked() && shareable(file))
         .map(|file| {
             let id = ArchiveFileId::from_digest(&file.object_digest_hex());
             (archive.join(file.path()), cache.archive_file(&id))

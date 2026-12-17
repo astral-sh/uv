@@ -22,7 +22,21 @@ pub fn unzip_and_hash(
     reader: fs_err::File,
     target: &Path,
 ) -> Result<(Vec<HashedFile>, DirhashTree), Error> {
-    crate::dirhash::unzip_and_hash(reader, target)
+    crate::dirhash::unzip_and_hash(reader, target, None)
+}
+
+/// The callback must create an exclusive hardlink to a matching immutable object.
+/// On failure it must leave the destination untouched.
+pub type LinkExtractedFile<'a> = dyn Fn(&HashedFile, &Path) -> bool + Sync + 'a;
+
+/// Like [`unzip_and_hash`], but try linking small files after verifying their
+/// contents. A declined or unsuccessful link falls back to creating a private file.
+pub fn unzip_and_hash_with_links(
+    reader: fs_err::File,
+    target: &Path,
+    link: &LinkExtractedFile<'_>,
+) -> Result<(Vec<HashedFile>, DirhashTree), Error> {
+    crate::dirhash::unzip_and_hash(reader, target, Some(link))
 }
 
 /// Extract the top-level directory from an unpacked archive.

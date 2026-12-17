@@ -115,6 +115,8 @@ where
     blake3_copy_with_buffer(reader, writer, &mut Vec::new()).await
 }
 
+const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Copy and hash bytes with a reusable 64 KiB buffer, allocating it on the first call.
 pub(crate) async fn blake3_copy_with_buffer<R, W>(
     reader: R,
@@ -128,7 +130,7 @@ where
     let mut reader = pin!(reader);
     let mut writer = pin!(writer);
     let mut hasher = blake3::Hasher::new();
-    buffer.resize(1 << 16, 0); // 64 KiB
+    buffer.resize(HASH_BUFFER_SIZE, 0);
     let mut total = 0u64;
     // BLAKE3 is fastest when hashing power-of-two sized buffers. That maximizes the time we spend
     // in the wide SIMD part of the implementation (which wants between 4 and 16 KiB at a time

@@ -6,6 +6,7 @@ use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
+use uv_cache::{ArchiveFileId, Cache, CacheBucket};
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
 use uv_install_wheel::validate_and_heal_record;
@@ -75,9 +76,25 @@ impl WheelExtractor {
     pub(crate) fn extract_seekable(
         self,
         reader: fs_err::File,
+        cache: &Cache,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
         let files = if self.content_addressed {
-            let (files, tree) = uv_extract::unzip_and_hash(reader, self.temp_dir.path())?;
+            let objects = cache.bucket(CacheBucket::Files);
+            let (files, tree) = if objects.is_dir() {
+                uv_extract::unzip_and_hash_with_links(
+                    reader,
+                    self.temp_dir.path(),
+                    &|file, path| {
+                        if !shareable(file) {
+                            return false;
+                        }
+                        let id = ArchiveFileId::from_digest(&file.object_digest_hex());
+                        fs_err::hard_link(objects.join(id), path).is_ok()
+                    },
+                )?
+            } else {
+                uv_extract::unzip_and_hash(reader, self.temp_dir.path())?
+            };
             ExtractedFiles::Hashed(HashedWheel { files, tree })
         } else {
             let files = uv_extract::unzip(reader, self.temp_dir.path())?;
@@ -135,4 +152,23 @@ impl ExtractedWheel {
             .update_file(&record_path, hash)
             .map_err(|err| Error::Extract(record_path, uv_extract::Error::from(err)))
     }
+}
+
+/// Whether a wheel file can be linked to or published in the shared file store.
+pub(crate) fn shareable(file: &HashedFile) -> bool {
+    // Sharing tiny files like empty `__init__.py` files saves little space and can
+    // exhaust the filesystem's hardlink limit.
+    const MIN_FILE_SIZE: u64 = 1024;
+    if file.size() < MIN_FILE_SIZE {
+        return false;
+    }
+
+    // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
+    // Keep the wheel's entire `.dist-info` directory private to the archive.
+    !file
+        .path()
+        .parent()
+        .and_then(|parent| parent.iter().next())
+        .and_then(|root| Path::new(root).extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
 }

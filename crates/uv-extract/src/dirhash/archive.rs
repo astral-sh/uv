@@ -80,6 +80,7 @@ pub struct HashedFile {
     size: u64,
     digest: blake3::Hash,
     executable: bool,
+    linked: bool,
 }
 
 impl HashedFile {
@@ -100,12 +101,22 @@ impl HashedFile {
             size,
             digest,
             executable,
+            linked: false,
         }
     }
 
     /// Return the path of the extracted file within the archive.
     pub fn path(&self) -> &Path {
         self.path.as_path()
+    }
+
+    /// Whether extraction linked this file to an existing shared object.
+    pub fn is_linked(&self) -> bool {
+        self.linked
+    }
+
+    pub(super) fn mark_linked(&mut self) {
+        self.linked = true;
     }
 
     /// Return whether the archive marks this file executable, or it is a Windows executable.
