@@ -16,7 +16,7 @@ use crate::{DownloadTooLarge, FlatIndexError, html};
 use uv_cache::Error as CacheError;
 use uv_distribution_filename::{WheelFilename, WheelFilenameError};
 use uv_distribution_types::{IndexUrl, ProxyIndexError};
-use uv_errors::{Hinted, Hints};
+use uv_errors::{Hinted, Hints, format_bytes};
 use uv_git::GitError;
 use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
@@ -186,6 +186,7 @@ impl Error {
             | ErrorKind::LocalPackageNotFound(_)
             | ErrorKind::LocalIndexNotFound(_)
             | ErrorKind::DownloadTooLarge(..)
+            | ErrorKind::MismatchedContentLength { .. }
             | ErrorKind::MetadataHashMismatch { .. }
             | ErrorKind::MetadataParseError(..)
             | ErrorKind::BadJson { .. }
@@ -500,6 +501,17 @@ pub enum ErrorKind {
 
     #[error("Failed to read metadata: {0}")]
     DownloadTooLarge(SafeUrl, #[source] DownloadTooLarge),
+
+    #[error(
+        "Content-Length mismatch for `{url}`: expected {}, but the server advertised {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
+    )]
+    MismatchedContentLength {
+        url: SafeUrl,
+        expected: u64,
+        actual: u64,
+    },
 
     #[error("{0} isn't available locally, but making network requests to registries was banned")]
     NoIndex(String),

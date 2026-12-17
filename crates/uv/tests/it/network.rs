@@ -1309,6 +1309,46 @@ async fn wheel_metadata_range_not_found() {
     ");
 }
 
+/// The range reader prefetches the end of the wheel, which can include the entire file.
+/// Reject an oversized wheel on HEAD, before requesting any ranges.
+#[cfg(feature = "test-python")]
+#[tokio::test]
+async fn oversized_wheel_metadata_range() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let filename = "build_tag-1.0.0-1-py2.py3-none-any.whl";
+    let index = format!(r#"<a href="/{filename}" data-size="100">{filename}</a>"#);
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path("/build-tag/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(index, "text/html"))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(ACCEPT_RANGES, "bytes")
+                .insert_header(CONTENT_LENGTH, "932"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path(format!("/{filename}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("build-tag==1.0.0")
+        .arg("--index-url").arg(server.uri()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Content-Length mismatch for `http://[LOCALHOST]/build_tag-1.0.0-1-py2.py3-none-any.whl`: expected 100 bytes, but the server advertised 932 bytes
+    ");
+}
+
 /// A timeout while reading the metadata entry should trigger a retry and abort
 /// resolution if it persists, even if uv could skip the index candidate.
 #[cfg(feature = "test-python")]

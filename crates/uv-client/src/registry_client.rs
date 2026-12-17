@@ -1411,6 +1411,18 @@ impl RegistryClient {
                     )
                     .await
                     .map_err(|err| ErrorKind::AsyncHttpRangeReader(url.clone(), err))?;
+                    // The range reader bounds every request by the length from HEAD.
+                    // Check it before prefetching the ZIP directory.
+                    if let Some(expected) = download_limit
+                        && reader.len() > expected
+                    {
+                        return Err(ErrorKind::MismatchedContentLength {
+                            url: url.clone(),
+                            expected,
+                            actual: reader.len(),
+                        }
+                        .into());
+                    }
                     trace!("Getting metadata for `{filename}` by range request");
                     let metadata =
                         wheel_metadata_from_remote_zip(filename, url, &mut reader).await?;
