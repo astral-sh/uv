@@ -37,7 +37,7 @@ pub(crate) const DEFAULT_EXCLUDES: &[&str] = &["__pycache__", "*.pyc", "*.pyo"];
 
 /// No breaking changes were introduced to the uv build backend since these releases, so we can use
 /// the fast path for them too.
-const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30", "0.10.12", "0.11.33", "0.12.24"];
+const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30", "0.10.12", "0.11.33", "0.12.24", "0.13.17"];
 
 fn deserialize_optional_dependencies<'de, D, V>(
     deserializer: D,
@@ -248,11 +248,11 @@ fn parse_import_entry(value: &str, field: &'static str) -> Result<ImportEntry, V
 ///
 /// Active exact pins in the backend requirement and constraints must match the running uv version.
 ///
-/// Example table compatible with uv 0.4.21:
+/// Example table compatible with uv 0.14.0:
 ///
 /// ```toml
 /// [build-system]
-/// requires = ["uv_build>=0.4.15,<0.5.0"]
+/// requires = ["uv_build>=0.14.0,<0.15"]
 /// build-backend = "uv_build"
 /// ```
 pub fn check_direct_build(
@@ -1232,7 +1232,7 @@ impl BuildSystem {
     ///
     /// ```toml
     /// [build-system]
-    /// requires = ["uv_build>=0.4.15,<0.5.0"]
+    /// requires = ["uv_build>=0.14.0,<0.15"]
     /// build-backend = "uv_build"
     /// ```
     fn check_build_system(&self, uv_version: &str, build_kind: BuildKind) -> Vec<String> {
@@ -2240,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn check_direct_build_uv_0_12() {
+    fn check_direct_build_uv_0_13() {
         let temp_dir = TempDir::new().expect("create temporary directory");
         fs_err::write(
             temp_dir.path().join("pyproject.toml"),
@@ -2250,13 +2250,18 @@ mod tests {
                 version = "0.1.0"
 
                 [build-system]
-                requires = ["uv_build>=0.12.0,<0.13"]
+                requires = ["uv_build>=0.13.17,<0.14"]
                 build-backend = "uv_build"
             "#},
         )
         .expect("write project metadata");
-        check_direct_build(temp_dir.path(), "0.13.0", &marker_environment(), [])
-            .expect("uv 0.13 can use its bundled backend for uv_build 0.12 requirements");
+        check_direct_build(
+            temp_dir.path(),
+            uv_version::version(),
+            &marker_environment(),
+            [],
+        )
+        .expect("uv can use its bundled backend for uv_build 0.13 requirements");
     }
 
     #[test]
