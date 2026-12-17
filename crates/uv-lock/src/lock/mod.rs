@@ -985,15 +985,10 @@ impl<'a> LockedDependencyBuilder<'a> {
                 base_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 requested_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 if !dependency.fork_markers.is_empty() {
-                    let dependency_marker = dependency
-                        .fork_markers
-                        .iter()
-                        .fold(MarkerTree::FALSE, |marker, fork_marker| {
-                            marker.or(fork_marker.combined())
-                        });
-                    marker.and(UniversalMarker::from_combined(dependency_marker));
-                    base_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
-                    requested_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
+                    let dependency_marker = dependency.fork_marker();
+                    marker.and(dependency_marker);
+                    base_edge_marker.and(dependency_marker);
+                    requested_edge_marker.and(dependency_marker);
                 }
                 if matches!(dependency.id.source, Source::Registry(_))
                     && candidates.iter().any(|candidate| {
@@ -1801,15 +1796,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         if let Some(marker) = source_requirements.package_markers.get(&package.id) {
             package_marker.and(UniversalMarker::from_combined(marker));
         }
-        if !package.fork_markers.is_empty() {
-            let fork_marker = package
-                .fork_markers
-                .iter()
-                .fold(MarkerTree::FALSE, |fork_marker, marker| {
-                    fork_marker.or(marker.combined())
-                });
-            package_marker.and(UniversalMarker::from_combined(fork_marker));
-        }
+        package_marker.and(package.fork_marker());
         Self {
             lock,
             package,
@@ -7846,6 +7833,18 @@ impl Package {
     /// Return the fork markers for this package, if any.
     pub fn fork_markers(&self) -> &[UniversalMarker] {
         self.fork_markers.as_slice()
+    }
+
+    /// The conditions, including conflicts, under which this package is selected.
+    fn fork_marker(&self) -> UniversalMarker {
+        self.fork_markers
+            .iter()
+            .copied()
+            .reduce(|mut marker, fork| {
+                marker.or(fork);
+                marker
+            })
+            .unwrap_or(UniversalMarker::TRUE)
     }
 
     /// Intersect a root requirement with the forks that contain this package.
