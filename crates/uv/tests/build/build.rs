@@ -2908,7 +2908,7 @@ fn build_fast_path_require_hashes() -> Result<()> {
     Building source distribution...
     error: Failed to build `[WORKSPACE]/test/packages/built-by-uv`
       cause: Failed to resolve requirements from `build-system.requires`
-      cause: No solution found when resolving: `uv-build>=0.8.0, <0.14`
+      cause: No solution found when resolving: `uv-build>=0.8.0, <0.15`
       cause: Hash-checking is required, but no trusted hash was provided for: `uv-build`
     ");
 
