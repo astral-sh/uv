@@ -1720,9 +1720,14 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
+    const MIN_FILE_SIZE: u64 = 1024;
+
     initialize_rayon_once();
     let targets = files
         .par_iter()
+        // Sharing tiny files like empty `__init__.py` files saves little space and can
+        // exhaust the filesystem's hardlink limit.
+        .filter(|file| file.size() >= MIN_FILE_SIZE)
         // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
         // Keep the wheel's entire `.dist-info` directory private to the archive.
         .filter(|file| {
