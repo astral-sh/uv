@@ -680,32 +680,27 @@ pub async fn pip_compile(
                 }
             }
 
-            // If necessary, include the `--no-binary` and `--only-binary` options.
             if include_build_options {
-                match build_options.no_binary() {
-                    NoBinary::None => {}
-                    NoBinary::All => {
-                        writeln!(writer, "--no-binary :all:")?;
+                // pip clears earlier exceptions when it reads `:all:`, so emit global
+                // restrictions before any package names.
+                if let NoBinary::All = build_options.no_binary() {
+                    writeln!(writer, "--no-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                if let NoBuild::All = build_options.no_build() {
+                    writeln!(writer, "--only-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                if let NoBinary::Packages(packages) = build_options.no_binary() {
+                    for package in packages {
+                        writeln!(writer, "--no-binary {package}")?;
                         wrote_preamble = true;
-                    }
-                    NoBinary::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--no-binary {package}")?;
-                            wrote_preamble = true;
-                        }
                     }
                 }
-                match build_options.no_build() {
-                    NoBuild::None => {}
-                    NoBuild::All => {
-                        writeln!(writer, "--only-binary :all:")?;
+                if let NoBuild::Packages(packages) = build_options.no_build() {
+                    for package in packages {
+                        writeln!(writer, "--only-binary {package}")?;
                         wrote_preamble = true;
-                    }
-                    NoBuild::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--only-binary {package}")?;
-                            wrote_preamble = true;
-                        }
                     }
                 }
             }
