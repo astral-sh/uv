@@ -497,6 +497,17 @@ fn move_folder_recorded(
     site_packages: &Path,
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
+    // Index only the subtree we relocate. Scanning the entire RECORD for every file
+    // is quadratic for wheels that ship many files in .data.
+    let prefix = src_dir
+        .strip_prefix(site_packages)
+        .expect("prefix must not change");
+    let mut entries = FxHashMap::default();
+    for entry in record {
+        if let Ok(relative) = Path::new(&entry.path).strip_prefix(prefix) {
+            entries.entry(relative.to_path_buf()).or_insert(entry);
+        }
+    }
     let mut rename_or_copy = RenameOrCopy::default();
     for entry in WalkDir::new(src_dir) {
         let entry = entry?;
@@ -506,31 +517,23 @@ fn move_folder_recorded(
         let relative_to_data = src
             .strip_prefix(src_dir)
             .expect("walkdir prefix must not change");
-        // This is the path stored in RECORD
-        // e.g. for data it's with .data/data/
-        let relative_to_site_packages = src
-            .strip_prefix(site_packages)
-            .expect("prefix must not change");
         let target = dest_dir.join(relative_to_data);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else if entry.depth() == 0 {
             // The root maps to the destination directory itself. Copying a file there would
             // stage it in the destination's parent, potentially outside the environment.
-            return Err(FormatError::WheelDataNotDirectory(
-                relative_to_site_packages.to_path_buf(),
-            )
-            .into());
+            return Err(FormatError::WheelDataNotDirectory(prefix.to_path_buf()).into());
         } else {
             validate_data_script_destination(&target, scripts)?;
             rename_or_copy.rename_or_copy(src, &target)?;
-            let entry = record
-                .iter_mut()
-                .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
-                .ok_or_else(|| FormatError::RecordFile {
-                    relative: relative_to_site_packages.to_path_buf(),
-                    absolute: src.to_path_buf(),
-                })?;
+            let entry =
+                entries
+                    .remove(relative_to_data)
+                    .ok_or_else(|| FormatError::RecordFile {
+                        relative: prefix.join(relative_to_data),
+                        absolute: src.to_path_buf(),
+                    })?;
             entry.path = relative_to(&target, site_packages)?
                 .portable_display()
                 .to_string();
