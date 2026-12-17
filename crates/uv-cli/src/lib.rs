@@ -32,7 +32,7 @@ use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::{PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
-use uv_settings::{PythonInstallMirrors, TlsCaStore};
+use uv_settings::{BuildPackageList, PythonInstallMirrors, TlsCaStore};
 use uv_static::EnvVars;
 use uv_torch::TorchMode;
 use uv_warnings::warn_user_once;
@@ -6813,13 +6813,16 @@ pub struct BuildOptionsArgs {
     /// Don't build source distributions for a specific package [env: `UV_NO_BUILD_PACKAGE`=]
     ///
     /// First-party packages, such as projects in the workspace, will still be built.
+    ///
+    /// Package names extend the lists from the environment and configuration. Use `:none:` to
+    /// clear those lists and any package names given earlier on the command line.
     #[arg(
         long,
         help_heading = "Build options",
         value_delimiter = ' ',
         value_hint = ValueHint::Other,
     )]
-    no_build_package: Vec<PackageName>,
+    no_build_package: Vec<BuildPackageList>,
 
     /// Don't install pre-built wheels.
     ///
@@ -6843,13 +6846,16 @@ pub struct BuildOptionsArgs {
     binary: bool,
 
     /// Don't install pre-built wheels for a specific package [env: `UV_NO_BINARY_PACKAGE`=]
+    ///
+    /// Package names extend the lists from the environment and configuration. Use `:none:` to
+    /// clear those lists and any package names given earlier on the command line.
     #[arg(
         long,
         help_heading = "Build options",
         value_delimiter = ' ',
         value_hint = ValueHint::Other,
     )]
-    no_binary_package: Vec<PackageName>,
+    no_binary_package: Vec<BuildPackageList>,
 
     /// Require hashes for all build dependencies.
     ///
