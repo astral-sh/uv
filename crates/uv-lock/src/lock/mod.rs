@@ -9522,7 +9522,10 @@ impl Wheel {
                     debug!(
                         "Skipping `{}` because `{}` has no entry for variant label `{label}`",
                         wheel.filename,
-                        metadata.location.raw_filename()
+                        VariantsJsonFilename {
+                            name: wheel.filename.name.clone(),
+                            version: wheel.filename.version.clone(),
+                        }
                     );
                     return false;
                 }
