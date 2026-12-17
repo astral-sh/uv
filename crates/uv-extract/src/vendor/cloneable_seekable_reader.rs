@@ -99,10 +99,15 @@ impl CloneableSeekableReader {
 
 impl Read for CloneableSeekableReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.buffered_len() > 0 {
-            let amount = buf.len().min(self.buffered_len());
-            buf[..amount]
-                .copy_from_slice(&self.buffer[self.buffer_position..self.buffer_position + amount]);
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // ZIP headers arrive as a sequence of small reads. Share read-ahead with
+        // the decompressor, but let large reads bypass an empty buffer.
+        if self.buffered_len() > 0 || buf.len() < BUFFER_SIZE {
+            let available = self.fill_buf()?;
+            let amount = buf.len().min(available.len());
+            buf[..amount].copy_from_slice(&available[..amount]);
             self.consume_buffer(amount);
             return Ok(amount);
         }
@@ -140,8 +145,15 @@ impl Seek for CloneableSeekableReader {
                 }
             }
         };
-        self.pos = new_pos;
-        self.clear_buffer();
+        // The next ZIP entry often starts within the unread portion of this buffer.
+        if let Some(skip) = new_pos.checked_sub(self.pos)
+            && skip < self.buffered_len() as u64
+        {
+            self.consume_buffer(usize::try_from(skip).expect("skip fits in the buffer"));
+        } else {
+            self.pos = new_pos;
+            self.clear_buffer();
+        }
         Ok(new_pos)
     }
 }
@@ -239,7 +251,8 @@ mod test {
         let mut reader = CloneableSeekableReader::new(fs_err::File::open(path)?);
 
         assert_eq!(reader.fill_buf()?, &contents[..BUFFER_SIZE]);
-        reader.consume(13);
+        reader.seek(SeekFrom::Start(13))?;
+        assert_eq!(reader.fill_buf()?, &contents[13..BUFFER_SIZE]);
         let mut cloned = reader.clone();
 
         // A clone starts at the consumed position, not the end of the read-ahead buffer.
@@ -259,7 +272,7 @@ mod test {
         reader.read_to_end(&mut remainder)?;
         assert_eq!(remainder, contents[20..]);
 
-        // Seeking discards the old buffer, including when the next read reaches EOF.
+        // Seeking beyond the buffer discards it, including when the next read reaches EOF.
         cloned.seek(SeekFrom::End(-7))?;
         assert_eq!(cloned.fill_buf()?, &contents[contents.len() - 7..]);
         cloned.consume(7);
