@@ -145,7 +145,7 @@ impl Hinted for NoSystemCertificates {
             }
         };
         Hints::from(format!(
-            "{install_hint} To trust bundled Mozilla roots, use `--tls-ca-store bundled`."
+            "{install_hint} To use bundled Mozilla roots instead, use `--tls-ca-store bundled`."
         ))
     }
 }

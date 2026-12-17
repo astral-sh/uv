@@ -1001,7 +1001,7 @@ async fn test_empty_system_certs_hint() -> Result<()> {
         };
         // The package installation advice depends on the test host's os-release file.
         assert!(
-            hint.ends_with("To trust bundled Mozilla roots, use `--tls-ca-store bundled`."),
+            hint.ends_with("To use bundled Mozilla roots instead, use `--tls-ca-store bundled`."),
             "missing the bundled certificate alternative in {hint:?}"
         );
 
