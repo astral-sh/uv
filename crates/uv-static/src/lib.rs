@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use thiserror::Error;
 
-/// The implementation used to read and write tar archives.
+/// The implementation used to read tar archives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TarBackend {
     #[default]

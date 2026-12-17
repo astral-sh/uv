@@ -13,21 +13,17 @@ use futures::io::AllowStdIo;
 use globset::{Glob, GlobSet};
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
-use std::io;
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use tar_codec::{ArchiveBuilder as _, Builder, EntryMetadata, FilePayload, TarEncoder};
 use tokio::io::AsyncWrite;
-use tokio_tar::{EntryType, Header};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::{debug, trace};
 use uv_distribution_filename::{SourceDistExtension, SourceDistFilename};
 use uv_fs::{Simplified, normalize_path};
 use uv_globfilter::{GlobDirFilter, PortableGlobParser};
 use uv_pypi_types::BuildKind;
-use uv_static::TarBackend;
 use uv_warnings::warn_user_once;
 use walkdir::WalkDir;
 
@@ -37,7 +33,6 @@ pub fn build_source_dist(
     source_dist_directory: &Path,
     uv_version: &str,
     show_warnings: bool,
-    tar_backend: TarBackend,
 ) -> Result<SourceDistFilename, Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
     let filename = SourceDistFilename {
@@ -53,24 +48,11 @@ pub fn build_source_dist(
 
     let temp_file = uv_fs::tempfile_in(source_dist_directory)?;
     let mut gzip = GzEncoder::new(temp_file.as_file(), Compression::default());
-    match tar_backend {
-        TarBackend::TarCodec => {
-            let writer = TarCodecWriter {
-                path: &source_dist_path,
-                tar: TarEncoder::new(AllowStdIo::new(&mut gzip).compat_write()).builder(),
-            };
-            write_source_dist(source_tree, writer, uv_version, show_warnings)?;
-        }
-        TarBackend::TokioTar => {
-            let writer = TokioTarWriter {
-                path: &source_dist_path,
-                tar: tokio_tar::Builder::new_non_terminated(
-                    AllowStdIo::new(NoFlush(&mut gzip)).compat_write(),
-                ),
-            };
-            write_source_dist(source_tree, writer, uv_version, show_warnings)?;
-        }
-    }
+    let writer = TarCodecWriter {
+        path: &source_dist_path,
+        tar: TarEncoder::new(AllowStdIo::new(&mut gzip).compat_write()).builder(),
+    };
+    write_source_dist(source_tree, writer, uv_version, show_warnings)?;
     gzip.finish()
         .map_err(|err| Error::GzipWrite(source_dist_path.clone(), err))?;
     temp_file
@@ -377,26 +359,6 @@ fn write_source_dist(
     Ok(filename)
 }
 
-struct NoFlush<W>(W);
-
-impl<W: Write> Write for NoFlush<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        // tokio-tar flushes after each entry. Forwarding those flushes to gzip
-        // would insert extra DEFLATE blocks and change the sdist checksum.
-        // The caller finishes gzip after closing the tar archive.
-        Ok(())
-    }
-}
-
-struct TokioTarWriter<'a, W: AsyncWrite + Unpin + Send> {
-    path: &'a Path,
-    tar: tokio_tar::Builder<W>,
-}
-
 struct TarCodecWriter<'a, W> {
     path: &'a Path,
     tar: Builder<TarEncoder<W>>,
@@ -425,63 +387,6 @@ fn normalize_toml10_datetimes(value: &mut toml::Value) {
         | toml::Value::Integer(_)
         | toml::Value::Float(_)
         | toml::Value::Boolean(_) => {}
-    }
-}
-
-impl<W: AsyncWrite + Unpin + Send> DirectoryWriter for TokioTarWriter<'_, W> {
-    fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        let mut header = Header::new_gnu();
-        // Work around bug in Python's std tar module
-        // https://github.com/python/cpython/issues/141707
-        // https://github.com/astral-sh/uv/pull/17043#issuecomment-3636841022
-        header.set_entry_type(EntryType::Regular);
-        header.set_size(bytes.len() as u64);
-        // Reasonable default to avoid 0o000 permissions, the user's umask will be applied on
-        // unpacking.
-        header.set_mode(0o644);
-        block_on(self.tar.append_data(&mut header, path, bytes))
-            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
-        Ok(())
-    }
-
-    fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
-        let metadata = fs_err::metadata(file)?;
-        let mut header = Header::new_gnu();
-        // Work around bug in Python's std tar module
-        // https://github.com/python/cpython/issues/141707
-        // https://github.com/astral-sh/uv/pull/17043#issuecomment-3636841022
-        header.set_entry_type(EntryType::Regular);
-        // Preserve the executable bit, especially for scripts
-        #[cfg(unix)]
-        let executable_bit = metadata.permissions().mode() & 0o111 != 0;
-        // Windows has no executable bit
-        #[cfg(not(unix))]
-        let executable_bit = false;
-
-        header.set_mode(if executable_bit { 0o755 } else { 0o644 });
-        header.set_size(metadata.len());
-        let reader = AllowStdIo::new(File::open(file)?).compat();
-        block_on(self.tar.append_data(&mut header, path, reader))
-            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
-        Ok(())
-    }
-
-    fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
-        let mut header = Header::new_gnu();
-        // Directories are always executable, which means they can be listed.
-        header.set_mode(0o755);
-        header.set_entry_type(EntryType::Directory);
-        header.set_size(0);
-        block_on(
-            self.tar
-                .append_data(&mut header, directory, tokio::io::empty()),
-        )
-        .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
-        Ok(())
-    }
-
-    fn close(mut self, _dist_info_dir: &str) -> Result<(), Error> {
-        block_on(self.tar.finish()).map_err(|err| Error::TarWrite(self.path.to_owned(), err))
     }
 }
 

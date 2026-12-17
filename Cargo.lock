@@ -5934,7 +5934,6 @@ name = "uv-build-backend"
 version = "0.0.109"
 dependencies = [
  "anstream",
- "astral-tokio-tar",
  "astral-version-ranges",
  "astral_async_zip",
  "base64 0.23.1",
@@ -5975,7 +5974,6 @@ dependencies = [
  "uv-platform-tags",
  "uv-preview",
  "uv-pypi-types",
- "uv-static",
  "uv-toml",
  "uv-version",
  "uv-warnings",

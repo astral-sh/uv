@@ -704,7 +704,6 @@ impl BuildContext for BuildDispatch<'_> {
         debug!("Performing direct build for {identifier}");
 
         let output_dir = output_dir.to_path_buf();
-        let tar_backend = self.tar_backend;
         let filename = tokio::task::spawn_blocking(move || -> Result<_, BuildBackendError> {
             let filename = match build_kind {
                 BuildKind::Wheel => {
@@ -723,7 +722,6 @@ impl BuildContext for BuildDispatch<'_> {
                         &output_dir,
                         uv_version::version(),
                         sources.is_none(),
-                        tar_backend,
                     )?;
                     DistFilename::SourceDistFilename(source_dist)
                 }
