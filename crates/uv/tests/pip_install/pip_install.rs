@@ -30,7 +30,7 @@ use wiremock::{
 };
 
 use uv_cache::CacheBucket;
-use uv_extract::dirhash::{DirectoryDigest, dirhash_path};
+use uv_extract::dirhash::{ArchiveDigest, dirhash_path};
 use uv_fs::{PortablePath, Simplified};
 use uv_install_wheel::validate_and_heal_record;
 use uv_python_interpreter::PyVenvConfiguration;
@@ -19972,7 +19972,7 @@ fn handle_record_mismatches() -> Result<()> {
     let extracted = context.temp_dir.join("foo-extracted");
     let (hashed_files, unhealed_tree) =
         uv_extract::unzip_and_hash(File::open(&repacked_wheel)?, &extracted)?;
-    let unhealed_digest = DirectoryDigest::from_archive(unhealed_tree.hash(), &hashed_files);
+    let unhealed_digest = ArchiveDigest::new(unhealed_tree.hash(), &hashed_files);
     assert!(
         validate_and_heal_record(
             &extracted,
@@ -19982,7 +19982,7 @@ fn handle_record_mismatches() -> Result<()> {
         .is_some()
     );
     // The replacement RECORD is a new file, leaving no executables in this wheel.
-    let healed_digest = DirectoryDigest::from_archive(dirhash_path(&extracted)?, &[]);
+    let healed_digest = ArchiveDigest::new(dirhash_path(&extracted)?, &[]);
     assert_ne!(unhealed_digest, healed_digest);
 
     uv_snapshot!(context.filters(), context.pip_install()
