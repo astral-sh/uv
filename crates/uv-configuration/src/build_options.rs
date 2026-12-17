@@ -81,28 +81,6 @@ impl BuildOptions {
         self.no_build.all && !self.no_binary.packages.contains(package_name)
     }
 
-    /// Does this policy permit every distribution allowed by `other`?
-    pub fn allows_all(&self, other: &Self) -> bool {
-        // Packages named by neither policy follow the global defaults.
-        if (self.no_build.all && !other.no_build.all)
-            || (self.no_binary.all && !other.no_binary.all)
-        {
-            return false;
-        }
-
-        // A named rule can also be an exception to the opposite default.
-        self.no_build
-            .packages
-            .iter()
-            .chain(&self.no_binary.packages)
-            .chain(&other.no_build.packages)
-            .chain(&other.no_binary.packages)
-            .all(|name| {
-                (!self.no_build_package(name) || other.no_build_package(name))
-                    && (!self.no_binary_package(name) || other.no_binary_package(name))
-            })
-    }
-
     pub fn no_build_requirement(&self, package_name: Option<&PackageName>) -> bool {
         match package_name {
             Some(name) => self.no_build_package(name),
@@ -332,25 +310,6 @@ mod tests {
     use anyhow::Error;
 
     use super::*;
-
-    #[test]
-    fn compare_build_policies() -> Result<(), Error> {
-        let a = PackageName::from_str("a")?;
-        let no_build = BuildOptions::new(NoBinary::default(), NoBuild::all());
-        let exception = BuildOptions::from_args(None, vec![a.clone()], Some(true), vec![]);
-        let conflict = BuildOptions::from_args(None, vec![a.clone()], Some(true), vec![a]);
-
-        // An exception permits building `a` but also forbids its wheels.
-        assert!(!no_build.allows_all(&exception));
-        assert!(!exception.allows_all(&no_build));
-        assert!(no_build.allows_all(&conflict));
-        assert!(exception.allows_all(&conflict));
-        assert!(!conflict.allows_all(&no_build));
-        assert!(!conflict.allows_all(&exception));
-        assert!(BuildOptions::default().allows_all(&exception));
-        assert!(!no_build.allows_all(&BuildOptions::default()));
-        Ok(())
-    }
 
     #[test]
     fn conflicting_global_defaults() -> Result<(), Error> {

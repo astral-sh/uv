@@ -22,9 +22,8 @@ use uv_configuration::{
 };
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    IndexCapabilities, IndexUrl, InstalledDist, InstalledDistKind, Name,
-    NameRequirementSpecification, Requirement, RequirementSource, UnresolvedRequirement,
-    UnresolvedRequirementSpecification,
+    IndexCapabilities, IndexUrl, InstalledDist, Name, NameRequirementSpecification, Requirement,
+    RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
@@ -752,9 +751,7 @@ fn reusable_site_packages(
     requirement: &Requirement,
     options: ToolOptions,
 ) -> anyhow::Result<Option<SitePackages>> {
-    let (options, build) = options.split_package_options();
-    let (saved, saved_build) = receipt.options().clone().split_package_options();
-    if options != saved {
+    if options.into_reuse_options() != receipt.options().clone().into_reuse_options() {
         return Ok(None);
     }
 
@@ -768,59 +765,7 @@ fn reusable_site_packages(
         Err(_) => return Ok(None),
     };
 
-    // A no-op upgrade can turn an exception to a global ban into a conflict.
-    // We can't inspect isolated build dependencies after installation, so
-    // only reuse the build if the request allows both formats for those names.
-    let unresolved_conflict = receipt
-        .options()
-        .overlapping_build_rules()
-        .iter()
-        .any(|name| build.no_build_package(name) || build.no_binary_package(name));
-    let can_reuse_builds = !unresolved_conflict && build.allows_all(&saved_build);
-
-    let compatible = packages.iter().all(|dist| {
-        let name = dist.name();
-        if dist.is_prebuilt_wheel() {
-            return !build.no_binary_package(name);
-        }
-
-        if !can_reuse_builds {
-            return false;
-        }
-        // `--no-build` permits editable installs and cached wheels built from source.
-        // Without a build record, a receipt that forbids both formats can't tell
-        // us which artifact an older installer left in place.
-        if dist.build_info().is_none()
-            && saved_build.no_build_package(name)
-            && saved_build.no_binary_package(name)
-        {
-            return !build.no_build_package(name) && !build.no_binary_package(name);
-        }
-        true
-    });
-    if compatible {
-        return Ok(Some(packages));
-    }
-
-    if !requirement.source.is_empty() {
-        return Ok(None);
-    }
-
-    // Resolving a bare name can run an unrelated package. A project source
-    // or override can supply a URL even when the receipt names a registry
-    // requirement, so check both the receipt and the installed distribution.
-    if let Some(requested) = receipt.requirements().first()
-        && matches!(requested.source, RequirementSource::Registry { .. })
-        && let [installed] = packages.get_packages(&requirement.name).as_slice()
-        && matches!(installed.kind, InstalledDistKind::Registry(_))
-    {
-        return Ok(None);
-    }
-
-    bail!(
-        "Cannot reuse the installed tool `{}` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name",
-        requirement.name
-    )
+    Ok(Some(packages))
 }
 
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.
