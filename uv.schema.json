@@ -2315,7 +2315,8 @@
             "http2-keep-alive",
             "proxy-index",
             "pypi-attestations",
-            "local-date-exclude-newer"
+            "local-date-exclude-newer",
+            "system-certs-default"
           ]
         },
         {

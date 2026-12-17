@@ -805,6 +805,15 @@ pub enum TlsCaStores {
 }
 
 impl TlsCaStores {
+    /// Choose the default store when the user has not selected one.
+    pub fn default_for_platform(preview: Preview) -> Self {
+        if cfg!(target_os = "linux") && preview.is_enabled(PreviewFeature::SystemCertsDefault) {
+            Self::System
+        } else {
+            Self::Bundled
+        }
+    }
+
     /// The `system-certs` setting selects exactly one store.
     pub const fn from_system_certs(system_certs: bool) -> Self {
         if system_certs {

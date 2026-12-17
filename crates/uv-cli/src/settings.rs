@@ -108,8 +108,14 @@ impl GlobalSettings {
         environment: &EnvironmentOptions,
         custom_certificate_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let network_settings =
-            NetworkSettings::resolve(args, workspace, environment, custom_certificate_file)?;
+        let preview = resolve_preview(args, workspace, environment)?;
+        let network_settings = NetworkSettings::resolve(
+            args,
+            workspace,
+            environment,
+            preview,
+            custom_certificate_file,
+        )?;
         let python_preference = resolve_python_preference(args, workspace, environment)?;
         let color = resolve_color(args);
         Ok(Self {
@@ -145,7 +151,7 @@ impl GlobalSettings {
                     .unwrap_or(Concurrency::DEFAULT_CACHE_READS),
             ),
             show_settings: args.show_settings,
-            preview: resolve_preview(args, workspace, environment)?,
+            preview,
             python_preference,
             python_arch: environment.python_arch,
             python_downloads: flag(
@@ -299,6 +305,7 @@ impl NetworkSettings {
         args: &GlobalArgs,
         workspace: Option<&FilesystemOptions>,
         environment: &EnvironmentOptions,
+        preview: Preview,
         custom_certificate_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
         // Resolve offline flag from CLI, environment variable, and workspace config.
@@ -329,8 +336,13 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        let certificates =
-            CertificateSettings::resolve(args, workspace, environment, custom_certificate_file)?;
+        let certificates = CertificateSettings::resolve(
+            args,
+            workspace,
+            environment,
+            preview,
+            custom_certificate_file,
+        )?;
 
         let allow_insecure_host = args
             .allow_insecure_host
@@ -399,9 +411,10 @@ impl CertificateSettings {
         args: &GlobalArgs,
         workspace: Option<&FilesystemOptions>,
         environment: &EnvironmentOptions,
+        preview: Preview,
         custom_certificate_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let stores = resolve_tls_ca_stores(args, workspace, environment)?;
+        let stores = resolve_tls_ca_stores(args, workspace, environment, preview)?;
         let custom = custom_certificate_file
             .map(Certificates::from_file)
             .transpose()?
@@ -415,6 +428,7 @@ fn resolve_tls_ca_stores(
     args: &GlobalArgs,
     workspace: Option<&FilesystemOptions>,
     environment: &EnvironmentOptions,
+    preview: Preview,
 ) -> anyhow::Result<TlsCaStores> {
     let configured = workspace.and_then(|workspace| workspace.globals.tls.resolve());
 
@@ -438,7 +452,7 @@ fn resolve_tls_ca_stores(
     Ok(environment
         .tls_ca_stores()?
         .or(configured)
-        .unwrap_or(TlsCaStores::Bundled))
+        .unwrap_or_else(|| TlsCaStores::default_for_platform(preview)))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.

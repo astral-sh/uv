@@ -20,6 +20,11 @@ uv supports the following X.509 certificate signature algorithms:
 A certificate authority (CA) store contains the root certificates that uv trusts when verifying
 a server's TLS certificate. By default, uv uses a bundled set of Mozilla root certificates.
 
+!!! note
+
+    Use the [`system-certs-default`](../preview.md#system-certs-default) preview feature to
+    try the system store by default on Linux.
+
 To choose which stores uv trusts, use
 [`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store), set
 [`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store), or configure
