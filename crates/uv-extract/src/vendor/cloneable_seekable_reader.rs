@@ -99,15 +99,10 @@ impl CloneableSeekableReader {
 
 impl Read for CloneableSeekableReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        // ZIP headers arrive as a sequence of small reads. Share read-ahead with
-        // the decompressor, but let large reads bypass an empty buffer.
-        if self.buffered_len() > 0 || buf.len() < BUFFER_SIZE {
-            let available = self.fill_buf()?;
-            let amount = buf.len().min(available.len());
-            buf[..amount].copy_from_slice(&available[..amount]);
+        if self.buffered_len() > 0 {
+            let amount = buf.len().min(self.buffered_len());
+            buf[..amount]
+                .copy_from_slice(&self.buffer[self.buffer_position..self.buffer_position + amount]);
             self.consume_buffer(amount);
             return Ok(amount);
         }
@@ -256,13 +251,21 @@ mod test {
         let mut cloned = reader.clone();
 
         // A clone starts at the consumed position, not the end of the read-ahead buffer.
+        assert_eq!(cloned.fill_buf()?, &contents[13..BUFFER_SIZE + 13]);
         let mut output = [0; 7];
         cloned.read_exact(&mut output)?;
         assert_eq!(output, contents[13..20]);
         reader.read_exact(&mut output)?;
         assert_eq!(output, contents[13..20]);
 
-        // Filling a clone's buffer must not disturb the original reader's next refill.
+        // Just inside the clone's buffer, the last ten bytes are still available.
+        cloned.seek(SeekFrom::Start((BUFFER_SIZE + 3) as u64))?;
+        assert_eq!(
+            cloned.fill_buf()?,
+            &contents[BUFFER_SIZE + 3..BUFFER_SIZE + 13]
+        );
+
+        // At the boundary, refilling the clone must not disturb the original reader.
         cloned.seek(SeekFrom::Start((BUFFER_SIZE + 13) as u64))?;
         assert_eq!(
             cloned.fill_buf()?,
