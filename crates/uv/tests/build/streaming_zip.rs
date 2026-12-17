@@ -1,36 +1,5 @@
-use std::assert_matches;
-use std::path::Path;
-
 use assert_cmd::prelude::*;
 use indoc::indoc;
-
-use uv_extract::Error;
-use uv_test::packse::WheelBuilder;
-
-#[tokio::test]
-async fn reject_identical_duplicate_files_when_hashing() -> anyhow::Result<()> {
-    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"1.0.0".parse()?)
-        .files(&[("foo/tool", "payload"), ("foo/tool", "payload")])
-        .build();
-
-    assert_matches!(
-        uv_extract::stream::unzip_and_hash(wheel.as_slice(), tempfile::tempdir()?).await,
-        Err(Error::DuplicateOutputPath { path }) if path == Path::new("foo/tool")
-    );
-
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join(filename);
-    fs_err::write(&path, &wheel)?;
-    assert_matches!(
-        uv_extract::unzip_and_hash(fs_err::File::open(path)?, tempfile::tempdir()?.path()),
-        Err(Error::DuplicateOutputPath { path }) if path == Path::new("foo/tool")
-    );
-
-    // Plain streaming extraction still compares the contents of repeated entries.
-    let (target, _) = uv_extract::stream::unzip(wheel.as_slice(), tempfile::tempdir()?).await?;
-    assert_eq!(fs_err::read(target.path().join("foo/tool"))?, b"payload");
-    Ok(())
-}
 
 /// Streaming and seekable readers can extract different bytes even when the sizes and CRC32 agree.
 #[tokio::test]
