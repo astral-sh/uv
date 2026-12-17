@@ -160,6 +160,15 @@ impl ExtrasSpecificationInner {
         all_names.filter(move |name| self.contains(name))
     }
 
+    /// Returns `true` if any flag to include or exclude extras was supplied.
+    ///
+    /// This includes flags like `--all-extras`. Project defaults alone do not count.
+    pub fn has_explicit_selection(&self) -> bool {
+        self.history.all_extras
+            || self.history.no_default_extras
+            || self.explicit_names().next().is_some()
+    }
+
     /// Iterate over all groups the user explicitly asked for on the CLI
     pub fn explicit_names(&self) -> impl Iterator<Item = &ExtraName> {
         let ExtrasSpecificationHistory {
@@ -286,5 +295,32 @@ impl IncludeExtras {
 impl Default for IncludeExtras {
     fn default() -> Self {
         Self::Some(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_selection_ignores_default_extras() {
+        let defaults = ExtrasSpecification::default().with_defaults(DefaultExtras::All);
+        assert!(!defaults.has_explicit_selection());
+        assert!(ExtrasSpecification::from_all_extras().has_explicit_selection());
+    }
+
+    #[test]
+    fn explicit_selection_includes_exclusions() {
+        let no_extra = ExtrasSpecification::from_history(ExtrasSpecificationHistory {
+            no_extra: vec!["pdf".parse().expect("valid extra name")],
+            ..Default::default()
+        });
+        assert!(no_extra.has_explicit_selection());
+
+        let no_defaults = ExtrasSpecification::from_history(ExtrasSpecificationHistory {
+            no_default_extras: true,
+            ..Default::default()
+        });
+        assert!(no_defaults.has_explicit_selection());
     }
 }
