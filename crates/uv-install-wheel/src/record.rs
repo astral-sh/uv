@@ -41,12 +41,12 @@ pub fn read_record_into_iter(
     record: impl Read,
 ) -> impl Iterator<Item = Result<RecordEntry, Error>> {
     record_entries(record).map(|entry| {
-        let entry = entry?;
-        Ok(RecordEntry {
-            // Some wheels list the archive member `pkg/file.py` as `/pkg/file.py` in `RECORD`.
-            path: entry.path.trim_start_matches('/').to_string(),
-            ..entry
-        })
+        let mut entry = entry?;
+        // Some wheels list the archive member `pkg/file.py` as `/pkg/file.py` in `RECORD`.
+        if entry.path.starts_with('/') {
+            entry.path = entry.path.trim_start_matches('/').to_owned();
+        }
+        Ok(entry)
     })
 }
 
@@ -114,7 +114,7 @@ mod tests {
     fn record_with_absolute_paths() {
         let record: &str = indoc! {"
             /selenium/__init__.py,sha256=l8nEsTP4D2dZVula_p4ZuCe8AGnxOq7MxMeAWNvR0Qc,811
-            /selenium/common/exceptions.py,sha256=oZx2PS-g1gYLqJA_oqzE4Rq4ngplqlwwRBZDofiqni0,9309
+            //selenium/common/exceptions.py,sha256=oZx2PS-g1gYLqJA_oqzE4Rq4ngplqlwwRBZDofiqni0,9309
             selenium-4.1.0.dist-info/METADATA,sha256=jqvBEwtJJ2zh6CljTfTXmpF1aiFs-gvOVikxGbVyX40,6468
             selenium-4.1.0.dist-info/RECORD,,
         "};

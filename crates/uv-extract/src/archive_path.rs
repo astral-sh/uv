@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, validate_archive_member_name};
@@ -54,6 +55,17 @@ impl SanitizedArchivePath {
     /// Return the normalized path.
     pub(crate) fn as_path(&self) -> &Path {
         &self.0
+    }
+
+    /// Format the normalized path with forward slashes for directory and executable hashes.
+    pub(crate) fn to_slash_lossy(&self) -> Cow<'_, str> {
+        // Repeated separators and dot components are already resolved.
+        let path = self.0.to_string_lossy();
+        if cfg!(windows) && path.contains('\\') {
+            Cow::Owned(path.replace('\\', "/"))
+        } else {
+            path
+        }
     }
 
     /// Return the normalized path as a [`PathBuf`].
