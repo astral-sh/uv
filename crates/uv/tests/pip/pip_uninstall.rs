@@ -353,6 +353,41 @@ fn uninstall_egg_info() -> Result<()> {
     Ok(())
 }
 
+/// Shared parents need cleanup even if RECORD only lists files in their children.
+#[test]
+fn uninstall_nested_directories() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let site_packages = ChildPath::new(context.site_packages());
+    let dist_info = site_packages.child("demo-1.0.dist-info");
+    dist_info.child("METADATA").write_str(indoc! {"
+        Metadata-Version: 2.1
+        Name: demo
+        Version: 1.0
+    "})?;
+    dist_info.child("RECORD").write_str(indoc! {"
+        namespace/demo/a/module.py,,
+        namespace/demo/b/module.py,,
+        demo-1.0.dist-info/METADATA,,
+        demo-1.0.dist-info/RECORD,,
+    "})?;
+    let namespace = site_packages.child("namespace");
+    namespace.child("demo/a/module.py").touch()?;
+    namespace.child("demo/b/module.py").touch()?;
+    namespace.child("demo/__pycache__/module.pyc").touch()?;
+    namespace.child("other.py").touch()?;
+
+    uv_snapshot!(context.filters(), context.pip_uninstall().arg("demo"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Uninstalled 1 package in [TIME]
+     - demo==1.0
+    ");
+
+    assert!(!namespace.child("demo").exists());
+    assert!(namespace.child("other.py").exists());
+    Ok(())
+}
+
 /// Refuse to uninstall a versionless `.egg-info` file without the metadata required to do so safely.
 #[test]
 fn uninstall_versionless_egg_info_file() -> Result<()> {
