@@ -231,7 +231,8 @@ pub async fn pip_install(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
         report_interpreter(&installation, true, printer)?;
         PythonEnvironment::from_interpreter(installation.into_interpreter())
     } else {

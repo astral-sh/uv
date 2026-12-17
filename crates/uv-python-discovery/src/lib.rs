@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
+use uv_command_support::UvError;
 use uv_fs::Simplified;
 use uv_python_interpreter::PythonEnvironmentError;
 use uv_python_types::PythonRequest;
@@ -179,7 +180,39 @@ impl uv_errors::Hinted for Error {
     }
 }
 
+impl From<Error> for UvError {
+    fn from(error: Error) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
+        }
+    }
+}
+
 impl Error {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::ClientBuild(error) => error.is_user_failure(),
+            Self::Download(uv_python_managed::downloads::Error::ClientBuild(error)) => {
+                error.is_user_failure()
+            }
+            Self::Io(_)
+            | Self::VirtualEnv(_)
+            | Self::Query(_)
+            | Self::Discovery(_)
+            | Self::ManagedPython(_)
+            | Self::Download(_)
+            | Self::KeyError(_)
+            | Self::MissingPython(..)
+            | Self::MissingEnvironment(_)
+            | Self::InvalidEnvironment(_)
+            | Self::RecordProjectEnvironment(..)
+            | Self::RetryParsing(_) => false,
+        }
+    }
+
     fn with_hint(self, hint: MissingPythonHint) -> Self {
         match self {
             Self::MissingPython(err, _) => Self::MissingPython(err, Some(Box::new(hint))),

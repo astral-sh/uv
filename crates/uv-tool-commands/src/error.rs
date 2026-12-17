@@ -66,7 +66,7 @@ impl From<ToolError> for UvError {
             ToolError::ReadRequirements(error) | ToolError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
             }
-            ToolError::Python(error) => Self::unexpected((*error).into()),
+            ToolError::Python(error) => Self::from(*error),
             ToolError::Client(error) => Self::unexpected(error.into()),
             ToolError::Anyhow(error) => Self::unexpected(error),
             error @ (ToolError::Tool(_)

@@ -238,7 +238,8 @@ pub async fn add(
                     cache,
                     &reporter,
                 )
-                .await?;
+                .await
+                .map_err(UvError::from)?;
                 Pep723Script::init(&path, requires_python.specifiers()).await?
             }
         };
@@ -261,7 +262,8 @@ pub async fn add(
             cache,
             printer,
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter();
 
         (
@@ -338,7 +340,8 @@ pub async fn add(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter();
 
             (
@@ -365,7 +368,8 @@ pub async fn add(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             (

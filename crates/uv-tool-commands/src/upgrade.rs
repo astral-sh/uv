@@ -114,7 +114,8 @@ pub async fn upgrade(
                 install_mirrors.mirrors(),
                 install_mirrors.python_downloads_json_url.as_deref(),
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter(),
         )
     } else {

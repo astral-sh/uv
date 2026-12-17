@@ -289,7 +289,8 @@ pub async fn export(
                         cache,
                         printer,
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter(),
                     ExportTarget::Project(project) => {
                         // Selected groups can impose additional Python requirements on a single export.
@@ -322,7 +323,8 @@ pub async fn export(
                             cache,
                             printer,
                         )
-                        .await?
+                        .await
+                        .map_err(UvError::from)?
                         .into_interpreter()
                     }
                 })

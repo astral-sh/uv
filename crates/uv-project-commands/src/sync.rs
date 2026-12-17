@@ -236,7 +236,8 @@ pub async fn sync(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?,
+            .await
+            .map_err(UvError::from)?,
         ),
         SyncTarget::Lockfile { workspace, .. } => SyncEnvironment::Project(
             ProjectEnvironment::get_or_init(
@@ -265,7 +266,8 @@ pub async fn sync(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?,
+            .await
+            .map_err(UvError::from)?,
         ),
         SyncTarget::Manifest(SyncManifest::Script(script)) => SyncEnvironment::Script(
             ScriptEnvironment::get_or_init(
@@ -283,7 +285,8 @@ pub async fn sync(
                 dry_run,
                 printer,
             )
-            .await?,
+            .await
+            .map_err(UvError::from)?,
         ),
     };
 

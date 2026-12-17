@@ -143,7 +143,8 @@ pub async fn tree(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter(),
             TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
                 let project_python = ProjectPythonRequest::from_request(
@@ -167,7 +168,8 @@ pub async fn tree(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
             }
             TreeSource::Lockfile(workspace) => {
@@ -208,7 +210,8 @@ pub async fn tree(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
             }
         })

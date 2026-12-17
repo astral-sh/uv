@@ -289,6 +289,39 @@ fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
     Ok(())
 }
 
+/// With no local interpreter, the first HTTP client is built for the Python download.
+#[cfg(all(feature = "test-python-managed", target_os = "linux"))]
+#[test]
+fn empty_ssl_cert_file_python_download() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .without_python_download_cache()
+        .with_managed_python_dirs();
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("tqdm")?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index")
+        .args(["--python", "3.12"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
 /// Remote requirements need an HTTP client before the registry client is built.
 #[cfg(all(feature = "test-python", target_os = "linux"))]
 #[test]

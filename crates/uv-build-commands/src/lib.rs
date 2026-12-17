@@ -142,16 +142,16 @@ impl Error {
             Self::Operations(error) => error.is_user_failure(),
             Self::FlatIndex(error) => error.is_user_failure(),
             Self::ClientBuild(error) => error.is_user_failure(),
+            Self::FindOrDownloadPython(error) => error.is_user_failure(),
+            Self::PythonSelection(error) => error.is_user_failure(),
             Self::UnsatisfiedBuildRequirement(_) | Self::HashStrategy(_) => true,
             Self::Io(_)
-            | Self::FindOrDownloadPython(_)
             | Self::WheelFromSdistRequiresFlag
             | Self::SdistFromSdist
             | Self::Extract(_)
             | Self::Join(_)
             | Self::BuildBackend(_)
             | Self::RequirementsCheck(_)
-            | Self::PythonSelection(_)
             | Self::Fmt(_)
             | Self::ListForcePep517
             | Self::ListNonUv { .. }

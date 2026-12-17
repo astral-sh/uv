@@ -282,6 +282,7 @@ impl From<LockError> for UvError {
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
             LockError::Resolve(error) => Self::from(*error),
             LockError::ClientBuild(error) => Self::from(error),
+            LockError::PythonSelection(error) => Self::from(*error),
             error @ (LockError::UnsupportedLockVersion(..)
             | LockError::UnparsableLockVersion(..)
             | LockError::LockSerialization(_)
@@ -299,7 +300,6 @@ impl From<LockError> for UvError {
             | LockError::IndexUrl(_)
             | LockError::Lock(_)
             | LockError::Tags(_)
-            | LockError::PythonSelection(_)
             | LockError::HashStrategy(_)
             | LockError::DependencyGroup(_)
             | LockError::DefaultGroups(_)

@@ -225,7 +225,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -387,7 +388,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -610,7 +612,8 @@ pub async fn run(
                         &download_reporter,
                         &install_mirrors,
                     )
-                    .await?;
+                    .await
+                    .map_err(UvError::from)?;
 
                 // Create a virtual environment
                 temp_dir = cache.venv_dir()?;
@@ -647,7 +650,8 @@ pub async fn run(
                     LinkErrorReporting::Log,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?
             };
 
@@ -809,7 +813,8 @@ pub async fn run(
                     install_mirrors.mirrors(),
                     install_mirrors.python_downloads_json_url.as_deref(),
                 )
-                .await?;
+                .await
+                .map_err(UvError::from)?;
 
                 python.into_interpreter()
             };

@@ -123,7 +123,8 @@ pub async fn metadata(
                         cache,
                         printer,
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter(),
                     LockTarget::Workspace(workspace) => {
                         let project_python = ProjectPythonRequest::from_request(
@@ -151,7 +152,8 @@ pub async fn metadata(
                             cache,
                             printer,
                         )
-                        .await?
+                        .await
+                        .map_err(UvError::from)?
                         .into_interpreter()
                     }
                 };
@@ -231,7 +233,8 @@ pub async fn metadata(
                     LinkErrorReporting::User,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?
             }
             MetadataSource::Manifest(LockTarget::Script(script)) => ScriptEnvironment::get_or_init(
@@ -249,7 +252,8 @@ pub async fn metadata(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?,
             MetadataSource::Lockfile(workspace) => ProjectEnvironment::get_or_init(
                 ProjectEnvironmentTarget::Lockfile {
@@ -272,7 +276,8 @@ pub async fn metadata(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?,
         })
     } else {

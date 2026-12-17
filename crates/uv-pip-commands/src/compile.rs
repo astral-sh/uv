@@ -330,7 +330,8 @@ pub async fn pip_compile(
             install_mirrors.python_downloads_json_url.as_deref(),
         )
         .await
-    }?
+    }
+    .map_err(UvError::from)?
     .into_interpreter();
 
     debug!(

@@ -169,7 +169,8 @@ pub(crate) async fn venv(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
         report_interpreter(&python, false, printer)?;
         python.into_interpreter()
     };
