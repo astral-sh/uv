@@ -5419,6 +5419,86 @@ fn tls_ca_store_invalid_env_store() {
     ");
 }
 
+#[test]
+fn pip_tree_ignores_build_environment() {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .pip_tree()
+        .arg("--show-settings")
+        .env(EnvVars::UV_NO_BINARY, "invalid")
+        .env(EnvVars::UV_NO_BUILD, "invalid")
+        .assert()
+        .success();
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_env_false_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_sync()).args(["--show-settings", "requirements.txt"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary = true
+        no-build = true
+
+        [pip]
+        no-binary = [":all:"]
+        only-binary = [":all:"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_sync())
+        .args(["--show-settings", "requirements.txt"])
+        .env(EnvVars::UV_NO_BINARY, "0")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BUILD, "0")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "b"), @"");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_cli_overrides_environment() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install()).args(["--show-settings", "-r", "requirements.in"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["a"]
+
+        [pip]
+        only-binary = ["b"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "-r", "requirements.in"])
+        .args(["--no-binary", ":none:", "--only-binary", ":none:"])
+        .env(EnvVars::UV_NO_BINARY, "1")
+        .env(EnvVars::UV_NO_BUILD, "1"), @"");
+
+    config.write_str("[pip]\nno-build = true\n")?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "-r", "requirements.in", "--build"])
+        .env(EnvVars::UV_NO_BUILD, "invalid")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    Ok(())
+}
+
 /// Track the interactions between `upgrade` and `upgrade-package` across the `uv pip` CLI and a
 /// configuration file.
 #[test]
