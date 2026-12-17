@@ -243,7 +243,7 @@ pub struct RegistryBuiltWheel {
     pub filename: WheelFilename,
     pub file: Box<File>,
     pub index: IndexUrl,
-    /// Whether the recorded size must be validated when the wheel is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -330,7 +330,7 @@ pub struct RegistrySourceDist {
     /// skip emitting wheels to the lockfile just because the host generating
     /// the lockfile didn't have any compatible wheels available.
     pub wheels: Vec<RegistryBuiltWheel>,
-    /// Whether the recorded size must be validated when the source distribution is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -725,6 +725,17 @@ impl BuiltDist {
         }
     }
 
+    /// Return the size from `pylock.toml`, which must match exactly even on cache hits.
+    pub fn required_size(&self) -> Option<u64> {
+        match self {
+            Self::Registry(wheels) if wheels.best_wheel().size_is_authoritative => {
+                wheels.best_wheel().file.size
+            }
+            Self::DirectUrl(wheel) => wheel.size,
+            Self::Registry(_) | Self::Path(_) | Self::GitPath(_) => None,
+        }
+    }
+
     /// Return true if the distribution refers to a local file or directory.
     fn is_local(&self) -> bool {
         matches!(self, Self::Path(_))
@@ -857,6 +868,28 @@ impl RegistryBuiltDist {
     /// Returns the best or "most compatible" wheel in this distribution.
     pub fn best_wheel(&self) -> &RegistryBuiltWheel {
         &self.wheels[self.best_wheel_index]
+    }
+}
+
+impl RegistryBuiltWheel {
+    /// The download limit for this wheel, including any explicit size in `pylock.toml`.
+    pub fn download_limit(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
+    }
+}
+
+impl RegistrySourceDist {
+    /// The download limit for this source distribution, including any explicit size in `pylock.toml`.
+    pub fn download_limit(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
     }
 }
 
