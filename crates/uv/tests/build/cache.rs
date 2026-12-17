@@ -1,5 +1,7 @@
 use std::fmt::Write;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
@@ -884,6 +886,40 @@ fn skip_archive_missing_record() -> Result<()> {
     Ok(())
 }
 
+/// Swapping the executable bit between two identical files leaves the wheel's paths,
+/// file contents, and set of executable file digests unchanged.
+#[cfg(unix)]
+#[test]
+fn archive_cache_distinguishes_executable_bits() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let native = "binary_payload/native.so";
+    let plain = "binary_payload/plain.so";
+    let wheel = binary_payload_wheel_in(context.temp_dir.path(), native)?;
+    let mirror = context.temp_dir.child("mirror");
+    mirror.create_dir_all()?;
+    let mirrored_wheel = binary_payload_wheel_in(mirror.path(), plain)?;
+
+    context.pip_install().arg(&wheel).assert().success();
+    let first = context.site_packages();
+    let second = context.temp_dir.join("target");
+    context
+        .pip_install()
+        .arg(&mirrored_wheel)
+        .arg("--target")
+        .arg(&second)
+        .assert()
+        .success();
+
+    let executable_bits = |path: PathBuf| {
+        fs_err::metadata(path).map(|metadata| metadata.permissions().mode() & 0o111)
+    };
+    assert_eq!(executable_bits(first.join(native))?, 0o111);
+    assert_eq!(executable_bits(first.join(plain))?, 0);
+    assert_eq!(executable_bits(second.join(native))?, 0);
+    assert_eq!(executable_bits(second.join(plain))?, 0o111);
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_use_archive_file_store() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -1059,6 +1095,10 @@ fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> R
 const BINARY_PAYLOAD_CONTENTS: &[u8] = b"binary payload contents\n";
 
 fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
+    binary_payload_wheel_in(context.temp_dir.path(), "binary_payload/native.so")
+}
+
+fn binary_payload_wheel_in(directory: &Path, executable_library: &str) -> Result<PathBuf> {
     const METADATA: &[u8] = indoc! {b"
         Metadata-Version: 2.1
         Name: binary-payload
@@ -1092,9 +1132,7 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
         binary_payload-0.1.0.dist-info/RECORD,,
     "};
 
-    let wheel = context
-        .temp_dir
-        .join("binary_payload-0.1.0-py3-none-any.whl");
+    let wheel = directory.join("binary_payload-0.1.0-py3-none-any.whl");
     let mut writer = ZipFileWriter::new(Vec::new());
     let large_file = vec![0; 2 * 1024 * 1024];
     for (name, contents) in [
@@ -1132,7 +1170,7 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
         ("binary_payload-0.1.0.dist-info/RECORD", RECORD),
     ] {
         let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(
-            if matches!(name, "binary_payload/native.so" | "binary_payload/tool") {
+            if name == executable_library || name == "binary_payload/tool" {
                 0o755
             } else {
                 0o644

@@ -126,6 +126,9 @@ impl ExtractedWheel {
                 uv_extract::Error::from(err),
             )
         })?;
+        // Healing replaces `RECORD` with a non-executable file. Discard the original entry
+        // so its executable bit doesn't contribute to the archive key.
+        hashed_wheel.files.retain(|file| file.path() != record_path);
         let record_path = PortablePath::from(record_path.as_path()).to_string();
         hashed_wheel
             .tree

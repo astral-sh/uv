@@ -32,7 +32,7 @@ use uv_distribution_types::{
     InstalledDist, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
     parse_url_hashes,
 };
-use uv_extract::dirhash::{DirectoryDigest, HashedFile};
+use uv_extract::dirhash::{ArchiveDigest, HashedFile};
 use uv_extract::hash::{HashReader, Hasher};
 use uv_fs::{LockedFile, write_atomic};
 use uv_git::Fetch;
@@ -1619,7 +1619,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .map_err(Error::CacheWrite);
         };
 
-        let digest = DirectoryDigest::from(tree.hash());
+        let digest = ArchiveDigest::new(tree.hash(), &files);
         let id = ArchiveId::from_digest(digest.into());
         // A partial cache restore can leave just the directories. We create `RECORD`
         // if the wheel omits it, so its absence means the cached archive is incomplete.
