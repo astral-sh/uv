@@ -37,7 +37,7 @@ pub(crate) const DEFAULT_EXCLUDES: &[&str] = &["__pycache__", "*.pyc", "*.pyo"];
 
 /// No breaking changes were introduced to the uv build backend since these releases, so we can use
 /// the fast path for them too.
-const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30", "0.10.12", "0.11.33", "0.12.24"];
+const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30", "0.10.12", "0.11.33", "0.12.24", "0.13.17"];
 
 fn deserialize_optional_dependencies<'de, D, V>(
     deserializer: D,
@@ -2239,24 +2239,25 @@ mod tests {
         check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap();
     }
 
-    #[test]
-    fn check_direct_build_uv_0_12() {
+    #[test_case("0.13.0", "uv_build>=0.12.0,<0.13"; "uv 0.13 with uv_build 0.12")]
+    #[test_case("0.14.0", "uv_build>=0.13.17,<0.14"; "uv 0.14 with uv_build 0.13")]
+    fn check_direct_build_previous_minor(uv_version: &str, requirement: &str) {
         let temp_dir = TempDir::new().expect("create temporary directory");
         fs_err::write(
             temp_dir.path().join("pyproject.toml"),
-            indoc! {r#"
+            formatdoc! {r#"
                 [project]
                 name = "hello-world"
                 version = "0.1.0"
 
                 [build-system]
-                requires = ["uv_build>=0.12.0,<0.13"]
+                requires = ["{requirement}"]
                 build-backend = "uv_build"
             "#},
         )
         .expect("write project metadata");
-        check_direct_build(temp_dir.path(), "0.13.0", &marker_environment(), [])
-            .expect("uv 0.13 can use its bundled backend for uv_build 0.12 requirements");
+        check_direct_build(temp_dir.path(), uv_version, &marker_environment(), [])
+            .expect("uv can use its bundled backend for the previous minor release");
     }
 
     #[test]
