@@ -59,6 +59,8 @@ pub enum Error {
     },
     #[error("Failed to read from zip file")]
     AsyncZip(#[source] async_zip::error::ZipError),
+    #[error("Failed to read `{0}` from wheel")]
+    ReadEntry(String, #[source] io::Error),
     #[error(
         "Archive contains a file with an unsupported compression method; files must be compressed with 'stored', 'DEFLATE', or 'zstd'"
     )]
@@ -288,7 +290,9 @@ pub async fn read_metadata_async_stream<R: futures::AsyncRead + Unpin>(
 
             let mut reader = entry.reader_mut().compat();
             let mut contents = Vec::new();
-            reader.read_to_end(&mut contents).await.map_err(Error::Io)?;
+            if let Err(err) = reader.read_to_end(&mut contents).await {
+                return Err(Error::ReadEntry(path, err));
+            }
 
             // Validate the CRC of any file we unpack
             // (It would be nice if async_zip made it harder to Not do this...)
