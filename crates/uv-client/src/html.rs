@@ -7,8 +7,9 @@ use tracing::{debug, instrument, warn};
 
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifiers, VersionSpecifiersParseError};
-use uv_pypi_types::{BaseUrl, CoreMetadata, Hashes, ProjectStatus, PypiFile, Status, Yanked};
-use uv_pypi_types::{HashError, LenientVersionSpecifiers};
+use uv_pypi_types::{
+    BaseUrl, CoreMetadata, HashError, Hashes, ProjectStatus, PypiFile, Status, Yanked,
+};
 use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_small_str::SmallString;
 
@@ -25,9 +26,7 @@ impl RequiresPythonInterner {
             return requires_python.clone();
         }
 
-        let requires_python = LenientVersionSpecifiers::from_str(value)
-            .map(VersionSpecifiers::from)
-            .map(Arc::new);
+        let requires_python = VersionSpecifiers::from_str(value).map(Arc::new);
         self.values
             .insert(SmallString::from(value), requires_python.clone());
         requires_python

@@ -14,7 +14,6 @@ use uv_pep440::{VersionSpecifiers, VersionSpecifiersParseError};
 use uv_small_str::SmallString;
 
 use crate::ProjectStatus;
-use crate::lenient_requirement::LenientVersionSpecifiers;
 
 /// A collection of "files" from `PyPI`'s JSON API for a single package, as served by the
 /// `vnd.pypi.simple.v1` media type.
@@ -75,9 +74,7 @@ impl RequiresPythonInterner {
             return requires_python.clone();
         }
 
-        let requires_python = LenientVersionSpecifiers::from_str(value)
-            .map(VersionSpecifiers::from)
-            .map(Arc::new);
+        let requires_python = VersionSpecifiers::from_str(value).map(Arc::new);
         self.values
             .insert(SmallString::from(value), requires_python.clone());
         requires_python
