@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::dirhash::{DirhashTree, HashedFile, UnhashedFile};
+use crate::dirhash::{UnhashedFile, UnzipOutput};
 
 /// Unzip a `.zip` archive into the target directory.
 ///
@@ -17,11 +17,9 @@ pub fn unzip(reader: fs_err::File, target: &Path) -> Result<Vec<UnhashedFile>, E
 /// entries are never followed as symlinks; non-directory entries are materialized and hashed as
 /// regular files.
 ///
-/// Returns the list of unpacked files and their sizes, along with the hash tree.
-pub fn unzip_and_hash(
-    reader: fs_err::File,
-    target: &Path,
-) -> Result<(Vec<HashedFile>, DirhashTree), Error> {
+/// If distinct paths resolve to the same file with identical contents, return
+/// [`UnzipOutput::Unhashed`] so the caller can cache the archive privately.
+pub fn unzip_and_hash(reader: fs_err::File, target: &Path) -> Result<UnzipOutput, Error> {
     crate::dirhash::unzip_and_hash(reader, target)
 }
 

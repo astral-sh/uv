@@ -1,5 +1,107 @@
+use std::assert_matches;
+use std::io::{Seek, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use assert_cmd::prelude::*;
+use async_zip::base::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
 use indoc::indoc;
+use tempfile::tempdir;
+
+#[cfg(unix)]
+use uv_extract::dirhash::UnzipOutput;
+use uv_extract::{Error, stream, unzip_and_hash};
+
+async fn zip_entries(entries: &[(&str, &str, u16)]) -> anyhow::Result<(Vec<u8>, fs_err::File)> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for &(name, data, mode) in entries {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, data.as_bytes()).await?;
+    }
+    let bytes = writer.close().await?;
+    let mut file = fs_err::File::from_parts(tempfile::tempfile()?, "archive.zip");
+    file.write_all(&bytes)?;
+    file.rewind()?;
+    Ok((bytes, file))
+}
+
+/// On a case-sensitive filesystem, make both spellings resolve to the same directory.
+#[cfg(unix)]
+fn aliased_target() -> std::io::Result<tempfile::TempDir> {
+    let target = tempdir()?;
+    fs_err::create_dir(target.path().join("pkg"))?;
+    let alias = target.path().join("PKG");
+    if !alias.try_exists()? {
+        fs_err::os::unix::fs::symlink("pkg", alias)?;
+    }
+    Ok(target)
+}
+
+#[tokio::test]
+async fn reject_duplicate_output_path() -> anyhow::Result<()> {
+    let (bytes, file) = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o644)]).await?;
+    let local = unzip_and_hash(file, tempdir()?.path());
+    let streamed = stream::unzip_and_hash(bytes.as_slice(), tempdir()?).await;
+    assert_matches!(local, Err(Error::DuplicateOutputPath { .. }));
+    assert_matches!(streamed, Err(Error::DuplicateOutputPath { .. }));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unhashed_output_for_aliased_files() -> anyhow::Result<()> {
+    let (bytes, file) =
+        zip_entries(&[("pkg/data", "foo", 0o644), ("PKG/data", "foo", 0o644)]).await?;
+    let local = aliased_target()?;
+    let output = unzip_and_hash(file, local.path())?;
+    let (streamed, streamed_output) =
+        stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await?;
+    assert_matches!(output, UnzipOutput::Unhashed(_));
+    assert_matches!(streamed_output, UnzipOutput::Unhashed(_));
+    assert_eq!(fs_err::read(local.path().join("pkg/data"))?, b"foo");
+    assert_eq!(fs_err::read(streamed.path().join("pkg/data"))?, b"foo");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preserve_executable_bit_on_aliased_files() -> anyhow::Result<()> {
+    let (bytes, file) = zip_entries(&[
+        ("pkg/first", "foo", 0o755),
+        ("PKG/first", "foo", 0o644),
+        ("pkg/last", "bar", 0o644),
+        ("PKG/last", "bar", 0o755),
+    ])
+    .await?;
+    let local = aliased_target()?;
+    let output = unzip_and_hash(file, local.path())?;
+    let (streamed, streamed_output) =
+        stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await?;
+    assert_matches!(output, UnzipOutput::Unhashed(_));
+    assert_matches!(streamed_output, UnzipOutput::Unhashed(_));
+    let executable_bits = |dir: &tempfile::TempDir, path: &str| {
+        fs_err::metadata(dir.path().join(path))
+            .map(|metadata| metadata.permissions().mode() & 0o111)
+    };
+    assert_eq!(executable_bits(&local, "pkg/first")?, 0o111);
+    assert_eq!(executable_bits(&local, "pkg/last")?, 0o111);
+    assert_eq!(executable_bits(&streamed, "pkg/first")?, 0o111);
+    assert_eq!(executable_bits(&streamed, "pkg/last")?, 0o111);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reject_aliased_files_with_different_contents() -> anyhow::Result<()> {
+    let (bytes, file) =
+        zip_entries(&[("pkg/data", "foo", 0o644), ("PKG/data", "bar", 0o644)]).await?;
+    let local = unzip_and_hash(file, aliased_target()?.path());
+    let streamed = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await;
+    assert_matches!(local, Err(Error::DuplicateLocalFileHeader { .. }));
+    assert_matches!(streamed, Err(Error::DuplicateLocalFileHeader { .. }));
+    Ok(())
+}
 
 /// Streaming and seekable readers can extract different bytes even when the sizes and CRC32 agree.
 #[tokio::test]

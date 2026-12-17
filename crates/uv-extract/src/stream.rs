@@ -22,8 +22,7 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -91,19 +90,15 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
 /// The tree includes regular-file paths, contents, and empty directories. ZIP entries are never
 /// followed as symlinks; non-directory entries are materialized and hashed as regular files.
 ///
+/// If distinct paths resolve to the same file with identical contents, return
+/// [`UnzipOutput::Unhashed`] so the caller can cache the archive privately.
+///
 /// See [`unzip`] for details on buffering, cleanup, and finalizing download hashes.
 pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: TempDir,
-) -> Result<(TempDir, Vec<HashedFile>, DirhashTree), Error> {
-    let (target, UnzipOutput::Hashed { files, tree }) =
-        unzip_streaming_inner(reader, target, true).await?
-    else {
-        return Err(Error::Io(std::io::Error::other(
-            "streaming ZIP hash tree was not computed",
-        )));
-    };
-    Ok((target, files, tree))
+) -> Result<(TempDir, UnzipOutput), Error> {
+    unzip_streaming_inner(reader, target, true).await
 }
 
 /// Feed a borrowed archive reader to an extraction worker that owns the temporary directory.
@@ -171,6 +166,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     let mut directories = FxHashSet::default();
     let mut local_headers = FxHashMap::default();
     let mut output_paths = FxHashSet::default();
+    let mut use_hashes = hash_contents;
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -277,7 +273,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         tokio::io::BufWriter::new(file)
                     };
                     let mut reader = entry.reader_mut().compat();
-                    if hash_contents {
+                    if use_hashes {
                         let (bytes_read, digest) =
                             blake3_copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer)
                                 .await
@@ -330,8 +326,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    let digest = hash_contents.then(|| blake3::hash(&expected_contents));
-                    (bytes_read as u64, digest)
+                    // The two paths can describe different modes for a single file. Ignore
+                    // all digests for this wheel, but keep checking for repeated paths.
+                    use_hashes = false;
+                    (bytes_read as u64, None)
                 }
                 Err(err) => return Err(Error::Io(err)),
             };
@@ -578,10 +576,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                             });
                         }
                         if is_dir {
-                            if hash_contents {
+                            if use_hashes {
                                 digest_directories.insert(relpath.clone());
                             }
-                        } else if let Some(digest) = local_header.digest {
+                        } else if use_hashes && let Some(digest) = local_header.digest {
                             hashed_files.push(HashedFile::new(
                                 relpath.clone(),
                                 local_header.uncompressed_size,
@@ -728,7 +726,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
-    if hash_contents {
+    if use_hashes {
         let tree = directory_tree_from_extracted(&hashed_files, &digest_directories)?;
         Ok(UnzipOutput::Hashed {
             files: hashed_files,

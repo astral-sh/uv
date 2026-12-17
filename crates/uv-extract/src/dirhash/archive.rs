@@ -10,7 +10,9 @@ const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const BASE36_RADIX: u16 = 36;
 
 /// Files extracted with or without content hashes.
-pub(crate) enum UnzipOutput {
+#[derive(Debug)]
+pub enum UnzipOutput {
+    /// No reusable digest is available when hashing is disabled or paths alias on disk.
     Unhashed(Vec<UnhashedFile>),
     Hashed {
         files: Vec<HashedFile>,
@@ -73,12 +75,18 @@ impl UnhashedFile {
     }
 }
 
+impl From<HashedFile> for UnhashedFile {
+    fn from(file: HashedFile) -> Self {
+        Self::new(file.path.into_path_buf(), file.size)
+    }
+}
+
 /// A file extracted from an archive, along with its content-addressing metadata.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HashedFile {
     path: SanitizedArchivePath,
     size: u64,
-    digest: blake3::Hash,
+    pub(super) digest: blake3::Hash,
     executable: bool,
 }
 

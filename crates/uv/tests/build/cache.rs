@@ -870,6 +870,54 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
+/// Installing from disk and over HTTP forces two extractions of the same wheel. They
+/// can share an archive and file objects only if the filesystem distinguishes the paths.
+#[tokio::test]
+async fn archive_cache_respects_filesystem_aliases() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.cache_dir.child("probe").touch()?;
+    let aliases = context.cache_dir.child("PROBE").exists();
+
+    let name = "foo".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?)
+        .files(&[("foo/tool", "payload"), ("foo/TOOL", "payload")])
+        .build();
+    let local = context.temp_dir.child(&filename);
+    local.write_binary(&wheel)?;
+    context.pip_install().arg(local.path()).assert().success();
+    assert_eq!(
+        context.read(context.site_packages().join("foo/tool")),
+        "payload"
+    );
+
+    context.reset_venv();
+    let server = PackageServer::new(&name).await;
+    server.serve(&filename, &wheel, None).await;
+    context
+        .pip_install()
+        .arg(server.file_url(&filename))
+        .assert()
+        .success();
+    assert_eq!(
+        context.read(context.site_packages().join("foo/TOOL")),
+        "payload"
+    );
+
+    let archives = context
+        .cache_files(CacheBucket::Archive)?
+        .iter()
+        .filter(|path| path.ends_with("foo/__init__.py"))
+        .count();
+    if aliases {
+        assert_eq!(archives, 2);
+        assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    } else {
+        assert_eq!(archives, 1);
+        assert!(!context.cache_files(CacheBucket::Files)?.is_empty());
+    }
+    Ok(())
+}
+
 /// Installing the same wheel from another path forces a fresh extraction. If the cached
 /// archive is missing `RECORD`, use that extraction and leave the shared archive alone.
 #[test]
