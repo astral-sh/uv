@@ -915,6 +915,8 @@ impl TlsCaStore {
     }
 }
 
+const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// Options loaded from environment variables.
 ///
 /// This is currently a subset of all respected environment variables, most are parsed via Clap at
@@ -938,6 +940,7 @@ pub struct EnvironmentOptions {
     pub variants_target: Option<SupportedVariantProperties>,
     pub cuda_driver_version: Option<Version>,
     pub amd_gpu_architecture: Option<AmdGpuArchitecture>,
+    pub compile_bytecode_timeout: Option<Duration>,
     pub http_connect_timeout: Duration,
     pub http_read_timeout: Duration,
     /// There's no upload timeout in reqwest, instead we have to use a read timeout as upload
@@ -1091,6 +1094,7 @@ impl EnvironmentOptions {
                 EnvVars::UV_AMD_GPU_ARCHITECTURE,
                 None,
             )?,
+            compile_bytecode_timeout: parse_compile_bytecode_timeout()?,
             http_read_timeout_upload: parse_integer_environment_variable(
                 EnvVars::UV_UPLOAD_HTTP_TIMEOUT,
                 Some("value should be an integer number of seconds"),
@@ -1208,6 +1212,25 @@ impl EnvironmentOptions {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(TlsCaStore::resolve(&stores)))
     }
+}
+
+fn parse_compile_bytecode_timeout() -> Result<Option<Duration>, InvalidEnvironmentVariable> {
+    let name = EnvVars::UV_COMPILE_BYTECODE_TIMEOUT;
+    let Ok(value) = std::env::var(name) else {
+        return Ok(Some(DEFAULT_COMPILE_TIMEOUT));
+    };
+    // Only the literal "0" disables the timeout. "00" is a zero-duration timeout.
+    if value == "0" {
+        return Ok(None);
+    }
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|err| InvalidEnvironmentVariable {
+            name: name.to_string(),
+            value,
+            err: format!("{err}; value should be an integer number of seconds"),
+        })?;
+    Ok(Some(Duration::from_secs(seconds)))
 }
 
 /// Parse a string environment variable.

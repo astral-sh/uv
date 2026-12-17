@@ -986,6 +986,7 @@ impl ToolRunSettings {
             &environment,
         );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
+        settings.compile_bytecode_timeout = environment.compile_bytecode_timeout;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1099,6 +1100,7 @@ impl ToolInstallSettings {
             &environment,
         );
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
+        settings.compile_bytecode_timeout = environment.compile_bytecode_timeout;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1148,6 +1150,7 @@ impl ToolInstallSettings {
 /// The resolved settings to use for a `tool upgrade` invocation.
 #[derive(Debug, Clone)]
 pub struct ToolUpgradeSettings {
+    pub compile_bytecode_timeout: Option<Duration>,
     pub names: Vec<String>,
     pub python: Option<String>,
     pub python_platform: Option<TargetTriple>,
@@ -1220,6 +1223,7 @@ impl ToolUpgradeSettings {
             .map_or_default(|options| options.install_mirrors.clone());
 
         Ok(Self {
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
@@ -1484,6 +1488,7 @@ pub struct PythonInstallSettings {
     pub install_mirrors: PythonInstallMirrors,
     pub default: bool,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<Duration>,
 }
 
 impl PythonInstallSettings {
@@ -1542,6 +1547,7 @@ impl PythonInstallSettings {
             },
             install_mirrors,
             default,
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
                 .resolve()?
                 .unwrap_or_default(),
@@ -1561,6 +1567,7 @@ pub struct PythonUpgradeSettings {
     pub default: bool,
     pub bin: Option<bool>,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<Duration>,
 }
 
 impl PythonUpgradeSettings {
@@ -1609,6 +1616,7 @@ impl PythonUpgradeSettings {
             reinstall,
             default,
             bin,
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
                 .resolve()?
                 .unwrap_or_default(),
@@ -4417,6 +4425,7 @@ fn combine_resolver_installer_settings(
     let options = combine_resolver_installer_options(args, filesystem, environment);
     let base = ResolverInstallerSettings::try_from(options)?;
     Ok(ResolverInstallerSettings {
+        compile_bytecode_timeout: environment.compile_bytecode_timeout,
         resolver: ResolverSettings {
             cuda_driver_version: environment.cuda_driver_version.clone(),
             amd_gpu_architecture: environment.amd_gpu_architecture,
@@ -4526,6 +4535,7 @@ pub struct PipSettings {
     pub emit_marker_expression: bool,
     pub emit_index_annotation: bool,
     pub annotation_style: AnnotationStyle,
+    pub compile_bytecode_timeout: Option<Duration>,
     pub link_mode: LinkMode,
     pub compile_bytecode: CompileBytecodeRequest,
     pub sources: NoSources,
@@ -4862,6 +4872,7 @@ impl PipSettings {
                 .unwrap_or_default(),
             target: args.target.combine(target).map(Target::from),
             prefix: args.prefix.combine(prefix).map(Prefix::from),
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             compile_bytecode: args
                 .compile_bytecode
                 .combine(compile_bytecode)

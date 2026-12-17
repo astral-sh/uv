@@ -351,6 +351,9 @@ fn pip_compile_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             link_mode: Clone,
             compile_bytecode: false,
             sources: None,
@@ -759,6 +762,9 @@ fn pip_install_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             link_mode: Clone,
             compile_bytecode: false,
             sources: None,
@@ -1042,6 +1048,9 @@ fn version_baseline() {
                     constraints: {},
                 },
             },
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             compile_bytecode: false,
             reinstall: None,
         },
@@ -1223,6 +1232,9 @@ fn tool_install_baseline() {
                     constraints: {},
                 },
             },
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             compile_bytecode: false,
             reinstall: None,
         },
@@ -5029,6 +5041,18 @@ fn lock_ignores_compile_bytecode() {
         .env(EnvVars::UV_COMPILE_BYTECODE, "invalid")
         .assert()
         .success();
+}
+
+#[test]
+fn lock_validates_compile_bytecode_timeout() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--show-settings")
+        .env(EnvVars::UV_COMPILE_BYTECODE_TIMEOUT, ""), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_COMPILE_BYTECODE_TIMEOUT` with invalid value ``: cannot parse integer from empty string; value should be an integer number of seconds
+    ");
 }
 
 #[test]

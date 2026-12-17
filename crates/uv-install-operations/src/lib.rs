@@ -209,9 +209,9 @@ impl Changelog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BytecodeCompilation {
     /// Compile all Python source files in the environment.
-    All,
+    All { timeout: Option<Duration> },
     /// Compile Python source files installed by this operation.
-    Installed,
+    Installed { timeout: Option<Duration> },
 }
 
 /// An installation plan and the time required to create it.
@@ -518,12 +518,13 @@ impl InstallationPlan {
 
         if let Some(compile) = compile {
             match compile {
-                BytecodeCompilation::All => {
-                    compile_bytecode(venv, concurrency, cache, printer).await?;
+                BytecodeCompilation::All { timeout } => {
+                    compile_bytecode(venv, concurrency, cache, printer, timeout).await?;
                 }
-                BytecodeCompilation::Installed => {
+                BytecodeCompilation::Installed { timeout } => {
                     let files = python_source_files_for_installs(venv, &installs);
-                    compile_bytecode_files(files, venv, concurrency, cache, printer).await?;
+                    compile_bytecode_files(files, venv, concurrency, cache, printer, timeout)
+                        .await?;
                 }
             }
         }

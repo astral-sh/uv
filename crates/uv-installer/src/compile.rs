@@ -2,7 +2,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use std::{env, io, panic};
+use std::{io, panic};
 
 use async_channel::{Receiver, SendError};
 use tempfile::tempdir_in;
@@ -20,8 +20,6 @@ use uv_static::EnvVars;
 use uv_warnings::warn_user;
 
 const COMPILEALL_SCRIPT: &str = include_str!("pip_compileall.py");
-/// This is longer than any compilation should ever take.
-const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_mins(1);
 
 type WorkerOutcome = std::thread::Result<Result<(), CompileError>>;
 type WorkerHandle = oneshot::Receiver<WorkerOutcome>;
@@ -61,35 +59,6 @@ pub enum CompileError {
     },
     #[error("Python startup timed out ({}s)", _0.as_secs_f32())]
     StartupTimeout(Duration),
-    #[error("Got invalid value from environment for {var}: {message}.")]
-    EnvironmentError { var: &'static str, message: String },
-}
-
-fn compile_timeout() -> Result<Option<Duration>, CompileError> {
-    let timeout = match env::var(EnvVars::UV_COMPILE_BYTECODE_TIMEOUT) {
-        Ok(value) => match value.as_str() {
-            "0" => None,
-            _ => match value.parse::<u64>().map(Duration::from_secs) {
-                Ok(duration) => Some(duration),
-                Err(_) => {
-                    return Err(CompileError::EnvironmentError {
-                        var: EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
-                        message: format!("Expected an integer number of seconds, got \"{value}\""),
-                    });
-                }
-            },
-        },
-        Err(_) => Some(DEFAULT_COMPILE_TIMEOUT),
-    };
-    if let Some(duration) = timeout {
-        debug!(
-            "Using bytecode compilation timeout of {}s",
-            duration.as_secs()
-        );
-    } else {
-        debug!("Disabling bytecode compilation timeout");
-    }
-    Ok(timeout)
 }
 
 fn spawn_workers(
@@ -100,6 +69,14 @@ fn spawn_workers(
     worker_count: usize,
     timeout: Option<Duration>,
 ) -> Vec<WorkerHandle> {
+    if let Some(duration) = timeout {
+        debug!(
+            "Using bytecode compilation timeout of {}s",
+            duration.as_secs()
+        );
+    } else {
+        debug!("Disabling bytecode compilation timeout");
+    }
     debug!("Starting {} bytecode compilation workers", worker_count);
     let mut worker_handles = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
@@ -163,7 +140,7 @@ async fn wait_for_workers(
 /// that calls `compileall.compile_file`.
 ///
 /// All compilation errors are muted (like pip). There is a 60s timeout for each file to handle
-/// a broken `python`. The timeout can be configured with `UV_COMPILE_BYTECODE_TIMEOUT`; a value of
+/// a broken `python`. The timeout can be configured with `UV_COMPILE_BYTECODE_TIMEOUT`; the literal
 /// `0` disables the timeout.
 ///
 /// We only compile all files, but we don't update the RECORD, relying on PEP 491:
@@ -176,6 +153,7 @@ pub async fn compile_tree(
     python_executable: &Path,
     concurrency: &Concurrency,
     cache: &Path,
+    timeout: Option<Duration>,
 ) -> Result<usize, CompileError> {
     debug_assert!(
         dir.is_absolute(),
@@ -190,7 +168,6 @@ pub async fn compile_tree(
     // Running Python with an actual file will produce better error messages.
     let tempdir = tempdir_in(cache).map_err(CompileError::TempFile)?;
     let pip_compileall_py = tempdir.path().join("pip_compileall.py");
-    let timeout = compile_timeout()?;
     let worker_handles = spawn_workers(
         dir,
         python_executable,
@@ -256,6 +233,7 @@ pub async fn compile_files(
     python_executable: &Path,
     concurrency: &Concurrency,
     cache: &Path,
+    timeout: Option<Duration>,
 ) -> Result<usize, CompileError> {
     let mut files = files.into_iter();
     let mut initial_files = Vec::with_capacity(concurrency.installs);
@@ -272,7 +250,6 @@ pub async fn compile_files(
     // Running Python with an actual file will produce better error messages.
     let tempdir = tempdir_in(cache).map_err(CompileError::TempFile)?;
     let pip_compileall_py = tempdir.path().join("pip_compileall.py");
-    let timeout = compile_timeout()?;
     let worker_handles = spawn_workers(
         cache,
         python_executable,
