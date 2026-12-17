@@ -97,7 +97,8 @@ impl BuildRequires {
             project_workspace.current_project().pyproject_toml(),
             project_workspace.workspace(),
             locations,
-        );
+            sources,
+        )?;
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -169,7 +170,8 @@ impl BuildRequires {
         workspace_cache: &WorkspaceCache,
         credentials_cache: &CredentialsCache,
     ) -> Result<Self, MetadataError> {
-        let indexes = ProjectIndexes::new(workspace.pyproject_toml(), workspace, locations);
+        let indexes =
+            ProjectIndexes::new(workspace.pyproject_toml(), workspace, locations, sources)?;
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -252,8 +254,12 @@ impl LoweredExtraBuildDependencies {
     ) -> Result<Self, MetadataError> {
         match source_strategy {
             NoSources::None => {
-                let indexes =
-                    ProjectIndexes::new(workspace.pyproject_toml(), workspace, index_locations);
+                let indexes = ProjectIndexes::new(
+                    workspace.pyproject_toml(),
+                    workspace,
+                    index_locations,
+                    source_strategy,
+                )?;
 
                 let empty_sources = BTreeMap::default();
                 let project_sources = workspace

@@ -356,6 +356,34 @@ fn compile_pyproject_toml_eager_validation() -> Result<()> {
     Ok(())
 }
 
+/// The input project's indexes are discovered after the command's indexes are configured.
+#[test]
+fn compile_pyproject_toml_unused_index_name_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("project/pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = []
+
+        [[tool.uv.index]]
+        name = "my_index"
+        url = "https://two.example.com/simple/"
+    "#})?;
+
+    uv_snapshot!(context.pip_compile()
+        .arg("project/pyproject.toml")
+        .arg("--index")
+        .arg("my-index=https://one.example.com/simple/"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Index names `my-index` and `my_index` use the same environment variable prefix `UV_INDEX_MY_INDEX_`
+    ");
+
+    Ok(())
+}
+
 /// Resolve a package from a `requirements.in` file, with a `constraints.txt` file.
 #[test]
 fn compile_constraints_txt() -> Result<()> {

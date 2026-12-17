@@ -6,7 +6,9 @@ use thiserror::Error;
 use uv_auth::CredentialsCache;
 use uv_cache::Cache;
 use uv_configuration::NoSources;
-use uv_distribution_types::{GitDirectorySourceUrl, IndexLocations, Requirement};
+use uv_distribution_types::{
+    GitDirectorySourceUrl, IndexLocations, IndexNameConflict, Requirement,
+};
 use uv_normalize::{ExtraName, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pypi_types::{HashDigests, ResolutionMetadata};
@@ -30,6 +32,8 @@ pub enum MetadataError {
     Workspace(#[from] WorkspaceError),
     #[error(transparent)]
     DependencyGroup(#[from] DependencyGroupError),
+    #[error(transparent)]
+    IndexNameConflict(#[from] IndexNameConflict),
     #[error("No `pyproject.toml` found at: {0}")]
     MissingPyprojectToml(PathBuf),
     #[error("Failed to parse entry: `{0}`")]

@@ -39,6 +39,21 @@ indexes.
 Index names may only contain alphanumeric characters, dashes, underscores, and periods, and must be
 valid ASCII.
 
+To look up [credentials](#authentication), uv uppercases the index name and replaces hyphens and
+periods with underscores. For example, `my-index`, `my_index`, and `My.Index` all use
+`UV_INDEX_MY_INDEX_USERNAME` and `UV_INDEX_MY_INDEX_PASSWORD`. To avoid sending one index's
+credentials to another, uv rejects configurations that use more than one of these spellings, even if
+neither variable is set. This includes [proxy indexes](#proxy-indexes).
+
+If you need separate indexes, rename one and update its references and environment variables. To
+override an ordinary index on the command line, use its exact name.
+
+`uv lock` and `uv sync` check workspace members together. uv handles separate inputs to
+`uv pip compile` and external path or Git dependencies individually. When sources are enabled, uv
+checks each project's index declarations against the command's configuration, even if no requirement
+uses them. Projects checked separately can still use different spellings and read the same
+credentials.
+
 When providing an index on the command line (with `--index` or `--default-index`) or through an
 environment variable (`UV_INDEX` or `UV_DEFAULT_INDEX`), use its URL, a configured name, or the
 `<name>=<url>` syntax:
@@ -106,8 +121,13 @@ For each upstream, uv uses the first matching proxy declaration in full. uv read
 declaration order within each source, starting with `UV_PROXY_INDEX`, followed by project, user, and
 system configuration.
 
-Proxy names must be unique across the environment and configuration files, even when one proxy
+Proxy names must be unique across the environment and configuration files, both as written and
+[when converted to environment variables](#defining-an-index). This applies even when one proxy
 overrides another.
+
+uv checks indexes it discovers later in workspace members or dependencies against the selected
+proxies. These indexes can still read credentials for an overridden proxy if their names share its
+prefix. With `--no-index`, uv skips proxy selection and checks all configured proxy names.
 
 For a proxy named `mirror`, use `UV_INDEX_MIRROR_USERNAME` and `UV_INDEX_MIRROR_PASSWORD` for
 authentication.

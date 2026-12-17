@@ -15,7 +15,7 @@ use uv_redacted::policy::Stripped;
 use crate::index_url::PYPI_ARTIFACT_BASE_URL;
 use crate::{
     CanonicalFileLocation, File, FileLocation, Index, IndexFormat, IndexLocations, IndexName,
-    IndexUrl, ProxyIndex, ToUrlError, VerbatimFile,
+    IndexNameConflict, IndexUrl, ProxyIndex, ToUrlError, VerbatimFile,
 };
 
 /// A reference to an upstream package index by name or Simple API URL.
@@ -84,6 +84,9 @@ pub enum ProxyIndexConfigError {
         /// The missing upstream index.
         target: ProxyIndexUpstream,
     },
+
+    #[error(transparent)]
+    NameConflict(#[from] IndexNameConflict),
 
     /// A proxy index has the same name as another configured index.
     #[error("Duplicate index name `{name}`: proxy index `{proxy}` conflicts with index `{index}`")]
@@ -942,6 +945,16 @@ pub(crate) mod tests {
             [&first.url]
         );
         assert!(locations.proxy_target(&"other-proxy".parse()?).is_none());
+
+        // Only the selected proxy reserves its credential prefix for later workspace indexes.
+        let ordinary = named_index("other_proxy", "https://private.example.com/simple/", None)?;
+        locations.check_additional_indexes([&ordinary].into_iter())?;
+        let ordinary = named_index("SOCKET", "https://private.example.com/simple/", None)?;
+        assert!(
+            locations
+                .check_additional_indexes([&ordinary].into_iter())
+                .is_err()
+        );
         Ok(())
     }
 
@@ -954,6 +967,13 @@ pub(crate) mod tests {
                 if name.as_ref() == "socket"
                     && proxy.as_str() == "https://proxy.example.com/simple/"
                     && index.as_str() == "https://ordinary.example.com/simple/"
+        ));
+
+        let ordinary = named_index("SOCKET", "https://ordinary.example.com/simple/", None)?;
+        let indexes = vec![pypi_index()?, ordinary];
+        assert!(matches!(
+            IndexLocations::new(indexes, vec![pypi_proxy()?], Vec::new(), false),
+            Err(ProxyIndexConfigError::NameConflict(_))
         ));
 
         let canonical = named_index(

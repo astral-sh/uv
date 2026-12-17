@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use uv_small_str::SmallString;
 
-/// The normalized name of an index.
+/// The validated name of an index.
 ///
 /// Index names may contain letters, digits, hyphens, underscores, and periods, and must be ASCII.
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
