@@ -7879,6 +7879,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "uv-secret"
+version = "0.0.109"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "uv-settings"
 version = "0.0.109"
 dependencies = [
