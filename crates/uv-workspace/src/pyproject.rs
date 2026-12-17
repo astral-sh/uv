@@ -136,6 +136,10 @@ impl PyProjectToml {
     /// Parse a `PyProjectToml` from a raw TOML string.
     #[instrument("toml::from_str workspace", skip_all, fields(path = %_path.as_ref().display()))]
     pub fn from_string(raw: String, _path: impl AsRef<Path>) -> Result<Self, PyprojectTomlError> {
+        Self::parse(raw)
+    }
+
+    fn parse(raw: String) -> Result<Self, PyprojectTomlError> {
         let pyproject: Self = match toml::from_str(&raw) {
             Ok(pyproject) => pyproject,
             Err(error) => {
