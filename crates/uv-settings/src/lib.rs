@@ -102,7 +102,15 @@ impl<W: fmt::Write> fmt::Write for DiagnosticKeyWriter<W> {
 impl<'de> Deserialize<'de> for ParsedOptions {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut unknown = Vec::new();
-        let options = serde_ignored::deserialize(deserializer, |path| {
+        let options =
+            serde_ignored::deserialize(deserializer, Self::collect_unknown(&mut unknown))?;
+        Ok(Self { options, unknown })
+    }
+}
+
+impl ParsedOptions {
+    fn collect_unknown(unknown: &mut Vec<UnknownSetting>) -> impl FnMut(IgnoredPath<'_>) {
+        move |path| {
             // We only want to collect unknown settings, but `serde_ignored` also reports
             // settings we recognize and parse elsewhere. For example, if `[tool.uv]`
             // contains `unknown` and `sources`, we get these paths.
@@ -134,12 +142,9 @@ impl<'de> Deserialize<'de> for ParsedOptions {
                     key,
                 });
             }
-        })?;
-        Ok(Self { options, unknown })
+        }
     }
-}
 
-impl ParsedOptions {
     fn warn_unknown(&self, path: &Path, prefix: &[&str]) {
         for key in &self.unknown {
             warn_user!(
