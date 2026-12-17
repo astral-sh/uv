@@ -2745,6 +2745,7 @@ impl TreeSettings {
 #[derive(Debug, Clone)]
 pub struct ExportSettings {
     pub format: Option<ExportFormat>,
+    pub single_use: bool,
     pub all_packages: bool,
     pub package: Vec<PackageName>,
     pub prune: Vec<PackageName>,
@@ -2777,6 +2778,7 @@ impl ExportSettings {
     ) -> anyhow::Result<Self> {
         let ExportArgs {
             format,
+            single_use,
             all_packages,
             package,
             prune,
@@ -2862,6 +2864,7 @@ impl ExportSettings {
 
         Ok(Self {
             format,
+            single_use,
             all_packages,
             package,
             prune,

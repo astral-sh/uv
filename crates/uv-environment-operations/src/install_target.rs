@@ -291,6 +291,30 @@ impl<'lock> InstallTarget<'lock> {
         &self,
         groups: &DependencyGroupsWithDefaults,
     ) -> Result<ProjectPythonRequirement, EnvironmentError> {
+        self.intersect_python_requirements(self.group_python_requirements(groups, &[]))
+    }
+
+    /// Return the Python requirement for an export with a fixed group selection.
+    pub fn export_python_requirement(
+        &self,
+        groups: &DependencyGroupsWithDefaults,
+        prune: &[PackageName],
+    ) -> Result<RequiresPython, EnvironmentError> {
+        let requirements = self.group_python_requirements(groups, prune);
+        if requirements.is_empty() {
+            // Keep the recorded specifiers, including for locks without group metadata.
+            return Ok(self.lock().requires_python().clone());
+        }
+        Ok(self
+            .intersect_python_requirements(requirements)?
+            .requires_python)
+    }
+
+    fn group_python_requirements(
+        &self,
+        groups: &DependencyGroupsWithDefaults,
+        prune: &[PackageName],
+    ) -> RequiresPythonSources {
         let lock = self.lock();
         let mut group_requirements = RequiresPythonSources::new();
 
@@ -298,6 +322,9 @@ impl<'lock> InstallTarget<'lock> {
             let group_root = self.group_root(groups);
 
             for (member, member_groups) in members {
+                if prune.contains(member) {
+                    continue;
+                }
                 // The group root can contribute groups without being an install root.
                 let is_install_root = self.roots().any(|root| root == member);
                 if !is_install_root && group_root != Some(member) {
@@ -328,6 +355,14 @@ impl<'lock> InstallTarget<'lock> {
             }
         }
 
+        group_requirements
+    }
+
+    fn intersect_python_requirements(
+        &self,
+        group_requirements: RequiresPythonSources,
+    ) -> Result<ProjectPythonRequirement, EnvironmentError> {
+        let lock = self.lock();
         let Some(requires_python) = RequiresPython::intersection(
             std::iter::once(lock.requires_python().specifiers()).chain(group_requirements.values()),
         ) else {

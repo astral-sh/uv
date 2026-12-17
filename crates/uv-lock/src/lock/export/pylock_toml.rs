@@ -738,7 +738,10 @@ impl<'lock> PylockToml {
         .into())
     }
 
-    /// Construct a [`PylockToml`] from a uv lockfile. Relative paths are based on `output_dir`.
+    /// Construct a single-use [`PylockToml`] from a uv lockfile.
+    ///
+    /// `requires_python` must include the Python requirements of the selected groups
+    /// after pruning. Relative paths are based on `output_dir`.
     pub fn from_lock(
         target: &impl Installable<'lock>,
         index_locations: &IndexLocations,
@@ -746,6 +749,7 @@ impl<'lock> PylockToml {
         prune: &[PackageName],
         extras: &ExtrasSpecificationWithDefaults,
         dev: &DependencyGroupsWithDefaults,
+        requires_python: RequiresPython,
         annotate: bool,
         editable: Option<&EditableMode>,
         install_options: &'lock InstallOptions,
@@ -769,9 +773,6 @@ impl<'lock> PylockToml {
 
         // The created by field is always `uv` at time of writing.
         let created_by = "uv".to_string();
-
-        // Use the `requires-python` from the target lockfile.
-        let requires_python = target.lock().requires_python.clone();
 
         // We don't support locking for multiple extras at time of writing.
         let extras = vec![];
