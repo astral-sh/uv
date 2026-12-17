@@ -283,11 +283,10 @@ impl Credentials {
     fn from_header_value(header: &HeaderValue) -> Option<Self> {
         // Parse a `Basic` authentication header.
         if let Some(value) = header.as_bytes().strip_prefix(b"Basic ") {
-            let mut buf = String::with_capacity(value.len());
+            let mut buf = Secret::from(String::with_capacity(value.len()));
             DecoderReader::new(value, &BASE64_STANDARD)
-                .read_to_string(&mut buf)
+                .read_to_string(buf.expose_mut())
                 .expect("HTTP Basic Authentication should be base64 encoded");
-            let buf = Secret::from(buf);
             let (username, password) = buf
                 .expose()
                 .split_once(':')
@@ -319,12 +318,12 @@ impl Credentials {
     ///
     /// Returns an error if the bearer token contains invalid header characters.
     pub fn to_header_value(&self) -> Result<HeaderValue, InvalidHeaderValue> {
-        let header_bytes = Secret::from(match self {
+        let header_bytes = match self {
             Self::Basic { .. } => {
                 // See: <https://github.com/seanmonstar/reqwest/blob/2c11ef000b151c2eebeed2c18a7b81042220c6b0/src/util.rs#L3>
-                let mut buf = b"Basic ".to_vec();
+                let mut buf = Secret::from(b"Basic ".to_vec());
                 {
-                    let mut encoder = EncoderWriter::new(&mut buf, &BASE64_STANDARD);
+                    let mut encoder = EncoderWriter::new(buf.expose_mut(), &BASE64_STANDARD);
                     write!(encoder, "{}:", self.username().unwrap_or_default())
                         .expect("Write to base64 encoder should succeed");
                     if let Some(password) = self.password() {
@@ -334,8 +333,8 @@ impl Credentials {
                 }
                 buf
             }
-            Self::Bearer { token } => [b"Bearer ", token.as_slice()].concat(),
-        });
+            Self::Bearer { token } => Secret::from([b"Bearer ", token.as_slice()].concat()),
+        };
         let mut header = HeaderValue::from_bytes(header_bytes.expose())?;
         header.set_sensitive(true);
         Ok(header)
