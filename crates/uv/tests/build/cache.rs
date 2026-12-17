@@ -879,8 +879,10 @@ async fn streaming_archive_cache_respects_filesystem_aliases() -> Result<()> {
     let aliases = context.cache_dir.child("PROBE").exists();
 
     let name = "foo".parse()?;
+    // Make both entries large enough to share in the file store.
+    let payload = "x".repeat(1024);
     let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?)
-        .files(&[("foo/tool", "payload"), ("foo/TOOL", "payload")])
+        .files(&[("foo/tool", &payload), ("foo/TOOL", &payload)])
         .build();
     let server = PackageServer::new(&name).await;
     server.serve(&filename, &wheel, None).await;
@@ -894,7 +896,7 @@ async fn streaming_archive_cache_respects_filesystem_aliases() -> Result<()> {
     ");
     assert_eq!(
         context.read(context.site_packages().join("foo/tool")),
-        "payload"
+        payload
     );
 
     context.reset_venv();
@@ -910,7 +912,7 @@ async fn streaming_archive_cache_respects_filesystem_aliases() -> Result<()> {
     ");
     assert_eq!(
         context.read(context.site_packages().join("foo/TOOL")),
-        "payload"
+        payload
     );
 
     let archives = context
