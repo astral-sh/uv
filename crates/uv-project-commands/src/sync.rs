@@ -32,7 +32,7 @@ use uv_install_operations::{Changelog, Error as InstallError};
 use uv_lock::{Installable, Lock, PythonReport};
 use uv_lock_operations::{
     DiscoveredProject, FrozenWorkspace, LockError, LockMismatchReason, LockMode, LockOperation,
-    LockResult, LockTarget, MissingLockfileSource,
+    LockResult, LockTarget, LockfileDowngrade, MissingLockfileSource,
 };
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::{Preview, PreviewFeature};
@@ -56,7 +56,7 @@ pub async fn sync(
     lock_check: LockCheck,
     frozen: Option<FrozenSource>,
     dry_run: DryRun,
-    allow_lockfile_downgrade: bool,
+    lockfile_downgrade: LockfileDowngrade,
     active: ActiveEnvironment,
     all_packages: bool,
     package: Vec<PackageName>,
@@ -472,7 +472,7 @@ pub async fn sync(
                         preview,
                     )
                     .with_first_party_exclusions(first_party_exclusions)
-                    .with_lockfile_downgrade(allow_lockfile_downgrade)
+                    .with_lockfile_downgrade(lockfile_downgrade)
                     .execute(lock_target),
                 )
                 .await

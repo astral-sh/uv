@@ -29,7 +29,7 @@ use uv_workspace::dependency_groups::{
 use uv_workspace::pyproject::{BuildConstraintDependency, OverrideDependency};
 use uv_workspace::{Editability, Workspace, WorkspaceCache, WorkspaceMember};
 
-use crate::{LockError, MissingLockfileSource};
+use crate::{LockError, LockfileDowngrade, MissingLockfileSource};
 
 /// A target that can be resolved into a lockfile.
 #[derive(Debug, Copy, Clone)]
@@ -356,7 +356,7 @@ impl<'lock> LockTarget<'lock> {
     /// Returns `Ok(None)` if the lockfile does not exist.
     pub async fn read(self) -> Result<Option<Lock>, LockError> {
         Ok(self
-            .read_with_contents(false)
+            .read_with_contents(LockfileDowngrade::Disallow)
             .await?
             .map(|(lock, _contents)| lock))
     }
@@ -388,14 +388,14 @@ impl<'lock> LockTarget<'lock> {
     /// Returns `Ok(None)` if the lockfile does not exist.
     pub(crate) async fn read_with_contents(
         self,
-        allow_preview_downgrade: bool,
+        downgrade: LockfileDowngrade,
     ) -> Result<Option<(Lock, String)>, LockError> {
         let lock_path = self.lock_path();
         match fs_err::tokio::read_to_string(&lock_path).await {
             Ok(encoded) => {
                 let lock = info_span!("parse uv lock", path = %lock_path.display())
                     .in_scope(|| Lock::from_toml_for_inspection(&encoded))?;
-                if !allow_preview_downgrade {
+                if downgrade == LockfileDowngrade::Disallow {
                     lock.check_preview_features()?;
                 }
                 Ok(Some((lock, encoded)))
