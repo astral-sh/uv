@@ -13,7 +13,6 @@ use uv_cache::Cache;
 use uv_client::RegistryClient;
 use uv_command_support::Printer;
 use uv_configuration::{BuildOptions, Concurrency, DryRun, Modifications, Reinstall};
-use uv_dispatch::BuildDispatch;
 use uv_distribution::DistributionDatabase;
 use uv_distribution_types::{
     CachedDist, ConfigSettings, DependencyMetadata, Diagnostic, Dist, DistributionMetadata,
@@ -333,7 +332,7 @@ pub async fn install(
     client: &RegistryClient,
     in_flight: &InFlight,
     concurrency: &Concurrency,
-    build_dispatch: &BuildDispatch<'_>,
+    build_dispatch: &impl BuildContext,
     cache: &Cache,
     venv: &PythonEnvironment,
     logger: Box<dyn InstallLogger>,
@@ -397,7 +396,7 @@ impl InstallationPlan {
         client: &RegistryClient,
         in_flight: &InFlight,
         concurrency: &Concurrency,
-        build_dispatch: &BuildDispatch<'_>,
+        build_dispatch: &impl BuildContext,
         cache: &Cache,
         venv: &PythonEnvironment,
         logger: Box<dyn InstallLogger>,
@@ -684,7 +683,7 @@ async fn execute_plan(
     client: &RegistryClient,
     in_flight: &InFlight,
     concurrency: &Concurrency,
-    build_dispatch: &BuildDispatch<'_>,
+    build_dispatch: &impl BuildContext,
     cache: &Cache,
     venv: &PythonEnvironment,
     logger: &dyn InstallLogger,
