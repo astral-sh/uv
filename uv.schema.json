@@ -1356,7 +1356,7 @@
           }
         },
         "ignore-file-sizes": {
-          "description": "Ignore the file sizes advertised by this index.\n\nSet this to `true` to omit file sizes from this index when generating\n`pylock.toml`. This does not affect the sizes recorded in `uv.lock`\nor the checks performed when installing from `pylock.toml`.\n\n```toml\n[[tool.uv.index]]\nname = \"internal\"\nurl = \"https://internal.example.com/simple\"\nignore-file-sizes = true\n```",
+          "description": "Ignore the file sizes advertised by this index.\n\nBy default, uv uses the size advertised by the index or recorded in\n`uv.lock` to limit wheel and source distribution downloads. Set this to\n`true` to disable the limit for this index and omit the sizes when\ngenerating `pylock.toml`. Hash verification is unaffected.\n\n```toml\n[[tool.uv.index]]\nname = \"internal\"\nurl = \"https://internal.example.com/simple\"\nignore-file-sizes = true\n```",
           "type": "boolean"
         },
         "name": {

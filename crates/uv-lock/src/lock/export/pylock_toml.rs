@@ -1041,7 +1041,7 @@ impl<'lock> PylockToml {
                     archive.path.as_ref(),
                     install_path,
                 )?;
-                jobs.push((&mut archive.hashes, source));
+                jobs.push((&mut archive.hashes, source, archive.size));
             }
             if let Some(sdist) = &mut package.sdist
                 && sdist.hashes.is_empty()
@@ -1053,7 +1053,7 @@ impl<'lock> PylockToml {
                     sdist.path.as_ref(),
                     install_path,
                 )?;
-                jobs.push((&mut sdist.hashes, source));
+                jobs.push((&mut sdist.hashes, source, sdist.size));
             }
             for wheel in package.wheels.iter_mut().flatten() {
                 if wheel.hashes.is_empty() {
@@ -1064,15 +1064,15 @@ impl<'lock> PylockToml {
                         wheel.path.as_ref(),
                         install_path,
                     )?;
-                    jobs.push((&mut wheel.hashes, source));
+                    jobs.push((&mut wheel.hashes, source, wheel.size));
                 }
             }
         }
 
         // Fetch and hash the files.
         let hashed = futures::stream::iter(jobs)
-            .map(|(destination, source)| async move {
-                let hashes = Hashes::from(client.hash_file(&source).await?);
+            .map(|(destination, source, size)| async move {
+                let hashes = Hashes::from(client.hash_file(&source, size).await?);
                 Ok::<_, PylockTomlErrorKind>((destination, hashes))
             })
             .buffer_unordered(concurrency)

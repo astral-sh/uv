@@ -51,8 +51,8 @@ use crate::html::SimpleDetailHTML;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
-    BaseClient, CachedClient, Error, ErrorKind, FlatIndexClient, RedirectClientWithMiddleware,
-    RetryState,
+    BaseClient, BoundedDownload, CachedClient, DownloadTooLarge, Error, ErrorKind, FlatIndexClient,
+    RedirectClientWithMiddleware, RetryState,
 };
 
 mod registry_wheel_request;
@@ -1104,8 +1104,14 @@ impl RegistryClient {
                         .await?
                         .core
                 } else {
-                    self.wheel_metadata_no_pep658(&wheel.filename, &wheel.url, None, capabilities)
-                        .await?
+                    self.wheel_metadata_no_pep658(
+                        &wheel.filename,
+                        &wheel.url,
+                        None,
+                        wheel.size,
+                        capabilities,
+                    )
+                    .await?
                 }
             }
             BuiltDist::Path(wheel) => {
@@ -1247,8 +1253,14 @@ impl RegistryClient {
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.
             // If the server doesn't support range requests, fall back to streaming the wheel.
-            self.wheel_metadata_no_pep658(filename, &url, Some(effective_index), capabilities)
-                .await
+            self.wheel_metadata_no_pep658(
+                filename,
+                &url,
+                Some(effective_index),
+                wheel.download_limit(&self.indexes),
+                capabilities,
+            )
+            .await
         }
     }
 
@@ -1290,6 +1302,7 @@ impl RegistryClient {
             &wheel.filename,
             &wheel.url,
             None,
+            wheel.size,
             entry,
             capabilities,
             CachedVariantWheelMetadata::new,
@@ -1303,6 +1316,7 @@ impl RegistryClient {
         filename: &WheelFilename,
         url: &SafeUrl,
         effective_index: Option<&IndexUrl>,
+        download_limit: Option<u64>,
         capabilities: &IndexCapabilities,
     ) -> Result<ResolutionMetadata, Error> {
         let cache_shard = effective_index.map_or(WheelCache::Url(url), WheelCache::Index);
@@ -1315,6 +1329,7 @@ impl RegistryClient {
             filename,
             url,
             effective_index,
+            download_limit,
             cache_entry,
             capabilities,
             |core, _| Ok(core),
@@ -1327,6 +1342,7 @@ impl RegistryClient {
         filename: &WheelFilename,
         url: &SafeUrl,
         effective_index: Option<&IndexUrl>,
+        download_limit: Option<u64>,
         cache_entry: CacheEntry,
         capabilities: &IndexCapabilities,
         cache_metadata: impl Fn(
@@ -1395,6 +1411,18 @@ impl RegistryClient {
                     )
                     .await
                     .map_err(|err| ErrorKind::AsyncHttpRangeReader(url.clone(), err))?;
+                    // The range reader bounds every request by the length from HEAD.
+                    // Check it before prefetching the ZIP directory.
+                    if let Some(expected) = download_limit
+                        && reader.len() > expected
+                    {
+                        return Err(ErrorKind::MismatchedContentLength {
+                            url: url.clone(),
+                            expected,
+                            actual: reader.len(),
+                        }
+                        .into());
+                    }
                     trace!("Getting metadata for `{filename}` by range request");
                     let metadata =
                         wheel_metadata_from_remote_zip(filename, url, &mut reader).await?;
@@ -1466,10 +1494,14 @@ impl RegistryClient {
                     .map_err(|err| self.handle_response_errors(err))
                     .into_async_read();
 
-                let metadata = read_metadata_async_stream(filename, reader)
-                    .await
-                    .map_err(|err| ErrorKind::Metadata(url.to_string(), err))?;
-                prepare_metadata(metadata)
+                let reader = BoundedDownload::new(reader, download_limit);
+                match read_metadata_async_stream(filename, reader).await {
+                    Ok(metadata) => prepare_metadata(metadata),
+                    Err(err) if let Some(err) = DownloadTooLarge::from_error(&err) => {
+                        Err(ErrorKind::DownloadTooLarge(url.clone(), err).into())
+                    }
+                    Err(err) => Err(ErrorKind::Metadata(url.to_string(), err).into()),
+                }
             }
             .instrument(info_span!("read_metadata_stream", wheel = %filename))
         };
