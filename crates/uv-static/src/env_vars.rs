@@ -135,7 +135,7 @@ impl EnvVars {
     /// WARNING: `UV_PIP_SYSTEM_PYTHON=true` is intended for use in continuous integration (CI)
     /// or containerized environments and should be used with caution, as modifying the system
     /// Python can lead to unexpected behavior.
-    #[attr_added_in("next release")]
+    #[attr_added_in("0.14.0")]
     pub const UV_PIP_SYSTEM_PYTHON: &'static str = "UV_PIP_SYSTEM_PYTHON";
 
     /// Deprecated alias for `UV_PIP_SYSTEM_PYTHON`. Only used when `UV_PIP_SYSTEM_PYTHON` is unset.
