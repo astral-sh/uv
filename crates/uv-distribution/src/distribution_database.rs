@@ -1619,7 +1619,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .map_err(Error::CacheWrite);
         };
 
-        let digest = DirectoryDigest::from(tree.hash());
+        let digest = DirectoryDigest::from_archive(tree.hash(), &files);
         let id = ArchiveId::from_digest(digest.into());
         let file_cache = cache.clone();
         let temp_dir = tokio::task::spawn_blocking(move || {

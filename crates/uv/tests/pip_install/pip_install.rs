@@ -19899,8 +19899,7 @@ fn upgrade_group_not_supported() {
     ");
 }
 
-/// Check that the RECORD in a wheel with that doesn't match its contents gets fixed before
-/// installation.
+/// Check that a wheel's incorrect `RECORD` is repaired before installation.
 #[test]
 fn handle_record_mismatches() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -19960,7 +19959,10 @@ fn handle_record_mismatches() -> Result<()> {
             let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
             block_on(writer.write_entry_whole(entry, &[]))?;
         } else {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+            // Mark only the original RECORD executable so we can check that healing clears it.
+            let mode = if path == record { 0o755 } else { 0o644 };
+            let entry =
+                ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
             block_on(writer.write_entry_whole(entry, &context.read_bytes(path)))?;
         }
     }
@@ -19970,7 +19972,7 @@ fn handle_record_mismatches() -> Result<()> {
     let extracted = context.temp_dir.join("foo-extracted");
     let (hashed_files, unhealed_tree) =
         uv_extract::unzip_and_hash(File::open(&repacked_wheel)?, &extracted)?;
-    let unhealed_digest = DirectoryDigest::from(unhealed_tree.hash());
+    let unhealed_digest = DirectoryDigest::from_archive(unhealed_tree.hash(), &hashed_files);
     assert!(
         validate_and_heal_record(
             &extracted,
@@ -19979,7 +19981,8 @@ fn handle_record_mismatches() -> Result<()> {
         )?
         .is_some()
     );
-    let healed_digest = DirectoryDigest::from(dirhash_path(&extracted)?);
+    // The replacement RECORD is a new file, leaving no executables in this wheel.
+    let healed_digest = DirectoryDigest::from_archive(dirhash_path(&extracted)?, &[]);
     assert_ne!(unhealed_digest, healed_digest);
 
     uv_snapshot!(context.filters(), context.pip_install()

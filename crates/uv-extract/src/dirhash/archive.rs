@@ -18,11 +18,7 @@ pub(crate) enum UnzipOutput {
     },
 }
 
-/// A path-safe encoding of the directory hash of an extracted wheel.
-///
-/// The underlying [`DirhashTree`] includes normalized relative paths, file contents, and empty
-/// directories. It intentionally uses the shared dirhash scheme directly, so executable permissions
-/// are not currently part of the archive identity.
+/// A path-safe digest for an extracted wheel.
 ///
 /// The digest is formatted as 24 lowercase base-36 characters, providing approximately 124 bits
 /// of output entropy. Its alphabet is safe for case-insensitive filesystems.
@@ -30,6 +26,27 @@ pub(crate) enum UnzipOutput {
 pub struct DirectoryDigest(String);
 
 impl DirectoryDigest {
+    /// Combine the portable dirhash with the paths of the wheel's executable files.
+    pub fn from_archive(dirhash: blake3::Hash, files: &[HashedFile]) -> Self {
+        let mut executables = files
+            .iter()
+            .filter(|file| file.is_executable())
+            .map(|file| digest_path(&file.path))
+            .collect::<Vec<_>>();
+        // Sort by normalized path so the archive key is independent of ZIP entry order.
+        executables.sort_unstable();
+
+        // Even a wheel with no executables needs a distinct key, since an archive cached
+        // by dirhash alone may contain executable files.
+        let mut hasher = blake3::Hasher::new_derive_key("uv wheel archive v1");
+        hasher.update(dirhash.as_bytes());
+        for path in executables {
+            hasher.update(path.as_bytes());
+            hasher.update(&[0xff]); // Cannot occur in a UTF-8 path.
+        }
+        Self::from(hasher.finalize())
+    }
+
     /// Return the complete path-safe digest string.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -198,17 +215,15 @@ mod tests {
         let c = SanitizedArchivePath::from_archive_member("b/c.txt")?.expect("valid path");
         let directory = SanitizedArchivePath::from_archive_member("b/d")?.expect("valid path");
 
-        let tree = directory_tree_from_extracted(
-            &[
-                HashedFile::new(a, 5, blake3::hash(b"hello"), false),
-                HashedFile::new(c, 7, blake3::hash(b"goodbye"), false),
-            ],
-            [&directory],
-        )
-        .expect("valid directory tree");
-        let digest = DirectoryDigest::from(tree.hash());
+        let files = [
+            HashedFile::new(a, 5, blake3::hash(b"hello"), false),
+            HashedFile::new(c, 7, blake3::hash(b"goodbye"), false),
+        ];
+        let dirhash = directory_tree_from_extracted(&files, [&directory])?.hash();
+        let digest = DirectoryDigest::from(dirhash);
 
         assert_eq!(digest.as_str(), "xhg9bffqlabg1f3sq4i83jfb");
+        assert_ne!(DirectoryDigest::from_archive(dirhash, &files), digest);
         assert_eq!(digest.as_str().len(), DIRECTORY_DIGEST_LENGTH);
         assert!(
             digest
@@ -216,6 +231,21 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_digest_ignores_entry_order() -> Result<(), Error> {
+        let a = SanitizedArchivePath::from_archive_member("a")?.expect("valid path");
+        let b = SanitizedArchivePath::from_archive_member("bin/b")?.expect("valid path");
+        let mut files = [
+            HashedFile::new(a, 1, blake3::hash(b"x"), true),
+            HashedFile::new(b, 1, blake3::hash(b"y"), true),
+        ];
+        let dirhash = directory_tree_from_extracted(&files, [])?.hash();
+        let digest = DirectoryDigest::from_archive(dirhash, &files);
+        files.reverse();
+        assert_eq!(DirectoryDigest::from_archive(dirhash, &files), digest);
         Ok(())
     }
 
