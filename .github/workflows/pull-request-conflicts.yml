@@ -35,7 +35,9 @@ env:
 jobs:
   identify:
     name: Identify conflicted pull requests
-    if: github.repository == 'astral-sh/uv-dev'
+    if: >-
+      github.repository == 'astral-sh/uv-dev' ||
+      (github.repository == 'astral-sh/uv' && github.event_name == 'workflow_dispatch')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -82,7 +84,7 @@ jobs:
 
             base_previous_sha=''
             if [ -n "$BASE_PREVIOUS_REF" ] || [ -n "$BASE_PREVIOUS_SHA" ]; then
-              if ! git check-ref-format "refs/heads/$BASE_PREVIOUS_REF" || ! [[ "$BASE_PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              if [[ "$GH_REPO" != "astral-sh/uv-dev" ]] || ! git check-ref-format "refs/heads/$BASE_PREVIOUS_REF" || ! [[ "$BASE_PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
                 echo "The previous pull request base is invalid." >&2
                 exit 1
               fi
@@ -100,6 +102,8 @@ jobs:
           elif [ -n "$EXPECTED_HEAD_SHA" ] || [ -n "$BASE_PREVIOUS_REF" ] || [ -n "$BASE_PREVIOUS_SHA" ]; then
             echo "The dispatched rebase context is incomplete." >&2
             exit 1
+          elif [[ "$GH_REPO" == "astral-sh/uv" ]]; then
+            pull_requests=$(./scripts/find-conflicted-pull-requests.sh --author app/astral-automations-bot)
           else
             pull_requests=$(./scripts/find-conflicted-pull-requests.sh)
           fi
@@ -108,7 +112,10 @@ jobs:
           rebasable_pull_requests=$(
             jaq --compact-output \
               --arg repository "$GH_REPO" \
-              '[.[] | select(.head_ref != "main" and .head_repository == $repository)]' \
+              '[.[] | select(
+                .head_ref != "main" and
+                (.head_repository == $repository or .head_repository == "astral-sh/uv-dev")
+              )]' \
               <<< "$pull_requests"
           )
           rebasable=$(jaq 'length' <<< "$rebasable_pull_requests")

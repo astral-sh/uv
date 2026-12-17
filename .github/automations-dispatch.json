@@ -50,6 +50,17 @@
         "pull_request": ["labeled"]
       },
       "conditions": {
+        "/label/name": "bot:rebase"
+      },
+      "allow_draft": true,
+      "workflow": "pull-request-conflicts.yml"
+    },
+    {
+      "repository": "uv",
+      "on": {
+        "pull_request": ["labeled"]
+      },
+      "conditions": {
         "/label/name": {
           "one_of": ["bot:ai-policy-comment", "bot:ai-policy-close"]
         }
