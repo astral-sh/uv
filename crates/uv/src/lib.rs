@@ -2306,6 +2306,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let allow_lockfile_downgrade = matches!(args.refresh, Refresh::All(_));
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2336,6 +2337,7 @@ async fn run_project(
                 args.show_resolution || globals.verbose > 0,
                 args.lock_check,
                 args.frozen,
+                allow_lockfile_downgrade,
                 args.active,
                 args.no_sync,
                 args.isolated,

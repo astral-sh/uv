@@ -1179,6 +1179,41 @@ fn run_pep723_script_build_constraints() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn run_pep723_script_refresh_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("main.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+    "#})?;
+    let lockfile = context.temp_dir.child("main.py.lock");
+    lockfile.write_str(indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.11"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+    "#})?;
+
+    context
+        .run()
+        .args(["--refresh", "main.py"])
+        .assert()
+        .success();
+    assert_snapshot!(context.read("main.py.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+    "#);
+    Ok(())
+}
+
 /// Run a PEP 723-compatible script with a lockfile.
 #[test]
 fn run_pep723_script_lock() -> Result<()> {
@@ -2623,6 +2658,63 @@ fn run_dev_overrides_uv_no_dev() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
+    Ok(())
+}
+
+/// Only an explicit `--refresh` allows a downgrade, even though `--upgrade` also refreshes the cache.
+#[test]
+fn run_refresh_newer_revision() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.2.0"
+        requires-python = ">=3.12"
+    "#})?;
+    let locked = indoc! {r#"
+        version = 1
+        revision = 999
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+    "#};
+    context.temp_dir.child("uv.lock").write_str(locked)?;
+
+    uv_snapshot!(context.filters(), context.run().args(["--upgrade", "python", "-c", "pass"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: The lockfile change would downgrade `uv.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+
+    context
+        .run()
+        .args(["--refresh", "python", "-c", "pass"])
+        .assert()
+        .success();
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [[package]]
+    name = "project"
+    version = "0.2.0"
+    source = { virtual = "." }
+    "#);
     Ok(())
 }
 

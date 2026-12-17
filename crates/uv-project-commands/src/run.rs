@@ -96,6 +96,7 @@ pub async fn run(
     show_resolution: bool,
     lock_check: LockCheck,
     frozen: Option<FrozenSource>,
+    allow_lockfile_downgrade: bool,
     active: ActiveEnvironment,
     no_sync: bool,
     isolated: bool,
@@ -264,6 +265,7 @@ pub async fn run(
                     printer,
                     preview,
                 )
+                .with_lockfile_downgrade(allow_lockfile_downgrade)
                 .execute(target),
             )
             .await
@@ -719,6 +721,7 @@ pub async fn run(
                         printer,
                         preview,
                     )
+                    .with_lockfile_downgrade(allow_lockfile_downgrade)
                     .execute(project.workspace().into()),
                 )
                 .await
