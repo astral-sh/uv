@@ -441,13 +441,14 @@ impl Cache {
 
     /// Persist a temporary directory to the artifact store under a caller-selected ID.
     ///
-    /// If another writer has already persisted the same ID, discard `temp_dir` and link `path` to
-    /// the existing archive entry. The ID must therefore uniquely identify the directory contents.
+    /// The ID must uniquely identify the directory contents. If the ID already exists, reuse the
+    /// archive only if `can_reuse` accepts it. Otherwise, persist `temp_dir` under a fresh ID.
     pub async fn persist_with_id(
         &self,
         temp_dir: tempfile::TempDir,
         path: impl AsRef<Path>,
         id: ArchiveId,
+        can_reuse: impl FnOnce(&Path) -> bool,
     ) -> io::Result<ArchiveId> {
         // Move the temporary directory into the directory store.
         let archive_entry = self.entry(CacheBucket::Archive, "", &id);
@@ -455,6 +456,10 @@ impl Cache {
         if let Err(err) = uv_fs::rename_with_retry(temp_dir.path(), archive_entry.path()).await {
             if !archive_entry.path().is_dir() {
                 return Err(err);
+            }
+            if !can_reuse(archive_entry.path()) {
+                // Other cache entries may still reference this directory, so leave it in place.
+                return self.persist(temp_dir.path(), path).await;
             }
         }
 

@@ -868,6 +868,52 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
+/// A cache restore can leave an archive directory without its WHEEL file. Installing the same
+/// wheel from another path should use the fresh extraction and leave the shared archive alone.
+#[test]
+fn skip_archive_missing_wheel_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
+    ");
+
+    context.reset_venv();
+    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+        .next()
+        .transpose()?
+        .context("missing cached archive")?
+        .path();
+    let metadata = "binary_payload-0.1.0.dist-info/WHEEL";
+    let contents = context.read_bytes(archive.join(metadata));
+    fs_err::remove_file(archive.join(metadata))?;
+
+    let mirror = context
+        .temp_dir
+        .child("mirror/binary_payload-0.1.0-py3-none-any.whl");
+    mirror.write_binary(&context.read_bytes(&wheel))?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(mirror.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + binary-payload==0.1.0 (from file://[TEMP_DIR]/mirror/binary_payload-0.1.0-py3-none-any.whl)
+    ");
+    assert_eq!(
+        context.read_bytes(context.site_packages().join(metadata)),
+        contents
+    );
+    assert!(archive.join("binary_payload/native.so").is_file());
+    assert!(!archive.join(metadata).exists());
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_use_archive_file_store() -> Result<()> {
     let context = uv_test::test_context!("3.12")

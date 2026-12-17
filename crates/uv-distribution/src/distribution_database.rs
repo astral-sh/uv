@@ -1612,23 +1612,32 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     ) -> Result<ArchiveId, Error> {
         let (temp_dir, hashed_wheel) = extracted.into_parts();
         let cache = self.build_context.cache();
-        let (temp_dir, id) = if let Some(HashedWheel { files, tree }) = hashed_wheel {
-            let digest = DirectoryDigest::from(tree.hash());
-            let id = ArchiveId::from_digest(digest.into());
-            let cache = cache.clone();
-            let temp_dir = tokio::task::spawn_blocking(move || {
-                persist_archive_files(&cache, temp_dir.path(), &files)
-                    .map_err(Error::CacheWrite)?;
-                Ok::<_, Error>(temp_dir)
-            })
-            .await??;
-            (temp_dir, id)
-        } else {
-            (temp_dir, ArchiveId::default())
+        let Some(HashedWheel { files, tree }) = hashed_wheel else {
+            return cache
+                .persist(temp_dir.path(), target)
+                .await
+                .map_err(Error::CacheWrite);
         };
 
+        let digest = DirectoryDigest::from(tree.hash());
+        let id = ArchiveId::from_digest(digest.into());
+        let file_cache = cache.clone();
+        let temp_dir = tokio::task::spawn_blocking(move || {
+            persist_archive_files(&file_cache, temp_dir.path(), &files)
+                .map_err(Error::CacheWrite)?;
+            Ok::<_, Error>(temp_dir)
+        })
+        .await??;
+
         cache
-            .persist_with_id(temp_dir, target, id)
+            .persist_with_id(temp_dir, target, id, |archive| {
+                // A partial cache restore can leave just the directories. Check for the wheel's
+                // required metadata before discarding the fresh extraction.
+                tree.directories()
+                    .map(Path::new)
+                    .find(|dir| dir.extension().is_some_and(|ext| ext == "dist-info"))
+                    .is_some_and(|dir| archive.join(dir).join("WHEEL").is_file())
+            })
             .await
             .map_err(Error::CacheWrite)
     }
