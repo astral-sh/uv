@@ -5181,9 +5181,30 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
 }
 
 #[test]
+fn system_certs_platform_default() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows)) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg(expected)
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"]), @"");
+}
+
+#[test]
 fn system_certs_default_preview_feature() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
-    let expected = if cfg!(target_os = "linux") {
+    let expected = if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
         "--system-certs"
     } else {
         "--no-system-certs"
@@ -5237,6 +5258,37 @@ fn system_certs_default_preview_feature() -> anyhow::Result<()> {
         @""
     );
     Ok(())
+}
+
+/// With all previews enabled, Linux uses the same default store as macOS and Windows.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn system_certs_all_previews() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--preview")
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--preview")
+        .arg("--no-system-certs"), @"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: Bundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
 }
 
 #[test]

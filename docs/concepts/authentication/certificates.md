@@ -18,12 +18,16 @@ uv supports the following X.509 certificate signature algorithms:
 ## Certificate authority stores
 
 A certificate authority (CA) store contains the root certificates that uv trusts when verifying
-a server's TLS certificate. By default, uv uses a bundled set of Mozilla root certificates.
+a server's TLS certificate.
+
+On macOS and Windows, uv uses the system certificate store by default. On other platforms,
+uv uses bundled Mozilla root certificates by default. In the future, uv will prefer the system
+certificate store on Linux.
 
 !!! note
 
     Use the [`system-certs-default`](../preview.md#system-certs-default) preview feature to
-    try the system store by default on Linux.
+    try the new default on Linux.
 
 To choose which stores uv trusts, use
 [`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store), set
@@ -53,6 +57,10 @@ You cannot combine `--tls-ca-store` with `--system-certs` or `--no-system-certs`
 In the environment, `UV_TLS_CA_STORE` takes precedence over `UV_SYSTEM_CERTS`. Within a
 configuration file, `tls-ca-store` takes precedence over `system-certs`.
 [Custom certificates](#custom-certificates) override the selected stores.
+
+To trust only bundled roots, use `--tls-ca-store bundled`, set `UV_TLS_CA_STORE=bundled`, or
+configure `tls-ca-store = "bundled"` in `uv.toml`. The older `--no-system-certs`,
+`UV_SYSTEM_CERTS=false`, and `system-certs = false` options have the same effect.
 
 When using the system store, uv relies on
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and

@@ -724,7 +724,7 @@
       ]
     },
     "tls-ca-store": {
-      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"bundled\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"bundled\"` can restore trust in roots removed from the system store.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs).\nAcross files, the highest-priority file that sets either option determines the\nselection. For example, `system-certs = true` in the project's `uv.toml` overrides\n`tls-ca-store = \"bundled\"` in the user's `uv.toml`.",
+      "description": "The certificate authority (CA) stores to trust when verifying TLS certificates.\n\nUse `\"system\"` for the operating system's certificate store or `\"bundled\"` for\nthe Mozilla roots bundled with uv. To trust both, specify a list. Including\n`\"bundled\"` can restore trust in roots removed from the system store.\n\nOn macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled\nMozilla roots by default. A future release will prefer the system store on Linux.\nTo try the new default, enable the `system-certs-default` preview feature.\n\nWithin a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs).\nAcross files, the highest-priority file that sets either option determines the\nselection. For example, `system-certs = true` in the project's `uv.toml` overrides\n`tls-ca-store = \"bundled\"` in the user's `uv.toml`.",
       "anyOf": [
         {
           "$ref": "#/definitions/TlsCaStoreOption"

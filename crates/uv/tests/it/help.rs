@@ -532,11 +532,13 @@ fn help_subcommand() {
           --tls-ca-store <STORE>
               Choose CA stores for TLS.
 
-              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
-              HTTPS connections even in minimal containers without a system CA store.
-
               Use `system` to trust root certificates in the system store, such as those installed by
-              your organization for a corporate proxy.
+              your organization for a corporate proxy. This is the default on macOS and Windows.
+
+              On Linux, uv uses bundled Mozilla root certificates (`bundled`) by default. These let uv
+              verify HTTPS connections even in minimal containers without a system CA store. A future
+              release will prefer the system store on Linux. To try the new default, enable the
+              `system-certs-default` preview feature.
 
               To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
               this combination with caution, as it can restore trust in roots removed from the system
@@ -853,11 +855,13 @@ fn help_subsubcommand() {
           --tls-ca-store <STORE>
               Choose CA stores for TLS.
 
-              By default, uv uses bundled Mozilla root certificates (`bundled`). These let uv verify
-              HTTPS connections even in minimal containers without a system CA store.
-
               Use `system` to trust root certificates in the system store, such as those installed by
-              your organization for a corporate proxy.
+              your organization for a corporate proxy. This is the default on macOS and Windows.
+
+              On Linux, uv uses bundled Mozilla root certificates (`bundled`) by default. These let uv
+              verify HTTPS connections even in minimal containers without a system CA store. A future
+              release will prefer the system store on Linux. To try the new default, enable the
+              `system-certs-default` preview feature.
 
               To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
               this combination with caution, as it can restore trust in roots removed from the system

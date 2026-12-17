@@ -253,12 +253,16 @@ pub struct TlsOptions {
     /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
     /// `"bundled"` can restore trust in roots removed from the system store.
     ///
+    /// On macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled
+    /// Mozilla roots by default. A future release will prefer the system store on Linux.
+    /// To try the new default, enable the `system-certs-default` preview feature.
+    ///
     /// Within a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs).
     /// Across files, the highest-priority file that sets either option determines the
     /// selection. For example, `system-certs = true` in the project's `uv.toml` overrides
     /// `tls-ca-store = "bundled"` in the user's `uv.toml`.
     #[option(
-        default = "\"bundled\"",
+        default = "\"system\" (macOS and Windows) or \"bundled\" (other platforms)",
         value_type = "str | list[str]",
         uv_toml_only = true,
         example = r#"
@@ -272,7 +276,7 @@ pub struct TlsOptions {
     /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
     /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"bundled"`).
     #[option(
-        default = "false",
+        default = "true (macOS and Windows) or false (other platforms)",
         value_type = "bool",
         uv_toml_only = true,
         example = r#"
