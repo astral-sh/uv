@@ -78,6 +78,7 @@ pub(super) async fn collect_environment(
             exclude_newer: &settings.exclude_newer,
             link_mode: settings.link_mode,
             compile_bytecode: CompileBytecodeRequest::default(),
+            compile_bytecode_timeout: None,
             reinstall: &reinstall,
             build_options: &settings.build_options,
             sources: settings.sources.clone(),

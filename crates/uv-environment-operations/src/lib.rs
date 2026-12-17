@@ -1747,6 +1747,7 @@ pub async fn sync_environment(
         exclude_newer,
         link_mode,
         compile_bytecode,
+        compile_bytecode_timeout,
         reinstall,
         build_options,
         sources,
@@ -1834,7 +1835,9 @@ pub async fn sync_environment(
         link_mode,
         compile_bytecode
             .is_enabled()
-            .then_some(uv_install_operations::BytecodeCompilation::All),
+            .then_some(uv_install_operations::BytecodeCompilation::All {
+                timeout: compile_bytecode_timeout,
+            }),
         &hasher,
         tags,
         &client,
@@ -1917,6 +1920,7 @@ pub async fn update_environment(
                 upgrade,
             },
         compile_bytecode,
+        compile_bytecode_timeout,
         reinstall,
     } = settings;
 
@@ -2126,7 +2130,9 @@ pub async fn update_environment(
         *link_mode,
         compile_bytecode
             .is_enabled()
-            .then_some(uv_install_operations::BytecodeCompilation::All),
+            .then_some(uv_install_operations::BytecodeCompilation::All {
+                timeout: *compile_bytecode_timeout,
+            }),
         &hasher,
         &tags,
         &client,

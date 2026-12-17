@@ -21,6 +21,7 @@ use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use test_case::test_case;
 use walkdir::WalkDir;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -492,6 +493,49 @@ fn requirement_file_paths_from_environment() -> Result<()> {
     "
     );
 
+    Ok(())
+}
+
+/// A malformed timeout used to fail only after the wheel was installed.
+#[test]
+fn invalid_compile_bytecode_timeout() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context.temp_dir.join("large_wheel-1.0.0-py3-none-any.whl");
+    write_many_files_wheel(&wheel, 1)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(&wheel)
+        .arg("--compile-bytecode")
+        .env(EnvVars::UV_COMPILE_BYTECODE_TIMEOUT, " 60 "), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_COMPILE_BYTECODE_TIMEOUT` with invalid value ` 60 `: invalid digit found in string; value should be an integer number of seconds
+    ");
+    let site_packages = context.site_packages();
+    assert!(!site_packages.join("large_wheel").exists());
+    assert!(!site_packages.join("large_wheel-1.0.0.dist-info").exists());
+    Ok(())
+}
+
+/// A zero-duration timeout can race with worker startup, so check the configured duration.
+#[test_case("0", "Disabling bytecode compilation timeout"; "disabled")]
+#[test_case("00", "Using bytecode compilation timeout of 0s"; "zero_duration")]
+#[test_case("123", "Using bytecode compilation timeout of 123s"; "custom")]
+fn compile_bytecode_timeout(value: &str, expected: &str) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context.temp_dir.join("large_wheel-1.0.0-py3-none-any.whl");
+    write_many_files_wheel(&wheel, 1)?;
+
+    let result = context
+        .pip_install()
+        .arg(&wheel)
+        .args(["--compile-bytecode", "--verbose"])
+        .env(EnvVars::UV_COMPILE_BYTECODE_TIMEOUT, value)
+        .assert()
+        .stderr(predicate::str::contains(expected));
+    if value != "00" {
+        result.success();
+    }
     Ok(())
 }
 

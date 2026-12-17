@@ -5,6 +5,7 @@ use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::str::FromStr;
+use std::time::Duration;
 use tracing::debug;
 
 use uv_cache::Cache;
@@ -53,6 +54,7 @@ pub async fn upgrade(
     install_mirrors: PythonInstallMirrors,
     args: ResolverInstallerOptions,
     filesystem: ResolverInstallerOptions,
+    compile_bytecode_timeout: Option<Duration>,
     client_builder: BaseClientBuilder<'_>,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -147,6 +149,7 @@ pub async fn upgrade(
             cache,
             workspace_cache,
             &filesystem,
+            compile_bytecode_timeout,
             installer_metadata,
             &concurrency,
             preview,
@@ -298,6 +301,7 @@ async fn upgrade_tool(
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
     filesystem: &ResolverInstallerOptions,
+    compile_bytecode_timeout: Option<Duration>,
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
@@ -336,7 +340,8 @@ async fn upgrade_tool(
     }
 
     let options = args.clone().combine(receipt.combine(filesystem.clone()));
-    let settings = ResolverInstallerSettings::try_from(options.clone())?;
+    let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
+    settings.compile_bytecode_timeout = compile_bytecode_timeout;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
     let manifest_constraints = existing_tool_receipt

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing::info;
@@ -17,7 +18,7 @@ pub(crate) struct CompileArgs {
     cache_args: CacheArgs,
 }
 
-pub(crate) async fn compile(args: CompileArgs) -> anyhow::Result<()> {
+pub(crate) async fn compile(args: CompileArgs, timeout: Option<Duration>) -> anyhow::Result<()> {
     let cache = Cache::try_from(args.cache_args)?.init().await?;
 
     let interpreter = if let Some(python) = args.python {
@@ -39,6 +40,7 @@ pub(crate) async fn compile(args: CompileArgs) -> anyhow::Result<()> {
         &interpreter,
         &Concurrency::default(),
         cache.root(),
+        timeout,
     )
     .await?;
     info!("Compiled {files} files");
