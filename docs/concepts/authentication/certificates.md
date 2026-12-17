@@ -62,6 +62,12 @@ To trust only bundled roots, use `--tls-ca-store bundled`, set `UV_TLS_CA_STORE=
 configure `tls-ca-store = "bundled"` in `uv.toml`. The older `--no-system-certs`,
 `UV_SYSTEM_CERTS=false`, and `system-certs = false` options have the same effect.
 
+!!! warning
+
+    If you only select `system` on Linux, uv does not fall back to bundled roots when the CA
+    store is missing. Install `ca-certificates` or select `bundled`. See
+    [TLS certificates in Docker](../../guides/integration/docker.md#tls-certificates).
+
 When using the system store, uv relies on
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
 Windows, it delegates certificate verification to the operating system. On Linux, it loads the
