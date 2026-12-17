@@ -4,7 +4,7 @@
 
 Released on 2026-12-17.
 
-uv 0.14.0 enables content-addressed caching by default, reducing the disk space used by uv's cache. We've also made several changes to improve the reproducibility of installs and removed a number of deprecated options.
+uv 0.14.0 enables [content-addressed caching](https://docs.astral.sh/uv/concepts/cache/#dependency-caching) by default, reducing the disk space used by uv's cache. We've also made several changes to improve the reproducibility of installs and removed a number of deprecated options.
 
 **We expect most users to be able to upgrade without making changes.**
 
@@ -22,7 +22,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Use system certificates by default on macOS and Windows** ([astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
 
-  Previously, uv used its bundled copy of Mozilla's root certificates by default on all platforms. On macOS and Windows, uv now uses the system certificate store and benefits from the operating system's checks for revoked certificates.
+  Previously, uv used its bundled copy of Mozilla's root certificates by default on all platforms. On macOS and Windows, uv now uses the [system certificate store](https://docs.astral.sh/uv/concepts/authentication/certificates/#certificate-authority-stores) and benefits from the operating system's checks for revoked certificates.
 
   This improves uv's default security posture, e.g., when we removed an eMudhra root certificate in [uv 0.13.4](https://github.com/astral-sh/uv/releases/tag/0.13.4), you had to upgrade uv to pick up the change. Now, if a certificate authority is compromised, uv can stop trusting it as soon as your system does, without waiting for a new uv release.
 
@@ -62,7 +62,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Require `--refresh` to downgrade a lockfile revision** ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
 
-  The `version` and `revision` fields at the top of `uv.lock` describe the lockfile format. uv increments the `revision` for backwards-compatible changes to the format. For example, when uv began recording upload times for wheels and source distributions, the `revision` increased from `1` to `2` while the `version` remained at `1`.
+  The `version` and `revision` fields at the top of `uv.lock` describe the [lockfile format](https://docs.astral.sh/uv/concepts/resolution/#lockfile-versioning). uv increments the `revision` for backwards-compatible changes to the format. For example, when uv began recording upload times for wheels and source distributions, the `revision` increased from `1` to `2` while the `version` remained at `1`.
 
   Older versions of uv can read newer revisions of a lockfile format they support by ignoring fields they do not recognize. Previously, an older version of uv could silently discard those fields when rewriting the lockfile. Now, uv refuses to update a project or script lockfile if doing so would lower its revision.
 
@@ -84,11 +84,11 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   Previously, an invalid `exclude-newer` or `exclude-newer-package` value in `pyproject.toml` caused uv to warn and ignore the file's uv settings. As a result, uv could resolve dependencies without the intended cutoff. Now, uv exits with an error.
 
-  You cannot opt out of this behavior. Correct the invalid value, e.g., replace `exclude-newer = "7 dayz"` with `exclude-newer = "7 days"`.
+  You cannot opt out of this behavior. Correct the invalid value, e.g., replace `exclude-newer = "7 dayz"` with [`exclude-newer = "7 days"`](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns).
 
 - **Honor conditional index pins when locking workspaces** ([astral-sh/uv#23937](https://github.com/astral-sh/uv/pull/23937))
 
-  Previously, when a workspace requested the same package with and without a conditional index pin, uv could lock it from the wrong index for some environments. Now, uv honors the pin only in environments where its condition is met.
+  Previously, when a workspace requested the same package with and without a [conditional index pin](https://docs.astral.sh/uv/concepts/projects/dependencies/#multiple-sources), uv could lock it from the wrong index for some environments. Now, uv honors the pin only in environments where its condition is met.
 
   For example, if a project depends on `torch` and a dependency group pins `torch` to a CPU index on Linux, uv can lock the CPU build on Linux and use the default index elsewhere.
 
@@ -104,7 +104,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Require a valid cache tag before cleaning or pruning** ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609), [astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
 
-  Previously, if you accidentally set `UV_CACHE_DIR` to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
+  Previously, if you accidentally set [`UV_CACHE_DIR`](https://docs.astral.sh/uv/concepts/cache/#cache-directory) to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
 
   You can opt out of this behavior by passing `--force`, e.g., `uv cache clean --force`. First, check the target directory with `uv cache dir` and ensure the cache is not in use.
 
@@ -128,7 +128,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   If an installed package becomes a direct requirement, uv adds the `REQUESTED` file without reinstalling the package. During an exact install, uv also removes the file from packages that are now only transitive dependencies.
 
-  You cannot opt back into marking every package. You can disable writing `REQUESTED` files entirely (and other installer metadata) by setting `UV_NO_INSTALLER_METADATA=1`.
+  You cannot opt back into marking every package. You can disable writing `REQUESTED` files entirely (and other installer metadata) by setting [`UV_NO_INSTALLER_METADATA=1`](https://docs.astral.sh/uv/reference/environment/#uv_no_installer_metadata).
 
 - **Remove the deprecated global `--isolated` flag** ([astral-sh/uv#23805](https://github.com/astral-sh/uv/pull/23805))
 
@@ -136,7 +136,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in a fresh virtual environment without creating or updating the project lockfile.
 
-  To skip configuration discovery, use `--no-config`, e.g., `uv --no-config pip install requests`.
+  To [skip configuration discovery](https://docs.astral.sh/uv/concepts/configuration-files/), use `--no-config`, e.g., `uv --no-config pip install requests`.
 
 - **Remove the legacy tar backend** ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
 
@@ -168,7 +168,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Limit nesting in dependency group includes** ([astral-sh/uv#23679](https://github.com/astral-sh/uv/pull/23679))
 
-  Previously, a long chain of `include-group` entries in `[dependency-groups]` could cause uv to overflow the stack. Now, uv limits nesting to 32 levels. A group can still include more than 32 other groups directly.
+  Previously, a long chain of [`include-group`](https://docs.astral.sh/uv/concepts/projects/dependencies/#nesting-groups) entries in `[dependency-groups]` could cause uv to overflow the stack. Now, uv limits nesting to 32 levels. A group can still include more than 32 other groups directly.
 
   You cannot opt out of this behavior. To shorten the chain, replace an `include-group` entry with the requirements and includes from the referenced group.
 
@@ -176,7 +176,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   Previously, `uv init --virtual example` created a project without a build system. Now, `uv init` rejects the `--virtual` flag, which has been deprecated since [uv 0.4.0](https://github.com/astral-sh/uv/releases/tag/0.4.0).
 
-  Use `uv init --no-package` instead.
+  Use [`uv init --no-package`](https://docs.astral.sh/uv/concepts/projects/init/#creating-a-project-without-a-build-system) instead.
 
 - **Remove `--system` and `--no-system` from `uv venv`** ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
 
@@ -194,7 +194,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Deprecate dates and datetimes without a UTC offset in `exclude-newer` configuration** ([astral-sh/uv#23892](https://github.com/astral-sh/uv/pull/23892))
 
-  Previously, uv interpreted dates and datetimes without a UTC offset in `exclude-newer` and `exclude-newer-package` using the system time zone. Now, uv warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error.
+  Previously, uv interpreted dates and datetimes without a UTC offset in [`exclude-newer`](https://docs.astral.sh/uv/concepts/resolution/#reproducible-resolutions) and `exclude-newer-package` using the system time zone. Now, uv warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error.
 
   Dates passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected and can continue to use localized times.
 
@@ -204,7 +204,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
   Previously, uv used `UV_SYSTEM_PYTHON` to select the system Python environment for `uv pip` commands and `uv python find` without `--script`. We've renamed the variable to `UV_PIP_SYSTEM_PYTHON`. uv now warns when it uses `UV_SYSTEM_PYTHON`.
 
-  Replace `UV_SYSTEM_PYTHON` with `UV_PIP_SYSTEM_PYTHON`. To support older versions of uv, you can set both variables to the same value without triggering a deprecation warning. A future version of uv will ignore `UV_SYSTEM_PYTHON`.
+  Replace `UV_SYSTEM_PYTHON` with [`UV_PIP_SYSTEM_PYTHON`](https://docs.astral.sh/uv/reference/environment/#uv_pip_system_python). To support older versions of uv, you can set both variables to the same value without triggering a deprecation warning. A future version of uv will ignore `UV_SYSTEM_PYTHON`.
 
 ### Enhancements
 
