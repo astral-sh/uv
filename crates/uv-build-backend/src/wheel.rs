@@ -891,9 +891,12 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
         self.write_bytes_with_mode(path, bytes, Self::REGULAR_FILE_MODE)
     }
 
-    fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
-        trace!("Adding `{}` from `{}`", path, file.user_display());
-        let metadata = file.metadata()?;
+    fn write_file(&mut self, archive_path: &str, source_path: &Path) -> Result<(), Error> {
+        trace!(
+            "Adding `{archive_path}` from `{}`",
+            source_path.user_display()
+        );
+        let metadata = source_path.metadata()?;
         // Preserve the executable bit, especially for scripts
         #[cfg(unix)]
         let executable_bit = {
@@ -910,11 +913,11 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
         };
 
         if metadata.len() <= WHOLE_FILE_ZIP_ENTRY_LIMIT {
-            self.write_bytes_with_mode(path, &fs_err::read(file)?, mode)?;
+            self.write_bytes_with_mode(archive_path, &fs_err::read(source_path)?, mode)?;
         } else {
-            let mut reader = BufReader::new(File::open(file)?);
-            let mut writer = self.new_writer(path, executable_bit)?;
-            let record = write_hashed(path, &mut reader, &mut writer)?;
+            let mut reader = BufReader::new(File::open(source_path)?);
+            let mut writer = self.new_writer(archive_path, executable_bit)?;
+            let record = write_hashed(archive_path, &mut reader, &mut writer)?;
             writer.close()?;
             self.record.push(record);
         }
