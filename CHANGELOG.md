@@ -46,17 +46,17 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail when a dependency requires a source build, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel.
 
-  You can opt out of the restrictions for an invocation with `--only-binary :none:` or `--build` to allow source builds, and `--no-binary :none:` to allow prebuilt wheels. Setting `UV_NO_BUILD=0` or `UV_NO_BINARY=0` also clears the corresponding restrictions from configuration and the environment. To keep the restrictions from your configuration files, unset the relevant environment variables when invoking `uv pip`.
+  You can opt out of the restrictions with `--only-binary :none:` to allow source builds or `--no-binary :none:` to allow prebuilt wheels.
 
   To enforce the same policy in scripts that also run on older versions of uv, use `--only-binary :all:` to disable source builds or `--no-binary :all:` to disable prebuilt wheels. Pass package names in place of `:all:` to restrict specific packages.
 
 - **Combine per-package build restrictions** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794), [astral-sh/uv#24025](https://github.com/astral-sh/uv/pull/24025))
 
-  Previously, `--no-build-package` and `--no-binary-package` replaced the package lists from `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`, respectively. The equivalent `uv pip` options, `--only-binary` and `--no-binary`, combined package names from the command line and configuration files only.
+  Previously, `--no-build-package` and `--no-binary-package` replaced the package lists from `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`, respectively.
 
   Now, uv combines package names from the command line, environment, and configuration files. For example, with `UV_NO_BINARY_PACKAGE=numpy`, passing `--no-binary-package scipy` to `uv sync` or `--no-binary scipy` to `uv pip install` requires source distributions for both `numpy` and `scipy`.
 
-  You can opt out of extending a list by passing `:none:` before the package names. This clears the list from the environment, configuration files, and earlier uses of the same flag. In the example above, use `--no-binary-package :none:,scipy` or `--no-binary :none:,scipy` to require a source distribution only for `scipy`.
+  You can opt out of extending a list by passing `:none:` before the package names, e.g., `--no-binary-package :none:,scipy` would only require a source distribution for `scipy` regardless of other entries in the list. This clears the list from the environment, configuration files, and earlier uses of the same flag.
 
 - **Require `--refresh` to downgrade a lockfile revision** ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
 
