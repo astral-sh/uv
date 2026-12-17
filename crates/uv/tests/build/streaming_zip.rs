@@ -33,6 +33,22 @@ fn aliased_target() -> std::io::Result<tempfile::TempDir> {
     Ok(target)
 }
 
+/// A collision during plain extraction must not enable the stricter wheel path checks.
+#[tokio::test]
+async fn allow_identical_entries_without_hashing() -> anyhow::Result<()> {
+    let bytes = zip_entries(&[
+        ("first", "foo", 0o644),
+        ("first", "foo", 0o644),
+        ("second", "bar", 0o644),
+        ("second", "bar", 0o644),
+    ])
+    .await?;
+    let (target, files) = stream::unzip(bytes.as_slice(), tempdir()?).await?;
+    assert_eq!(files.len(), 4);
+    assert_eq!(fs_err::read(target.path().join("second"))?, b"bar");
+    Ok(())
+}
+
 #[tokio::test]
 async fn reject_duplicate_output_path() -> anyhow::Result<()> {
     let bytes = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o644)]).await?;
