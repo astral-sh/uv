@@ -694,11 +694,9 @@ fn only_payload_files_use_archive_file_store_local_serial() -> Result<()> {
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
-    [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
-    [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
+    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
+    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
-    [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -723,11 +721,9 @@ fn only_payload_files_use_archive_file_store_local_concurrent() -> Result<()> {
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
-    [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
-    [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
+    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
+    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
-    [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -757,11 +753,9 @@ async fn only_payload_files_use_archive_file_store_streaming_serial() -> Result<
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
-    [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
-    [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
+    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
+    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
-    [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -791,11 +785,9 @@ async fn only_payload_files_use_archive_file_store_streaming_concurrent() -> Res
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/2f/2f4d468b80be8a639ba0bdcfc738be8d912c35dd686a1eb15272e8f56096358c
-    [CACHE_DIR]/files-[VERSION]/4a/4a3f63865c29c673794f181932bc0e2c4779275f22e03a896d3d6ca3ac447332
-    [CACHE_DIR]/files-[VERSION]/80/8043c55c494befd8bb44cf59c112ae6a944da98d04b550ff4fd055e2ebfabeb8
+    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
+    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
-    [CACHE_DIR]/files-[VERSION]/fa/fad1ac6fba02614a6ee120fbb397cd676f48c101afee95ab29d146c76df03596
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -1001,7 +993,7 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     ");
 
     let archive_files = context.cache_files(CacheBucket::Files)?;
-    assert_eq!(archive_files.len(), 5);
+    assert_eq!(archive_files.len(), 3);
 
     let target = context.temp_dir.child("fallback-target");
     uv_snapshot!(context.filters(), context.pip_install()
@@ -1043,6 +1035,8 @@ fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> R
         })
         .collect::<Vec<_>>();
     let mut expected = [
+        "binary_payload/__init__.py",
+        "binary_payload/module.py",
         "binary_payload-0.1.0.dist-info/METADATA",
         "binary_payload-0.1.0.dist-info/RECORD",
         "binary_payload-0.1.0.dist-info/WHEEL",
@@ -1053,10 +1047,16 @@ fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> R
     .map(|path| archive.join(path));
     expected.sort();
     assert_eq!(private_files, expected);
+    assert_eq!(
+        context.read_bytes(context.site_packages().join("binary_payload/module.py")),
+        MODULE_CONTENTS,
+    );
     Ok(())
 }
 
-const BINARY_PAYLOAD_CONTENTS: &[u8] = b"binary payload contents\n";
+// Exercise the file store's 1 KiB threshold on both sides.
+const MODULE_CONTENTS: &[u8] = &[b' '; 1023];
+const BINARY_PAYLOAD_CONTENTS: &[u8] = &[b'x'; 1024];
 
 fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
     const METADATA: &[u8] = indoc! {b"
@@ -1099,10 +1099,7 @@ fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
     let large_file = vec![0; 2 * 1024 * 1024];
     for (name, contents) in [
         ("binary_payload/__init__.py", &[][..]),
-        (
-            "binary_payload/module.py",
-            b"VALUE = 'not binary'\n" as &[u8],
-        ),
+        ("binary_payload/module.py", MODULE_CONTENTS),
         ("binary_payload/native.so", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/plain.so", BINARY_PAYLOAD_CONTENTS),
         ("binary_payload/versioned.so.1", BINARY_PAYLOAD_CONTENTS),
