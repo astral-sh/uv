@@ -30,6 +30,14 @@ impl<T: Zeroize> Secret<T> {
     pub fn expose(&self) -> &T {
         &self.0
     }
+
+    /// Mutably borrow the unmasked value.
+    ///
+    /// Only the value held at drop is zeroized. If you move the value out
+    /// (e.g., with [`std::mem::take`]), you are responsible for zeroizing it.
+    pub fn expose_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
 }
 
 impl<T: Zeroize> From<T> for Secret<T> {

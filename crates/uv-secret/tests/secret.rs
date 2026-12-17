@@ -11,7 +11,8 @@ fn construct_and_expose() {
     let password = Secret::<String>::new("password");
     assert_eq!(password.expose(), "password");
 
-    let token = Secret::from(vec![1u8, 2, 3]);
+    let mut token = Secret::from(vec![1u8, 2]);
+    token.expose_mut().push(3);
     assert_eq!(token.expose().as_slice(), &[1, 2, 3]);
 }
 
