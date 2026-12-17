@@ -8,19 +8,21 @@ use crate::{
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use fs_err::File;
+use futures::io::AllowStdIo;
 use futures_lite::future::block_on;
 use globset::{Glob, GlobSet};
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
 use std::io;
-use std::io::{BufReader, Read, Write};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tar_codec::{ArchiveBuilder as _, Builder, EntryMetadata, FilePayload, TarEncoder};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::AsyncWrite;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{debug, trace};
 use uv_distribution_filename::{SourceDistExtension, SourceDistFilename};
 use uv_fs::{Simplified, normalize_path};
@@ -355,28 +357,6 @@ fn write_source_dist(
     Ok(filename)
 }
 
-pub(crate) struct SyncReader<R> {
-    reader: R,
-}
-
-impl<R> SyncReader<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self { reader }
-    }
-}
-
-impl<R: Read + Unpin> AsyncRead for SyncReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let read = self.reader.read(buffer.initialize_unfilled())?;
-        buffer.advance(read);
-        Poll::Ready(Ok(()))
-    }
-}
-
 struct SyncWriter<W> {
     writer: W,
 }
@@ -467,8 +447,8 @@ impl<W: Write + Unpin> DirectoryWriter for TarGzWriter<W> {
         #[cfg(not(unix))]
         let executable_bit = false;
 
-        let reader = BufReader::new(File::open(file)?);
-        let payload = FilePayload::new(metadata.len(), SyncReader::new(reader));
+        let reader = AllowStdIo::new(File::open(file)?).compat();
+        let payload = FilePayload::new(metadata.len(), reader);
         block_on(self.tar.add_file(
             path,
             payload,
