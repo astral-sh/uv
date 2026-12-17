@@ -47,7 +47,6 @@ tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
