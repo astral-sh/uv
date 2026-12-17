@@ -7743,6 +7743,36 @@ fn emit_build_options() -> Result<()> {
     Ok(())
 }
 
+/// pip clears earlier `--no-binary` entries when it reads `--only-binary :all:`.
+/// Without the exception, pip cannot install `a` because it has no wheel.
+#[test]
+fn emit_build_options_only_binary_all() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--only-binary").arg(":all:")
+        .arg("--no-binary").arg("a")
+        .arg("--emit-build-options")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary :all:
+    --no-binary a
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {
