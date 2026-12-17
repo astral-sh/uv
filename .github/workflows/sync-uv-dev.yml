@@ -38,10 +38,7 @@ jobs:
             workflows: write
 
       - name: Sync main
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          gh api \
-            --method POST \
-            repos/astral-sh/uv-dev/merge-upstream \
-            --field branch=main
+        uses: astral-sh/github-actions/sync-fork@1006221fdd743a3cf49c2ff7b70173b9d1f2d8ad # astral-sh/github-actions#63
+        with:
+          destination-repository: ${{ steps.token.outputs.repository }}
+          token: ${{ steps.token.outputs.token }}
