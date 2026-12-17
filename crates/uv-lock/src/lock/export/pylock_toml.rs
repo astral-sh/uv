@@ -33,7 +33,7 @@ use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
 use uv_normalize::{DefaultExtras, DefaultGroups, ExtraName, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
-use uv_pep508::{MarkerEnvironment, MarkerExpression, MarkerTree, MarkerValueVersion, VerbatimUrl};
+use uv_pep508::{MarkerEnvironment, MarkerTree, VerbatimUrl};
 use uv_platform_tags::{TagCompatibility, TagPriority, Tags};
 use uv_pypi_types::{HashDigests, Hashes, ParsedGitDirectoryUrl, VcsKind};
 use uv_redacted::SafeUrl;
@@ -44,10 +44,11 @@ use uv_workspace::RequiresPythonDeclaration;
 
 use uv_resolver_types::{AnnotatedDist, ResolverOutput};
 
-use crate::lock::export::{ExportableRequirements, VirtualPackages, export_roots};
-use crate::lock::{
-    Source, WheelTagHint, implicit_constraints_marker, is_wheel_unreachable_for_marker,
+use crate::lock::export::{
+    ExportMode, ExportableRequirements, VirtualPackages, export_roots, requires_python_marker,
+    supported_environments_marker,
 };
+use crate::lock::{Source, WheelTagHint, is_wheel_unreachable_for_marker};
 use crate::{Installable, InstallableRootKind, LockError, LockHashError};
 
 /// Format an array so that each element is on its own line and has a trailing comma.
@@ -234,6 +235,8 @@ impl uv_errors::Hinted for PylockTomlError {
     fn hints(&self) -> uv_errors::Hints<'_> {
         if let Some(hint) = &self.hint {
             uv_errors::Hints::from(hint.to_string())
+        } else if let PylockTomlErrorKind::LockError(error) = self.kind.as_ref() {
+            error.hints()
         } else {
             uv_errors::Hints::none()
         }
@@ -860,28 +863,17 @@ impl<'lock> PylockToml {
             return Ok(());
         }
 
-        // RequiresPython::to_marker_tree uses only the outer bounds. Include exclusions
-        // like `!=3.13.*` on both the lockfile and the group.
-        let python_marker = |specifiers: &VersionSpecifiers| {
-            specifiers
-                .iter()
-                .fold(MarkerTree::TRUE, |marker, specifier| {
-                    marker.and(MarkerTree::expression(MarkerExpression::Version {
-                        key: MarkerValueVersion::PythonFullVersion,
-                        specifier: specifier.clone(),
-                    }))
-                })
-        };
         let lock = target.lock();
-        let locked = lock.requires_python().specifiers();
-        let supported =
-            implicit_constraints_marker(python_marker(locked), lock.supported_environments());
+        let supported = supported_environments_marker(lock);
         for (declaration, requires_python) in requirements {
-            if !supported.implies(python_marker(&requires_python)).is_true() {
+            if !supported
+                .implies(requires_python_marker(&requires_python))
+                .is_true()
+            {
                 return Err(PylockTomlErrorKind::MultiUseGroupRequiresPython {
                     declaration,
                     requires_python,
-                    locked: locked.clone(),
+                    locked: lock.requires_python().specifiers().clone(),
                 });
             }
         }
@@ -926,8 +918,8 @@ impl<'lock> PylockToml {
 
     /// Construct a multi-use [`PylockToml`] with extras and groups selectable at install time.
     ///
-    /// `groups` supplies the target's default selection. The caller must ensure the available
-    /// selections are compatible. Relative paths are based on `output_dir`.
+    /// `groups` supplies the target's default selection. Declared conflicts that could be
+    /// active together prevent export. Relative paths are based on `output_dir`.
     ///
     /// Returns an error if a selectable group excludes a Python version supported by the lock.
     pub fn from_lock_multi_use(
@@ -938,7 +930,7 @@ impl<'lock> PylockToml {
         groups: &DependencyGroupsWithDefaults,
         editable: Option<&EditableMode>,
         install_options: &'lock InstallOptions,
-    ) -> Result<Self, PylockTomlErrorKind> {
+    ) -> Result<Self, PylockTomlError> {
         let all_extras =
             ExtrasSpecification::from_all_extras().with_defaults(DefaultExtras::default());
         let all_groups =
@@ -960,6 +952,7 @@ impl<'lock> PylockToml {
             false,
             install_options,
             VirtualPackages::Exclude,
+            ExportMode::MultiUse,
             |extra| MarkerTree::selected_extra(extra.clone()),
             |owner, group| {
                 Self::group_selection_marker(
