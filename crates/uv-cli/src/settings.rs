@@ -4376,11 +4376,11 @@ fn resolve_pip_no_binary(
     // but `--no-binary :none:,bar` clears it. Check for the reset before
     // `NoBinary::from_pip_args` turns both arguments into the same list.
     let defaults = if overrides_pip_build_defaults(&specifiers) {
-        NoBinary::None
+        NoBinary::default()
     } else {
         match parse_boolish_environment_variable(EnvVars::UV_NO_BINARY)? {
-            Some(true) => NoBinary::All,
-            Some(false) => NoBinary::None,
+            Some(true) => NoBinary::all(),
+            Some(false) => NoBinary::default(),
             None => NoBinary::from_args(None, environment_packages.unwrap_or_default())
                 .combine(configured),
         }
@@ -4404,11 +4404,11 @@ fn resolve_pip_no_build(
         return Ok(configured);
     };
     let defaults = if overrides_pip_build_defaults(&specifiers) {
-        NoBuild::None
+        NoBuild::default()
     } else {
         match parse_boolish_environment_variable(EnvVars::UV_NO_BUILD)? {
-            Some(true) => NoBuild::All,
-            Some(false) => NoBuild::None,
+            Some(true) => NoBuild::all(),
+            Some(false) => NoBuild::default(),
             None => NoBuild::from_args(None, environment_packages.unwrap_or_default())
                 .combine(configured),
         }
