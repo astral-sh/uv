@@ -243,7 +243,7 @@ pub async fn upgrade(
                 } = select_requirements(&project, &packages, &exclude, None)?;
                 render_skipped_requirements(&skipped, printer)?;
                 validate_requirements(&project, &active, &packages)?;
-                return Err(error.into());
+                return Err(UvError::from(error).into());
             }
         }
     } else {
@@ -391,7 +391,8 @@ pub async fn upgrade(
             &cache,
             printer,
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter()
     };
 

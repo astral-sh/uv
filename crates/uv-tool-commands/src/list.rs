@@ -19,8 +19,7 @@ use uv_settings::{Combine, ResolverInstallerOptions, ResolverInstallerSettings};
 use uv_tool::InstalledTools;
 use uv_warnings::warn_user;
 
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
 
@@ -143,7 +142,8 @@ pub async fn list(
                     .index_strategy(settings.resolver.index_strategy)
                     .markers(interpreter.markers())
                     .platform(interpreter.platform())
-                    .build()?;
+                    .build()
+                    .map_err(UvError::from)?;
 
                     let requires_python = RequiresPython::greater_than_equal_version(
                         interpreter.python_full_version(),

@@ -278,7 +278,96 @@ fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
         .env_remove(EnvVars::SSL_CERT_DIR)
         .env_remove(EnvVars::UV_SYSTEM_CERTS)
         .env_remove(EnvVars::UV_TLS_CA_STORE), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
+/// With no local interpreter, the first HTTP client is built for the Python download.
+#[cfg(all(feature = "test-python-managed", target_os = "linux"))]
+#[test]
+fn empty_ssl_cert_file_python_download() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .without_python_download_cache()
+        .with_managed_python_dirs();
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("tqdm")?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index")
+        .args(["--python", "3.12"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
+/// Remote requirements need an HTTP client before the registry client is built.
+#[cfg(all(feature = "test-python", target_os = "linux"))]
+#[test]
+fn empty_ssl_cert_file_remote_requirements() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .arg("https://localhost/requirements.txt")
+        .arg("--no-index")
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Error while accessing remote requirements file: https://localhost/requirements.txt
+      cause: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+}
+
+/// A missing CA store is a user error even when wrapped in `LockError`.
+#[cfg(all(
+    feature = "test-python",
+    feature = "test-universal",
+    target_os = "linux"
+))]
+#[test]
+fn empty_ssl_cert_file_lock() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(context.temp_dir.path(), "project", "")?;
+
+    uv_snapshot!(context.filters(), context
+        .lock()
+        .arg("--no-index")
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     error: failed to build HTTP client
       cause: builder error
@@ -333,6 +422,57 @@ async fn invalid_ssl_cert_dir_warns_default_roots_are_disabled() {
       cause: Failed to fetch: http://[LOCALHOST]/tqdm/
       cause: HTTP status server error (500 Internal Server Error) for url (http://[LOCALHOST]/tqdm/)
     ");
+}
+
+/// Locking reads project index credentials before building the registry client.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[test]
+fn invalid_index_credentials_lock() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(
+        context.temp_dir.path(),
+        "project",
+        indoc! {r#"
+            [[tool.uv.index]]
+            url = "https://user:%FF@example.com/simple"
+        "#},
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
+}
+
+/// Frozen sync reads project index credentials without running the lock operation.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[test]
+fn invalid_index_credentials_sync() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(context.temp_dir.path(), "project", "")?;
+    context.lock().arg("--offline").assert().success();
+
+    make_project(
+        context.temp_dir.path(),
+        "project",
+        indoc! {r#"
+            [[tool.uv.index]]
+            url = "https://user:%FF@example.com/simple"
+        "#},
+    )?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
 }
 
 /// Check the simple index error message when the server returns HTTP status 500, a retryable error.

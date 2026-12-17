@@ -18,6 +18,8 @@ pub(crate) enum ToolError {
     #[error(transparent)]
     Tool(Box<uv_tool::Error>),
     #[error(transparent)]
+    ReadRequirements(uv_requirements::Error),
+    #[error(transparent)]
     Requirements(#[from] uv_requirements::Error),
     #[error(transparent)]
     Python(Box<uv_python_discovery::Error>),
@@ -59,17 +61,17 @@ impl From<ToolError> for UvError {
             ToolError::HashStrategy(error) => Self::from(uv_install_operations::Error::Hash(error)),
             ToolError::Upgrade(error) => Self::user(error),
             ToolError::Environment(error) => Self::from(error),
+            ToolError::ClientBuild(error) => Self::from(error),
             ToolError::Resolve(error) => Self::from(*error),
-            ToolError::Requirements(error) => {
+            ToolError::ReadRequirements(error) | ToolError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
             }
-            ToolError::Python(error) => Self::unexpected((*error).into()),
+            ToolError::Python(error) => Self::from(*error),
             ToolError::Client(error) => Self::unexpected(error.into()),
             ToolError::Anyhow(error) => Self::unexpected(error),
             error @ (ToolError::Tool(_)
             | ToolError::IndexSettings(_)
             | ToolError::Plan(_)
-            | ToolError::ClientBuild(_)
             | ToolError::Tags(_)
             | ToolError::Io(_)) => Self::unexpected(error.into()),
         }

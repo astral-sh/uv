@@ -17,8 +17,7 @@ use uv_settings::PythonInstallMirrors;
 use uv_warnings::warn_user_once_with_chain;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::ScriptInterpreter;
 
@@ -112,7 +111,8 @@ pub async fn find(
             cache,
             python_downloads_json_url,
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
 
     // Warn if the discovered Python version is incompatible with the current workspace
     if let Err(err) = project_python.check(python.interpreter()) {
@@ -163,7 +163,8 @@ pub async fn find_script(
         cache,
         printer,
     )
-    .await?
+    .await
+    .map_err(UvError::from)?
     .into_interpreter();
 
     if show_version {

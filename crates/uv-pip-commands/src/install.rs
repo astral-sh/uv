@@ -173,7 +173,8 @@ pub async fn pip_install(
         Some(groups),
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     override_dependencies.extend(overrides_from_workspace);
 
@@ -207,7 +208,8 @@ pub async fn pip_install(
     // Read build constraints.
     let build_constraints = Constraints::from_specifications(
         uv_resolve_operations::read_constraints(build_constraints, &client_builder)
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_iter()
             .chain(build_constraints_from_workspace.iter().cloned()),
     );
@@ -229,7 +231,8 @@ pub async fn pip_install(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
         report_interpreter(&installation, true, printer)?;
         PythonEnvironment::from_interpreter(installation.into_interpreter())
     } else {
@@ -450,7 +453,8 @@ pub async fn pip_install(
         .torch_backend(torch_backend.clone())
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
     // Combine the `--no-binary` and `--no-build` flags from the requirements files.
     let build_options = build_options.combine(no_binary, no_build);

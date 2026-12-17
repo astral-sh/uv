@@ -74,7 +74,8 @@ pub async fn lock(
                 cache,
                 &reporter,
             )
-            .await?;
+            .await
+            .map_err(UvError::from)?;
             Some(Pep723Script::init(&path, requires_python.specifiers()).await?)
         }
         Some(ScriptPath::Script(script)) => Some(script),
@@ -126,7 +127,8 @@ pub async fn lock(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
             }
             LockTarget::Script(script) => ScriptInterpreter::discover(
@@ -143,7 +145,8 @@ pub async fn lock(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter(),
         };
 

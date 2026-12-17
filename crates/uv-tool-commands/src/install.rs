@@ -118,7 +118,9 @@ pub async fn install(
             };
             Some(
                 RequirementsSpecification::from_source(&source, &client_builder)
-                    .await?
+                    .await
+                    .map_err(operations::Error::Requirements)
+                    .map_err(UvError::from)?
                     .requirements,
             )
         }
@@ -155,11 +157,14 @@ pub async fn install(
         install_mirrors.mirrors(),
         install_mirrors.python_downloads_json_url.as_deref(),
     )
-    .await?
+    .await
+    .map_err(UvError::from)?
     .into_interpreter();
 
     let receipt_build_constraints =
-        operations::read_constraints(build_constraints, &client_builder).await?;
+        operations::read_constraints(build_constraints, &client_builder)
+            .await
+            .map_err(UvError::from)?;
     let build_constraints =
         Constraints::from_specifications(receipt_build_constraints.iter().cloned());
 
@@ -210,7 +215,8 @@ pub async fn install(
                 preview,
                 lfs,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .pop()
             .unwrap();
 
@@ -302,7 +308,8 @@ pub async fn install(
         .index_strategy(settings.resolver.index_strategy)
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
         // Initialize the capabilities.
         let capabilities = IndexCapabilities::default();
@@ -382,7 +389,9 @@ pub async fn install(
         None,
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(operations::Error::Requirements)
+    .map_err(UvError::from)?;
 
     // Resolve the `--from` and `--with` requirements.
     let requirements = {
@@ -403,7 +412,8 @@ pub async fn install(
                 preview,
                 lfs,
             )
-            .await?,
+            .await
+            .map_err(UvError::from)?,
         );
         requirements
     };
@@ -460,7 +470,8 @@ pub async fn install(
         preview,
         lfs,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     // Resolve the excludes.
     let receipt_excludes = spec.excludes.clone();
@@ -798,7 +809,8 @@ pub async fn install(
                 printer,
                 preview,
             )
-            .await?;
+            .await
+            .map_err(UvError::from)?;
             if !changelog.has_package_changes()
                 && !settings.compile_bytecode.is_enabled()
                 && !request.is_latest()
@@ -981,7 +993,7 @@ pub async fn install(
                             Err(err) => return Err(UvError::from(err).into()),
                         }
                     }
-                    err => return Err(err.into()),
+                    err => return Err(UvError::from(err).into()),
                 },
             };
 

@@ -238,7 +238,8 @@ pub async fn add(
                     cache,
                     &reporter,
                 )
-                .await?;
+                .await
+                .map_err(UvError::from)?;
                 Pep723Script::init(&path, requires_python.specifiers()).await?
             }
         };
@@ -261,7 +262,8 @@ pub async fn add(
             cache,
             printer,
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter();
 
         (
@@ -338,7 +340,8 @@ pub async fn add(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter();
 
             (
@@ -365,7 +368,8 @@ pub async fn add(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             (
@@ -401,7 +405,9 @@ pub async fn add(
         None,
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(ResolveError::Requirements)
+    .map_err(UvError::from)?;
 
     // Initialize any shared state.
     let state = PlatformState::default();
@@ -433,7 +439,8 @@ pub async fn add(
                 .index_strategy(settings.resolver.index_strategy)
                 .markers(python_target.interpreter().markers())
                 .platform(python_target.interpreter().platform())
-                .build()?;
+                .build()
+                .map_err(UvError::from)?;
 
             let build_constraints = LockTarget::from(&target)
                 .lower_build_constraints(

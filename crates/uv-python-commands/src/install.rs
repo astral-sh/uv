@@ -211,8 +211,8 @@ impl From<InstallError> for UvError {
             InstallError::RemoveExecutable { .. } | InstallError::LinkExecutable { .. } => {
                 Self::unexpected(error.into())
             }
-            InstallError::ClientBuild(err) => Self::unexpected(err.into()),
-            InstallError::Download(err) => Self::unexpected(err.into()),
+            InstallError::ClientBuild(err) => Self::from(err),
+            InstallError::Download(err) => Self::from(uv_python_discovery::Error::Download(err)),
             InstallError::Managed(err) => Self::unexpected(err.into()),
             InstallError::Io(err) => Self::unexpected(err.into()),
             InstallError::Fmt(err) => Self::unexpected(err.into()),

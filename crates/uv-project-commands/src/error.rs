@@ -37,6 +37,9 @@ pub enum ProjectError {
     Environment(#[from] EnvironmentError),
 
     #[error(transparent)]
+    ClientBuild(#[from] uv_client::ClientBuildError),
+
+    #[error(transparent)]
     Workspace(#[from] WorkspaceError),
 
     #[error(transparent)]
@@ -57,6 +60,7 @@ impl From<ProjectError> for UvError {
         match error {
             ProjectError::Lock(error) => Self::from(error),
             ProjectError::Environment(error) => Self::from(error),
+            ProjectError::ClientBuild(error) => Self::from(error),
             error @ (ProjectError::PyprojectTomlExists { .. }
             | ProjectError::PyprojectTomlParse(_)
             | ProjectError::PyprojectTomlUpdate
@@ -85,6 +89,7 @@ impl Hinted for ProjectError {
             | Self::PyprojectTomlUpdate
             | Self::Pep723ScriptTomlParse(_)
             | Self::PyprojectMut(_)
+            | Self::ClientBuild(_)
             | Self::Workspace(_)
             | Self::Fmt(_)
             | Self::Io(_)

@@ -146,7 +146,8 @@ pub async fn pip_sync(
         Some(groups),
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     let hash_checking = HashCheckingMode::from_requirements_txt(hash_checking, require_hashes);
     let build_hash_checking = resolve_build_hash_checking(hash_checking, build_hash_checking);
@@ -162,7 +163,9 @@ pub async fn pip_sync(
 
     // Read build constraints.
     let build_constraints = Constraints::from_specifications(
-        uv_resolve_operations::read_constraints(build_constraints, &client_builder).await?,
+        uv_resolve_operations::read_constraints(build_constraints, &client_builder)
+            .await
+            .map_err(UvError::from)?,
     );
 
     // Validate that the requirements are non-empty.
@@ -196,7 +199,8 @@ pub async fn pip_sync(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
         report_interpreter(&installation, true, printer)?;
         PythonEnvironment::from_interpreter(installation.into_interpreter())
     } else {
@@ -323,7 +327,8 @@ pub async fn pip_sync(
         .torch_backend(torch_backend.clone())
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
     // Combine the `--no-binary` and `--no-build` flags from the requirements files.
     let build_options = build_options.combine(no_binary, no_build);

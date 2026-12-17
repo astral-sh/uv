@@ -6239,6 +6239,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uv-client",
  "uv-console",
  "uv-fs",
  "uv-redacted",

@@ -7937,7 +7937,7 @@ fn install_package_basic_auth_invalid_utf8() {
         .arg("--index-url")
         .arg("https://user:%FF@example.com/simple")
         .arg("--strict"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to parse credentials in index URL: https://user:****@example.com/simple
       cause: URL password contains invalid UTF-8

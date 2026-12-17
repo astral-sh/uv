@@ -31,8 +31,7 @@ use uv_python_types::{
 use uv_resolver::{ExcludeNewer, Prerelease};
 
 use crate::reporters::report_target_environment;
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
 
@@ -119,7 +118,8 @@ pub async fn pip_list(
         .index_strategy(index_strategy)
         .markers(environment.interpreter().markers())
         .platform(environment.interpreter().platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
         let download_concurrency = concurrency.downloads_semaphore.clone();
 
         // Determine the platform tags.

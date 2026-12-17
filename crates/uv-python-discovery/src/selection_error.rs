@@ -1,5 +1,6 @@
 //! Python request and compatibility failures.
 
+use uv_command_support::UvError;
 use uv_distribution_types::RequiresPython;
 use uv_errors::{Hinted, Hints};
 use uv_pep440::Version;
@@ -62,7 +63,33 @@ pub enum PythonSelectionError {
     Io(#[from] std::io::Error),
 }
 
+impl From<PythonSelectionError> for UvError {
+    fn from(error: PythonSelectionError) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
+        }
+    }
+}
+
 impl PythonSelectionError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::Python(error) => error.is_user_failure(),
+            Self::RequestedPythonProjectIncompatibility(..)
+            | Self::DotPythonVersionProjectIncompatibility { .. }
+            | Self::RequiresPythonProjectIncompatibility(..)
+            | Self::RequestedPythonScriptIncompatibility(..)
+            | Self::DotPythonVersionScriptIncompatibility(..)
+            | Self::RequiresPythonScriptIncompatibility(..)
+            | Self::DisjointRequiresPython(..)
+            | Self::DependencyGroup(..)
+            | Self::Io(..) => false,
+        }
+    }
+
     /// Report the error and its hints when the command can continue with the interpreter.
     pub fn warn_user(&self) {
         warn_user_with_chain!(self, self.hints());

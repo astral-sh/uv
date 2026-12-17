@@ -553,7 +553,8 @@ async fn lock_and_sync(
             cache,
             printer,
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter();
 
         PythonTarget::Interpreter(interpreter)
@@ -577,7 +578,8 @@ async fn lock_and_sync(
             LinkErrorReporting::User,
             printer,
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_environment()?;
 
         PythonTarget::Environment(environment)

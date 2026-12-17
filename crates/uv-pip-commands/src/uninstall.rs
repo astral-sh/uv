@@ -22,7 +22,8 @@ use uv_requirements::{RequirementsSource, RequirementsSpecification};
 
 use crate::reporters::report_target_environment;
 use uv_command_support::Printer;
-use uv_command_support::{ExitStatus, elapsed};
+use uv_command_support::{ExitStatus, UvError, elapsed};
+use uv_resolve_operations::Error as ResolveError;
 
 /// Uninstall packages from the current environment.
 pub async fn pip_uninstall(
@@ -44,7 +45,10 @@ pub async fn pip_uninstall(
     let client_builder = client_builder.clone().keyring(keyring_provider);
 
     // Read all requirements from the provided sources.
-    let spec = RequirementsSpecification::from_simple_sources(sources, &client_builder).await?;
+    let spec = RequirementsSpecification::from_simple_sources(sources, &client_builder)
+        .await
+        .map_err(ResolveError::Requirements)
+        .map_err(UvError::from)?;
 
     // Detect the current Python interpreter.
     let environment = find_environment(

@@ -15,7 +15,7 @@ use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     AuthorFrom, DependencyGroupsWithDefaults, InitKind, InitProjectKind, ProjectBuildBackend,
     VersionControlError, VersionControlSystem,
@@ -290,7 +290,8 @@ async fn init_script(
         cache,
         &reporter,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     if let Some(parent) = script_path.parent() {
         fs_err::tokio::create_dir_all(parent).await?;
@@ -641,7 +642,8 @@ async fn determine_requires_python(
                         install_mirrors.mirrors(),
                         install_mirrors.python_downloads_json_url.as_deref(),
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter();
 
                     Some(PythonRequest::Version(VersionRequest::MajorMinor(
@@ -668,7 +670,8 @@ async fn determine_requires_python(
                     install_mirrors.mirrors(),
                     install_mirrors.python_downloads_json_url.as_deref(),
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter();
 
                 let requires_python =
@@ -738,7 +741,8 @@ async fn determine_requires_python(
                 install_mirrors.mirrors(),
                 install_mirrors.python_downloads_json_url.as_deref(),
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter();
 
             Some(PythonRequest::Version(VersionRequest::MajorMinor(
@@ -767,7 +771,8 @@ async fn determine_requires_python(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter();
 
         let requires_python =

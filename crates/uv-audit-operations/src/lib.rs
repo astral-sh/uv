@@ -14,7 +14,7 @@ use uv_audit::{
 };
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, CachedClient, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     AuditOutputFormat, Concurrency, DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults,
     KeyringProviderType,
@@ -69,11 +69,12 @@ pub async fn audit_lock(
         .packages()
         .map(|(name, version)| Dependency::new(name.clone(), version.clone()))
         .collect();
-    let base_client = client_builder.clone().build()?;
+    let base_client = client_builder.clone().build().map_err(UvError::from)?;
     let registry_client = RegistryClientBuilder::new(client_builder, cache.clone())
         .index_locations(index_locations.clone())
         .keyring(keyring_provider)
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
     let capabilities = IndexCapabilities::default();
     let status_audit =
         ProjectStatusAudit::new(&registry_client, &capabilities, concurrency.clone());

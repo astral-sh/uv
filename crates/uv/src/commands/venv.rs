@@ -10,7 +10,7 @@ use tracing::warn;
 
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     BuildOptions, Concurrency, Constraints, DependencyGroups, DryRun, IndexStrategy,
     KeyringProviderType, NoBinary, NoBuild, NoSources,
@@ -169,7 +169,8 @@ pub(crate) async fn venv(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(UvError::from)?;
         report_interpreter(&python, false, printer)?;
         python.into_interpreter()
     };
@@ -294,7 +295,8 @@ pub(crate) async fn venv(
             .keyring(keyring_provider)
             .markers(interpreter.markers())
             .platform(interpreter.platform())
-            .build()?;
+            .build()
+            .map_err(UvError::from)?;
 
         // Resolve the flat indexes from `--find-links`.
         let flat_index = FlatIndex::load(&client, cache, index_locations)

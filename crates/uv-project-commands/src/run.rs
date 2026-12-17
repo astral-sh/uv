@@ -60,6 +60,7 @@ use uv_requirements::{
     RequirementsSource, RequirementsSpecification, script_extra_build_requires,
     script_specification,
 };
+use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
 use uv_resolver::{DependencyMode, Preference};
 use uv_scripts::{Pep723Error, Pep723Item, Pep723Metadata, Pep723Script};
@@ -224,7 +225,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -386,7 +388,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -609,7 +612,8 @@ pub async fn run(
                         &download_reporter,
                         &install_mirrors,
                     )
-                    .await?;
+                    .await
+                    .map_err(UvError::from)?;
 
                 // Create a virtual environment
                 temp_dir = cache.venv_dir()?;
@@ -646,7 +650,8 @@ pub async fn run(
                     LinkErrorReporting::Log,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?
             };
 
@@ -808,7 +813,8 @@ pub async fn run(
                     install_mirrors.mirrors(),
                     install_mirrors.python_downloads_json_url.as_deref(),
                 )
-                .await?;
+                .await
+                .map_err(UvError::from)?;
 
                 python.into_interpreter()
             };
@@ -847,8 +853,10 @@ pub async fn run(
     let spec = if requirements.is_empty() {
         None
     } else {
-        let spec =
-            RequirementsSpecification::from_simple_sources(&requirements, &client_builder).await?;
+        let spec = RequirementsSpecification::from_simple_sources(&requirements, &client_builder)
+            .await
+            .map_err(ResolveError::Requirements)
+            .map_err(UvError::from)?;
 
         Some(spec)
     };
@@ -1539,7 +1547,7 @@ impl ParsedRunCommand {
         mut url: &SafeUrl,
         client_builder: &BaseClientBuilder<'_>,
     ) -> anyhow::Result<tempfile::NamedTempFile> {
-        let client = client_builder.build()?;
+        let client = client_builder.build().map_err(UvError::from)?;
         let mut response = client.for_host(url).get(url.clone()).send().await?;
 
         let gist_url;
@@ -1852,7 +1860,7 @@ async fn resolve_gist_url(
     // Build the API URL.
     let api_url = format!("https://api.github.com/gists/{gist_id}");
 
-    let client = client_builder.build()?;
+    let client = client_builder.build().map_err(UvError::from)?;
 
     // Build the request with appropriate headers.
     let api_url_parsed = SafeUrl::parse(&api_url)?;
