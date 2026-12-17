@@ -14,6 +14,8 @@ As in previous releases, we've marked many of these changes as breaking out of a
 
   Previously, uv cached separate copies of the same wheel when installed from different indexes. Now, uv stores a single copy based on the wheel's contents. On filesystems that support hardlinks, uv can also share identical files across wheels, which can significantly reduce disk usage.
 
+  You don't need to clear your cache when upgrading. uv reuses existing entries as-is and only deduplicates newly cached wheels. You can still [share the cache](https://docs.astral.sh/uv/concepts/cache/#cache-versioning) with older versions of uv.
+
   As part of this change, uv now rejects wheels containing multiple entries for the same output path, even if the entries have identical contents.
 
   You cannot opt out of this check while ZIP validation is enabled. If you publish an affected wheel, remove the duplicate entries and rebuild it. If a dependency is affected, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version. To opt out temporarily, set `UV_INSECURE_NO_ZIP_VALIDATION=1`.
