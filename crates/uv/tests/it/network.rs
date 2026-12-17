@@ -26,9 +26,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use wiremock::matchers::{any, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+use uv_cache::CacheBucket;
 #[cfg(feature = "test-pypi")]
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+use uv_test::archive::write_tar_gz;
 use uv_test::{TestContext, uv_snapshot};
 
 /// Creates a CONNECT tunnel proxy that forwards connections to the target.
@@ -1373,6 +1375,7 @@ enum RangeResponse {
     Limited {
         known_length: bool,
     },
+    LimitedThenInvalid,
     Interrupted,
     LimitedThenInterrupted,
     Ignored,
@@ -1391,24 +1394,22 @@ struct DownloadRequests {
     resumed: AtomicUsize,
 }
 
-/// Serve metadata normally, then truncate full responses until streaming retries are exhausted.
-/// Interrupt the first download-to-file response with a timeout.
-/// Subsequent requests exercise the configured continuation or full-download fallback.
-fn wheel_response(
+/// Stall a download and serve the configured responses to range requests. For wheels, truncate
+/// `initial_failures` responses first to force the download-to-file path.
+fn download_response(
     request: &hyper::Request<hyper::body::Incoming>,
-    wheel: &Bytes,
+    archive: &Bytes,
     range_response: RangeResponse,
-    retries: usize,
+    initial_failures: usize,
     requests: &DownloadRequests,
 ) -> Result<StreamingResponse, http::Error> {
     let etag = if let RangeResponse::WeakEtag = range_response {
-        HeaderValue::from_static("W/\"wheel\"")
+        HeaderValue::from_static("W/\"archive\"")
     } else {
-        HeaderValue::from_static("\"wheel\"")
+        HeaderValue::from_static("\"archive\"")
     };
-    let streaming_attempts = 1 + retries;
-    let resuming = requests.full.load(Ordering::Relaxed) > streaming_attempts;
-    let size = wheel.len();
+    let resuming = requests.full.load(Ordering::Relaxed) > initial_failures;
+    let size = archive.len();
     let mut response = hyper::Response::builder();
     if request.method() == hyper::Method::HEAD {
         return response
@@ -1447,10 +1448,10 @@ fn wheel_response(
                 RangeResponse::Ignored => {
                     return response
                         .header(CONTENT_LENGTH, size)
-                        .body(http_body_util::Full::new(wheel.clone()).boxed());
+                        .body(http_body_util::Full::new(archive.clone()).boxed());
                 }
                 RangeResponse::Limited { known_length } => {
-                    end = end.min(start + size / 4 - 1);
+                    end = end.min(start + size.div_ceil(4) - 1);
                     if !known_length {
                         complete_length = "*".to_string();
                     }
@@ -1466,16 +1467,21 @@ fn wheel_response(
                             .header(CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
                             .header(CONTENT_LENGTH, end - start + 1)
                             .body(delayed_body(
-                                wheel.slice(start..start + (end - start).div_ceil(2)),
+                                archive.slice(start..start + (end - start).div_ceil(2)),
                                 Duration::from_mins(1),
                             ));
                     }
                 }
-                RangeResponse::InvalidContentRange => content_range_start = 0,
+                RangeResponse::LimitedThenInvalid if resumed_request == 0 => {
+                    end = start + size / 4 - 1;
+                }
+                RangeResponse::InvalidContentRange | RangeResponse::LimitedThenInvalid => {
+                    content_range_start = 0;
+                }
                 RangeResponse::ShortBody => body_end = Some(end - 1),
                 #[cfg(feature = "test-python")]
                 RangeResponse::Oversized => {
-                    let mut bytes = wheel.slice(start..).to_vec();
+                    let mut bytes = archive.slice(start..).to_vec();
                     bytes.push(0);
                     return response
                         .status(StatusCode::PARTIAL_CONTENT)
@@ -1499,7 +1505,7 @@ fn wheel_response(
                 }
             }
         }
-        let bytes = wheel.slice(start..=body_end.unwrap_or(end));
+        let bytes = archive.slice(start..=body_end.unwrap_or(end));
         return response
             .status(StatusCode::PARTIAL_CONTENT)
             .header(
@@ -1510,30 +1516,210 @@ fn wheel_response(
             .body(http_body_util::Full::new(bytes).boxed());
     }
     let full_get = requests.full.fetch_add(1, Ordering::Relaxed);
-    if full_get < streaming_attempts {
+    if full_get < initial_failures {
         // Give Hyper time to flush the partial body before closing short of Content-Length.
         return response.header(CONTENT_LENGTH, size).body(delayed_body(
-            wheel.slice(..size / 2),
+            archive.slice(..size / 2),
             Duration::from_millis(50),
         ));
     }
-    if full_get > streaming_attempts {
+    if full_get > initial_failures {
         return response
             .header(CONTENT_LENGTH, size)
-            .body(http_body_util::Full::new(wheel.clone()).boxed());
+            .body(http_body_util::Full::new(archive.clone()).boxed());
     }
     response = response.header(ETAG, etag);
     if !matches!(range_response, RangeResponse::NotAdvertised) {
         response = response.header(ACCEPT_RANGES, "bytes");
     }
     if let RangeResponse::Unsatisfiable = range_response {
-        // Send all wheel bytes, but stall before terminating the chunked response.
-        return response.body(delayed_body(wheel.clone(), Duration::from_mins(1)));
+        // Send all archive bytes, but stall before terminating the chunked response.
+        return response.body(delayed_body(archive.clone(), Duration::from_mins(1)));
     }
-    response.header(CONTENT_LENGTH, size).body(delayed_body(
-        wheel.slice(..size / 2),
-        Duration::from_mins(1),
-    ))
+    // If the representation changes, even the prefix of the new full response can differ.
+    let prefix = if let RangeResponse::Ignored = range_response {
+        Bytes::from(vec![0; size / 2])
+    } else {
+        archive.slice(..size / 2)
+    };
+    response
+        .header(CONTENT_LENGTH, size)
+        .body(delayed_body(prefix, Duration::from_mins(1)))
+}
+
+fn download_server(
+    archive: Bytes,
+    range_response: RangeResponse,
+    initial_failures: usize,
+) -> (String, impl Drop, Arc<DownloadRequests>, String) {
+    let hash = hex::encode(Sha256::digest(&archive));
+    let requests = Arc::new(DownloadRequests::default());
+    let server_requests = requests.clone();
+    let (server, guard) = streaming_server(move |request| {
+        download_response(
+            &request,
+            &archive,
+            range_response,
+            initial_failures,
+            &server_requests,
+        )
+    });
+    (server, guard, requests, hash)
+}
+
+fn python_download_server(
+    context: &TestContext,
+    range_response: RangeResponse,
+) -> Result<(ChildPath, impl Drop, Arc<DownloadRequests>, Bytes)> {
+    let mut archive = Vec::new();
+    let sysconfig = indoc! {"
+        # system configuration generated and used by the sysconfig module
+        build_time_vars = {}
+    "};
+    write_tar_gz(
+        &mut archive,
+        &[
+            ("python/bin/python3.12", "stub"),
+            ("python/lib/python3.12/_sysconfigdata__test.py", sysconfig),
+        ],
+    )?;
+    let archive = Bytes::from(archive);
+    let (server, guard, requests, hash) = download_server(archive.clone(), range_response, 0);
+    let downloads = context.temp_dir.child("python_downloads.json");
+    let interpreter = json!({
+        "cpython-3.12.9-linux-x86_64-gnu": {
+            "arch": { "family": "x86_64" },
+            "libc": "gnu",
+            "major": 3,
+            "minor": 12,
+            "name": "cpython",
+            "os": "linux",
+            "patch": 9,
+            "sha256": hash,
+            "url": format!("{server}/python.tar.gz"),
+        }
+    });
+    downloads.write_str(&serde_json::to_string(&interpreter)?)?;
+    Ok((downloads, guard, requests, archive))
+}
+
+/// The timeout consumes the only retry, but the server limits each range to a quarter of the archive.
+#[test]
+fn python_install_partial_range_resume() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .without_python_download_cache()
+        .with_managed_python_dirs()
+        .with_fast_http_retry();
+    let (downloads, _guard, requests, _) =
+        python_download_server(&context, RangeResponse::Limited { known_length: true })?;
+
+    uv_snapshot!(context.filters(), context
+        .python_install()
+        .arg("cpython-3.12.9-linux-x86_64-gnu")
+        .arg("--no-bin")
+        .arg("--python-downloads-json-url")
+        .arg(downloads.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.9 in [TIME]
+     + cpython-3.12.9-linux-x86_64-gnu
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 1);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        context.read("managed/cpython-3.12.9-linux-x86_64-gnu/bin/python3.12"),
+        "stub"
+    );
+    Ok(())
+}
+
+/// A full response to a range request must replace the partial archive in the cache.
+#[test]
+fn python_install_cached_ignored_range_resume() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_managed_python_dirs()
+        .with_fast_http_retry();
+    let (downloads, _guard, requests, archive) =
+        python_download_server(&context, RangeResponse::Ignored)?;
+
+    uv_snapshot!(context.filters(), context
+        .python_install()
+        .arg("cpython-3.12.9-linux-x86_64-gnu")
+        .arg("--no-bin")
+        .arg("--python-downloads-json-url")
+        .arg(downloads.path())
+        .env(EnvVars::UV_PYTHON_CACHE_DIR, context.cache_bucket(CacheBucket::Python).path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.9 in [TIME]
+     + cpython-3.12.9-linux-x86_64-gnu
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 1);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 1);
+    let files = context.cache_files(CacheBucket::Python)?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(context.read_bytes(&files[0]), archive);
+    Ok(())
+}
+
+/// The body contains the right bytes, but its declared offset is wrong. The range
+/// request used the only retry, so uv must not issue another full request.
+#[test]
+fn python_install_invalid_range() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_managed_python_dirs()
+        .with_fast_http_retry();
+    let (downloads, _guard, requests, _) =
+        python_download_server(&context, RangeResponse::InvalidContentRange)?;
+
+    uv_snapshot!(context.filters(), context
+        .python_install()
+        .arg("cpython-3.12.9-linux-x86_64-gnu")
+        .arg("--no-bin")
+        .arg("--python-downloads-json-url")
+        .arg(downloads.path())
+        .env(EnvVars::UV_PYTHON_CACHE_DIR, context.cache_bucket(CacheBucket::Python).path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to install cpython-3.12.9-linux-x86_64-gnu
+      cause: Request failed after 1 retry in [TIME]
+      cause: error decoding response body
+      cause: request or response body error
+      cause: operation timed out
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 1);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 1);
+    assert!(context.cache_files(CacheBucket::Python)?.is_empty());
+    Ok(())
+}
+
+/// The timeout uses the first retry. The server sends a valid range covering only
+/// part of the remaining bytes, then an invalid range. We should still have one
+/// retry left to download the whole archive.
+#[test]
+fn python_install_retries_after_invalid_continuation() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_managed_python_dirs()
+        .with_fast_http_retry()
+        .with_http_retries("2");
+    let (downloads, _guard, requests, _) =
+        python_download_server(&context, RangeResponse::LimitedThenInvalid)?;
+
+    uv_snapshot!(context.filters(), context
+        .python_install()
+        .arg("cpython-3.12.9-linux-x86_64-gnu")
+        .arg("--no-bin")
+        .arg("--python-downloads-json-url")
+        .arg(downloads.path())
+        .env(EnvVars::UV_PYTHON_CACHE_DIR, context.cache_bucket(CacheBucket::Python).path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.12.9 in [TIME]
+     + cpython-3.12.9-linux-x86_64-gnu
+    ");
+    assert_eq!(requests.full.load(Ordering::Relaxed), 2);
+    assert_eq!(requests.resumed.load(Ordering::Relaxed), 2);
+    Ok(())
 }
 
 fn wheel_server(
@@ -1544,13 +1730,7 @@ fn wheel_server(
     let fixtures = context.workspace_root.join("test/links");
     let wheel =
         Bytes::from(context.read_bytes(fixtures.join("build_tag-1.0.0-1-py2.py3-none-any.whl")));
-    let hash = hex::encode(Sha256::digest(&wheel));
-    let requests = Arc::new(DownloadRequests::default());
-    let server_requests = requests.clone();
-    let (server, guard) = streaming_server(move |request| {
-        wheel_response(&request, &wheel, range_response, retries, &server_requests)
-    });
-    (server, guard, requests, hash)
+    download_server(wheel, range_response, 1 + retries)
 }
 
 fn assert_wheel_download(
