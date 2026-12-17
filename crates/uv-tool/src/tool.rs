@@ -67,7 +67,8 @@ struct ToolWire {
     explicit_no_build_package: BTreeSet<PackageName>,
     #[serde(default)]
     explicit_no_binary_package: BTreeSet<PackageName>,
-    build_overrides: Option<BTreeSet<PackageName>>,
+    #[serde(default)]
+    build_overrides: BTreeSet<PackageName>,
     #[serde(flatten)]
     build_metadata: ToolBuildMetadata,
 }
@@ -104,7 +105,7 @@ impl From<Tool> for ToolWire {
             reset_no_binary: tool.build_defaults.reset_no_binary,
             explicit_no_build_package: tool.build_defaults.rules.no_build_package,
             explicit_no_binary_package: tool.build_defaults.rules.no_binary_package,
-            build_overrides: Some(tool.build_defaults.rules.overrides),
+            build_overrides: tool.build_defaults.rules.overrides,
         }
     }
 }
@@ -116,19 +117,14 @@ impl TryFrom<ToolWire> for Tool {
         let mut build_defaults = ToolBuildDefaults {
             reset_no_build: tool.reset_no_build,
             reset_no_binary: tool.reset_no_binary,
-            build_restrictions: None,
-            wheel_restrictions: None,
             rules: ToolBuildRules {
                 no_build_package: tool.explicit_no_build_package,
                 no_binary_package: tool.explicit_no_binary_package,
-                ..ToolBuildRules::default()
+                overrides: tool.build_overrides,
             },
+            ..ToolBuildDefaults::default()
         };
-        let options = build_defaults.effective_options(
-            tool.options,
-            &tool.build_metadata,
-            tool.build_overrides,
-        );
+        let options = build_defaults.effective_options(tool.options, &tool.build_metadata);
 
         Ok(Self {
             requirements: tool

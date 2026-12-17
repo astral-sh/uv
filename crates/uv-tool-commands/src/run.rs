@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::path::Path;
@@ -753,11 +752,8 @@ fn reusable_site_packages(
     requirement: &Requirement,
     options: ToolOptions,
 ) -> anyhow::Result<Option<SitePackages>> {
-    let (options, build) = options.split_package_options(&BTreeSet::new());
-    let (saved, saved_build) = receipt
-        .options()
-        .clone()
-        .split_package_options(&receipt.build_defaults().rules.overrides);
+    let (options, build) = options.split_package_options();
+    let (saved, saved_build) = receipt.options().clone().split_package_options();
     if options != saved {
         return Ok(None);
     }
@@ -772,15 +768,35 @@ fn reusable_site_packages(
         Err(_) => return Ok(None),
     };
 
-    // A less restrictive policy still permits every installed artifact,
-    // including dependencies that existed only during an isolated build.
-    if build.allows_all(&saved_build) {
-        return Ok(Some(packages));
-    }
+    // A no-op upgrade can turn an exception to a global ban into a conflict.
+    // We can't inspect isolated build dependencies after installation, so
+    // only reuse the build if the request allows both formats for those names.
+    let unresolved_conflict = receipt
+        .options()
+        .overlapping_build_rules()
+        .iter()
+        .any(|name| build.no_build_package(name) || build.no_binary_package(name));
+    let can_reuse_builds = !unresolved_conflict && build.allows_all(&saved_build);
 
     let compatible = packages.iter().all(|dist| {
         let name = dist.name();
-        !build.no_binary_package(name) && dist.is_prebuilt_wheel()
+        if dist.is_prebuilt_wheel() {
+            return !build.no_binary_package(name);
+        }
+
+        if !can_reuse_builds {
+            return false;
+        }
+        // `--no-build` permits editable installs and cached wheels built from source.
+        // Without a build record, a receipt that forbids both formats can't tell
+        // us which artifact an older installer left in place.
+        if dist.build_info().is_none()
+            && saved_build.no_build_package(name)
+            && saved_build.no_binary_package(name)
+        {
+            return !build.no_build_package(name) && !build.no_binary_package(name);
+        }
+        true
     });
     if compatible {
         return Ok(Some(packages));

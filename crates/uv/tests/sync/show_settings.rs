@@ -1272,12 +1272,14 @@ fn tool_install_baseline() {
         build_defaults: ToolBuildDefaults {
             reset_no_build: false,
             reset_no_binary: false,
-            build_restrictions: None,
-            wheel_restrictions: None,
             rules: ToolBuildRules {
                 no_build_package: {},
                 no_binary_package: {},
                 overrides: {},
+            },
+            receipt_lists: ToolReceiptLists {
+                build_restrictions: None,
+                wheel_restrictions: None,
             },
         },
         force: false,
@@ -1291,6 +1293,65 @@ fn tool_install_baseline() {
         },
     }
     "#);
+}
+
+/// The receipt keeps the configured build restriction for older versions of
+/// `uvx`, but the CLI selects a source build for `a` in the resolver options.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn tool_install_package_override() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.tool_install()).args([
+            "--show-settings",
+            "--no-build",
+            "--no-binary-package",
+            "a",
+            "anyio"
+        ])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-build = true
+        no-build-package = ["a"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_install())
+        .arg("--config-file")
+        .arg(config.path())
+        .args(["--show-settings", "--no-binary-package", "a", "anyio"]), @r#"
+    ...
+                         "a",
+                     ),
+                 },
+    -            overrides: {},
+    +            overrides: {
+    +                PackageName(
+    +                    "a",
+    +                ),
+    +            },
+             },
+             receipt_lists: ToolReceiptLists {
+    -            build_restrictions: None,
+    +            build_restrictions: Some(
+    +                [
+    +                    PackageName(
+    +                        "a",
+    +                    ),
+    +                ],
+    +            ),
+                 wheel_restrictions: Some(
+                     [
+                         PackageName(
+    ...
+    "#);
+
+    Ok(())
 }
 
 /// Read from a `uv.toml` file in the current directory.

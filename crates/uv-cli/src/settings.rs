@@ -50,7 +50,7 @@ use uv_settings::{
     PackageEnvironment, PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption,
     PublishOptions, PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions,
     ResolverInstallerSchema, ResolverInstallerSettings, ResolverSettings, TlsCaStore,
-    ToolBuildDefaults, resolve_build_hash_checking, resolve_prerelease,
+    ToolBuildDefaults, ToolReceiptLists, resolve_build_hash_checking, resolve_prerelease,
 };
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
@@ -1084,36 +1084,19 @@ impl ToolInstallSettings {
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             &environment,
         );
-        // Older versions of `uvx` compare the receipt to the exact list of names
-        // from the CLI (or environment) followed by the configuration file.
-        let configured = filesystem.as_ref().map(|options| &options.top_level);
-        let no_build_package = args
-            .no_build_package
-            .clone()
-            .or_else(|| environment.packages.no_build_package.clone())
-            .combine(configured.and_then(|options| options.no_build_package.clone()));
-        let no_binary_package = args
-            .no_binary_package
-            .clone()
-            .or_else(|| environment.packages.no_binary_package.clone())
-            .combine(configured.and_then(|options| options.no_binary_package.clone()));
         let defaults = resolver_installer_build_defaults(&args, filesystem, &environment);
+        let receipt_lists =
+            ToolReceiptLists::from_inputs(&args, &environment.packages, None, &defaults);
         let defaults = defaults.with_build_environment(&environment.packages);
         let reset_no_build = defaults.no_build == Some(false);
         let reset_no_binary = defaults.no_binary == Some(false);
         let rules = args.build_rules(&defaults);
-        let mut options = args.combine_with_defaults(defaults);
+        let options = args.combine_with_defaults(defaults);
         let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
-        options.retain_receipt_lists(
-            no_build_package.clone(),
-            no_binary_package.clone(),
-            &rules.overrides,
-        );
         let build_defaults = ToolBuildDefaults {
             reset_no_build: reset_no_build && options.no_build.is_none(),
             reset_no_binary: reset_no_binary && options.no_binary.is_none(),
-            build_restrictions: no_build_package,
-            wheel_restrictions: no_binary_package,
+            receipt_lists,
             rules,
         };
         if torch_backend.is_some() {

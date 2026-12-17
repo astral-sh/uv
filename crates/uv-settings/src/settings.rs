@@ -758,20 +758,14 @@ fn normalize_package_names(packages: Option<Vec<PackageName>>) -> Option<Vec<Pac
     Some(packages)
 }
 
-fn same_package_names(left: Option<&[PackageName]>, right: Option<&[PackageName]>) -> bool {
-    left.unwrap_or_default().iter().collect::<BTreeSet<_>>()
-        == right.unwrap_or_default().iter().collect::<BTreeSet<_>>()
-}
-
-/// The resets and named CLI rules that apply to future upgrades. Only the
-/// effective restrictions in [`ToolOptions`] matter when `uvx` matches a tool.
+/// Receipt data for tool upgrades and older versions of `uvx`. Only the
+/// effective restrictions in [`ToolOptions`] matter when matching an installed tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolBuildDefaults {
     pub reset_no_build: bool,
     pub reset_no_binary: bool,
-    pub build_restrictions: Option<Vec<PackageName>>,
-    pub wheel_restrictions: Option<Vec<PackageName>>,
     pub rules: ToolBuildRules,
+    pub receipt_lists: ToolReceiptLists,
 }
 
 /// Named CLI restrictions saved for future tool upgrades. A configuration reset
@@ -842,66 +836,6 @@ impl ResolverInstallerOptions {
             }
         }
         rules
-    }
-
-    /// Keep the exact input lists for older versions of `uvx` when they describe the
-    /// same restrictions. This includes repeated names and explicitly empty lists.
-    pub fn retain_receipt_lists(
-        &mut self,
-        no_build_package: Option<Vec<PackageName>>,
-        no_binary_package: Option<Vec<PackageName>>,
-        overrides: &BTreeSet<PackageName>,
-    ) {
-        let mut receipt = Self {
-            no_build: self.no_build,
-            no_binary: self.no_binary,
-            no_build_package: no_build_package.clone(),
-            no_binary_package: no_binary_package.clone(),
-            ..Self::default()
-        };
-        receipt.apply_receipt_overrides(overrides);
-
-        if self.no_build == Some(false)
-            || same_package_names(
-                self.no_build_package.as_deref(),
-                receipt.no_build_package.as_deref(),
-            )
-        {
-            self.no_build_package = no_build_package;
-        }
-        if self.no_binary == Some(false)
-            || same_package_names(
-                self.no_binary_package.as_deref(),
-                receipt.no_binary_package.as_deref(),
-            )
-        {
-            self.no_binary_package = no_binary_package;
-        }
-    }
-
-    /// Older versions of `uvx` expect the original lists even when a global flag
-    /// made some names inactive. Apply the saved resets and named exceptions
-    /// before using those lists as defaults for an upgrade.
-    pub fn apply_receipt_overrides(&mut self, overrides: &BTreeSet<PackageName>) {
-        if let (Some(build), Some(binary)) =
-            (&mut self.no_build_package, &mut self.no_binary_package)
-        {
-            if self.no_build == Some(true) && self.no_binary.is_none() {
-                build.retain(|name| !overrides.contains(name) || !binary.contains(name));
-            } else if self.no_binary == Some(true) && self.no_build.is_none() {
-                binary.retain(|name| !overrides.contains(name) || !build.contains(name));
-            }
-        }
-        self.no_build_package = normalize_package_names(
-            self.no_build_package
-                .take()
-                .filter(|_| self.no_build != Some(false)),
-        );
-        self.no_binary_package = normalize_package_names(
-            self.no_binary_package
-                .take()
-                .filter(|_| self.no_binary != Some(false)),
-        );
     }
 
     /// Apply CLI options to the defaults from the environment, tool receipt, and configuration.
@@ -2701,6 +2635,130 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
+/// Package lists as written in a tool receipt. Older versions of `uvx` compare
+/// these lists exactly, including order, repeated names and empty lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolReceiptLists {
+    build_restrictions: Option<Vec<PackageName>>,
+    wheel_restrictions: Option<Vec<PackageName>>,
+}
+
+impl ToolReceiptLists {
+    pub fn from_inputs(
+        args: &ResolverInstallerOptions,
+        environment: &PackageEnvironment,
+        saved: Option<&Self>,
+        defaults: &ResolverInstallerOptions,
+    ) -> Self {
+        // A file reset clears its list before the environment adds any names.
+        // Counting a cleared name as a file rule would let an environment-only
+        // restriction become an exception to a later global ban.
+        // A CLI reset also disables the environment's list. Older versions
+        // of `uvx` still compare the inactive lists before reusing a tool.
+        Self {
+            build_restrictions: receipt_package_list(
+                args.no_build_package
+                    .clone()
+                    .or_else(|| environment.no_build_package.clone()),
+                saved.and_then(|lists| lists.build_restrictions.clone()),
+                defaults.no_build_package.clone().filter(|_| {
+                    args.no_build == Some(false)
+                        || defaults.no_build != Some(false)
+                        || environment.no_build_package.is_none()
+                }),
+            ),
+            wheel_restrictions: receipt_package_list(
+                args.no_binary_package
+                    .clone()
+                    .or_else(|| environment.no_binary_package.clone()),
+                saved.and_then(|lists| lists.wheel_restrictions.clone()),
+                defaults.no_binary_package.clone().filter(|_| {
+                    args.no_binary == Some(false)
+                        || defaults.no_binary != Some(false)
+                        || environment.no_binary_package.is_none()
+                }),
+            ),
+        }
+    }
+
+    /// Only keep a compatible spelling if reading it back applies the same rules.
+    #[must_use]
+    fn for_options(mut self, options: &ToolOptions, conflicts: &BTreeSet<PackageName>) -> Self {
+        let effective = self
+            .clone()
+            .into_effective(options.no_build, options.no_binary, conflicts);
+        if options.no_build != Some(false)
+            && !same_package_names(
+                options.no_build_package.as_deref(),
+                effective.build_restrictions.as_deref(),
+            )
+        {
+            self.build_restrictions
+                .clone_from(&options.no_build_package);
+        }
+        if options.no_binary != Some(false)
+            && !same_package_names(
+                options.no_binary_package.as_deref(),
+                effective.wheel_restrictions.as_deref(),
+            )
+        {
+            self.wheel_restrictions
+                .clone_from(&options.no_binary_package);
+        }
+        self
+    }
+
+    /// In an older receipt, a name on both lists is an exception to the
+    /// global ban. New receipts mark actual conflicts separately so that
+    /// both restrictions still apply even under a global ban.
+    fn into_effective(
+        mut self,
+        no_build: Option<bool>,
+        no_binary: Option<bool>,
+        conflicts: &BTreeSet<PackageName>,
+    ) -> Self {
+        if let (Some(build), Some(binary)) =
+            (&mut self.build_restrictions, &mut self.wheel_restrictions)
+        {
+            if no_build == Some(true) && no_binary.is_none() {
+                build.retain(|name| conflicts.contains(name) || !binary.contains(name));
+            } else if no_binary == Some(true) && no_build.is_none() {
+                binary.retain(|name| conflicts.contains(name) || !build.contains(name));
+            }
+        }
+        self.build_restrictions =
+            normalize_package_names(self.build_restrictions.filter(|_| no_build != Some(false)));
+        self.wheel_restrictions =
+            normalize_package_names(self.wheel_restrictions.filter(|_| no_binary != Some(false)));
+        self
+    }
+}
+
+/// Older versions of `uvx` expect the CLI list (or the environment list if
+/// omitted), followed by the receipt and configuration. Repeating the same
+/// upgrade should not append names to the receipt indefinitely.
+fn receipt_package_list(
+    requested: Option<Vec<PackageName>>,
+    saved: Option<Vec<PackageName>>,
+    configured: Option<Vec<PackageName>>,
+) -> Option<Vec<PackageName>> {
+    if let Some(names) = &saved
+        && requested
+            .iter()
+            .chain(&configured)
+            .flatten()
+            .all(|name| names.contains(name))
+    {
+        return saved;
+    }
+    requested.combine(saved).combine(configured)
+}
+
+fn same_package_names(left: Option<&[PackageName]>, right: Option<&[PackageName]>) -> bool {
+    left.unwrap_or_default().iter().collect::<BTreeSet<_>>()
+        == right.unwrap_or_default().iter().collect::<BTreeSet<_>>()
+}
+
 /// Package rules that older upgraders cannot reconstruct from `[tool.options]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -2743,7 +2801,7 @@ impl ToolBuildDefaults {
                 &options.no_binary_package,
                 additional_packages(
                     previous.no_binary_package.as_deref(),
-                    self.wheel_restrictions.as_deref(),
+                    self.receipt_lists.wheel_restrictions.as_deref(),
                 ),
             )
         } else if options.no_binary == Some(true)
@@ -2755,7 +2813,7 @@ impl ToolBuildDefaults {
                 &options.no_build_package,
                 additional_packages(
                     previous.no_build_package.as_deref(),
-                    self.build_restrictions.as_deref(),
+                    self.receipt_lists.build_restrictions.as_deref(),
                 ),
             )
         } else {
@@ -2779,14 +2837,20 @@ impl ToolBuildDefaults {
     /// They cannot reject both formats for one package. Keep the exceptions
     /// they recognize, without adding any from a merged environment list.
     pub fn receipt_options(&self, options: ToolOptions) -> (ToolOptionsWire, ToolBuildMetadata) {
-        let mut conflicts = options.legacy_build_overrides();
-        conflicts.retain(|name| !self.rules.overrides.contains(name));
-        let mut options = ToolOptionsWire::from(options);
+        let conflicts = options.overlapping_build_rules();
+        let lists = self.receipt_lists.clone().for_options(&options, &conflicts);
+        let mut options = ToolOptionsWire::from_options(options, lists);
         if !conflicts.is_empty() {
             let (exceptions, original) = if options.no_build == Some(true) {
-                (&mut options.no_binary_package, &self.wheel_restrictions)
+                (
+                    &mut options.no_binary_package,
+                    &self.receipt_lists.wheel_restrictions,
+                )
             } else {
-                (&mut options.no_build_package, &self.build_restrictions)
+                (
+                    &mut options.no_build_package,
+                    &self.receipt_lists.build_restrictions,
+                )
             };
             if let Some(names) = exceptions {
                 let original = original.as_deref().unwrap_or_default();
@@ -2812,11 +2876,11 @@ impl ToolBuildDefaults {
             build_conflicts: conflicts,
             additional_build_restrictions: additional_packages(
                 options.no_build_package.as_deref(),
-                self.build_restrictions.as_deref(),
+                self.receipt_lists.build_restrictions.as_deref(),
             ),
             additional_wheel_restrictions: additional_packages(
                 options.no_binary_package.as_deref(),
-                self.wheel_restrictions.as_deref(),
+                self.receipt_lists.wheel_restrictions.as_deref(),
             ),
         };
         (options, metadata)
@@ -2828,7 +2892,6 @@ impl ToolBuildDefaults {
         &mut self,
         mut wire: ToolOptionsWire,
         metadata: &ToolBuildMetadata,
-        overrides: Option<BTreeSet<PackageName>>,
     ) -> ToolOptions {
         let conflicts = &metadata.build_conflicts;
         if self.reset_no_build {
@@ -2837,29 +2900,22 @@ impl ToolBuildDefaults {
         if self.reset_no_binary {
             wire.no_binary = None;
         }
-        let mut options = ToolOptions::from(wire);
-        self.build_restrictions
-            .clone_from(&options.no_build_package);
-        self.wheel_restrictions
-            .clone_from(&options.no_binary_package);
-        if let Some(overrides) = overrides {
-            self.rules.overrides = overrides;
-        } else if conflicts.is_empty() {
-            self.rules.overrides = options.legacy_build_overrides();
-        }
+        let mut options = ToolOptions::from_wire(wire);
+        self.receipt_lists = ToolReceiptLists {
+            build_restrictions: options.no_build_package.take(),
+            wheel_restrictions: options.no_binary_package.take(),
+        };
+        let mut lists = self.receipt_lists.clone();
         // Filter only the lists used for compatibility. The resolver still
         // enforces every restriction from the receipt.
-        if let Some(names) = &mut self.build_restrictions {
+        if let Some(names) = &mut self.receipt_lists.build_restrictions {
             names.retain(|name| !metadata.additional_build_restrictions.contains(name));
         }
-        if let Some(names) = &mut self.wheel_restrictions {
+        if let Some(names) = &mut self.receipt_lists.wheel_restrictions {
             names.retain(|name| !metadata.additional_wheel_restrictions.contains(name));
         }
         if !conflicts.is_empty() {
-            for packages in [
-                &mut options.no_build_package,
-                &mut options.no_binary_package,
-            ] {
+            for packages in [&mut lists.build_restrictions, &mut lists.wheel_restrictions] {
                 let packages = packages.get_or_insert_default();
                 for name in conflicts {
                     if !packages.contains(name) {
@@ -2868,14 +2924,17 @@ impl ToolBuildDefaults {
                 }
             }
         }
+        let effective = lists.into_effective(options.no_build, options.no_binary, conflicts);
+        options.no_build_package = effective.build_restrictions;
+        options.no_binary_package = effective.wheel_restrictions;
         options
     }
 }
 
 impl ToolOptions {
-    /// Before receipts recorded overrides, a global ban ignored its own package
-    /// list. A name in both lists was an exception to that ban.
-    fn legacy_build_overrides(&self) -> BTreeSet<PackageName> {
+    /// Packages on both lists under a single global ban. Older versions
+    /// ignore the global ban's own list and treat these names as exceptions.
+    pub fn overlapping_build_rules(&self) -> BTreeSet<PackageName> {
         if let (Some(build), Some(binary)) = (&self.no_build_package, &self.no_binary_package)
             && matches!(
                 (self.no_build, self.no_binary),
@@ -2893,25 +2952,14 @@ impl ToolOptions {
 
     /// Separate package restrictions from the settings that must match exactly
     /// before `uvx` can reuse a tool environment.
-    pub fn split_package_options(
-        mut self,
-        overrides: &BTreeSet<PackageName>,
-    ) -> (Self, BuildOptions) {
-        let mut options = ResolverInstallerOptions {
-            no_build: self.no_build.take(),
-            no_build_package: self.no_build_package.take(),
-            no_binary: self.no_binary.take(),
-            no_binary_package: self.no_binary_package.take(),
-            ..ResolverInstallerOptions::default()
-        };
-        options.apply_receipt_overrides(overrides);
-        let build_options = BuildOptions::from_args(
-            options.no_binary,
-            options.no_binary_package.unwrap_or_default(),
-            options.no_build,
-            options.no_build_package.unwrap_or_default(),
+    pub fn split_package_options(mut self) -> (Self, BuildOptions) {
+        let build = BuildOptions::from_args(
+            self.no_binary.take(),
+            self.no_binary_package.take().unwrap_or_default(),
+            self.no_build.take(),
+            self.no_build_package.take().unwrap_or_default(),
         );
-        (self, build_options)
+        (self, build)
     }
 
     /// Record the upstream indexes and their artifact URLs used to resolve the tool.
@@ -2963,10 +3011,8 @@ impl ToolOptions {
             torch_backend: value.torch_backend,
         }
     }
-}
 
-impl From<ToolOptionsWire> for ToolOptions {
-    fn from(value: ToolOptionsWire) -> Self {
+    fn from_wire(value: ToolOptionsWire) -> Self {
         let exclude_newer = value
             .exclude_newer
             .map(|exclude_newer| match exclude_newer {
@@ -3017,8 +3063,9 @@ impl From<ToolOptionsWire> for ToolOptions {
     }
 }
 
-impl From<ToolOptions> for ToolOptionsWire {
-    fn from(value: ToolOptions) -> Self {
+impl ToolOptionsWire {
+    /// Only the wire representation uses the original package lists.
+    fn from_options(value: ToolOptions, lists: ToolReceiptLists) -> Self {
         let (exclude_newer, exclude_newer_span) = match &value.exclude_newer {
             Some(ExcludeNewerOverride::Disabled) => (Some(ExcludeNewerOverride::Disabled), None),
             Some(ExcludeNewerOverride::Enabled(value)) => match value.as_ref() {
@@ -3061,9 +3108,9 @@ impl From<ToolOptions> for ToolOptionsWire {
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: lists.build_restrictions,
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: lists.wheel_restrictions,
             torch_backend: value.torch_backend,
         }
     }

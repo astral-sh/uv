@@ -29,6 +29,7 @@ use uv_python_types::{
 use uv_requirements::RequirementsSpecification;
 use uv_settings::{
     Combine, PackageEnvironment, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
+    ToolReceiptLists,
 };
 use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
@@ -303,26 +304,6 @@ impl Hinted for ToolUpgradeError {
     }
 }
 
-/// Older versions of `uvx` expect the CLI list (or the environment list if
-/// omitted), followed by the receipt and configuration. Repeating the same
-/// upgrade should not append names to the receipt indefinitely.
-fn upgraded_package_list(
-    requested: Option<Vec<PackageName>>,
-    saved: Option<Vec<PackageName>>,
-    configured: Option<Vec<PackageName>>,
-) -> Option<Vec<PackageName>> {
-    if let Some(names) = &saved
-        && requested
-            .iter()
-            .chain(&configured)
-            .flatten()
-            .all(|name| names.contains(name))
-    {
-        return saved;
-    }
-    requested.combine(saved).combine(configured)
-}
-
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -375,21 +356,6 @@ async fn upgrade_tool(
     }
 
     let saved = existing_tool_receipt.build_defaults();
-    let no_build_package = upgraded_package_list(
-        args.no_build_package
-            .clone()
-            .or_else(|| environment_options.no_build_package.clone()),
-        saved.build_restrictions.clone(),
-        filesystem.no_build_package.clone(),
-    );
-    let no_binary_package = upgraded_package_list(
-        args.no_binary_package
-            .clone()
-            .or_else(|| environment_options.no_binary_package.clone()),
-        saved.wheel_restrictions.clone(),
-        filesystem.no_binary_package.clone(),
-    );
-    receipt.apply_receipt_overrides(&saved.rules.overrides);
 
     // A reset in the receipt outranks the environment, which outranks file resets.
     // Apply current flags to the receipt so an explicit global ban replaces
@@ -399,6 +365,19 @@ async fn upgrade_tool(
     let mut defaults = filesystem.clone();
     defaults.no_build = receipt.no_build.or(defaults.no_build);
     defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
+
+    // A saved reset disables the environment's list just like a CLI reset.
+    // Older versions of `uvx` still compare the inactive package names.
+    let receipt_lists = ToolReceiptLists::from_inputs(
+        &ResolverInstallerOptions {
+            no_build: receipt.no_build,
+            no_binary: receipt.no_binary,
+            ..args.clone()
+        },
+        environment_options,
+        Some(&saved.receipt_lists),
+        &defaults,
+    );
 
     // A file reset clears names inherited from a previous environment or file.
     // Named CLI restrictions belong to the tool and survive that reset.
@@ -488,17 +467,11 @@ async fn upgrade_tool(
     let build_defaults = ToolBuildDefaults {
         reset_no_build: reset_no_build && options.no_build.is_none(),
         reset_no_binary: reset_no_binary && options.no_binary.is_none(),
-        build_restrictions: no_build_package.clone(),
-        wheel_restrictions: no_binary_package.clone(),
+        receipt_lists,
         rules,
     };
     build_defaults.apply_new_global_bans(existing_tool_receipt.options(), &mut options);
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
-    options.retain_receipt_lists(
-        no_build_package,
-        no_binary_package,
-        &build_defaults.rules.overrides,
-    );
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
     let manifest_constraints = existing_tool_receipt
