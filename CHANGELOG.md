@@ -60,11 +60,13 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Require `--refresh` to downgrade a lockfile revision** ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
 
-  Previously, an older version of uv could silently discard fields it did not recognize when rewriting a project or script lockfile. Now, uv refuses to update a lockfile if doing so would lower its revision.
+  The `version` and `revision` fields at the top of `uv.lock` describe the lockfile format. uv increments the `revision` for backwards-compatible changes to the format. For example, when uv began recording upload times for wheels and source distributions, the `revision` increased from `1` to `2` while the `version` remained at `1`.
 
-  Older versions of uv can still read newer revisions of a lockfile format they support. To update the lockfile without downgrading it, upgrade uv to a version that supports the newer revision.
+  Older versions of uv can read newer revisions of a lockfile format they support by ignoring fields they do not recognize. Previously, an older version of uv could silently discard those fields when rewriting the lockfile. Now, uv refuses to update a project or script lockfile if doing so would lower its revision.
 
-  You can opt out of this check by passing `--refresh` to allow a downgrade, e.g., `uv lock --refresh`. The next time a newer version of uv writes the lockfile, it will raise the revision again. We recommend using a consistent version of uv.
+  If you encounter this error, we recommend upgrading uv to a version that supports the newer revision and using a consistent version of uv across your team and CI.
+
+  You opt out of this behavior by passing `--refresh`, e.g., `uv lock --refresh`. However, the next time a newer version of uv writes the lockfile, it will raise the revision again.
 
 - **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
