@@ -308,8 +308,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    // Distinct paths can alias on disk. Even if the bytes match now, healing
-                    // RECORD could invalidate the digest of an alias before cache publication.
+                    // Distinct paths can alias on disk. Even if the bytes match, the entries
+                    // can disagree on the executable bit, so we can't safely cache both.
                     if hash_contents {
                         return Err(Error::DuplicateOutputPath {
                             path: relpath.into_path_buf(),
