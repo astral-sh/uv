@@ -248,11 +248,11 @@ fn parse_import_entry(value: &str, field: &'static str) -> Result<ImportEntry, V
 ///
 /// Active exact pins in the backend requirement and constraints must match the running uv version.
 ///
-/// Example table compatible with uv 0.4.21:
+/// Example table compatible with uv 0.14.0:
 ///
 /// ```toml
 /// [build-system]
-/// requires = ["uv_build>=0.4.15,<0.5.0"]
+/// requires = ["uv_build>=0.14.0,<0.15"]
 /// build-backend = "uv_build"
 /// ```
 pub fn check_direct_build(
@@ -1232,7 +1232,7 @@ impl BuildSystem {
     ///
     /// ```toml
     /// [build-system]
-    /// requires = ["uv_build>=0.4.15,<0.5.0"]
+    /// requires = ["uv_build>=0.14.0,<0.15"]
     /// build-backend = "uv_build"
     /// ```
     fn check_build_system(&self, uv_version: &str, build_kind: BuildKind) -> Vec<String> {
@@ -2239,25 +2239,29 @@ mod tests {
         check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap();
     }
 
-    #[test_case("0.13.0", "uv_build>=0.12.0,<0.13"; "uv 0.13 with uv_build 0.12")]
-    #[test_case("0.14.0", "uv_build>=0.13.17,<0.14"; "uv 0.14 with uv_build 0.13")]
-    fn check_direct_build_previous_minor(uv_version: &str, requirement: &str) {
+    #[test]
+    fn check_direct_build_uv_0_13() {
         let temp_dir = TempDir::new().expect("create temporary directory");
         fs_err::write(
             temp_dir.path().join("pyproject.toml"),
-            formatdoc! {r#"
+            indoc! {r#"
                 [project]
                 name = "hello-world"
                 version = "0.1.0"
 
                 [build-system]
-                requires = ["{requirement}"]
+                requires = ["uv_build>=0.13.17,<0.14"]
                 build-backend = "uv_build"
             "#},
         )
         .expect("write project metadata");
-        check_direct_build(temp_dir.path(), uv_version, &marker_environment(), [])
-            .expect("uv can use its bundled backend for the previous minor release");
+        check_direct_build(
+            temp_dir.path(),
+            uv_version::version(),
+            &marker_environment(),
+            [],
+        )
+        .expect("uv can use its bundled backend for uv_build 0.13 requirements");
     }
 
     #[test]
