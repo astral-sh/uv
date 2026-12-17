@@ -3004,6 +3004,58 @@ fn install_extra_index_url_has_priority() {
     context.assert_command("import flask").failure();
 }
 
+/// The first index lists the requested version, but its only wheel targets Python 2.
+#[tokio::test]
+async fn first_index_incompatible_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"example".parse()?).await;
+    server
+        .serve("example-1.0.0-py2-none-any.whl", b"", None)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index")
+        .arg(server.index_url())
+        .arg("example==1.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because example==1.0.0 has no wheels with a matching Python implementation tag (e.g., `cp312`) and you require example==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: `example` was found on http://[LOCALHOST]/simple, but none of its distributions for the requested version could be used (example==1.0.0). A compatible version may be available on a subsequent index (e.g., https://pypi.org/simple). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `--index-strategy unsafe-best-match` to consider all versions from all indexes, regardless of the order in which they were defined.
+    hint: You require CPython 3.12 (`cp312`), but we only found wheels for `example` (v1.0.0) with the following Python implementation tag: `py2`
+    ");
+
+    Ok(())
+}
+
+/// The first index lists only a pre-release, and pre-releases are disallowed.
+#[tokio::test]
+async fn first_index_disallowed_prerelease() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"example".parse()?).await;
+    server
+        .serve("example-2.0.0a1-py3-none-any.whl", b"", None)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--prerelease")
+        .arg("disallow")
+        .arg("--index")
+        .arg(server.index_url())
+        .arg("example"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there are no versions of example and you require example, we can conclude that your requirements are unsatisfiable.
+
+    hint: Pre-releases are available for `example` in the requested range (e.g., 2.0.0a1), but pre-releases weren't enabled (try: `--prerelease=allow`)
+    hint: `example` was found on http://[LOCALHOST]/simple, but not at the requested version (all versions of example). A compatible version may be available on a subsequent index (e.g., https://pypi.org/simple). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `--index-strategy unsafe-best-match` to consider all versions from all indexes, regardless of the order in which they were defined.
+    ");
+
+    Ok(())
+}
+
 /// Ensure that the index is fetched only once when duplicate indices are specified
 #[tokio::test]
 async fn install_deduplicated_indices() {

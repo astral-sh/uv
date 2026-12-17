@@ -803,6 +803,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            env,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -878,6 +879,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            env,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -1245,6 +1247,7 @@ impl PubGrubReportFormatter<'_> {
         set: &Range<Version>,
         listed: Option<&BTreeSet<Version>>,
         selector: &CandidateSelector,
+        env: &ResolverEnvironment,
         index_locations: &IndexLocations,
         index_capabilities: &IndexCapabilities,
         available_indexes: &FxHashMap<PackageName, BTreeSet<IndexUrl>>,
@@ -1346,14 +1349,14 @@ impl PubGrubReportFormatter<'_> {
             }
         }
 
-        // Add hints due to the package being available on an index, but not at the correct version,
+        // Add hints due to the package being available on an index, but not at a usable version,
         // with subsequent indexes that were _not_ queried.
         if matches!(selector.index_strategy(), IndexStrategy::FirstIndex) {
             // Do not include the hint when the index listed no version at all. This is an
             // unusual but valid case in which a package returns a 200 response, but without any
             // versions or distributions for the package. A package that listed versions and had
             // none of them work is the case the hint exists for, and its set covers them all.
-            if listed.is_some_and(|listed| !listed.is_empty()) {
+            if let Some(listed) = listed.filter(|listed| !listed.is_empty()) {
                 if let Some(found_index) = available_indexes.get(name).and_then(BTreeSet::first) {
                     // Determine whether the index is the last-available index. If not, then some
                     // indexes were not queried, and could contain a compatible version.
@@ -1363,9 +1366,20 @@ impl PubGrubReportFormatter<'_> {
                         .skip_while(|url| *url != found_index)
                         .nth(1)
                     {
+                        // If the index listed a version in the range, then the version was found,
+                        // but none of its distributions could be used (e.g., due to incompatible
+                        // tags). Disallowed pre-releases are never selected, so they don't count.
+                        let allows_prereleases =
+                            selector.prerelease_strategy().selection(name, env)
+                                != PrereleaseSelection::Disallow;
+                        let requested_version_listed = listed
+                            .iter()
+                            .filter(|version| allows_prereleases || !version.any_prerelease())
+                            .any(|version| set.contains(version));
                         hints.insert(PubGrubHint::UncheckedIndex {
                             name: name.clone(),
                             range: set.clone(),
+                            requested_version_listed,
                             found_index: found_index.clone(),
                             next_index: next_index.clone(),
                         });
@@ -1695,13 +1709,15 @@ pub enum PubGrubHint {
         package: PackageName,
         workspace: bool,
     },
-    /// A package was available on an index, but not at the correct version, and at least one
+    /// A package was available on an index, but not at a usable version, and at least one
     /// subsequent index was not queried. As such, a compatible version may be available on
     /// one of the remaining indexes.
     UncheckedIndex {
         name: PackageName,
         // excluded from `PartialEq` and `Hash`
         range: Range<Version>,
+        // excluded from `PartialEq` and `Hash`
+        requested_version_listed: bool,
         // excluded from `PartialEq` and `Hash`
         found_index: IndexUrl,
         // excluded from `PartialEq` and `Hash`
@@ -2254,12 +2270,18 @@ impl std::fmt::Display for PubGrubHint {
             Self::UncheckedIndex {
                 name,
                 range,
+                requested_version_listed,
                 found_index,
                 next_index,
             } => {
+                let reason = if *requested_version_listed {
+                    "none of its distributions for the requested version could be used"
+                } else {
+                    "not at the requested version"
+                };
                 write!(
                     f,
-                    "`{}` was found on {}, but not at the requested version ({}). A compatible version may be available on a subsequent index (e.g., {}). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `{}` to consider all versions from all indexes, regardless of the order in which they were defined.",
+                    "`{}` was found on {}, but {reason} ({}). A compatible version may be available on a subsequent index (e.g., {}). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `{}` to consider all versions from all indexes, regardless of the order in which they were defined.",
                     name.cyan(),
                     found_index.without_credentials().cyan(),
                     PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
