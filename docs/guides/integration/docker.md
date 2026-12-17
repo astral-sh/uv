@@ -152,27 +152,29 @@ ADD https://astral.sh/uv/0.13.17/install.sh /uv-installer.sh
 
 On Linux, uv uses
 [bundled Mozilla roots](../../concepts/authentication/certificates.md#certificate-authority-stores)
-by default. A future release will prefer the system certificate authority (CA) store on Linux,
-matching uv's behavior on macOS and Windows.
+by default.
 
 !!! note
 
-    Use the [`system-certs-default`](../../concepts/preview.md#system-certs-default) preview
-    feature to try the new default in your image.
+    A future release will prefer the system certificate authority (CA) store on Linux,
+    matching uv's behavior on macOS and Windows. Use the
+    [`system-certs-default`](../../concepts/preview.md#system-certs-default) preview feature
+    to try the new default in your image.
 
 Common base images such as `ubuntu:24.04` and `debian:trixie-slim` can lack a system CA store.
 This also affects `ghcr.io/astral-sh/uv:debian-slim`, which is based on `debian:trixie-slim`.
 If uv reports `No CA certificates were loaded from the system`, choose which roots to trust
 in the stage that runs uv.
 
-To use uv's bundled roots without installing a CA bundle, set `UV_TLS_CA_STORE=bundled`.
+In this release, uv uses bundled roots by default on Linux. Set `UV_TLS_CA_STORE=bundled`
+to keep using them with the preview enabled or after the default changes.
 
 ```dockerfile title="Dockerfile"
 FROM ghcr.io/astral-sh/uv:debian-slim
 ENV UV_TLS_CA_STORE=bundled
 ```
 
-To use the system store on Ubuntu or Debian, install `ca-certificates` before running uv.
+To use the system store on Ubuntu or Debian, install `ca-certificates`:
 
 ```dockerfile title="Dockerfile"
 FROM ubuntu:24.04
@@ -182,7 +184,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV UV_TLS_CA_STORE=system
 ```
 
-If your Alpine image lacks a CA bundle, install `ca-certificates` with `apk`.
+Similarly, to use the system store on Alpine, install `ca-certificates` with `apk`:
 
 ```dockerfile title="Dockerfile"
 FROM ghcr.io/astral-sh/uv:alpine
