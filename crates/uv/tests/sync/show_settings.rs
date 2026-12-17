@@ -20,7 +20,10 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-        // Keep unrelated snapshots independent of the platform and preview defaults.
+        // `--show-settings` includes the CA store even in tests unrelated to TLS. macOS and
+        // Windows default to the system store, and on Linux `--preview` changes the default
+        // from bundled to system. Pin the store so those snapshots and diffs are the same
+        // on all three platforms. Tests of the default or a config file remove this override.
         .env(EnvVars::UV_SYSTEM_CERTS, "0")
         .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
@@ -5140,41 +5143,30 @@ fn native_tls_config_is_unknown() -> anyhow::Result<()> {
 )]
 fn system_certs_env_overrides_config() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str("system-certs = true\n")?;
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
         add_shared_args(context.command())
             .args(["cache", "dir", "--show-settings"])
-            .arg("--no-system-certs")
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
-
-    let config = context.temp_dir.child("uv.toml");
-    config.write_str("system-certs = true\n")?;
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
-        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+        .env(EnvVars::UV_SYSTEM_CERTS, "0"), @"
     ...
              offline: Disabled,
              certificates: CertificateSettings {
                  custom: [CERTIFICATES],
-    -            stores: Bundled,
-    +            stores: System,
+    -            stores: System,
+    +            stores: Bundled,
              },
              http_proxy: None,
              https_proxy: None,
     ...
     "
-    );
-
-    assert_eq!(
-        baseline,
-        capture_uv_snapshot!(
-            context.filters(),
-            add_shared_args(context.command())
-                .args(["cache", "dir", "--show-settings"])
-                .env(EnvVars::UV_SYSTEM_CERTS, "0")
-        )
     );
 
     Ok(())

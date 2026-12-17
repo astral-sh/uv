@@ -262,7 +262,7 @@ pub struct TlsOptions {
     /// selection. For example, `system-certs = true` in the project's `uv.toml` overrides
     /// `tls-ca-store = "bundled"` in the user's `uv.toml`.
     #[option(
-        default = "\"system\" (macOS and Windows) or \"bundled\" (other platforms)",
+        default = "\"system\" (macOS and Windows) or \"bundled\" (Linux)",
         value_type = "str | list[str]",
         uv_toml_only = true,
         example = r#"
@@ -276,7 +276,7 @@ pub struct TlsOptions {
     /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
     /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"bundled"`).
     #[option(
-        default = "true (macOS and Windows) or false (other platforms)",
+        default = "true (macOS and Windows) or false (Linux)",
         value_type = "bool",
         uv_toml_only = true,
         example = r#"
