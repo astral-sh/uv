@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, Bound};
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fmt::Write;
-use std::iter;
 use std::path::{Path, PathBuf};
 use std::str::{self, FromStr};
 use tracing::{debug, trace, warn};
@@ -349,17 +348,27 @@ pub fn check_direct_build(
         return Ok(());
     }
 
-    for requirement in iter::once((**uv_requirement).clone()).chain(
-        constraints
-            .into_iter()
-            .filter(|constraint| constraint.name == uv_requirement.name),
-    ) {
-        if requirement.evaluate_markers(marker_env, &[])
-            && let Some(VersionOrUrl::VersionSpecifier(specifiers)) = &requirement.version_or_url
-            && let Some(pin) = mismatched_pin(specifiers, &uv_version)
+    let mut constrained = Vec::new();
+    for constraint in constraints {
+        if constraint.name == uv_requirement.name
+            && constraint.evaluate_markers(marker_env, &[])
+            && let Some(VersionOrUrl::VersionSpecifier(specifiers)) = constraint.version_or_url
         {
-            return Err(DirectBuildIncompatibility::VersionMismatch(pin.clone()));
+            constrained.extend(specifiers);
         }
+    }
+
+    // The same compatible release must satisfy the requirement and every active constraint.
+    let has_constraints = !constrained.is_empty();
+    if let Some(VersionOrUrl::VersionSpecifier(specifiers)) = &uv_requirement.version_or_url {
+        constrained.extend(specifiers.iter().cloned());
+    }
+    let specifiers = VersionSpecifiers::from_iter(constrained);
+    if let Some(pin) = mismatched_pin(&specifiers, &uv_version) {
+        return Err(DirectBuildIncompatibility::VersionMismatch(pin.clone()));
+    }
+    if has_constraints && !contains_compatible_version(&specifiers, &uv_version) {
+        return Err(DirectBuildIncompatibility::IncompatibleRange(specifiers));
     }
 
     Ok(())
