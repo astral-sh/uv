@@ -26,13 +26,13 @@ use uv_distribution_types::{
     ConfigSettingEntry, ConfigSettingPackageEntry, ExcludeNewerOverride, Index, IndexName,
     IndexSourceError, IndexUrl, Origin, PipExtraIndex, PipFindLinks, PipIndex,
 };
-use uv_normalize::{ExtraName, GroupName, InvalidNameError, PackageName, PipGroupName};
+use uv_normalize::{ExtraName, GroupName, PackageName, PipGroupName};
 use uv_pep508::{MarkerTree, Requirement, VerbatimUrl};
 use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::{PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
-use uv_settings::{PythonInstallMirrors, TlsCaStore};
+use uv_settings::{BuildPackageList, PythonInstallMirrors, TlsCaStore};
 use uv_static::EnvVars;
 use uv_torch::TorchMode;
 use uv_warnings::warn_user_once;
@@ -5565,10 +5565,8 @@ pub struct ToolUpgradeArgs {
     #[command(flatten)]
     sources: SourcesArgs,
 
-    // Tool upgrades merge saved package lists from a receipt after parsing the CLI.
-    // Only accept package names here so a reset cannot silently keep a saved restriction.
     #[command(flatten)]
-    build: BuildOptionsArgs<false>,
+    build: BuildOptionsArgs,
 }
 
 #[derive(Args)]
@@ -6787,25 +6785,8 @@ pub struct PipBuildOptionsArgs {
     only_binary: Vec<PackageNameSpecifier>,
 }
 
-/// Clap splits on spaces. Split each argument on commas as well, retaining `:none:` as
-/// a reset until the environment and configuration lists are available.
-fn parse_build_packages<const ALLOW_RESET: bool>(
-    input: &str,
-) -> Result<Vec<Option<PackageName>>, InvalidNameError> {
-    if !ALLOW_RESET {
-        return Ok(vec![Some(input.parse()?)]);
-    }
-    input
-        .split(',')
-        .map(|name| match name {
-            ":none:" => Ok(None),
-            name => name.parse().map(Some),
-        })
-        .collect()
-}
-
-#[derive(Args, Default)]
-pub struct BuildOptionsArgs<const ALLOW_RESET: bool = true> {
+#[derive(Args)]
+pub struct BuildOptionsArgs {
     /// Don't build source distributions.
     ///
     /// When enabled, uv will reuse cached wheels from previously built source distributions, but
@@ -6830,19 +6811,18 @@ pub struct BuildOptionsArgs<const ALLOW_RESET: bool = true> {
     build: bool,
 
     /// Don't build source distributions for a specific package [env: `UV_NO_BUILD_PACKAGE`=]
+    ///
+    /// First-party packages, such as projects in the workspace, will still be built.
+    ///
+    /// Package names extend the lists from the environment and configuration. Use `:none:` to
+    /// clear those lists and any package names given earlier on the command line.
     #[arg(
         long,
         help_heading = "Build options",
         value_delimiter = ' ',
-        value_parser = parse_build_packages::<ALLOW_RESET>,
-        long_help = format!(
-            "Don't build source distributions for a specific package [env: `UV_NO_BUILD_PACKAGE`=]{}\n\n\
-             First-party packages, such as projects in the workspace, will still be built.",
-            Self::PACKAGE_LIST_HELP,
-        ),
         value_hint = ValueHint::Other,
     )]
-    no_build_package: Vec<Vec<Option<PackageName>>>,
+    no_build_package: Vec<BuildPackageList>,
 
     /// Don't install pre-built wheels.
     ///
@@ -6866,18 +6846,16 @@ pub struct BuildOptionsArgs<const ALLOW_RESET: bool = true> {
     binary: bool,
 
     /// Don't install pre-built wheels for a specific package [env: `UV_NO_BINARY_PACKAGE`=]
+    ///
+    /// Package names extend the lists from the environment and configuration. Use `:none:` to
+    /// clear those lists and any package names given earlier on the command line.
     #[arg(
         long,
         help_heading = "Build options",
         value_delimiter = ' ',
-        value_parser = parse_build_packages::<ALLOW_RESET>,
-        long_help = format!(
-            "Don't install pre-built wheels for a specific package [env: `UV_NO_BINARY_PACKAGE`=]{}",
-            Self::PACKAGE_LIST_HELP,
-        ),
         value_hint = ValueHint::Other,
     )]
-    no_binary_package: Vec<Vec<Option<PackageName>>>,
+    no_binary_package: Vec<BuildPackageList>,
 
     /// Require hashes for all build dependencies.
     ///
@@ -6905,15 +6883,6 @@ pub struct BuildOptionsArgs<const ALLOW_RESET: bool = true> {
         help_heading = "Build options"
     )]
     no_require_build_hashes: bool,
-}
-
-impl<const ALLOW_RESET: bool> BuildOptionsArgs<ALLOW_RESET> {
-    const PACKAGE_LIST_HELP: &'static str = if ALLOW_RESET {
-        "\n\nPackage names extend the lists from the environment and configuration. \
-         Use `:none:` to clear those lists and any package names given earlier on the command line."
-    } else {
-        ""
-    };
 }
 
 /// Arguments that configure build isolation for source distributions.

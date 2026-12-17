@@ -981,8 +981,7 @@ impl ToolRunSettings {
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
         let options = combine_resolver_installer_options(
-            resolver_installer_options(installer, &build, configured_indexes(filesystem.as_ref()))?,
-            build,
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             filesystem,
             &environment,
         );
@@ -1095,8 +1094,7 @@ impl ToolInstallSettings {
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
         let options = combine_resolver_installer_options(
-            resolver_installer_options(installer, &build, configured_indexes(filesystem.as_ref()))?,
-            build,
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             filesystem,
             &environment,
         );
@@ -1213,10 +1211,10 @@ impl ToolUpgradeSettings {
         };
 
         // Upgrade merges each saved receipt between the CLI and filesystem options.
-        let mut args =
-            resolver_installer_options(installer, &build, configured_indexes(filesystem.as_ref()))?;
-        build.apply_package_lists(&mut args);
-        let args = apply_resolver_installer_env_defaults(args, environment);
+        let args = apply_resolver_installer_env_defaults(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            environment,
+        );
         let filesystem_install_mirrors = filesystem
             .as_ref()
             .map_or_default(|options| options.install_mirrors.clone());
@@ -2072,13 +2070,8 @@ impl UpgradeSettings {
             .map_or_default(|fs| fs.install_mirrors.clone());
         let (packages, exclude, options) =
             upgrade_options(args, configured_indexes(filesystem.as_ref()))?;
-        let mut settings = combine_resolver_installer_settings(
-            options,
-            BuildOptionsArgs::default(),
-            filesystem,
-            &environment,
-        )?
-        .resolver;
+        let mut settings =
+            combine_resolver_installer_settings(options, filesystem, &environment)?.resolver;
         settings.upgrade = if packages.is_empty() {
             Upgrade::default()
         } else {
@@ -2402,7 +2395,7 @@ impl AddSettings {
         );
         let refresh = Refresh::try_from(refresh)?;
         let options =
-            resolver_installer_options(installer, &build, configured_indexes(filesystem.as_ref()))?;
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?;
         let indexes = options.indexes.index.clone().unwrap_or_default();
 
         Ok(Self {
@@ -2437,12 +2430,7 @@ impl AddSettings {
             extras: extra.unwrap_or_default(),
             refresh,
             indexes,
-            settings: combine_resolver_installer_settings(
-                options,
-                build,
-                filesystem,
-                &environment,
-            )?,
+            settings: combine_resolver_installer_settings(options, filesystem, &environment)?,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
@@ -4456,8 +4444,8 @@ fn resolve_resolver_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverSettings> {
-    let options = resolver_options(args, &build, configured_indexes(filesystem.as_ref()))?;
-    Ok(combine_resolver_installer_settings(options, build, filesystem, environment)?.resolver)
+    let options = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
+    Ok(combine_resolver_installer_settings(options, filesystem, environment)?.resolver)
 }
 
 /// Resolve the [`ResolverInstallerSettings`] from CLI, environment, and filesystem options.
@@ -4467,19 +4455,18 @@ fn resolve_resolver_installer_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverInstallerSettings> {
-    let args = resolver_installer_options(args, &build, configured_indexes(filesystem.as_ref()))?;
+    let args = resolver_installer_options(args, build, configured_indexes(filesystem.as_ref()))?;
 
-    combine_resolver_installer_settings(args, build, filesystem, environment)
+    combine_resolver_installer_settings(args, filesystem, environment)
 }
 
 /// Reconcile the [`ResolverInstallerSettings`] from the CLI and filesystem configuration.
 fn combine_resolver_installer_settings(
     args: ResolverInstallerOptions,
-    build: BuildOptionsArgs,
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverInstallerSettings> {
-    let options = combine_resolver_installer_options(args, build, filesystem, environment);
+    let options = combine_resolver_installer_options(args, filesystem, environment);
     let base = ResolverInstallerSettings::try_from(options)?;
     Ok(ResolverInstallerSettings {
         resolver: ResolverSettings {
@@ -4493,43 +4480,14 @@ fn combine_resolver_installer_settings(
 
 fn combine_resolver_installer_options(
     args: ResolverInstallerOptions,
-    build: BuildOptionsArgs,
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
     let args = apply_resolver_installer_env_defaults(args, environment);
-    let mut options = args.combine(configured_resolver_installer_options(
+    args.combine(configured_resolver_installer_options(
         filesystem,
         environment,
-    ));
-    // A CLI `:none:` clears both sources, so apply the package lists after combining them.
-    build.apply_package_lists(&mut options);
-    options
-}
-
-impl<const ALLOW_RESET: bool> BuildOptionsArgs<ALLOW_RESET> {
-    fn apply_package_lists(self, options: &mut ResolverInstallerOptions) {
-        options.no_binary_package =
-            resolve_build_packages(self.no_binary_package, options.no_binary_package.take());
-        options.no_build_package =
-            resolve_build_packages(self.no_build_package, options.no_build_package.take());
-    }
-}
-
-fn resolve_build_packages(
-    args: Vec<Vec<Option<PackageName>>>,
-    mut defaults: Option<Vec<PackageName>>,
-) -> Option<Vec<PackageName>> {
-    let mut packages = Vec::new();
-    for name in args.into_iter().flatten() {
-        if let Some(name) = name {
-            packages.push(name);
-        } else {
-            packages.clear();
-            defaults = None;
-        }
-    }
-    (!packages.is_empty()).then_some(packages).combine(defaults)
+    ))
 }
 
 fn configured_resolver_installer_options(
@@ -4558,10 +4516,10 @@ fn apply_resolver_installer_env_defaults(
         .or(environment.require_build_hashes);
     options.no_binary_package = options
         .no_binary_package
-        .or(environment.no_binary_package.clone());
+        .combine(environment.no_binary_package.clone().map(Into::into));
     options.no_build_package = options
         .no_build_package
-        .or(environment.no_build_package.clone());
+        .combine(environment.no_build_package.clone().map(Into::into));
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());

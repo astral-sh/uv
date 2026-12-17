@@ -1069,7 +1069,7 @@ fn tool_upgrade_settings() {
 }
 
 #[test]
-fn tool_upgrade_no_binary_package_env_var() {
+fn tool_upgrade_build_package_lists() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
         .with_tool_dirs();
@@ -1078,6 +1078,7 @@ fn tool_upgrade_no_binary_package_env_var() {
     uv_snapshot!(context.filters(), context.tool_install()
         .arg("black>=23")
         .arg("--resolution=lowest-direct")
+        .args(["--no-build-package", "saved"])
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -1096,6 +1097,8 @@ fn tool_upgrade_no_binary_package_env_var() {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("black")
         .arg("--resolution=highest")
+        .args(["--no-build-package", ":none:,kept"])
+        .args(["--no-binary-package", "cli"])
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "iniconfig")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
@@ -1110,7 +1113,11 @@ fn tool_upgrade_no_binary_package_env_var() {
         toml::from_str(&context.read("tools/black/uv-receipt.toml")).unwrap();
     assert_snapshot!(
         receipt["tool"]["options"]["no-binary-package"].to_string(),
-        @r#"["iniconfig"]"#
+        @r#"["cli", "iniconfig"]"#
+    );
+    assert_snapshot!(
+        receipt["tool"]["options"]["no-build-package"].to_string(),
+        @r#"["kept"]"#
     );
 }
 
