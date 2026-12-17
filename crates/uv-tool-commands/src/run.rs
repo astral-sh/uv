@@ -22,9 +22,8 @@ use uv_configuration::{
 };
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    IndexCapabilities, IndexUrl, InstalledDist, InstalledDistKind, Name,
-    NameRequirementSpecification, Requirement, RequirementSource, UnresolvedRequirement,
-    UnresolvedRequirementSpecification,
+    IndexCapabilities, IndexUrl, InstalledDist, Name, NameRequirementSpecification, Requirement,
+    RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
@@ -773,37 +772,29 @@ fn reusable_site_packages(
         return Ok(Some(packages));
     }
 
-    // A project dependency on the tool can select a different source.
-    let direct = receipt
-        .direct_archive_name()
-        .filter(|_| !project_requires_tool);
-    let compatible = packages.iter().all(|dist| {
-        let name = dist.name();
-        dist.is_prebuilt_wheel()
-            && (Some(name) == direct
-                || sources.for_package(name) == saved_sources.for_package(name))
-    });
-    if compatible {
-        return Ok(Some(packages));
-    }
-
+    // A version or explicit source can require a new build. The installed
+    // environment doesn't include isolated build dependencies.
     if !requirement.source.is_empty() {
         return Ok(None);
     }
 
-    // Resolving a bare name can run an unrelated package. A project source
-    // or override can supply a URL even when the receipt names a registry
-    // requirement, so check both the receipt and the installed distribution.
-    if let Some(requested) = receipt.requirements().first()
-        && matches!(requested.source, RequirementSource::Registry { .. })
-        && let [installed] = packages.get_packages(&requirement.name).as_slice()
-        && matches!(installed.kind, InstalledDistKind::Registry(_))
-    {
-        return Ok(None);
+    // A bare name runs the installed packages. A direct wheel pins its own
+    // source unless the project also requires the tool.
+    let direct = receipt
+        .direct_archive_name()
+        .filter(|_| !project_requires_tool);
+    if packages.iter().all(|dist| {
+        let name = dist.name();
+        sources.for_package(name) == saved_sources.for_package(name)
+            || (Some(name) == direct && dist.is_prebuilt_wheel())
+    }) {
+        return Ok(Some(packages));
     }
 
+    // Resolving just the name of a registry tool can drop a private
+    // project index or a direct dependency supplied by `--with`.
     bail!(
-        "Cannot reuse the installed tool `{}` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name",
+        "Cannot reuse the installed tool `{}` with the requested source exclusions. Use `--from` to specify its source or `--isolated` to resolve it by name",
         requirement.name
     )
 }
