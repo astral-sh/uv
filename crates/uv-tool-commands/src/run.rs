@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::path::Path;
@@ -18,17 +19,16 @@ use uv_cache::{Cache, Refresh};
 use uv_cache_info::Timestamp;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
-    Concurrency, Constraints, DependencyMode, DependencyModifiers, Excludes, GitLfsSetting,
-    Overrides, TargetTriple, ToolRunCommand,
+    Concurrency, Constraints, DependencyMode, GitLfsSetting, TargetTriple, ToolRunCommand,
 };
 use uv_distribution::LoweredExtraBuildDependencies;
-use uv_distribution_types::InstalledDist;
 use uv_distribution_types::{
-    IndexCapabilities, IndexUrl, Name, NameRequirementSpecification, Requirement,
-    RequirementSource, UnresolvedRequirement, UnresolvedRequirementSpecification,
+    IndexCapabilities, IndexUrl, InstalledDist, InstalledDistKind, Name,
+    NameRequirementSpecification, Requirement, RequirementSource, UnresolvedRequirement,
+    UnresolvedRequirementSpecification,
 };
 use uv_errors::{HintOrdering, Hinted, Hints};
-use uv_installer::{BuildSettings, InstallationStrategy, SatisfiesResult, SitePackages};
+use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
 use uv_pep440::{VersionSpecifier, VersionSpecifiers};
 use uv_pep508::MarkerTree;
@@ -43,7 +43,7 @@ use uv_requirements::{RequirementsSource, RequirementsSpecification};
 use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
 use uv_shell::WindowsRunnable;
 use uv_static::EnvVars;
-use uv_tool::{InstalledTools, entrypoint_paths};
+use uv_tool::{InstalledTools, Tool, entrypoint_paths};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::WorkspaceCache;
 
@@ -53,7 +53,7 @@ use uv_command_support::{
 
 use crate::common::{ToolPython, matching_packages, refine_interpreter};
 use crate::error::ToolError;
-use crate::requirements::resolve_names;
+use crate::requirements::resolve_requirements;
 use crate::{Target, ToolRequest};
 use uv_environment_operations::{EnvironmentError, EnvironmentSpecification};
 use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger};
@@ -746,6 +746,67 @@ impl std::fmt::Display for ToolRequirement {
     }
 }
 
+/// Read the installed packages only if the tool's settings permit reuse.
+fn reusable_site_packages(
+    environment: &PythonEnvironment,
+    receipt: &Tool,
+    requirement: &Requirement,
+    options: ToolOptions,
+) -> anyhow::Result<Option<SitePackages>> {
+    let (options, build) = options.split_package_options(&BTreeSet::new());
+    let (saved, saved_build) = receipt
+        .options()
+        .clone()
+        .split_package_options(&receipt.build_defaults().rules.overrides);
+    if options != saved {
+        return Ok(None);
+    }
+
+    // Resolving a bare name again can select a different distribution. Only
+    // fall back to a fresh install on a read error if the caller supplied a source.
+    let packages = match SitePackages::from_environment(environment) {
+        Ok(packages) => packages,
+        Err(err) if matches!(requirement.source, RequirementSource::Registry { .. }) => {
+            return Err(err);
+        }
+        Err(_) => return Ok(None),
+    };
+
+    // A less restrictive policy still permits every installed artifact,
+    // including dependencies that existed only during an isolated build.
+    if build.allows_all(&saved_build) {
+        return Ok(Some(packages));
+    }
+
+    let compatible = packages.iter().all(|dist| {
+        let name = dist.name();
+        !build.no_binary_package(name) && dist.is_prebuilt_wheel()
+    });
+    if compatible {
+        return Ok(Some(packages));
+    }
+
+    if !requirement.source.is_empty() {
+        return Ok(None);
+    }
+
+    // Resolving a bare name can run an unrelated package. A project source
+    // or override can supply a URL even when the receipt names a registry
+    // requirement, so check both the receipt and the installed distribution.
+    if let Some(requested) = receipt.requirements().first()
+        && matches!(requested.source, RequirementSource::Registry { .. })
+        && let [installed] = packages.get_packages(&requirement.name).as_slice()
+        && matches!(installed.kind, InstalledDistKind::Registry(_))
+    {
+        return Ok(None);
+    }
+
+    bail!(
+        "Cannot reuse the installed tool `{}` with the requested package restrictions. Use `--from` to specify its source or `--isolated` to resolve it by name",
+        requirement.name
+    )
+}
+
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.
 ///
 /// If the target tool is already installed in a compatible environment, returns that
@@ -883,8 +944,9 @@ async fn get_or_create_environment(
                         UnresolvedRequirement::Unnamed(..) => None,
                     };
 
-                    let requirement = resolve_names(
+                    let requirement = resolve_requirements(
                         vec![spec],
+                        &[],
                         &interpreter,
                         &settings.resolver,
                         &build_constraints,
@@ -898,6 +960,7 @@ async fn get_or_create_environment(
                         lfs,
                     )
                     .await?
+                    .requirements
                     .pop()
                     .unwrap();
 
@@ -1038,46 +1101,11 @@ async fn get_or_create_environment(
         client_builder,
     )
     .await?;
-    let exclusions = Excludes::from_entries(spec.excludes.iter().cloned());
 
     // Resolve the `--from` and `--with` requirements.
-    let requirements = {
-        let mut requirements = Vec::with_capacity(1 + with.len());
-        match &from {
-            ToolRequirement::Python { .. } => {}
-            ToolRequirement::Package { requirement, .. } => requirements.push(requirement.clone()),
-        }
-        requirements.extend(
-            resolve_names(
-                spec.requirements.clone(),
-                &interpreter,
-                &settings.resolver,
-                &build_constraints,
-                client_builder,
-                &state,
-                concurrency,
-                cache,
-                workspace_cache,
-                printer,
-                preview,
-                lfs,
-            )
-            .await?,
-        );
-        requirements
-    };
-
-    // Resolve the constraints.
-    let constraints = spec
-        .constraints
-        .clone()
-        .into_iter()
-        .map(|constraint| constraint.requirement)
-        .collect::<Vec<_>>();
-
-    // Resolve the overrides.
-    let overrides = resolve_names(
-        spec.overrides.clone(),
+    let resolved = resolve_requirements(
+        spec.requirements,
+        &spec.source_trees,
         &interpreter,
         &settings.resolver,
         &build_constraints,
@@ -1091,8 +1119,52 @@ async fn get_or_create_environment(
         lfs,
     )
     .await?;
+    let tool = match &from {
+        ToolRequirement::Package { requirement, .. } => Some(requirement.clone()),
+        ToolRequirement::Python { .. } => None,
+    };
 
-    // Check if the tool is already installed in a compatible environment.
+    // Resolve the overrides.
+    let overrides = resolve_requirements(
+        spec.overrides,
+        &[],
+        &interpreter,
+        &settings.resolver,
+        &build_constraints,
+        client_builder,
+        &state,
+        concurrency,
+        cache,
+        workspace_cache,
+        printer,
+        preview,
+        lfs,
+    )
+    .await?
+    .requirements;
+
+    // Check reuse against the full specification, including script overrides.
+    // The resolved requirements already include the source trees' dependencies.
+    let spec = RequirementsSpecification {
+        project: spec.project.or(resolved.project),
+        requirements: tool
+            .into_iter()
+            .chain(resolved.requirements)
+            .map(UnresolvedRequirementSpecification::from)
+            .collect(),
+        overrides: overrides
+            .into_iter()
+            .map(UnresolvedRequirementSpecification::from)
+            .collect(),
+        constraints: spec
+            .constraints
+            .into_iter()
+            .chain(latest.map(NameRequirementSpecification::from))
+            .collect(),
+        source_trees: Vec::new(),
+        ..spec
+    };
+
     if !isolated && !request.is_latest() {
         let installed_tools = InstalledTools::from_settings()?.init()?;
         let _lock = installed_tools.lock().await?;
@@ -1110,17 +1182,17 @@ async fn get_or_create_environment(
                     )
                 });
 
-            // Check if the installed packages meet the requirements.
-            if let Some(environment) = existing_environment {
-                if installed_tools
-                    .get_tool_receipt(&requirement.name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|receipt| {
-                        ToolOptions::from_options(options, &settings.resolver.index_locations)
-                            == *receipt.options()
-                    })
-                {
+            if let Some(environment) = existing_environment
+                && let Ok(Some(receipt)) = installed_tools.get_tool_receipt(&requirement.name)
+            {
+                let options =
+                    ToolOptions::from_options(options, &settings.resolver.index_locations);
+                if let Some(site_packages) = reusable_site_packages(
+                    environment.environment(),
+                    &receipt,
+                    requirement,
+                    options,
+                )? {
                     let ResolverInstallerSettings {
                         resolver:
                             ResolverSettings {
@@ -1145,26 +1217,22 @@ async fn get_or_create_environment(
                     let tags = resolution_tags(None, python_platform.as_ref(), &interpreter)?;
 
                     // Check if the installed packages meet the requirements.
-                    let site_packages = SitePackages::from_environment(environment.environment())?;
                     if matches!(
-                        site_packages.satisfies_requirements(
-                            requirements.iter(),
-                            constraints.iter().chain(latest.iter()),
-                            &DependencyModifiers::new(
-                                Overrides::from_requirements(overrides.clone()),
-                                exclusions,
-                            ),
+                        site_packages.satisfies_spec(
+                            &spec.requirements,
+                            &spec.constraints,
+                            &spec.overrides,
+                            &spec.override_dependencies,
+                            &spec.excludes,
                             dependency_metadata,
                             DependencyMode::Transitive,
                             InstallationStrategy::Permissive,
                             &markers,
                             &tags,
-                            Some(BuildSettings {
-                                config_settings: config_setting,
-                                config_settings_package,
-                                extra_build_requires: &extra_build_requires,
-                                extra_build_variables,
-                            }),
+                            config_setting,
+                            config_settings_package,
+                            &extra_build_requires,
+                            extra_build_variables,
                         ),
                         Ok(SatisfiesResult::Fresh(_))
                     ) {
@@ -1176,23 +1244,7 @@ async fn get_or_create_environment(
         }
     }
 
-    // Create a `RequirementsSpecification` from the resolved requirements, to avoid re-resolving.
-    let spec = EnvironmentSpecification::from(RequirementsSpecification {
-        requirements: requirements
-            .into_iter()
-            .map(UnresolvedRequirementSpecification::from)
-            .collect(),
-        constraints: constraints
-            .into_iter()
-            .chain(latest)
-            .map(NameRequirementSpecification::from)
-            .collect(),
-        overrides: overrides
-            .into_iter()
-            .map(UnresolvedRequirementSpecification::from)
-            .collect(),
-        ..spec
-    });
+    let spec = EnvironmentSpecification::from(spec);
 
     // TODO(zanieb): When implementing project-level tools, discover the project and check if it has the tool.
     // TODO(zanieb): Determine if we should layer on top of the project environment if it is present.

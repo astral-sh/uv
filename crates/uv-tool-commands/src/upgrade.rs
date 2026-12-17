@@ -27,8 +27,10 @@ use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
 use uv_requirements::RequirementsSpecification;
-use uv_settings::{Combine, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
-use uv_tool::{InstalledTools, Tool};
+use uv_settings::{
+    Combine, PackageEnvironment, PythonInstallMirrors, ResolverInstallerOptions, ToolOptions,
+};
+use uv_tool::{InstalledTools, Tool, ToolBuildDefaults};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
@@ -51,6 +53,7 @@ pub async fn upgrade(
     install_mirrors: PythonInstallMirrors,
     args: ResolverInstallerOptions,
     filesystem: ResolverInstallerOptions,
+    environment: &PackageEnvironment,
     client_builder: BaseClientBuilder<'_>,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
@@ -145,6 +148,7 @@ pub async fn upgrade(
             cache,
             workspace_cache,
             &filesystem,
+            environment,
             installer_metadata,
             &concurrency,
             preview,
@@ -299,6 +303,26 @@ impl Hinted for ToolUpgradeError {
     }
 }
 
+/// Older versions of `uvx` expect the CLI list (or the environment list if
+/// omitted), followed by the receipt and configuration. Repeating the same
+/// upgrade should not append names to the receipt indefinitely.
+fn upgraded_package_list(
+    requested: Option<Vec<PackageName>>,
+    saved: Option<Vec<PackageName>>,
+    configured: Option<Vec<PackageName>>,
+) -> Option<Vec<PackageName>> {
+    if let Some(names) = &saved
+        && requested
+            .iter()
+            .chain(&configured)
+            .flatten()
+            .all(|name| names.contains(name))
+    {
+        return saved;
+    }
+    requested.combine(saved).combine(configured)
+}
+
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -312,6 +336,7 @@ async fn upgrade_tool(
     cache: &Cache,
     workspace_cache: &WorkspaceCache,
     filesystem: &ResolverInstallerOptions,
+    environment_options: &PackageEnvironment,
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
@@ -349,8 +374,131 @@ async fn upgrade_tool(
         }
     }
 
-    let options = args.clone().combine(receipt.combine(filesystem.clone()));
+    let saved = existing_tool_receipt.build_defaults();
+    let no_build_package = upgraded_package_list(
+        args.no_build_package
+            .clone()
+            .or_else(|| environment_options.no_build_package.clone()),
+        saved.build_restrictions.clone(),
+        filesystem.no_build_package.clone(),
+    );
+    let no_binary_package = upgraded_package_list(
+        args.no_binary_package
+            .clone()
+            .or_else(|| environment_options.no_binary_package.clone()),
+        saved.wheel_restrictions.clone(),
+        filesystem.no_binary_package.clone(),
+    );
+    receipt.apply_receipt_overrides(&saved.rules.overrides);
+
+    // A reset in the receipt outranks the environment, which outranks file resets.
+    // Apply current flags to the receipt so an explicit global ban replaces
+    // a saved reset before the environment's package rules take effect.
+    receipt.no_build = args.no_build.or(receipt.no_build);
+    receipt.no_binary = args.no_binary.or(receipt.no_binary);
+    let mut defaults = filesystem.clone();
+    defaults.no_build = receipt.no_build.or(defaults.no_build);
+    defaults.no_binary = receipt.no_binary.or(defaults.no_binary);
+
+    // A file reset clears names inherited from a previous environment or file.
+    // Named CLI restrictions belong to the tool and survive that reset.
+    if defaults.no_build == Some(false)
+        && let Some(names) = &mut receipt.no_build_package
+    {
+        names.retain(|name| saved.rules.no_build_package.contains(name));
+    }
+    if defaults.no_binary == Some(false)
+        && let Some(names) = &mut receipt.no_binary_package
+    {
+        names.retain(|name| saved.rules.no_binary_package.contains(name));
+    }
+    let mut defaults = defaults.with_build_environment(environment_options);
+
+    // A package list from the environment supersedes a file reset. Only save
+    // resets that still apply when the tool's own named rules are added.
+    let reset_no_build =
+        saved.reset_no_build || receipt.no_build.or(defaults.no_build) == Some(false);
+    let reset_no_binary =
+        saved.reset_no_binary || receipt.no_binary.or(defaults.no_binary) == Some(false);
+    let saved_no_build = receipt.no_build_package.as_deref().unwrap_or_default();
+    let saved_no_binary = receipt.no_binary_package.as_deref().unwrap_or_default();
+    if (saved.reset_no_build && args.no_build.is_none())
+        || (defaults.no_build == Some(false) && !saved_no_build.is_empty())
+    {
+        defaults.no_build = None;
+        defaults.no_build_package = None;
+    }
+    if (saved.reset_no_binary && args.no_binary.is_none())
+        || (defaults.no_binary == Some(false) && !saved_no_binary.is_empty())
+    {
+        defaults.no_binary = None;
+        defaults.no_binary_package = None;
+    }
+
+    // Only repeat overrides the user explicitly made. An inherited source-only
+    // rule must not silently override a new `UV_NO_BUILD_PACKAGE` restriction.
+    // A CLI reset or a switch to the opposite format cancels the saved override.
+    let cli_no_build = args.no_build_package.as_deref().unwrap_or_default();
+    let cli_no_binary = args.no_binary_package.as_deref().unwrap_or_default();
+    let mut build_overrides = saved.rules.overrides.clone();
+    build_overrides.retain(|name| {
+        (args.no_build != Some(false)
+            && saved_no_build.contains(name)
+            && !cli_no_binary.contains(name))
+            || (args.no_binary != Some(false)
+                && saved_no_binary.contains(name)
+                && !cli_no_build.contains(name))
+    });
+    if let Some(packages) = &mut defaults.no_build_package {
+        packages.retain(|name| !build_overrides.contains(name));
+    }
+    if let Some(packages) = &mut defaults.no_binary_package {
+        packages.retain(|name| !build_overrides.contains(name));
+    }
+    // Changing a saved package rule does not grant an exception to a future
+    // environment or file restriction. Record only overrides of current settings.
+    let mut rules = args.build_rules(&defaults);
+    rules.overrides.extend(build_overrides);
+    let mut options = args
+        .clone()
+        .combine_with_defaults(receipt.combine(defaults));
+    if options.no_build != Some(false)
+        && let Some(names) = &options.no_build_package
+    {
+        rules.no_build_package.extend(
+            names
+                .iter()
+                .filter(|name| saved.rules.no_build_package.contains(name))
+                .cloned(),
+        );
+    }
+    if options.no_binary != Some(false)
+        && let Some(names) = &options.no_binary_package
+    {
+        rules.no_binary_package.extend(
+            names
+                .iter()
+                .filter(|name| saved.rules.no_binary_package.contains(name))
+                .cloned(),
+        );
+    }
+
+    // An explicit global option replaces the reset. Named restrictions leave it
+    // in effect for future upgrades without changing what `uvx` compares for reuse.
+    let build_defaults = ToolBuildDefaults {
+        reset_no_build: reset_no_build && options.no_build.is_none(),
+        reset_no_binary: reset_no_binary && options.no_binary.is_none(),
+        build_restrictions: no_build_package.clone(),
+        wheel_restrictions: no_binary_package.clone(),
+        rules,
+    };
+    build_defaults.apply_new_global_bans(existing_tool_receipt.options(), &mut options);
     let settings = ResolverInstallerSettings::try_from(options.clone())?;
+    options.retain_receipt_lists(
+        no_build_package,
+        no_binary_package,
+        &build_defaults.rules.overrides,
+    );
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
     let manifest_constraints = existing_tool_receipt
@@ -563,6 +711,7 @@ async fn upgrade_tool(
             &entrypoints,
             installed_tools,
             &options,
+            build_defaults,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -577,8 +726,12 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools
-            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
+        installed_tools.add_tool_receipt(
+            name,
+            existing_tool_receipt
+                .clone()
+                .with_options(options, build_defaults),
+        )?;
     }
 
     let constraint = match &outcome {

@@ -23,6 +23,7 @@ use uv_warnings::warn_user;
 
 pub(crate) use receipt::ToolReceipt;
 pub use tool::{Tool, ToolEntrypoint};
+pub use uv_settings::ToolBuildDefaults;
 
 mod receipt;
 mod tool;

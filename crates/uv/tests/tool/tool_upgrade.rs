@@ -1068,6 +1068,638 @@ fn tool_upgrade_settings() {
     ");
 }
 
+/// A package named on the upgrade command line overrides both the receipt and the environment.
+#[test]
+fn tool_upgrade_no_binary_package_overrides_receipt() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--binary"])
+        .args(["--no-build-package", "a", "--no-build-package", "b"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .args(["--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.0
+     + a==1.0.0
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.0
+    Installed 1 executable: dotenv
+    ");
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_eq!(receipt["tool"]["reset-no-binary"].as_bool(), Some(true));
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["b"]"#);
+
+    Ok(())
+}
+
+/// The upgrade requires a wheel for the tool and a source build for its new
+/// dependency. The CLI build ban overrides the file reset, so the exception
+/// for `a` must also override the file's package restriction on later upgrades.
+#[test]
+fn tool_upgrade_retains_package_overrides() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    let bin_dir = context.temp_dir.child("bin");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-binary-package = ["python-dotenv"]
+        no-build = false
+        no-build-package = ["a"]
+    "#})?;
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
+        .args(["--no-build-package", "python-dotenv"])
+        .args(["--no-binary-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.0
+     + a==1.0.0
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.0
+    Installed 1 executable: dotenv
+    ");
+
+    Ok(())
+}
+
+/// The global build ban in the receipt takes precedence over the file reset.
+/// The next upgrade still needs the exception made for `a`.
+#[test]
+fn tool_upgrade_uses_saved_global_for_package_override() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    let bin_dir = context.temp_dir.child("bin");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build = false
+        no-build-package = ["a"]
+    "#})?;
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+    context
+        .tool_upgrade()
+        .args(["python-dotenv", "--no-binary-package", "a"])
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.0
+     + a==1.0.0
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.0
+    Installed 1 executable: dotenv
+    ");
+
+    Ok(())
+}
+
+/// A source-only rule saved without a conflicting build ban must not authorize
+/// a source build after the user adds `UV_NO_BUILD_PACKAGE`.
+#[test]
+fn tool_upgrade_respects_new_build_restriction() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+}
+
+/// Adding a global build ban must not turn an inherited wheel ban into an
+/// exception for a package whose source builds the user explicitly disabled.
+#[test]
+fn tool_upgrade_respects_saved_build_restriction() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
+/// An environment restriction takes precedence over a file reset on both
+/// install and upgrade. Only the new release needs to build `a` from source.
+#[test]
+fn tool_upgrade_keeps_environment_restriction() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "a");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-build = false")?;
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build-package", "approved"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .args(["python-dotenv>=1", "--no-build-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
+/// An environment-only wheel ban is visible to older upgraders. When a later
+/// upgrade adds a conflicting build ban, only the original CLI exception can
+/// grant permission to build from source.
+#[test]
+fn tool_upgrade_keeps_original_build_exceptions() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "dep")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-binary-package"].to_string(), @r#"["approved", "dep"]"#);
+    assert_snapshot!(receipt["tool"]["additional-wheel-restrictions"].to_string(), @r#"["dep"]"#);
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "--no-build", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    assert_snapshot!(receipt["tool"]["options"]["no-binary-package"].to_string(), @r#"["approved"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["dep"]"#);
+    Ok(())
+}
+
+/// Older updaters treat `no-binary-package` as permission to build from source
+/// under `--no-build`. The receipt must keep the conflict separately and restore
+/// it when a new release introduces a wheel-only dependency.
+#[test]
+fn tool_upgrade_restores_build_conflict() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["babel", "--no-build", "--no-binary-package", "approved"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "setuptools")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "setuptools")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value = toml::from_str(&context.read("tools/babel/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["approved"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["setuptools"]"#);
+
+    let updated = new_tool_index();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("babel==2.13.1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade babel
+      cause: No solution found when resolving dependencies
+      cause: Because all versions of setuptools have no source distribution and babel==2.13.1 depends on setuptools, we can conclude that babel==2.13.1 cannot be used.
+             And because you require babel==2.13.1, we can conclude that your requirements are unsatisfiable.
+
+    hint: A source distribution is required for `setuptools` because using pre-built wheels is disabled for `setuptools` (i.e., with `--no-binary-package setuptools`)
+    ");
+
+    Ok(())
+}
+
+/// An older updater sees the wheel ban only in `no-binary-package`. After
+/// `--binary` clears it, older versions of `uvx` still compare the exact list.
+#[test]
+fn tool_upgrade_keeps_wheel_ban_under_no_build() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .args(["--offline", "--no-build"])
+        .args(["--no-build-package", "a", "--no-binary-package", "a"])
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["a"]"#);
+
+    context
+        .tool_upgrade()
+        .args(["--offline", "--binary", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-binary"].to_string(), @"false");
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["a"]"#);
+    Ok(())
+}
+
+/// With `--no-binary`, older upgraders consult only `no-build-package` to
+/// decide whether they can build `a`. Newer upgraders must reject both formats.
+#[test]
+fn tool_upgrade_keeps_build_ban_under_no_binary() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-binary"])
+        .args(["--no-build-package", "python-dotenv"])
+        .args(["--no-build-package", "a", "--no-binary-package", "a"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/python-dotenv/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["python-dotenv", "a"]"#);
+    assert_snapshot!(receipt["tool"]["build-conflicts"].to_string(), @r#"["a"]"#);
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    Ok(())
+}
+
+/// The saved `--binary` disables the environment's exception to `--no-build`.
+/// A new dependency available only as source cannot be installed on upgrade.
+#[test]
+fn tool_upgrade_respects_saved_binary_reset() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "a");
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--no-build", "--binary"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
+/// A wheel ban inherited at install time must not allow `a` to build from
+/// source after a file reset clears the ban.
+#[test]
+fn tool_upgrade_resets_inherited_wheel_ban() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-binary = false")?;
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .arg("--no-build")
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    Ok(())
+}
+
+/// An old `--build` must not clear the environment's build ban when an upgrade
+/// sets `--no-build`. Only `approved` can be built from source.
+#[test]
+fn tool_upgrade_replaces_saved_build_reset() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .tool_install()
+        .args(["python-dotenv", "--build"])
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let updated = tool_index_with_source_dependency();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-build-package", "other"])
+        .args(["--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because python-dotenv==1.0.0 depends on a and you require python-dotenv==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+}
+
+/// A named CLI rule can coexist with a file reset. Both must survive a later
+/// upgrade with different file settings.
+#[test]
+fn tool_upgrade_retains_installed_package_restrictions() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build = false
+        no-build-package = ["other"]
+        no-binary = false
+        no-binary-package = ["other"]
+    "#})?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .args(["--no-build-package", "simple-launcher"])
+        .args(["--no-binary-package", "dep"])
+        .arg(wheel)
+        .assert()
+        .success();
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["other"]
+        no-binary-package = ["other"]
+    "#})?;
+    context
+        .tool_upgrade()
+        .args(["--offline", "simple-launcher"])
+        .assert()
+        .success();
+
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/simple-launcher/uv-receipt.toml"))?;
+    let options = &receipt["tool"]["options"];
+    assert_eq!(receipt["tool"]["reset-no-build"].as_bool(), Some(true));
+    assert_eq!(receipt["tool"]["reset-no-binary"].as_bool(), Some(true));
+    assert_eq!(options["no-build"].as_bool(), Some(false));
+    assert_eq!(options["no-binary"].as_bool(), Some(false));
+    assert_snapshot!(options["no-build-package"].to_string(), @r#"["simple-launcher"]"#);
+    assert_snapshot!(options["no-binary-package"].to_string(), @r#"["dep"]"#);
+
+    Ok(())
+}
+
+/// A named exception must leave the saved reset in effect for unrelated packages.
+#[test]
+fn tool_upgrade_repeated_package_override() -> Result<()> {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "python-dotenv")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    let bin_dir = context.temp_dir.child("bin");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"no-binary-package = ["python-dotenv"]"#)?;
+    context
+        .tool_install()
+        .args(["python-dotenv", "--binary", "--index-url"])
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    context
+        .tool_upgrade()
+        .arg("python-dotenv")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    // The new release only has a wheel. It would be rejected if the first upgrade
+    // had removed the saved reset and re-enabled the wheel ban from the file or environment.
+    let updated = new_tool_index();
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv>=1")
+        .args(["--no-build", "--no-binary-package", "approved"])
+        .arg("--index-url")
+        .arg(updated.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.1
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.1
+    Installed 1 executable: dotenv
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn tool_upgrade_no_binary_package_env_var() {
     let context = uv_test::test_context!("3.12")
@@ -2307,6 +2939,20 @@ fn old_tool_index() -> PackseServer {
         entry_points = ["dotenv"]
     "#})
     .expect("old tool scenario should parse")
+}
+
+/// The tool is available only as a wheel and its new dependency only as a source distribution.
+fn tool_index_with_source_dependency() -> PackseServer {
+    PackseServer::from_inline_toml(indoc! {r#"
+        [packages.python-dotenv.versions."1.0.0"]
+        entry_points = ["dotenv"]
+        requires = ["a"]
+        sdist = false
+
+        [packages.a.versions."1.0.0"]
+        wheel = false
+    "#})
+    .expect("source-only dependency scenario should parse")
 }
 
 /// Later synthetic releases change dependencies to exercise upgrade and removal behavior.

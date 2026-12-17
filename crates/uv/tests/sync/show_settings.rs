@@ -1269,6 +1269,17 @@ fn tool_install_baseline() {
             compile_bytecode: false,
             reinstall: None,
         },
+        build_defaults: ToolBuildDefaults {
+            reset_no_build: false,
+            reset_no_binary: false,
+            build_restrictions: None,
+            wheel_restrictions: None,
+            rules: ToolBuildRules {
+                no_build_package: {},
+                no_binary_package: {},
+                overrides: {},
+            },
+        },
         force: false,
         editable: false,
         install_mirrors: PythonInstallMirrors {
@@ -5568,6 +5579,127 @@ fn tls_ca_store_invalid_env_store() {
     ----- stderr -----
     error: Failed to parse environment variable `UV_TLS_CA_STORE` with invalid value `system,unknown`: unknown CA store `unknown`, expected `system` or `bundled` (aliases `webpki` and `mozilla`)
     ");
+}
+
+#[test]
+fn sync_build_packages_combine_cli_and_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "a", "--no-binary-package", "b"])
+            .args(["--no-build-package", "c", "--no-build-package", "d"])
+    );
+
+    // The CLI decides the format for `a` and `c`. The environment still supplies `b` and `d`.
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "a"])
+        .args(["--no-build-package", "c"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a b c")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a c d"), @"");
+}
+
+/// `--show-settings` runs before the upgrade reads each tool's receipt.
+#[test]
+fn tool_upgrade_package_environment() {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.tool_upgrade()).args(["--show-settings", "demo"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_upgrade())
+        .args(["--show-settings", "demo"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "b"), @r#"
+    ...
+             no_binary_package: None,
+         },
+         environment: PackageEnvironment {
+    -        no_binary_package: None,
+    -        no_build_package: None,
+    +        no_binary_package: Some(
+    +            [
+    +                PackageName(
+    +                    "b",
+    +                ),
+    +            ],
+    +        ),
+    +        no_build_package: Some(
+    +            [
+    +                PackageName(
+    +                    "a",
+    +                ),
+    +            ],
+    +        ),
+         },
+     }
+    ...
+    "#);
+}
+
+/// With `--no-build` on the CLI, a file reset cannot turn the wheel ban
+/// for `dep` into permission to build it from source.
+#[test]
+fn tool_run_cli_build_default() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml")
+        .with_env(EnvVars::UV_NO_BUILD_PACKAGE, "other")
+        .with_env(EnvVars::UV_NO_BINARY_PACKAGE, "dep");
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(r#"no-build-package = ["dep"]"#)?;
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.tool_run()).args(["--show-settings", "--no-build", "anyio"])
+    );
+
+    config.write_str(indoc::indoc! {r#"
+        no-build = false
+        no-build-package = ["dep"]
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.tool_run())
+        .args(["--show-settings", "--no-build", "anyio"]), @"");
+
+    Ok(())
+}
+
+/// An explicit `--binary` clears the CLI package list, while a lower-priority setting cannot.
+#[test]
+fn sync_cleared_no_binary_package() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-build-package", "a"])
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .args(["--show-settings", "--binary", "--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "a", "--no-build-package", "b"])
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+        no-binary = false
+        no-binary-package = ["c"]
+        no-build-package = ["a", "b"]
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .args(["--show-settings", "--no-binary-package", "a"])
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    Ok(())
 }
 
 #[test]

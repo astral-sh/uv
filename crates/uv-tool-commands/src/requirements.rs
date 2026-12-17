@@ -3,13 +3,17 @@ use std::sync::Arc;
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::Printer;
-use uv_configuration::{Concurrency, Constraints, GitLfsSetting};
+use uv_configuration::{Concurrency, Constraints, ExtrasSpecification, GitLfsSetting};
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::{DistributionDatabase, LoweredExtraBuildDependencies};
 use uv_distribution_types::{Requirement, UnresolvedRequirementSpecification};
+use uv_normalize::PackageName;
 use uv_preview::Preview;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
-use uv_requirements::{NamedRequirementsResolver, partition_requirements};
+use uv_requirements::{
+    NamedRequirementsResolver, SourceTree, SourceTreeResolution, SourceTreeResolver,
+    partition_requirements,
+};
 use uv_resolve_operations::reporters::ResolverReporter;
 use uv_resolver::FlatIndex;
 use uv_settings::ResolverSettings;
@@ -19,9 +23,15 @@ use uv_workspace::WorkspaceCache;
 
 use crate::error::ToolError;
 
-/// Resolve any [`UnresolvedRequirementSpecification`] into a fully-qualified [`Requirement`].
-pub(super) async fn resolve_names(
+pub(super) struct ResolvedRequirements {
+    pub(super) requirements: Vec<Requirement>,
+    pub(super) project: Option<PackageName>,
+}
+
+/// Resolve unnamed requirements and project dependencies into named requirements.
+pub(super) async fn resolve_requirements(
     requirements: Vec<UnresolvedRequirementSpecification>,
+    source_trees: &[SourceTree],
     interpreter: &Interpreter,
     settings: &ResolverSettings,
     build_constraints: &Constraints,
@@ -33,7 +43,7 @@ pub(super) async fn resolve_names(
     printer: Printer,
     preview: Preview,
     lfs: GitLfsSetting,
-) -> Result<Vec<Requirement>, ToolError> {
+) -> Result<ResolvedRequirements, ToolError> {
     let requirements: Vec<_> = requirements
         .into_iter()
         .map(|mut spec| {
@@ -45,9 +55,11 @@ pub(super) async fn resolve_names(
         .collect();
     let (mut requirements, unnamed) = partition_requirements(requirements);
 
-    // Short-circuit if there are no unnamed requirements.
-    if unnamed.is_empty() {
-        return Ok(requirements);
+    if unnamed.is_empty() && source_trees.is_empty() {
+        return Ok(ResolvedRequirements {
+            requirements,
+            project: None,
+        });
     }
 
     // Extract the project settings.
@@ -161,21 +173,45 @@ pub(super) async fn resolve_names(
         preview,
     );
 
-    // Resolve the unnamed requirements.
-    requirements.extend(
-        NamedRequirementsResolver::new(
+    let database = || {
+        DistributionDatabase::new(
+            &client,
+            &build_dispatch,
+            concurrency.downloads_semaphore.clone(),
+        )
+    };
+    let reporter = Arc::new(ResolverReporter::from(printer));
+    if !unnamed.is_empty() {
+        requirements.extend(
+            NamedRequirementsResolver::new(&hasher, state.index(), database())
+                .with_reporter(reporter.clone())
+                .resolve(unnamed.into_iter())
+                .await?,
+        );
+    }
+    let mut project = None;
+    if !source_trees.is_empty() {
+        let projects = SourceTreeResolver::new(
+            &ExtrasSpecification::default(),
             &hasher,
             state.index(),
-            DistributionDatabase::new(
-                &client,
-                &build_dispatch,
-                concurrency.downloads_semaphore.clone(),
-            ),
+            database(),
         )
-        .with_reporter(Arc::new(ResolverReporter::from(printer)))
-        .resolve(unnamed.into_iter())
-        .await?,
-    );
+        .with_reporter(reporter)
+        .resolve(source_trees.iter())
+        .await?;
+        if let [resolution] = projects.as_slice() {
+            project = Some(resolution.project().clone());
+        }
+        requirements.extend(
+            projects
+                .into_iter()
+                .flat_map(SourceTreeResolution::into_requirements),
+        );
+    }
 
-    Ok(requirements)
+    Ok(ResolvedRequirements {
+        requirements,
+        project,
+    })
 }

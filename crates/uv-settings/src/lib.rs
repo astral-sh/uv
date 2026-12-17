@@ -999,6 +999,14 @@ impl TlsCaStore {
     }
 }
 
+/// Package restrictions from the environment. Tool upgrades apply them
+/// separately for each installed tool, after reading its receipt.
+#[derive(Debug, Clone)]
+pub struct PackageEnvironment {
+    pub no_binary_package: Option<Vec<PackageName>>,
+    pub no_build_package: Option<Vec<PackageName>>,
+}
+
 /// Options loaded from environment variables.
 ///
 /// This is currently a subset of all respected environment variables, most are parsed via Clap at
@@ -1060,8 +1068,7 @@ pub struct EnvironmentOptions {
     pub overrides: Option<Vec<RequirementsInput>>,
     pub excludes: Option<Vec<RequirementsInput>>,
     pub build_constraints: Option<Vec<RequirementsInput>>,
-    pub no_binary_package: Option<Vec<PackageName>>,
-    pub no_build_package: Option<Vec<PackageName>>,
+    pub packages: PackageEnvironment,
     pub no_sources_package: Option<Vec<PackageName>>,
     pub venv_seed: EnvFlag,
     pub venv_clear: EnvFlag,
@@ -1217,8 +1224,14 @@ impl EnvironmentOptions {
             overrides: parse_path_list_environment_variable(EnvVars::UV_OVERRIDE)?,
             excludes: parse_path_list_environment_variable(EnvVars::UV_EXCLUDE)?,
             build_constraints: parse_path_list_environment_variable(EnvVars::UV_BUILD_CONSTRAINT)?,
-            no_binary_package: parse_name_list_environment_variable(EnvVars::UV_NO_BINARY_PACKAGE)?,
-            no_build_package: parse_name_list_environment_variable(EnvVars::UV_NO_BUILD_PACKAGE)?,
+            packages: PackageEnvironment {
+                no_binary_package: parse_name_list_environment_variable(
+                    EnvVars::UV_NO_BINARY_PACKAGE,
+                )?,
+                no_build_package: parse_name_list_environment_variable(
+                    EnvVars::UV_NO_BUILD_PACKAGE,
+                )?,
+            },
             no_sources_package: parse_name_list_environment_variable(
                 EnvVars::UV_NO_SOURCES_PACKAGE,
             )?,

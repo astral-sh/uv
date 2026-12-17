@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
@@ -8,9 +9,12 @@ use uv_configuration::ExcludeDependency;
 use uv_distribution_types::{NameRequirementSpecification, Requirement};
 use uv_fs::{PortablePath, Simplified};
 use uv_macros::DeserializeUntagged;
+use uv_normalize::PackageName;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_types::PythonRequest;
-use uv_settings::{ToolOptions, ToolOptionsWire};
+use uv_settings::{
+    ToolBuildDefaults, ToolBuildMetadata, ToolBuildRules, ToolOptions, ToolOptionsWire,
+};
 
 /// A tool entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +39,7 @@ pub struct Tool {
     entrypoints: Vec<ToolEntrypoint>,
     /// The [`ToolOptions`] used to install this tool.
     options: ToolOptions,
+    build_defaults: ToolBuildDefaults,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +59,17 @@ struct ToolWire {
     entrypoints: Vec<ToolEntrypoint>,
     #[serde(default)]
     options: ToolOptionsWire,
+    #[serde(default)]
+    reset_no_build: bool,
+    #[serde(default)]
+    reset_no_binary: bool,
+    #[serde(default)]
+    explicit_no_build_package: BTreeSet<PackageName>,
+    #[serde(default)]
+    explicit_no_binary_package: BTreeSet<PackageName>,
+    build_overrides: Option<BTreeSet<PackageName>>,
+    #[serde(flatten)]
+    build_metadata: ToolBuildMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeUntagged)]
@@ -69,6 +85,7 @@ enum RequirementWire {
 
 impl From<Tool> for ToolWire {
     fn from(tool: Tool) -> Self {
+        let (options, build_metadata) = tool.build_defaults.receipt_options(tool.options);
         Self {
             requirements: tool
                 .requirements
@@ -81,7 +98,13 @@ impl From<Tool> for ToolWire {
             build_constraint_dependencies: tool.build_constraints,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.options.into(),
+            options,
+            build_metadata,
+            reset_no_build: tool.build_defaults.reset_no_build,
+            reset_no_binary: tool.build_defaults.reset_no_binary,
+            explicit_no_build_package: tool.build_defaults.rules.no_build_package,
+            explicit_no_binary_package: tool.build_defaults.rules.no_binary_package,
+            build_overrides: Some(tool.build_defaults.rules.overrides),
         }
     }
 }
@@ -90,6 +113,23 @@ impl TryFrom<ToolWire> for Tool {
     type Error = serde::de::value::Error;
 
     fn try_from(tool: ToolWire) -> Result<Self, Self::Error> {
+        let mut build_defaults = ToolBuildDefaults {
+            reset_no_build: tool.reset_no_build,
+            reset_no_binary: tool.reset_no_binary,
+            build_restrictions: None,
+            wheel_restrictions: None,
+            rules: ToolBuildRules {
+                no_build_package: tool.explicit_no_build_package,
+                no_binary_package: tool.explicit_no_binary_package,
+                ..ToolBuildRules::default()
+            },
+        };
+        let options = build_defaults.effective_options(
+            tool.options,
+            &tool.build_metadata,
+            tool.build_overrides,
+        );
+
         Ok(Self {
             requirements: tool
                 .requirements
@@ -105,7 +145,8 @@ impl TryFrom<ToolWire> for Tool {
             build_constraints: tool.build_constraint_dependencies,
             python: tool.python,
             entrypoints: tool.entrypoints,
-            options: tool.options.into(),
+            options,
+            build_defaults,
         })
     }
 }
@@ -182,6 +223,7 @@ impl Tool {
         python: Option<PythonRequest>,
         entrypoints: impl IntoIterator<Item = ToolEntrypoint>,
         options: ToolOptions,
+        build_defaults: ToolBuildDefaults,
     ) -> Self {
         let mut entrypoints: Vec<_> = entrypoints.into_iter().collect();
         entrypoints.sort();
@@ -194,13 +236,18 @@ impl Tool {
             python,
             entrypoints,
             options,
+            build_defaults,
         }
     }
 
     /// Create a new [`Tool`] with the given [`ToolOptions`].
     #[must_use]
-    pub fn with_options(self, options: ToolOptions) -> Self {
-        Self { options, ..self }
+    pub fn with_options(self, options: ToolOptions, build_defaults: ToolBuildDefaults) -> Self {
+        Self {
+            options,
+            build_defaults,
+            ..self
+        }
     }
 
     /// Returns the TOML table for this tool.
@@ -337,11 +384,44 @@ impl Tool {
             value(entrypoints)
         });
 
-        if self.options != ToolOptions::default() {
-            let serialized = serde::Serialize::serialize(
-                &ToolOptionsWire::from(self.options.clone()),
-                toml_edit::ser::ValueSerializer::new(),
-            )?;
+        // Older versions of uv accept new fields on `[tool]` but reject unknown
+        // entries in `[tool.options]`, which would make the whole receipt unreadable.
+        if self.build_defaults.reset_no_build {
+            table.insert("reset-no-build", value(true));
+        }
+        if self.build_defaults.reset_no_binary {
+            table.insert("reset-no-binary", value(true));
+        }
+        let (options, metadata) = self.build_defaults.receipt_options(self.options.clone());
+        let rules = &self.build_defaults.rules;
+        for (key, names) in [
+            ("explicit-no-build-package", &rules.no_build_package),
+            ("explicit-no-binary-package", &rules.no_binary_package),
+            ("build-overrides", &rules.overrides),
+            ("build-conflicts", &metadata.build_conflicts),
+            (
+                "additional-build-restrictions",
+                &metadata.additional_build_restrictions,
+            ),
+            (
+                "additional-wheel-restrictions",
+                &metadata.additional_wheel_restrictions,
+            ),
+        ] {
+            if !names.is_empty() {
+                table.insert(
+                    key,
+                    value(Array::from_iter(names.iter().map(PackageName::as_str))),
+                );
+            }
+        }
+
+        if self.options != ToolOptions::default()
+            || self.build_defaults.reset_no_build
+            || self.build_defaults.reset_no_binary
+        {
+            let serialized =
+                serde::Serialize::serialize(&options, toml_edit::ser::ValueSerializer::new())?;
             let Value::InlineTable(serialized) = serialized else {
                 return Err(toml_edit::ser::Error::Custom(
                     "Expected an inline table".to_string(),
@@ -383,6 +463,10 @@ impl Tool {
 
     pub fn options(&self) -> &ToolOptions {
         &self.options
+    }
+
+    pub fn build_defaults(&self) -> &ToolBuildDefaults {
+        &self.build_defaults
     }
 }
 
