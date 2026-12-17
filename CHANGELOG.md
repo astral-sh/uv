@@ -42,21 +42,21 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Honor build policy environment variables in `uv pip`** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794))
 
-  Previously, `uv pip install`, `uv pip sync`, and `uv pip compile` ignored the `UV_NO_BUILD` and `UV_NO_BINARY` environment variables and their per-package counterparts, `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`. Now, these commands honor the same variables as `uv sync` and `uv run`.
+  Previously, `uv pip install`, `uv pip sync`, and `uv pip compile` ignored `UV_NO_BUILD` and `UV_NO_BINARY` and their per-package counterparts, `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`. Now, these commands honor the same environment variables as `uv sync` and `uv run`.
 
-  This lets you set a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` can now fail when a dependency requires a source build. With `UV_NO_BINARY=1`, uv now requires source distributions, so jobs can fail when a dependency is only available as a wheel.
+  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail when a dependency requires a source build, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel.
 
-  You can opt out of the restrictions for an invocation with `--only-binary :none:` or `--build` to allow source builds, and `--no-binary :none:` to allow prebuilt wheels. Setting `UV_NO_BUILD=0` or `UV_NO_BINARY=0` also clears the corresponding restrictions from configuration and the environment. To keep the restrictions from your configuration files, unset the relevant environment variables when invoking `uv pip`.
+  You can opt out for a single invocation by passing `--only-binary :none:` or `--build` to allow source builds, or `--no-binary :none:` to allow prebuilt wheels. Setting `UV_NO_BUILD=0` or `UV_NO_BINARY=0` also clears the corresponding restrictions from configuration and the environment. To keep the restrictions from your configuration files, unset the relevant environment variables when invoking `uv pip`.
 
   To enforce the same policy in scripts that also run on older versions of uv, use `--only-binary :all:` to disable source builds or `--no-binary :all:` to disable prebuilt wheels. Pass package names in place of `:all:` to restrict specific packages.
 
-- **Extend and override build restrictions in `uv pip`** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794))
+- **Combine per-package build restrictions** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794), [astral-sh/uv#24025](https://github.com/astral-sh/uv/pull/24025))
 
-  Previously, `uv pip` combined package names passed to `--only-binary` or `--no-binary` with those in configuration files. Now, uv also includes package names from `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`, respectively.
+  Previously, `--no-build-package` and `--no-binary-package` replaced the package lists from `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`, respectively. The equivalent `uv pip` options, `--only-binary` and `--no-binary`, combined package names from the command line and configuration files only.
 
-  For example, if you set `UV_NO_BINARY_PACKAGE=numpy` and pass `--no-binary scipy`, uv now requires source distributions for both `numpy` and `scipy`.
+  Now, uv combines package names from the command line, environment, and configuration files. For example, with `UV_NO_BINARY_PACKAGE=numpy`, passing `--no-binary-package scipy` to `uv sync` or `--no-binary scipy` to `uv pip install` requires source distributions for both `numpy` and `scipy`.
 
-  You can opt out of extending the list by passing `:none:` before the package names, e.g., `--no-binary :none:,scipy` to require a source distribution only for `scipy`. In addition to clearing earlier uses of the same flag, `:none:` now clears the corresponding restrictions from the environment and configuration files.
+  You can opt out of extending a list by passing `:none:` before the package names. This clears the list from the environment, configuration files, and earlier uses of the same flag. In the example above, use `--no-binary-package :none:,scipy` or `--no-binary :none:,scipy` to require a source distribution only for `scipy`.
 
 - **Require `--refresh` to downgrade a lockfile revision** ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
 
@@ -68,9 +68,11 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
-  Previously, if you set `UV_LOCKED=1` or `UV_FROZEN=1` and ran a script with inline metadata but no lockfile, `uv run` warned and ran the script anyway. Now, uv fails before running the script, matching the behavior of `--locked` and `--frozen`.
+  Scripts with inline metadata use their own lockfiles, even when run inside a project.
 
-  Scripts with inline metadata use their own lockfiles, even when run inside a project. For example, to lock the dependencies of `example.py`, run `uv lock --script example.py`. If you run the script in CI, commit `example.py.lock` alongside `example.py`.
+  Previously, if you set `UV_LOCKED=1` or `UV_FROZEN=1` and ran a script with inline metadata but no lockfile, `uv run` warned and ran the script anyway. Now, uv fails before running the script, matching the behavior of providing `--locked` and `--frozen` directly.
+
+  To lock the dependencies of your script, e.g., `example.py`, run `uv lock --script example.py`. If you run the script in CI, commit `example.py.lock` alongside `example.py`.
 
   You can opt out of this behavior by passing `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
 
@@ -86,7 +88,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   For example, if a project depends on `torch` and a dependency group pins `torch` to a CPU index on Linux, uv can lock the CPU build on Linux and use the default index elsewhere.
 
-  You cannot opt out of this behavior. Run `uv lock` and review any changes to the package sources before committing them.
+  You cannot opt out of this behavior.
 
 - **Remove the deprecated `native-tls` options** ([astral-sh/uv#23800](https://github.com/astral-sh/uv/pull/23800), [astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
 
@@ -99,8 +101,6 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
   Previously, if you accidentally set `UV_CACHE_DIR` to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
 
   You can opt out of this behavior by passing `--force`, e.g., `uv cache clean --force`. Ensure the target directory is correct and that the cache is not in use.
-
-  When clearing the entire cache, `uv cache clean --force` also removes invalid cache tags so uv can recreate them the next time it uses the cache.
 
 - **Reject invalid console and GUI script names in wheels** ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
 
@@ -120,21 +120,21 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Remove the deprecated global `--isolated` flag** ([astral-sh/uv#23805](https://github.com/astral-sh/uv/pull/23805))
 
-  Previously, `uv --isolated pip install requests` skipped configuration discovery. Now, uv rejects the global `--isolated` flag, which we deprecated in uv 0.2.32.
+  Previously, `uv --isolated pip install requests` skipped configuration discovery. Now, uv rejects the global `--isolated` flag, which has been deprecated since [uv 0.2.32](https://github.com/astral-sh/uv/releases/tag/0.2.32).
 
-  You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in a fresh environment without creating or updating the project's `uv.lock`.
+  You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in an isolated environment, i.e., with a dedicated virtual environment and lockfile.
 
   To skip configuration discovery, use `--no-config`, e.g., `uv --no-config pip install requests`.
 
 - **Remove the legacy tar backend** ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
 
-  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use `tokio-tar` after we switched to `tar-codec` by default in [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv always uses `tar-codec` and ignores `UV_LEGACY_TAR_BACKEND`.
+  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use `tokio-tar` after we switched to `tar-codec` by default in [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv always uses `tar-codec` and ignores `UV_LEGACY_TAR_BACKEND`. The new tar backend reduces parser differentials and improves performance.
 
   You can no longer opt out of using `tar-codec`. If uv rejects a source distribution that worked with the legacy backend, please [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
 - **Resolve relative publish check paths against `--directory`** ([astral-sh/uv#23943](https://github.com/astral-sh/uv/pull/23943))
 
-  Previously, `uv publish` resolved relative local index paths from `--check-url` and `UV_PUBLISH_CHECK_URL` against the original working directory. Now, uv resolves them against the directory selected by `--directory`.
+  Previously, `uv publish` resolved relative local index paths from `--check-url` and `UV_PUBLISH_CHECK_URL` against the original working directory. Now, uv resolves them against the directory selected by `--directory`. This is consistent with the way relative paths are resolved throughout uv.
 
   For example, `uv publish --directory work --check-url ./simple` previously checked `./simple` and now checks `work/simple`.
 
@@ -142,7 +142,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Limit nesting in environment markers** ([astral-sh/uv#23654](https://github.com/astral-sh/uv/pull/23654))
 
-  Previously, deeply nested parentheses in a PEP 508 environment marker could cause uv to overflow the stack. Now, uv rejects markers with more than 32 levels of nested parentheses. This limit does not apply to the number of conditions joined by `and` or `or`.
+  Previously, deeply nested parentheses in a PEP 508 environment marker could cause uv to overflow the stack and crash. Now, uv rejects markers with more than 32 levels of nested parentheses. This limit does not apply to the number of conditions joined by `and` or `or`.
 
   You cannot opt out of this behavior. Remove redundant parentheses from the marker. If the marker comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
@@ -154,21 +154,21 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Remove `--virtual` from `uv init`** ([astral-sh/uv#23804](https://github.com/astral-sh/uv/pull/23804))
 
-  Previously, `uv init --virtual example` created a project without a build system, but we deprecated the flag in uv 0.4.0. Now, `uv init` rejects `--virtual`.
+  Previously, `uv init --virtual example` created a project without a build system. Now, `uv init` rejects the `--virtual` flag, which has been deprecated since [uv 0.4.0](https://github.com/astral-sh/uv/releases/tag/0.4.0).
 
   Use `uv init --no-package` instead.
 
 - **Remove `--system` and `--no-system` from `uv venv`** ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
 
-  Previously, `uv venv` accepted `--system` and `--no-system` but warned that they had no effect. Now, `uv venv` rejects both flags.
+  Previously, `uv venv` accepted `--system` and `--no-system` but warned that they had no effect. Now, `uv venv` rejects both flags, which have been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
 
   Remove these flags from `uv venv` invocations.
 
 - **Remove the deprecated `--python-fetch` option** ([astral-sh/uv#23806](https://github.com/astral-sh/uv/pull/23806))
 
-  Previously, uv accepted `--python-fetch` but ignored its value. Now, uv rejects `--python-fetch`.
+  Previously, uv accepted `--python-fetch` but ignored its value. Now, uv rejects `--python-fetch`, which has been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
 
-  Remove `--python-fetch` and its value. To disable automatic Python downloads, pass `--no-python-downloads` or set `UV_PYTHON_DOWNLOADS=never`.
+  Remove use of `--python-fetch`. To disable automatic Python downloads, pass `--no-python-downloads` or set `UV_PYTHON_DOWNLOADS=never`.
 
 ### Deprecations
 
@@ -176,15 +176,15 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, uv interpreted dates and datetimes without a UTC offset in `exclude-newer` and `exclude-newer-package` using the system time zone. Now, uv warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error.
 
-  Dates passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected.
+  Dates passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected and can continue to use localized times.
 
-  To keep the same cutoff, use the timestamp suggested in the warning.
+  To keep the same cutoff, use the timestamp suggested in the warning. A future version of uv will error on these ambiguous values.
 
 - **Deprecate `UV_SYSTEM_PYTHON` in favor of `UV_PIP_SYSTEM_PYTHON`** ([astral-sh/uv#23810](https://github.com/astral-sh/uv/pull/23810), [astral-sh/uv#23917](https://github.com/astral-sh/uv/pull/23917))
 
-  Previously, uv used `UV_SYSTEM_PYTHON` to select the system Python environment for `uv pip` commands and `uv python find` without `--script`. We've renamed the variable to `UV_PIP_SYSTEM_PYTHON`. uv now warns when it uses `UV_SYSTEM_PYTHON`, which will be removed in a future release.
+  Previously, uv used `UV_SYSTEM_PYTHON` to select the system Python environment for `uv pip` commands and `uv python find` without `--script`. We've renamed the variable to `UV_PIP_SYSTEM_PYTHON`. uv now warns when it uses `UV_SYSTEM_PYTHON`.
 
-  Replace `UV_SYSTEM_PYTHON` with `UV_PIP_SYSTEM_PYTHON`. To support older versions of uv, you can set both variables to the same value without triggering a deprecation warning.
+  Replace `UV_SYSTEM_PYTHON` with `UV_PIP_SYSTEM_PYTHON`. To support older versions of uv, you can set both variables to the same value without triggering a deprecation warning. A future version of uv will ignore `UV_SYSTEM_PYTHON`.
 
 ### Enhancements
 
