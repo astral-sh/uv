@@ -3006,6 +3006,36 @@ fn build_fast_path_verbose() -> Result<()> {
     Ok(())
 }
 
+/// A compatible range may exclude the running uv version without triggering a warning.
+#[test]
+fn build_fast_path_compatible_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["uv_build>=0.11,<0.12"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+
+    Ok(())
+}
+
 /// Exact backend pins must match the running uv version to use the fast path.
 #[test]
 fn build_fast_path_exact_pin() -> Result<()> {
@@ -3045,7 +3075,6 @@ fn build_fast_path_exact_pin() -> Result<()> {
 
 /// Compatible ranges can use the fast path.
 #[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
-#[test_case("uv_build>=0.11,<0.12"; "compatible range")]
 #[test_case("uv_build==0.11.*"; "wildcard")]
 #[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
 fn build_fast_path_compatible_backend_requirement(requirement: &str) -> Result<()> {

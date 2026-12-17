@@ -244,6 +244,27 @@ fn parse_import_entry(value: &str, field: &'static str) -> Result<ImportEntry, V
     })
 }
 
+/// A range can select the bundled backend if it includes a known compatible release.
+fn contains_compatible_version(specifiers: &VersionSpecifiers, uv_version: &Version) -> bool {
+    specifiers.contains(uv_version)
+        || COMPATIBLE_VERSIONS.iter().any(|version| {
+            let version =
+                Version::from_str(version).expect("hardcoded version is not PEP 440 compliant");
+            specifiers.contains(&version)
+        })
+}
+
+/// An exact pin requires the requested version even if the bundled backend is compatible.
+fn mismatched_pin<'a>(
+    specifiers: &'a VersionSpecifiers,
+    uv_version: &Version,
+) -> Option<&'a Version> {
+    specifiers.iter().find_map(|specifier| {
+        (*specifier.operator() == Operator::Equal && !specifier.contains(uv_version))
+            .then_some(specifier.version())
+    })
+}
+
 /// Check if the build backend is matching the currently running uv version.
 ///
 /// Active exact pins in the backend requirement and constraints must match the running uv version.
@@ -291,14 +312,6 @@ pub fn check_direct_build(
         ));
     }
 
-    let compatible: Vec<Version> = COMPATIBLE_VERSIONS
-        .iter()
-        .chain([&uv_version])
-        .map(|version| {
-            Version::from_str(version).expect("hardcoded version is not PEP 440 compliant")
-        })
-        .collect();
-
     let [uv_requirement] = &pyproject_toml.build_system.requires.as_slice() else {
         return Err(DirectBuildIncompatibility::MultipleRequires(
             pyproject_toml
@@ -314,33 +327,28 @@ pub fn check_direct_build(
             uv_requirement.name.clone(),
         ));
     }
+    let uv_version = Version::from_str(uv_version).expect("uv version is not PEP 440 compliant");
     match &uv_requirement.version_or_url {
-        None => {
-            // If the user doesn't set any upper bound, we don't help them by not using the fast
-            // path, their build may equally fail if the index version of `uv_build`.
-        }
         Some(VersionOrUrl::Url(_)) => {
             // We can't validate the url.
             return Err(DirectBuildIncompatibility::UrlRequirement);
         }
-        Some(VersionOrUrl::VersionSpecifier(specifier))
-            // If the user doesn't set an upper bound, we don't help them by not using the fast
-            // path, their build may equally fail if the index version of `uv_build`, so we allow
-            // missing upper bounds.
-            if !compatible.iter().any(|version| specifier.contains(version)) =>
+        Some(VersionOrUrl::VersionSpecifier(specifiers))
+            if !contains_compatible_version(specifiers, &uv_version) =>
         {
             return Err(DirectBuildIncompatibility::IncompatibleRange(
-                specifier.clone(),
+                specifiers.clone(),
             ));
         }
-        Some(VersionOrUrl::VersionSpecifier(_)) => {}
+        // A missing upper bound warrants a warning when building an sdist, but
+        // doesn't prevent a direct build.
+        None | Some(VersionOrUrl::VersionSpecifier(_)) => {}
     }
 
     if !uv_requirement.evaluate_markers(marker_env, &[]) {
         return Ok(());
     }
 
-    let uv_version = Version::from_str(uv_version).expect("uv version is not PEP 440 compliant");
     for requirement in iter::once((**uv_requirement).clone()).chain(
         constraints
             .into_iter()
@@ -348,13 +356,9 @@ pub fn check_direct_build(
     ) {
         if requirement.evaluate_markers(marker_env, &[])
             && let Some(VersionOrUrl::VersionSpecifier(specifiers)) = &requirement.version_or_url
-            && let Some(specifier) = specifiers.iter().find(|specifier| {
-                *specifier.operator() == Operator::Equal && !specifier.contains(&uv_version)
-            })
+            && let Some(pin) = mismatched_pin(specifiers, &uv_version)
         {
-            return Err(DirectBuildIncompatibility::VersionMismatch(
-                specifier.version().clone(),
-            ));
+            return Err(DirectBuildIncompatibility::VersionMismatch(pin.clone()));
         }
     }
 
@@ -1266,20 +1270,19 @@ impl BuildSystem {
                 // We can't validate the url
                 true
             }
-            Some(VersionOrUrl::VersionSpecifier(specifier)) => {
-                // We don't check how wide the range is (that's up to the user), we just
-                // check that the current version is compliant, to avoid accidentally using a
-                // too new or too old uv, and we check that an upper bound exists. The latter
-                // is very important to allow making breaking changes in uv without breaking
-                // the existing immutable source distributions on pypi.
-                if !specifier.contains(&uv_version) {
+            Some(VersionOrUrl::VersionSpecifier(specifiers)) => {
+                if !contains_compatible_version(specifiers, &uv_version)
+                    || mismatched_pin(specifiers, &uv_version).is_some()
+                {
                     // This is allowed to happen when testing prereleases, but we should still warn.
                     warnings.push(format!(
                         "`build_system.requires = [\"{uv_requirement}\"]` does not contain the \
                         current uv version {uv_version}",
                     ));
                 }
-                Ranges::from(specifier.clone())
+                // Published source distributions need an upper bound so future breaking
+                // changes to `uv_build` don't break their builds.
+                Ranges::from(specifiers.clone())
                     .bounding_range()
                     .is_some_and(|bounding_range| bounding_range.1 != Bound::Unbounded)
             }
@@ -1841,6 +1844,19 @@ mod tests {
                 .check_build_system("0.4.15+test", BuildKind::Wheel)
                 .join("\n"),
             @""
+        );
+    }
+
+    #[test]
+    fn build_system_mismatched_pin() {
+        let build_system: BuildSystem = toml::from_str(indoc! {r#"
+            requires = ["uv_build==0.11.33"]
+            build-backend = "uv_build"
+        "#})
+        .expect("valid build system");
+        assert_snapshot!(
+            build_system.check_build_system("0.13.0", BuildKind::Wheel).join("\n"),
+            @r#"`build_system.requires = ["uv-build==0.11.33"]` does not contain the current uv version 0.13.0"#
         );
     }
 
