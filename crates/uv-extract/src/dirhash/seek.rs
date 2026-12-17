@@ -13,7 +13,7 @@ use futures::executor::block_on;
 use futures::future::Either;
 use futures::io::{AllowStdIo, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
 use uv_threads::initialize_rayon_once;
@@ -103,7 +103,7 @@ fn unzip_inner(
         .collect::<Result<Vec<_>, Error>>()?;
 
     let mut hashed_files = Vec::with_capacity(extracted.len());
-    let mut aliases = Vec::new();
+    let mut has_aliases = false;
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
@@ -117,10 +117,10 @@ fn unzip_inner(
                 if let Some(digest) = digest {
                     let file = HashedFile::new(path, size, digest, executable);
                     if alias {
-                        aliases.push(file);
-                    } else {
-                        hashed_files.push(file);
+                        validate_alias(target, &file)?;
+                        has_aliases = true;
                     }
+                    hashed_files.push(file);
                 }
             }
             ExtractedEntry::Directory(path) => {
@@ -128,13 +128,8 @@ fn unzip_inner(
             }
         }
     }
-    if !aliases.is_empty() {
-        validate_aliases(target, &hashed_files, &aliases)?;
-        let files = hashed_files
-            .into_iter()
-            .chain(aliases)
-            .map(UnhashedFile::from)
-            .collect();
+    if has_aliases {
+        let files = hashed_files.into_iter().map(UnhashedFile::from).collect();
         return Ok(UnzipOutput::Unhashed(files));
     }
     let tree = directory_tree_from_extracted(&hashed_files, &digest_directories)?;
@@ -144,48 +139,29 @@ fn unzip_inner(
     })
 }
 
-/// Check collisions after all workers have finished. Only accept aliases of files that
-/// this extraction created, and preserve the executable bit if either entry sets it.
-fn validate_aliases(
-    target: &Path,
-    files: &[HashedFile],
-    aliases: &[HashedFile],
-) -> Result<(), Error> {
-    let mut written = FxHashMap::default();
-    for file in files {
-        written.insert(file_identity(&target.join(file.path()))?, file);
+/// Once all workers have finished, compare the skipped entry with the file on disk.
+fn validate_alias(target: &Path, alias: &HashedFile) -> Result<(), Error> {
+    let path = target.join(alias.path());
+    let metadata = fs_err::symlink_metadata(&path).map_err(Error::Io)?;
+    if !metadata.is_file() {
+        return Err(Error::DuplicateOutputPath {
+            path: alias.path().to_owned(),
+        });
     }
-    for alias in aliases {
-        let id = file_identity(&target.join(alias.path()))?;
-        let Some(file) = written.get(&id) else {
-            return Err(Error::DuplicateOutputPath {
-                path: alias.path().to_owned(),
-            });
-        };
-        if file.digest != alias.digest {
-            return Err(Error::DuplicateLocalFileHeader {
-                path: alias.path().to_owned(),
-            });
-        }
-        #[cfg(unix)]
-        if alias.is_executable() && !file.is_executable() {
-            make_executable(&target.join(file.path()))?;
-        }
+    let digest = blake3::Hasher::new()
+        .update_mmap_rayon(&path)
+        .map_err(Error::Io)?
+        .finalize();
+    if digest != alias.digest {
+        return Err(Error::DuplicateLocalFileHeader {
+            path: alias.path().to_owned(),
+        });
+    }
+    #[cfg(unix)]
+    if alias.is_executable() {
+        make_executable(&path)?;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Result<(u64, u64), Error> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = fs_err::symlink_metadata(path).map_err(Error::Io)?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_identity(path: &Path) -> Result<PathBuf, Error> {
-    fs_err::canonicalize(path).map_err(Error::Io)
 }
 
 /// Reject entries that would write to the same sanitized output path.
