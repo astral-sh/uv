@@ -21,13 +21,13 @@ A certificate authority (CA) store contains the root certificates that uv trusts
 a server's TLS certificate.
 
 On macOS and Windows, uv uses the system certificate store by default. On Linux, uv uses
-bundled Mozilla root certificates by default. A future release will prefer the system store
-on Linux.
+bundled Mozilla root certificates by default.
 
 !!! note
 
-    Use the [`system-certs-default`](../preview.md#system-certs-default) preview feature to
-    try the new default on Linux.
+    A future release will prefer the system store on Linux. Use the
+    [`system-certs-default`](../preview.md#system-certs-default) preview feature to change
+    the default now.
 
 To choose which stores uv trusts, use
 [`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store), set
