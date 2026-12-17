@@ -583,14 +583,9 @@ impl<'a> BaseClientBuilder<'a> {
             .custom_certificates
             .as_ref()
             .map(Certificates::to_reqwest_certs);
-        let certificate_source = if custom_certs.is_some() {
-            CertificateSource::Custom
-        } else {
-            CertificateSource::Stores(self.tls_ca_stores)
-        };
 
         // Create a secure client that validates certificates.
-        let raw_client = self.create_client(
+        let (raw_client, certificate_source) = self.create_client(
             &user_agent_string,
             read_timeout,
             connect_timeout,
@@ -600,7 +595,7 @@ impl<'a> BaseClientBuilder<'a> {
         )?;
 
         // Create an insecure client that accepts invalid certificates.
-        let raw_dangerous_client = self.create_client(
+        let (raw_dangerous_client, _) = self.create_client(
             &user_agent_string,
             read_timeout,
             connect_timeout,
@@ -620,7 +615,7 @@ impl<'a> BaseClientBuilder<'a> {
         custom_certs: Option<Vec<Certificate>>,
         security: Security,
         redirect_policy: RedirectPolicy,
-    ) -> Result<Client, ClientBuildError> {
+    ) -> Result<(Client, CertificateSource), ClientBuildError> {
         // Configure the builder.
         let client_builder = ClientBuilder::new()
             .http1_title_case_headers()
@@ -650,18 +645,31 @@ impl<'a> BaseClientBuilder<'a> {
         //
         // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
         // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder =
-            if let Some(custom_certs) = custom_certs {
-                client_builder.tls_certs_only(custom_certs)
-            } else {
+        let (client_builder, certificate_source) = if let Some(custom_certs) = custom_certs {
+            (
+                client_builder.tls_certs_only(custom_certs),
+                CertificateSource::Custom,
+            )
+        } else if self.is_offline() {
+            // Offline commands build clients for cache reads even on systems without a CA store.
+            (
+                client_builder.tls_certs_only([]),
+                CertificateSource::Offline,
+            )
+        } else {
+            let client_builder =
                 match self.tls_ca_stores {
                     TlsCaStores::System => client_builder,
                     TlsCaStores::Bundled => client_builder
                         .tls_certs_only(Certificates::webpki_roots().to_reqwest_certs()),
                     TlsCaStores::SystemAndBundled => client_builder
                         .tls_certs_merge(Certificates::webpki_roots().to_reqwest_certs()),
-                }
-            };
+                };
+            (
+                client_builder,
+                CertificateSource::Stores(self.tls_ca_stores),
+            )
+        };
 
         // Configure mTLS.
         let client_builder = if let Some(ssl_client_cert) = env::var_os(EnvVars::SSL_CLIENT_CERT) {
@@ -705,7 +713,7 @@ impl<'a> BaseClientBuilder<'a> {
             client_builder = client_builder.proxy(proxy);
         }
 
-        client_builder.build().map_err(Into::into)
+        Ok((client_builder.build()?, certificate_source))
     }
 
     fn apply_middleware(&self, client: Client) -> ClientWithMiddleware {
@@ -830,6 +838,8 @@ impl TlsCaStores {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CertificateSource {
     Stores(TlsCaStores),
+    /// Offline clients do not load a CA store.
+    Offline,
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.
