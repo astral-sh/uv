@@ -3448,7 +3448,9 @@ impl Lock {
             // resolved package IDs. Select the environment-specific package once, then preserve
             // every applicable direct edge that selected it.
             let package = if root_applies || group_applies {
-                self.find_by_markers(dependency_name, marker_environment)?
+                self.find_by_markers(dependency_name, |marker| {
+                    marker.evaluate_no_extras(marker_environment)
+                })?
             } else {
                 None
             };
@@ -4018,22 +4020,15 @@ impl Lock {
     fn find_by_markers(
         &self,
         name: &PackageName,
-        marker_env: &MarkerEnvironment,
+        evaluate: impl Fn(&UniversalMarker) -> bool,
     ) -> Result<Option<&Package>, String> {
         let mut found_dist = None;
-        for dist in &self.packages {
-            if &dist.id.name == name {
-                if dist.fork_markers.is_empty()
-                    || dist
-                        .fork_markers
-                        .iter()
-                        .any(|marker| marker.evaluate_no_extras(marker_env))
-                {
-                    if found_dist.is_some() {
-                        return Err(format!("found multiple packages matching `{name}`"));
-                    }
-                    found_dist = Some(dist);
+        for dist in self.packages_for_name(name) {
+            if dist.fork_markers.is_empty() || dist.fork_markers.iter().any(&evaluate) {
+                if found_dist.is_some() {
+                    return Err(format!("found multiple packages matching `{name}`"));
                 }
+                found_dist = Some(dist);
             }
         }
         Ok(found_dist)

@@ -487,7 +487,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
-                    .find_by_markers(root_name, marker_env)
+                    .find_by_markers(root_name, |marker| marker.evaluate_no_extras(marker_env))
                     .map_err(|_| LockErrorKind::MultipleRootPackages {
                         name: root_name.clone(),
                     })?
@@ -563,7 +563,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
-                    .find_by_markers(root_name, marker_env)
+                    .find_by_markers(root_name, |marker| marker.evaluate_no_extras(marker_env))
                     .map_err(|_| LockErrorKind::MultipleRootPackages {
                         name: root_name.clone(),
                     })?
