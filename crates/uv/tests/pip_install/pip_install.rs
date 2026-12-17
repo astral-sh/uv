@@ -18136,7 +18136,7 @@ fn reject_invalid_streaming_zip() {
     Resolved 1 package in [TIME]
     error: Failed to download `cbwheelstreamtest==0.0.1`
       cause: Failed to extract archive: cbwheelstreamtest-0.0.1-py2.py3-none-any.whl
-      cause: ZIP file contains multiple entries for the same output path: cbwheelstreamtest/__init__.py
+      cause: ZIP file contains multiple entries with different contents for: cbwheelstreamtest/__init__.py
     "
     );
 }

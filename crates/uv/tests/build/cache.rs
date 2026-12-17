@@ -870,6 +870,41 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
+/// A repeated file keeps the entire wheel out of the shared file store.
+#[tokio::test]
+async fn streaming_archive_cache_accepts_identical_duplicates() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "foo".parse()?;
+    let payload = "x".repeat(1024);
+    let (filename, wheel) = WheelBuilder::new(&name, &"1.0.0".parse()?)
+        .files(&[
+            ("foo/other", &payload),
+            ("foo/tool", "payload"),
+            ("foo/tool", "payload"),
+        ])
+        .build();
+    let server = PackageServer::new(&name).await;
+    server.serve(&filename, &wheel, None).await;
+    uv_snapshot!(context.filters(), context.pip_install().arg(server.file_url(&filename)), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==1.0.0 (from http://[LOCALHOST]/foo-1.0.0-py3-none-any.whl)
+    ");
+    assert_eq!(
+        context.read(context.site_packages().join("foo/tool")),
+        "payload"
+    );
+    assert_eq!(
+        context.read(context.site_packages().join("foo/other")),
+        payload
+    );
+    assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    Ok(())
+}
+
 /// Two URLs force separate streaming extractions. Only a cache that distinguishes
 /// the two filenames can safely share the archive and its file objects.
 #[tokio::test]

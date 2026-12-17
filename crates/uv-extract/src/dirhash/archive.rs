@@ -12,7 +12,7 @@ const BASE36_RADIX: u16 = 36;
 /// Files extracted with or without content hashes.
 #[derive(Debug)]
 pub enum UnzipOutput {
-    /// No reusable digest is available when hashing is disabled or paths alias on disk.
+    /// No reusable digest is available when hashing is disabled or entries share a file on disk.
     Unhashed(Vec<UnhashedFile>),
     Hashed {
         files: Vec<HashedFile>,

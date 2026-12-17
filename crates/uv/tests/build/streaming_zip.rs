@@ -33,7 +33,6 @@ fn aliased_target() -> std::io::Result<tempfile::TempDir> {
     Ok(target)
 }
 
-/// A collision during plain extraction must not enable the stricter wheel path checks.
 #[tokio::test]
 async fn allow_identical_entries_without_hashing() -> anyhow::Result<()> {
     let bytes = zip_entries(&[
@@ -50,24 +49,24 @@ async fn allow_identical_entries_without_hashing() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn reject_duplicate_output_path() -> anyhow::Result<()> {
-    let bytes = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o644)]).await?;
+async fn reject_different_contents_after_identical_duplicate() -> anyhow::Result<()> {
+    let bytes = zip_entries(&[
+        ("data", "foo", 0o644),
+        ("data", "foo", 0o644),
+        ("data", "bar", 0o644),
+    ])
+    .await?;
     let result = stream::unzip_and_hash(bytes.as_slice(), tempdir()?).await;
-    assert_matches!(result, Err(Error::DuplicateOutputPath { .. }));
+    assert_matches!(result, Err(Error::DuplicateLocalFileHeader { .. }));
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn reject_duplicate_output_path_after_alias() -> anyhow::Result<()> {
-    let bytes = zip_entries(&[
-        ("pkg/data", "foo", 0o644),
-        ("PKG/data", "foo", 0o644),
-        ("pkg/data", "foo", 0o644),
-    ])
-    .await?;
-    let result = stream::unzip_and_hash(bytes.as_slice(), aliased_target()?).await;
-    assert_matches!(result, Err(Error::DuplicateOutputPath { .. }));
+async fn reject_duplicate_files_with_different_permissions() -> anyhow::Result<()> {
+    let bytes = zip_entries(&[("data", "foo", 0o644), ("data", "foo", 0o755)]).await?;
+    let result = stream::unzip_and_hash(bytes.as_slice(), tempdir()?).await;
+    assert_matches!(result, Err(Error::DuplicateExecutableFileHeader { .. }));
     Ok(())
 }
 

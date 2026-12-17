@@ -29,31 +29,13 @@ use crate::{Error, insecure_no_validate};
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
 
-/// How streaming ZIP extraction handles repeated paths and content hashes.
-#[derive(Debug, Clone, Copy)]
+/// Whether to compute a content hash for the extracted ZIP archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtractionMode {
-    /// Extract without hashing or requiring unique output paths.
+    /// Extract without hashing, including after a file collision.
     Plain,
-    /// Hash each file for the shared cache and reject repeated output paths.
+    /// Hash each file for the shared cache.
     ContentAddressed,
-    /// Two distinct paths resolved to one file. Keep checking paths, but cache the wheel privately.
-    Aliased,
-}
-
-impl ExtractionMode {
-    fn rejects_duplicate_paths(self) -> bool {
-        match self {
-            Self::Plain => false,
-            Self::ContentAddressed | Self::Aliased => true,
-        }
-    }
-
-    fn hashes_contents(self) -> bool {
-        match self {
-            Self::ContentAddressed => true,
-            Self::Plain | Self::Aliased => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +99,7 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
 /// The tree includes regular-file paths, contents, and empty directories. ZIP entries are never
 /// followed as symlinks; non-directory entries are materialized and hashed as regular files.
 ///
-/// If distinct paths resolve to the same file with identical contents, return
+/// If two entries with identical contents extract to the same file, return
 /// [`UnzipOutput::Unhashed`] so the caller can cache the archive privately.
 ///
 /// See [`unzip`] for details on buffering, cleanup, and finalizing download hashes.
@@ -192,7 +174,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
     let mut directories = FxHashSet::default();
     let mut local_headers = FxHashMap::default();
-    let mut output_paths = FxHashSet::default();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -228,11 +209,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             continue;
         };
-        if extraction_mode.rejects_duplicate_paths() && !output_paths.insert(relpath.clone()) {
-            return Err(Error::DuplicateOutputPath {
-                path: relpath.into_path_buf(),
-            });
-        }
 
         let file_offset = zip_entry.file_offset();
         let compression_method = u16::from(zip_entry.compression());
@@ -299,7 +275,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         tokio::io::BufWriter::new(file)
                     };
                     let mut reader = entry.reader_mut().compat();
-                    if extraction_mode.hashes_contents() {
+                    if extraction_mode == ExtractionMode::ContentAddressed {
                         let (bytes_read, digest) =
                             blake3_copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer)
                                 .await
@@ -352,11 +328,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    // The two entries can disagree on the executable bit even when their
-                    // bytes match, so the file on disk may be wrong for one of the cache keys.
-                    if let ExtractionMode::ContentAddressed = extraction_mode {
-                        extraction_mode = ExtractionMode::Aliased;
-                    }
+                    // Treat repeated paths and filesystem aliases alike. Aliases can disagree
+                    // on the executable bit, so keep the entire archive out of the shared cache.
+                    extraction_mode = ExtractionMode::Plain;
                     (bytes_read as u64, None)
                 }
                 Err(err) => return Err(Error::Io(err)),
@@ -604,10 +578,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                             });
                         }
                         if is_dir {
-                            if extraction_mode.hashes_contents() {
+                            if extraction_mode == ExtractionMode::ContentAddressed {
                                 digest_directories.insert(relpath.clone());
                             }
-                        } else if extraction_mode.hashes_contents()
+                        } else if extraction_mode == ExtractionMode::ContentAddressed
                             && let Some(digest) = local_header.digest
                         {
                             hashed_files.push(HashedFile::new(
@@ -756,7 +730,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
-    if extraction_mode.hashes_contents() {
+    if extraction_mode == ExtractionMode::ContentAddressed {
         let tree = directory_tree_from_extracted(&hashed_files, &digest_directories)?;
         Ok(UnzipOutput::Hashed {
             files: hashed_files,
