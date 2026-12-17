@@ -697,7 +697,8 @@ async fn render_export<'output>(
             if export.has_missing_hashes() {
                 let client = RegistryClientBuilder::new(client_builder.clone(), cache.clone())
                     .index_locations(settings.index_locations.clone())
-                    .build()?;
+                    .build()
+                    .map_err(UvError::from)?;
                 export
                     .generate_missing_hashes(&client, concurrency.downloads, output_dir)
                     .await?;

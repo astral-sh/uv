@@ -1539,7 +1539,7 @@ impl ParsedRunCommand {
         mut url: &SafeUrl,
         client_builder: &BaseClientBuilder<'_>,
     ) -> anyhow::Result<tempfile::NamedTempFile> {
-        let client = client_builder.build()?;
+        let client = client_builder.build().map_err(UvError::from)?;
         let mut response = client.for_host(url).get(url.clone()).send().await?;
 
         let gist_url;
@@ -1852,7 +1852,7 @@ async fn resolve_gist_url(
     // Build the API URL.
     let api_url = format!("https://api.github.com/gists/{gist_id}");
 
-    let client = client_builder.build()?;
+    let client = client_builder.build().map_err(UvError::from)?;
 
     // Build the request with appropriate headers.
     let api_url_parsed = SafeUrl::parse(&api_url)?;

@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use either::Either;
 
+use uv_client::ClientBuildError;
+
 pub mod child;
 mod printer;
 pub mod progress;
@@ -122,6 +124,16 @@ impl UvError {
             Self::Argument(error) => Self::Argument(error),
             Self::Unexpected(error) => Self::Unexpected(error),
             Self::Batch(errors) => Self::Batch(errors),
+        }
+    }
+}
+
+impl From<ClientBuildError> for UvError {
+    fn from(error: ClientBuildError) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
         }
     }
 }

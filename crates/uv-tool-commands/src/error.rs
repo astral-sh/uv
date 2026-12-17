@@ -59,6 +59,7 @@ impl From<ToolError> for UvError {
             ToolError::HashStrategy(error) => Self::from(uv_install_operations::Error::Hash(error)),
             ToolError::Upgrade(error) => Self::user(error),
             ToolError::Environment(error) => Self::from(error),
+            ToolError::ClientBuild(error) => Self::from(error),
             ToolError::Resolve(error) => Self::from(*error),
             ToolError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
@@ -69,7 +70,6 @@ impl From<ToolError> for UvError {
             error @ (ToolError::Tool(_)
             | ToolError::IndexSettings(_)
             | ToolError::Plan(_)
-            | ToolError::ClientBuild(_)
             | ToolError::Tags(_)
             | ToolError::Io(_)) => Self::unexpected(error.into()),
         }

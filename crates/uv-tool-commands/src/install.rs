@@ -302,7 +302,8 @@ pub async fn install(
         .index_strategy(settings.resolver.index_strategy)
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
         // Initialize the capabilities.
         let capabilities = IndexCapabilities::default();

@@ -132,14 +132,16 @@ pub async fn publish(
         .read_timeout(environment.http_read_timeout_upload)
         .connect_timeout(environment.http_connect_timeout)
         .client_name("upload")
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
     // For OIDC (trusted publishing), we need retries (GitHub's networking is unreliable)
     // and default timeouts.
     let oidc_client = client_builder
         .clone()
         .auth_integration(AuthIntegration::NoAuthMiddleware)
         .client_name("oidc")
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
     // Required signing needs a trusted publisher. Don't fall back to other credentials on error.
     let trusted_publishing = match (trusted_publishing, attestations) {

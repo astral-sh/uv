@@ -219,6 +219,7 @@ impl From<EnvironmentError> for UvError {
         match error {
             EnvironmentError::Resolve(error) => Self::from(*error),
             EnvironmentError::Install(error) => Self::from(*error),
+            EnvironmentError::ClientBuild(error) => Self::from(error),
             EnvironmentError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
             }
@@ -240,7 +241,6 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::DroppedEnvironment
             | EnvironmentError::DependencyGroup(..)
             | EnvironmentError::Client(..)
-            | EnvironmentError::ClientBuild(..)
             | EnvironmentError::Credentials(..)
             | EnvironmentError::IndexCredentials(..)
             | EnvironmentError::IndexUrl(..)

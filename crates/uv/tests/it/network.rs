@@ -278,7 +278,37 @@ fn empty_ssl_cert_file_system_certs_preview() -> Result<()> {
         .env_remove(EnvVars::SSL_CERT_DIR)
         .env_remove(EnvVars::UV_SYSTEM_CERTS)
         .env_remove(EnvVars::UV_TLS_CA_STORE), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: failed to build HTTP client
+      cause: builder error
+      cause: unexpected error: No CA certificates were loaded from the system
+
+    hint: `SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.
+    ");
+    Ok(())
+}
+
+/// A missing CA store is a user error even when wrapped in `LockError`.
+#[cfg(all(
+    feature = "test-python",
+    feature = "test-universal",
+    target_os = "linux"
+))]
+#[test]
+fn empty_ssl_cert_file_lock() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(context.temp_dir.path(), "project", "")?;
+
+    uv_snapshot!(context.filters(), context
+        .lock()
+        .arg("--no-index")
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::SSL_CERT_FILE, "")
+        .env_remove(EnvVars::SSL_CERT_DIR)
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_TLS_CA_STORE), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     error: failed to build HTTP client
       cause: builder error

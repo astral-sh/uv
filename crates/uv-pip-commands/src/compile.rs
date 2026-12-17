@@ -449,7 +449,8 @@ pub async fn pip_compile(
         .torch_backend(torch_backend.clone())
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
     // Read the lockfile, if present.
     let LockedRequirements { preferences, git } =

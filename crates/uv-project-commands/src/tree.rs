@@ -320,7 +320,8 @@ pub async fn tree(
             )
             .index_locations(index_locations.clone())
             .keyring(*keyring_provider)
-            .build()?;
+            .build()
+            .map_err(UvError::from)?;
             let download_concurrency = concurrency.downloads_semaphore.clone();
 
             let exclude_newer = lock.exclude_newer();

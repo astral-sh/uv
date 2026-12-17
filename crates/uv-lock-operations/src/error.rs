@@ -280,6 +280,7 @@ impl From<LockError> for UvError {
             | LockError::MissingScriptLockfile(..)
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
             LockError::Resolve(error) => Self::from(*error),
+            LockError::ClientBuild(error) => Self::from(error),
             error @ (LockError::UnsupportedLockVersion(..)
             | LockError::UnparsableLockVersion(..)
             | LockError::LockSerialization(_)
@@ -290,7 +291,6 @@ impl From<LockError> for UvError {
             | LockError::MissingGroupProject(_)
             | LockError::MissingGroupProjects(_)
             | LockError::MissingGroupScript(_)
-            | LockError::ClientBuild(_)
             | LockError::FlatIndex(_)
             | LockError::Lowering(_)
             | LockError::Metadata(_)

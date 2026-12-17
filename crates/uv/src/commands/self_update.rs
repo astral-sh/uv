@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tracing::{debug, warn};
 use uv_bin_install::{Binary, find_matching_version};
 use uv_client::{BaseClientBuilder, RetriableError, WrappedReqwestError, fetch_with_url_fallback};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_fs::Simplified;
 use uv_pep440::{Version as Pep440Version, VersionSpecifier, VersionSpecifiers};
 use uv_redacted::SafeUrl;
@@ -78,7 +78,7 @@ pub(crate) async fn self_update(
     }
 
     let mut updater = AxoUpdater::new_for("uv");
-    let updater_client = client_builder.build()?;
+    let updater_client = client_builder.build().map_err(UvError::from)?;
     updater
         .set_client(updater_client.raw_client().clone())
         .disable_installer_output();
@@ -156,7 +156,11 @@ pub(crate) async fn self_update(
         debug!("Using official public self-update path");
 
         let retry_policy = client_builder.retry_policy();
-        let client = client_builder.clone().retries(0).build()?;
+        let client = client_builder
+            .clone()
+            .retries(0)
+            .build()
+            .map_err(UvError::from)?;
         let constraints = official_target_version_specifiers(version.as_deref())?;
 
         let resolved = find_matching_version(

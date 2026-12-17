@@ -433,7 +433,8 @@ pub async fn add(
                 .index_strategy(settings.resolver.index_strategy)
                 .markers(python_target.interpreter().markers())
                 .platform(python_target.interpreter().platform())
-                .build()?;
+                .build()
+                .map_err(UvError::from)?;
 
             let build_constraints = LockTarget::from(&target)
                 .lower_build_constraints(
