@@ -36,8 +36,8 @@ use crate::{BuildBackendSettings, Error, error_on_venv};
 pub(crate) const DEFAULT_EXCLUDES: &[&str] = &["__pycache__", "*.pyc", "*.pyo"];
 
 /// No breaking changes were introduced to the uv build backend since these releases, so we can use
-/// the fast path for them too.
-const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30", "0.10.12", "0.11.33", "0.12.24", "0.13.17"];
+/// the fast path for them too. uv 0.14 changed which script entry point names are accepted.
+const COMPATIBLE_VERSIONS: &[&str] = &[];
 
 fn deserialize_optional_dependencies<'de, D, V>(
     deserializer: D,
@@ -328,13 +328,14 @@ pub fn check_direct_build(
         ));
     }
     let uv_version = Version::from_str(uv_version).expect("uv version is not PEP 440 compliant");
+    let active = uv_requirement.evaluate_markers(marker_env, &[]);
     match &uv_requirement.version_or_url {
         Some(VersionOrUrl::Url(_)) => {
             // We can't validate the url.
             return Err(DirectBuildIncompatibility::UrlRequirement);
         }
         Some(VersionOrUrl::VersionSpecifier(specifiers))
-            if !contains_compatible_version(specifiers, &uv_version) =>
+            if active && !contains_compatible_version(specifiers, &uv_version) =>
         {
             return Err(DirectBuildIncompatibility::IncompatibleRange(
                 specifiers.clone(),
@@ -345,7 +346,7 @@ pub fn check_direct_build(
         None | Some(VersionOrUrl::VersionSpecifier(_)) => {}
     }
 
-    if !uv_requirement.evaluate_markers(marker_env, &[]) {
+    if !active {
         return Ok(());
     }
 
@@ -2253,31 +2254,6 @@ mod tests {
         )
         .unwrap();
         check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap();
-    }
-
-    #[test]
-    fn check_direct_build_uv_0_13() {
-        let temp_dir = TempDir::new().expect("create temporary directory");
-        fs_err::write(
-            temp_dir.path().join("pyproject.toml"),
-            indoc! {r#"
-                [project]
-                name = "hello-world"
-                version = "0.1.0"
-
-                [build-system]
-                requires = ["uv_build>=0.13.17,<0.14"]
-                build-backend = "uv_build"
-            "#},
-        )
-        .expect("write project metadata");
-        check_direct_build(
-            temp_dir.path(),
-            uv_version::version(),
-            &marker_environment(),
-            [],
-        )
-        .expect("uv can use its bundled backend for uv_build 0.13 requirements");
     }
 
     #[test]
