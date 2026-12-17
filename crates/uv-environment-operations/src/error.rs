@@ -220,6 +220,7 @@ impl From<EnvironmentError> for UvError {
             EnvironmentError::Resolve(error) => Self::from(*error),
             EnvironmentError::Install(error) => Self::from(*error),
             EnvironmentError::ClientBuild(error) => Self::from(error),
+            EnvironmentError::IndexCredentials(_) => Self::user(error),
             EnvironmentError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
             }
@@ -242,7 +243,6 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::DependencyGroup(..)
             | EnvironmentError::Client(..)
             | EnvironmentError::Credentials(..)
-            | EnvironmentError::IndexCredentials(..)
             | EnvironmentError::IndexUrl(..)
             | EnvironmentError::Python(..)
             | EnvironmentError::PythonSelection(..)

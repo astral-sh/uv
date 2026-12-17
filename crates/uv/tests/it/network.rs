@@ -392,6 +392,57 @@ async fn invalid_ssl_cert_dir_warns_default_roots_are_disabled() {
     ");
 }
 
+/// Locking reads project index credentials before building the registry client.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[test]
+fn invalid_index_credentials_lock() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(
+        context.temp_dir.path(),
+        "project",
+        indoc! {r#"
+            [[tool.uv.index]]
+            url = "https://user:%FF@example.com/simple"
+        "#},
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
+}
+
+/// Frozen sync reads project index credentials without running the lock operation.
+#[cfg(all(feature = "test-python", feature = "test-universal"))]
+#[test]
+fn invalid_index_credentials_sync() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    make_project(context.temp_dir.path(), "project", "")?;
+    context.lock().arg("--offline").assert().success();
+
+    make_project(
+        context.temp_dir.path(),
+        "project",
+        indoc! {r#"
+            [[tool.uv.index]]
+            url = "https://user:%FF@example.com/simple"
+        "#},
+    )?;
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
+}
+
 /// Check the simple index error message when the server returns HTTP status 500, a retryable error.
 #[tokio::test]
 async fn simple_http_500() {

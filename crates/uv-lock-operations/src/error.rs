@@ -278,6 +278,7 @@ impl From<LockError> for UvError {
             | LockError::LockFormat(..)
             | LockError::MissingLockfile(..)
             | LockError::MissingScriptLockfile(..)
+            | LockError::IndexCredentials(_)
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
             LockError::Resolve(error) => Self::from(*error),
             LockError::ClientBuild(error) => Self::from(error),
@@ -295,7 +296,6 @@ impl From<LockError> for UvError {
             | LockError::Lowering(_)
             | LockError::Metadata(_)
             | LockError::ExtraBuildRequires(_)
-            | LockError::IndexCredentials(_)
             | LockError::IndexUrl(_)
             | LockError::Lock(_)
             | LockError::Tags(_)
