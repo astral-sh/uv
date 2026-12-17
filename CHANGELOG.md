@@ -215,12 +215,22 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 ### Performance
 
 - Avoid downloading or building unnamed requirements excluded by their environment markers ([astral-sh/uv#23967](https://github.com/astral-sh/uv/pull/23967))
+- Avoid redundant hardlinks when reusing a cached wheel archive ([astral-sh/uv#24015](https://github.com/astral-sh/uv/pull/24015))
+- Speed up installation of wheels with many files in their `.data` directory ([astral-sh/uv#24012](https://github.com/astral-sh/uv/pull/24012))
+- Speed up validation of wheel `RECORD` entries ([astral-sh/uv#24011](https://github.com/astral-sh/uv/pull/24011))
+- Speed up wheel extraction by reusing buffers across ZIP entries ([astral-sh/uv#24013](https://github.com/astral-sh/uv/pull/24013), [astral-sh/uv#24016](https://github.com/astral-sh/uv/pull/24016))
 
 ### Bug fixes
 
+- Avoid reusing a cached wheel archive if a partial cache restore left it without a `RECORD` file ([astral-sh/uv#24005](https://github.com/astral-sh/uv/pull/24005))
+- Avoid spurious warnings in `uv build` for compatible `uv_build` version ranges ([astral-sh/uv#24003](https://github.com/astral-sh/uv/pull/24003))
+- Emit `--only-binary :all:` before per-package `--no-binary` exceptions in `uv pip compile --emit-build-options` ([astral-sh/uv#24009](https://github.com/astral-sh/uv/pull/24009))
 - Evaluate markers correctly when `platform_release` is unknown for a targeted macOS environment ([astral-sh/uv#23965](https://github.com/astral-sh/uv/pull/23965))
 - Fall back to GitHub when a managed CPython download from the default Astral mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
+- Preserve executable permissions when caching wheels with otherwise identical contents ([astral-sh/uv#24014](https://github.com/astral-sh/uv/pull/24014))
+- Prevent wheel metadata from corrupting the shared file cache on case-insensitive filesystems ([astral-sh/uv#24010](https://github.com/astral-sh/uv/pull/24010))
 - Retry timeouts while streaming wheel metadata ([astral-sh/uv#23992](https://github.com/astral-sh/uv/pull/23992))
+- Use exit code `1` consistently when the system certificate store has no usable roots or index credentials are malformed ([astral-sh/uv#23997](https://github.com/astral-sh/uv/pull/23997))
 
 ## 0.13.17
 
