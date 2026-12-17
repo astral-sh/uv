@@ -156,15 +156,18 @@ impl EnvVars {
     #[attr_added_in("0.1.32")]
     pub const UV_BREAK_SYSTEM_PACKAGES: &'static str = "UV_BREAK_SYSTEM_PACKAGES";
 
-    /// Equivalent to the `--system-certs` command-line argument. If set to `true`, uv will
-    /// load TLS certificates from the platform's native certificate store instead of the
-    /// bundled Mozilla root certificates.
+    /// Equivalent to the `--system-certs` command-line argument. Set to `1` to use the system
+    /// certificate store or `0` to use the bundled Mozilla roots.
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
 
     /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
     /// system store or `bundled` to use the bundled Mozilla roots. Both `webpki` and `mozilla`
     /// are aliases for `bundled`.
+    ///
+    /// On macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled
+    /// Mozilla roots by default. A future release will prefer the system store on Linux.
+    /// To try the new default, enable the `system-certs-default` preview feature.
     ///
     /// To trust both stores, set `UV_TLS_CA_STORE=system,bundled`. Use this combination with
     /// caution, as it can restore trust in roots removed from the system store.

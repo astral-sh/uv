@@ -223,7 +223,7 @@ impl Default for BaseClientBuilder<'_> {
             keyring: KeyringProviderType::default(),
             preview: Preview::default(),
             allow_insecure_host: vec![],
-            tls_ca_stores: TlsCaStores::Bundled,
+            tls_ca_stores: TlsCaStores::platform_default(Preview::default()),
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
@@ -579,14 +579,13 @@ impl<'a> BaseClientBuilder<'a> {
             let _ = write!(user_agent_string, " {output}");
         }
 
-        let custom_certs = self
-            .custom_certificates
-            .as_ref()
-            .map(Certificates::to_reqwest_certs);
-        let certificate_source = if custom_certs.is_some() {
-            CertificateSource::Custom
+        let (certificate_source, custom_certs) = if let Some(custom) = &self.custom_certificates {
+            (CertificateSource::Custom, Some(custom.to_reqwest_certs()))
+        } else if self.is_offline() {
+            // An empty override lets offline clients read the cache without loading a CA store.
+            (CertificateSource::Offline, Some(Vec::new()))
         } else {
-            CertificateSource::Stores(self.tls_ca_stores)
+            (CertificateSource::Stores(self.tls_ca_stores), None)
         };
 
         // Create a secure client that validates certificates.
@@ -805,6 +804,17 @@ pub enum TlsCaStores {
 }
 
 impl TlsCaStores {
+    /// Choose the default store when the user has not selected one.
+    pub fn platform_default(preview: Preview) -> Self {
+        if cfg!(any(target_os = "macos", windows))
+            || (cfg!(target_os = "linux") && preview.is_enabled(PreviewFeature::SystemCertsDefault))
+        {
+            Self::System
+        } else {
+            Self::Bundled
+        }
+    }
+
     /// The `system-certs` setting selects exactly one store.
     pub const fn from_system_certs(system_certs: bool) -> Self {
         if system_certs {
@@ -819,6 +829,8 @@ impl TlsCaStores {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CertificateSource {
     Stores(TlsCaStores),
+    /// Offline clients do not load a CA store.
+    Offline,
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.

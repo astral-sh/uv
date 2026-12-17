@@ -20,7 +20,11 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
-        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        // `--show-settings` includes the CA store for every command. Pin the system store
+        // to match the default on macOS and Windows and keep `--preview` from changing
+        // unrelated snapshots on Linux. Tests of the default or a configured store remove
+        // this override.
+        .env(EnvVars::UV_SYSTEM_CERTS, "1")
         .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
@@ -53,7 +57,7 @@ fn show_settings_returns_before_running_commands() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -192,7 +196,7 @@ fn pip_compile_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -409,7 +413,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -607,7 +611,7 @@ fn pip_install_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -805,7 +809,7 @@ fn lock_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -939,7 +943,7 @@ fn version_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -1088,7 +1092,7 @@ fn tool_install_baseline() {
             offline: Disabled,
             certificates: CertificateSettings {
                 custom: [CERTIFICATES],
-                stores: Bundled,
+                stores: System,
             },
             http_proxy: None,
             https_proxy: None,
@@ -4160,6 +4164,7 @@ fn preview_features() {
     +            ProxyIndex,
     +            PypiAttestations,
     +            LocalDateExcludeNewer,
+    +            SystemCertsDefault,
     +        ],
          },
          python_preference: Managed,
@@ -5152,6 +5157,8 @@ fn native_tls_config_is_unknown() -> anyhow::Result<()> {
 )]
 fn system_certs_env_overrides_config() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str("system-certs = true\n")?;
 
     let baseline = capture_uv_snapshot!(
         context.filters(),
@@ -5160,18 +5167,15 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
             .env_remove(EnvVars::UV_SYSTEM_CERTS)
     );
 
-    let config = context.temp_dir.child("uv.toml");
-    config.write_str("system-certs = true\n")?;
-
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
         .args(["cache", "dir", "--show-settings"])
-        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+        .env(EnvVars::UV_SYSTEM_CERTS, "0"), @"
     ...
              offline: Disabled,
              certificates: CertificateSettings {
                  custom: [CERTIFICATES],
-    -            stores: Bundled,
-    +            stores: System,
+    -            stores: System,
+    +            stores: Bundled,
              },
              http_proxy: None,
              https_proxy: None,
@@ -5179,17 +5183,132 @@ fn system_certs_env_overrides_config() -> anyhow::Result<()> {
     "
     );
 
-    assert_eq!(
-        baseline,
-        capture_uv_snapshot!(
-            context.filters(),
-            add_shared_args(context.command())
-                .args(["cache", "dir", "--show-settings"])
-                .env(EnvVars::UV_SYSTEM_CERTS, "0")
-        )
+    Ok(())
+}
+
+#[test]
+fn system_certs_platform_default() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows)) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg(expected)
     );
 
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"]), @"");
+}
+
+#[test]
+fn system_certs_default_preview_feature() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .arg(expected)
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+
+    // The global preview state does not include features from `uv.toml` until settings are resolved.
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("preview-features = [\"system-certs-default\"]\n")?;
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+
+    let bundled = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .args(["--tls-ca-store", "bundled"])
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &bundled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env(EnvVars::UV_SYSTEM_CERTS, "false"),
+        @""
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("system-certs = false\n")?;
+    diff_uv_snapshot!(
+        context.filters(),
+        &bundled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
     Ok(())
+}
+
+/// With all previews enabled, Linux uses the same default store as macOS and Windows.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn system_certs_all_previews() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--preview")
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--preview")
+        .arg("--no-system-certs"), @"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: Bundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
 }
 
 #[test]
@@ -5197,7 +5316,9 @@ fn tls_ca_store() {
     let context = uv_test::test_context_with_versions!(&[]);
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.command()).args(["cache", "dir", "--show-settings"])
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--tls-ca-store", "bundled"])
     );
 
     let both = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
@@ -5231,7 +5352,7 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
     let baseline = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
+        add_shared_args(context.version()).args(["--show-settings", "--no-system-certs"])
     );
 
     let config = context.temp_dir.child("uv.toml");
@@ -5241,7 +5362,8 @@ fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
     "#})?;
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
              offline: Disabled,
              certificates: CertificateSettings {
@@ -5281,7 +5403,8 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
     let user_config = context.user_config_dir.child("uv").child("uv.toml");
     user_config.write_str(r#"tls-ca-store = ["mozilla", "system"]"#)?;
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
              offline: Disabled,
              certificates: CertificateSettings {
@@ -5300,14 +5423,16 @@ fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
         tls-ca-store = "system"
     "#})?;
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
-        .arg("--show-settings"), @"");
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"");
 
     project_config.write_str(indoc::indoc! {r"
         [tool.uv]
         system-certs = true
     "})?;
     diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
-        .arg("--show-settings"), @"");
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"");
 
     Ok(())
 }
@@ -5321,7 +5446,7 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
     let bundled = capture_uv_snapshot!(
         context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
+        add_shared_args(context.version()).args(["--show-settings", "--no-system-certs"])
     );
 
     let project = context.temp_dir.child("uv.toml");
@@ -5332,7 +5457,8 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     user.write_str(r#"tls-ca-store = "webpki""#)?;
 
     let project_selection = diff_uv_snapshot!(context.filters(), &bundled, add_shared_args(context.version())
-        .arg("--show-settings"), @r#"
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @r#"
     ...
              offline: Disabled,
              certificates: CertificateSettings {
@@ -5349,6 +5475,7 @@ fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
     let mut command = add_shared_args(context.version());
     command
         .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
         .env(EnvVars::XDG_CONFIG_DIRS, system_dir.path())
         .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
     diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
