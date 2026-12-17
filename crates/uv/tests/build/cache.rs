@@ -868,6 +868,44 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
+/// A new wheel URL needs a fresh extraction, but a complete archive with the same
+/// digest can be reused without repopulating missing objects in the file store.
+#[test]
+fn reuse_archive_without_relinking_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
+    ");
+
+    context.reset_venv();
+    fs_err::remove_dir_all(context.cache_bucket(CacheBucket::Files).path())?;
+
+    let mirror = context
+        .temp_dir
+        .child("mirror/binary_payload-0.1.0-py3-none-any.whl");
+    mirror.write_binary(&context.read_bytes(&wheel))?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(mirror.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + binary-payload==0.1.0 (from file://[TEMP_DIR]/mirror/binary_payload-0.1.0-py3-none-any.whl)
+    ");
+    assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    assert_eq!(
+        context.read_bytes(context.site_packages().join("binary_payload/native.so")),
+        BINARY_PAYLOAD_CONTENTS
+    );
+    Ok(())
+}
+
 /// Installing the same wheel from another path forces a fresh extraction. If the cached
 /// archive is missing `RECORD`, use that extraction and leave the shared archive alone.
 #[test]
