@@ -89,8 +89,8 @@ impl ClientBuildError {
     /// Return whether this is an expected user-facing failure.
     pub fn is_user_failure(&self) -> bool {
         match self {
-            Self::Credentials(_) | Self::IndexCredentials(_) => true,
-            Self::Reqwest(_) | Self::SystemCertificates(_) => false,
+            Self::SystemCertificates(_) | Self::Credentials(_) | Self::IndexCredentials(_) => true,
+            Self::Reqwest(_) => false,
         }
     }
 }

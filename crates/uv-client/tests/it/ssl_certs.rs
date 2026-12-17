@@ -986,6 +986,7 @@ async fn test_empty_system_certs_hint() -> Result<()> {
         let error = builder
             .build()
             .expect_err("system trust requires usable system roots");
+        assert!(error.is_user_failure());
 
         let Some(cause) = error
             .source()
