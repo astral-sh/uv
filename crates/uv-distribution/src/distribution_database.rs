@@ -1631,12 +1631,12 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         cache
             .persist_with_id(temp_dir, target, id, |archive| {
-                // A partial cache restore can leave just the directories. Check for the wheel's
-                // required metadata before discarding the fresh extraction.
+                // A partial cache restore can leave just the directories. We create `RECORD`
+                // if the wheel omits it, so its absence means the cached archive is incomplete.
                 tree.directories()
                     .map(Path::new)
                     .find(|dir| dir.extension().is_some_and(|ext| ext == "dist-info"))
-                    .is_some_and(|dir| archive.join(dir).join("WHEEL").is_file())
+                    .is_some_and(|dir| archive.join(dir).join("RECORD").is_file())
             })
             .await
             .map_err(Error::CacheWrite)

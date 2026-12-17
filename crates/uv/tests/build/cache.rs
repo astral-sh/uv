@@ -868,10 +868,10 @@ async fn all_files_except_record_use_archive_file_store_streaming_concurrent() -
     Ok(())
 }
 
-/// A cache restore can leave an archive directory without its WHEEL file. Installing the same
-/// wheel from another path should use the fresh extraction and leave the shared archive alone.
+/// Installing the same wheel from another path forces a fresh extraction. If the cached
+/// archive is missing `RECORD`, use that extraction and leave the shared archive alone.
 #[test]
-fn skip_archive_missing_wheel_metadata() -> Result<()> {
+fn skip_archive_missing_record() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = binary_payload_wheel(&context)?;
     uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
@@ -889,9 +889,8 @@ fn skip_archive_missing_wheel_metadata() -> Result<()> {
         .transpose()?
         .context("missing cached archive")?
         .path();
-    let metadata = "binary_payload-0.1.0.dist-info/WHEEL";
-    let contents = context.read_bytes(archive.join(metadata));
-    fs_err::remove_file(archive.join(metadata))?;
+    let record = "binary_payload-0.1.0.dist-info/RECORD";
+    fs_err::remove_file(archive.join(record))?;
 
     let mirror = context
         .temp_dir
@@ -905,12 +904,13 @@ fn skip_archive_missing_wheel_metadata() -> Result<()> {
     Installed 1 package in [TIME]
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/mirror/binary_payload-0.1.0-py3-none-any.whl)
     ");
-    assert_eq!(
-        context.read_bytes(context.site_packages().join(metadata)),
-        contents
+    assert!(context.site_packages().join(record).is_file());
+    assert!(
+        archive
+            .join("binary_payload-0.1.0.dist-info/WHEEL")
+            .is_file()
     );
-    assert!(archive.join("binary_payload/native.so").is_file());
-    assert!(!archive.join(metadata).exists());
+    assert!(!archive.join(record).exists());
     Ok(())
 }
 
