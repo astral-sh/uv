@@ -18,8 +18,8 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    BufferedEntry, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -30,13 +30,6 @@ struct ExtractionJob<'a> {
     lookup: Option<&'a FileLookup<'a>>,
     archive: ZipFileReader<AllowStdIo<CloneableSeekableReader>>,
     buffer: Vec<u8>,
-}
-
-/// A successfully extracted file, or an explicit directory that can affect the digest.
-enum ExtractedEntry {
-    Unhashed(UnhashedFile),
-    Hashed(HashedFile),
-    Directory(SanitizedArchivePath),
 }
 
 /// Unzip a `.zip` archive into the target directory.
@@ -102,7 +95,9 @@ fn unzip_inner(
     if !hash_contents {
         let files = extracted
             .filter_map(|result| match result {
-                Ok(Some(ExtractedEntry::Unhashed(file))) => Some(Ok(file)),
+                Ok(Some(ExtractedEntry::Unhashed(path, size))) => {
+                    Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
+                }
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
                 Ok(Some(ExtractedEntry::Hashed(_))) => unreachable!("hashing is disabled"),
                 Err(err) => Some(Err(err)),
@@ -120,7 +115,7 @@ fn unzip_inner(
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
-            ExtractedEntry::Unhashed(_) => unreachable!("hashing is enabled"),
+            ExtractedEntry::Unhashed(..) => unreachable!("hashing is enabled"),
             ExtractedEntry::Hashed(file) => hashed_files.push(file),
             ExtractedEntry::Directory(path) => {
                 digest_directories.insert(path);
@@ -271,8 +266,8 @@ fn extract_file_entry(
         let file = buffered.extract(enclosed_name, path, executable)?;
         // Cached permissions match the object key. Never chmod a shared inode.
         #[cfg(unix)]
-        if !file.is_linked() {
-            preserve_executable_bit(path, entry.unix_permissions())?;
+        if executable && !file.is_linked() {
+            super::make_executable(path)?;
         }
         return Ok(ExtractedEntry::Hashed(file));
     }
@@ -307,12 +302,14 @@ fn extract_file_entry(
         job.skip_validation,
     )?;
     #[cfg(unix)]
-    preserve_executable_bit(path, entry.unix_permissions())?;
+    if executable {
+        super::make_executable(path)?;
+    }
 
     Ok(if let Some(digest) = digest {
         ExtractedEntry::Hashed(HashedFile::new(enclosed_name, size, digest, executable))
     } else {
-        ExtractedEntry::Unhashed(UnhashedFile::new(enclosed_name.into_path_buf(), size))
+        ExtractedEntry::Unhashed(enclosed_name, size)
     })
 }
 
@@ -355,30 +352,6 @@ fn validate_file_entry(
     }
 
     Ok(())
-}
-
-#[cfg(unix)]
-/// Preserve executable permissions according to pip's wheel extraction behavior.
-fn preserve_executable_bit(path: &Path, unix_permissions: Option<u16>) -> Result<(), Error> {
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(mode) = unix_permissions else {
-        return Ok(());
-    };
-
-    // https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
-    if mode & 0o111 == 0 {
-        return Ok(());
-    }
-
-    let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
-    if permissions.mode() & 0o111 == 0o111 {
-        return Ok(());
-    }
-
-    fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
-        .map_err(Error::Io)
 }
 
 /// Return an error for a poisoned directory memoization lock.

@@ -1,6 +1,6 @@
 //! Content-addressed identities for extracted wheel archives.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::{DirhashError, DirhashTree};
@@ -116,6 +116,50 @@ impl HashedFile {
         self.linked
     }
 
+    /// Apply the metadata from the central directory before changing any permissions.
+    pub(crate) fn finish_streamed(
+        mut self,
+        target: &Path,
+        path: &SanitizedArchivePath,
+        executable: bool,
+        buffer: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        // A different central path is only accepted with validation (and linking) disabled.
+        if self.path != *path {
+            debug_assert!(!self.linked);
+            return Ok(Self::new(path.clone(), self.size, self.digest, executable));
+        }
+        if executable && !self.executable {
+            self.make_private(target, buffer)?;
+            self.executable = true;
+        }
+        Ok(self)
+    }
+
+    /// Break a tentative hardlink before changing its mode or writing to a file fork.
+    pub(crate) fn make_private(&mut self, target: &Path, buffer: &mut Vec<u8>) -> io::Result<()> {
+        if !self.linked {
+            return Ok(());
+        }
+        let path = target.join(self.path());
+        // The copy may be published under a different key. Verify it against the
+        // bytes from the ZIP and bound the read even if the shared file grew.
+        buffer.clear();
+        fs_err::File::open(&path)?
+            .take(self.size + 1)
+            .read_to_end(buffer)?;
+        if buffer.len() as u64 != self.size || blake3::hash(buffer) != self.digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cached wheel file changed during extraction",
+            ));
+        }
+        fs_err::remove_file(&path)?;
+        write_new(&path, buffer)?;
+        self.linked = false;
+        Ok(())
+    }
+
     /// Return whether the archive marks this file executable, or it is a Windows executable.
     pub fn is_executable(&self) -> bool {
         self.executable
@@ -135,6 +179,31 @@ impl HashedFile {
     /// Return the size of the extracted file in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+}
+
+/// A successfully extracted file, or an explicit directory that can affect the digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExtractedEntry {
+    Unhashed(SanitizedArchivePath, u64),
+    Hashed(HashedFile),
+    Directory(SanitizedArchivePath),
+}
+
+impl ExtractedEntry {
+    pub(crate) fn path(&self) -> &SanitizedArchivePath {
+        match self {
+            Self::Unhashed(path, _) | Self::Directory(path) => path,
+            Self::Hashed(file) => &file.path,
+        }
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Unhashed(_, size) => *size,
+            Self::Hashed(file) => file.size(),
+            Self::Directory(_) => 0,
+        }
     }
 }
 
@@ -195,6 +264,24 @@ impl<'a> BufferedEntry<'a> {
         }
         Ok(file)
     }
+}
+
+/// Set all executable bits on a private file, as pip does for wheel entries.
+/// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
+#[cfg(unix)]
+pub(crate) fn make_executable(path: &Path) -> Result<(), crate::Error> {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs_err::metadata(path)
+        .map_err(crate::Error::Io)?
+        .permissions();
+    if permissions.mode() & 0o111 == 0o111 {
+        return Ok(());
+    }
+
+    fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
+        .map_err(crate::Error::Io)
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {

@@ -1,0 +1,217 @@
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_zip::base::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
+
+use super::unzip_and_hash;
+use crate::Error;
+
+/// Both entries initially share an inode. Only the executable entry should be
+/// detached when its permissions arrive in the central directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_executable_before_chmod() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for (name, mode) in [("pkg/data", 0o644), ("pkg/script", 0o755)] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, b"shared").await?;
+    }
+    let bytes = writer.close().await?;
+    let (source, files, original) =
+        unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    let data = files
+        .iter()
+        .find(|file| file.path() == Path::new("pkg/data"))
+        .expect("missing data file");
+    let digest = data.object_digest_hex();
+    let object = source.path().join(data.path());
+    let links = Arc::new(AtomicUsize::new(0));
+    let (target, files, tree) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let object = object.clone();
+        let links = Arc::clone(&links);
+        Some(Box::new(move |file| {
+            assert!(!file.is_executable());
+            assert_eq!(file.object_digest_hex(), digest);
+
+            links.fetch_add(1, Ordering::Relaxed);
+            Some(object.clone())
+        }))
+    })
+    .await?;
+
+    assert_eq!(links.load(Ordering::Relaxed), 2);
+    assert_eq!(tree.hash(), original.hash());
+    let cached = fs_err::metadata(&object)?;
+    assert_eq!(cached.mode() & 0o111, 0);
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let executable = file.path() == Path::new("pkg/script");
+        let path = target.path().join(file.path());
+        let metadata = fs_err::metadata(&path)?;
+        assert_eq!(file.is_executable(), executable);
+        assert_eq!(file.is_linked(), !executable);
+        assert_eq!(metadata.ino() == cached.ino(), !executable);
+        assert_eq!(metadata.mode() & 0o111, if executable { 0o111 } else { 0 });
+        assert_eq!(fs_err::read(path)?, b"shared");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn validate_crc_before_linking() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let entry = ZipEntryBuilder::new("pkg/file".into(), Compression::Stored);
+    writer.write_entry_whole(entry, b"payload").await?;
+    let mut bytes = writer.close().await?;
+    let start = bytes
+        .windows(7)
+        .position(|w| w == b"payload")
+        .expect("missing stored payload");
+    bytes[start] ^= 1;
+
+    let result = unzip_and_hash(
+        bytes.as_slice(),
+        tempfile::tempdir()?,
+        Some(Box::new(|_| {
+            panic!("attempted to link an entry with an invalid CRC")
+        })),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::BadCrc32 { .. })));
+    Ok(())
+}
+
+/// A late alternate stream must not write through even an earlier cache hit.
+#[tokio::test]
+async fn late_stream_detaches_links() -> anyhow::Result<()> {
+    // Some filesystems reject colons. Check before extraction so an error
+    // from the worker or the link callback always fails the test.
+    let probe = tempfile::tempdir()?;
+    fs_err::write(probe.path().join("file"), b"payload")?;
+    if fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(probe.path().join("file:side"))
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for name in ["pkg/file", "pkg/file:side", "pkg/last"] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"payload").await?;
+    }
+    let bytes = writer.close().await?;
+    let cache = tempfile::tempdir()?;
+    let object = cache.path().join("object");
+    fs_err::write(&object, b"payload")?;
+    let links = Arc::new(AtomicUsize::new(0));
+    let result = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let links = Arc::clone(&links);
+        let object = object.clone();
+        Some(Box::new(move |file| {
+            assert_eq!(file.path(), Path::new("pkg/file"));
+
+            links.fetch_add(1, Ordering::Relaxed);
+            Some(object.clone())
+        }))
+    })
+    .await;
+    assert_eq!(links.load(Ordering::Relaxed), 1);
+    assert!(fs_err::File::open(cache.path().join("object:side")).is_err());
+    let (dir, files, _) = result?;
+    assert!(files.iter().all(|file| !file.is_linked()));
+    fs_err::write(dir.path().join("pkg/file"), b"private")?;
+    assert_eq!(fs_err::read(object)?, b"payload");
+    Ok(())
+}
+
+/// On a case-insensitive filesystem both entries refer to the same file.
+/// The second header must not make a cached object executable.
+#[tokio::test]
+async fn reject_alias_of_linked_file() -> anyhow::Result<()> {
+    let cache = tempfile::tempdir()?;
+    let object = cache.path().join("object");
+    fs_err::write(&object, b"payload")?;
+    if !cache.path().join("OBJECT").exists() {
+        return Ok(());
+    }
+
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for (name, mode) in [("pkg/name", 0o644), ("pkg/NAME", 0o755)] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, b"payload").await?;
+    }
+    let bytes = writer.close().await?;
+    let result = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let object = object.clone();
+        Some(Box::new(move |_| Some(object.clone())))
+    })
+    .await;
+    assert!(matches!(result, Err(Error::DuplicateOutputPath { .. })));
+    #[cfg(unix)]
+    assert_eq!(fs_err::metadata(&object)?.mode() & 0o111, 0);
+    assert_eq!(fs_err::read(object)?, b"payload");
+    Ok(())
+}
+
+/// A changed shared object must never be republished under the executable key.
+#[tokio::test]
+async fn reject_changed_object_before_detaching() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let entry =
+        ZipEntryBuilder::new("pkg/script".into(), Compression::Stored).unix_permissions(0o755);
+    writer.write_entry_whole(entry, b"original").await?;
+    let bytes = writer.close().await?;
+
+    let cache = tempfile::tempdir()?;
+    let object = cache.path().join("object");
+    fs_err::write(&object, b"modified")?;
+    let source = object.clone();
+    let result = unzip_and_hash(
+        bytes.as_slice(),
+        tempfile::tempdir()?,
+        Some(Box::new(move |_| Some(source.clone()))),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData));
+    assert_eq!(fs_err::read(&object)?, b"modified");
+    #[cfg(unix)]
+    assert_eq!(fs_err::metadata(&object)?.mode() & 0o111, 0);
+    Ok(())
+}
+
+/// A central name that differs from the local spelling still needs validation.
+#[tokio::test]
+async fn validate_central_name() -> anyhow::Result<()> {
+    let name = "pkg/./a";
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+    writer.write_entry_whole(entry, b"payload").await?;
+    let mut bytes = writer.close().await?;
+    let offset = bytes
+        .windows(name.len())
+        .rposition(|window| window == name.as_bytes())
+        .expect("missing central filename");
+
+    bytes[offset..offset + name.len()].copy_from_slice(b"pkg///a");
+    let (dir, _, _) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    assert_eq!(fs_err::read(dir.path().join("pkg/a"))?, b"payload");
+
+    bytes[offset..offset + name.len()].copy_from_slice(b"pkg/./b");
+    let result = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await;
+    assert!(matches!(result, Err(Error::ConflictingPaths { .. })));
+
+    bytes[offset..offset + name.len()].copy_from_slice(b"../file");
+    let result = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await;
+    assert!(matches!(
+        result,
+        Err(Error::MissingCentralDirectoryEntry { .. })
+    ));
+    Ok(())
+}

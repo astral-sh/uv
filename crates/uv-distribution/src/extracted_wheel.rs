@@ -56,9 +56,10 @@ impl WheelExtractor {
     where
         R: AsyncRead + Unpin,
     {
-        if self.objects.is_some() {
+        if let Some(objects) = self.objects {
             let (temp_dir, files, tree) =
-                uv_extract::stream::unzip_and_hash(reader, self.temp_dir).await?;
+                uv_extract::stream::unzip_and_hash(reader, self.temp_dir, file_lookup(objects))
+                    .await?;
             Ok(ExtractedWheel {
                 temp_dir,
                 files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
