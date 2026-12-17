@@ -507,7 +507,7 @@ impl PublishSendError {
 /// Given a list of paths (which may contain globs), unroll them into
 /// a flat, unique list of files. Files are returned in a stable
 /// but unspecified order.
-fn unroll_paths(paths: Vec<String>) -> Result<Vec<PathBuf>, PublishError> {
+fn unroll_paths(paths: impl IntoIterator<Item = String>) -> Result<Vec<PathBuf>, PublishError> {
     let mut files = BTreeSet::default();
     for path in paths {
         for file in glob(&path).map_err(|err| PublishError::Pattern(path.clone(), err))? {
@@ -769,7 +769,7 @@ impl<'a> PublishSession<'a> {
     /// This only collects paths. Hashing and content validation happen in [`Self::upload`]
     /// or [`Self::dry_run`], after the caller has checked whether the file can be skipped.
     pub fn prepare(
-        paths: Vec<String>,
+        paths: impl IntoIterator<Item = String>,
         no_attestations: bool,
     ) -> Result<Vec<PreparedDistribution>, PublishError> {
         let mut distributions = group_files(unroll_paths(paths)?, no_attestations);

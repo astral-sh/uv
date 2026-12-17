@@ -32,7 +32,7 @@ use crate::reporters::PublishReporter;
 
 /// Publish distributions to a package index.
 pub async fn publish(
-    paths: Vec<String>,
+    paths: impl IntoIterator<Item = String>,
     publish_url: SafeUrl,
     trusted_publishing: TrustedPublishing,
     keyring_provider: KeyringProviderType,
