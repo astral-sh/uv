@@ -7,6 +7,7 @@ use assert_fs::fixture::PathChild;
 use assert_fs::fixture::PathCreateDir;
 use indoc::indoc;
 
+use uv_static::EnvVars;
 use uv_test::uv_snapshot;
 
 #[test]
@@ -17,6 +18,28 @@ fn no_package() {
     exit_code: 0 (success)
     "
     );
+}
+
+#[test]
+fn invalid_no_build() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.pip_tree().env(EnvVars::UV_NO_BUILD, "invalid"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_NO_BUILD` with invalid value `invalid`: expected a boolish value
+    ");
+}
+
+#[test]
+fn invalid_no_binary() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.pip_tree().env(EnvVars::UV_NO_BINARY, "invalid"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_NO_BINARY` with invalid value `invalid`: expected a boolish value
+    ");
 }
 
 #[test]

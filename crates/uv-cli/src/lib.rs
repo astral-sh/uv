@@ -6768,7 +6768,7 @@ pub struct PipBuildOptionsArgs {
     /// Multiple packages may be provided. Disable binaries for all packages with `:all:`. Clear
     /// previously specified packages with `:none:`.
     #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    no_binary: Vec<PackageNameSpecifier>,
+    no_binary: Option<Vec<PackageNameSpecifier>>,
 
     /// Only use pre-built wheels; don't build source distributions.
     ///
@@ -6780,7 +6780,7 @@ pub struct PipBuildOptionsArgs {
     /// Multiple packages may be provided. Require wheels for all packages with `:all:`. Clear
     /// previously specified packages with `:none:`.
     #[arg(long, value_delimiter = ',', conflicts_with = "no_build")]
-    only_binary: Vec<PackageNameSpecifier>,
+    only_binary: Option<Vec<PackageNameSpecifier>>,
 }
 
 #[derive(Args)]
