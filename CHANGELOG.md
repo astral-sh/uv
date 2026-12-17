@@ -58,7 +58,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   If you encounter this error, we recommend upgrading uv to a version that supports the newer revision and using a consistent version of uv across your team and CI.
 
-  You can explicitly allow a downgrade by passing `--refresh`, e.g., `uv lock --refresh`. The next time a newer version of uv writes the lockfile, it will raise the revision again.
+  You opt out of this behavior by passing `--refresh`, e.g., `uv lock --refresh`. However, the next time a newer version of uv writes the lockfile, it will raise the revision again.
 
 - **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
