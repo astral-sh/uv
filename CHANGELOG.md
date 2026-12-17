@@ -140,7 +140,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 - **Remove the legacy tar backend** ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
 
-  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use `astral-tokio-tar` after we switched to `tar-codec` by default in [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv always uses `tar-codec` and ignores `UV_LEGACY_TAR_BACKEND`. The new backend improves performance and rejects some archives that tools interpret differently.
+  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use [`astral-tokio-tar`](https://github.com/astral-sh/tokio-tar) instead of [`tar-codec`](https://github.com/astral-sh/astral-codec/tree/main/crates/tar-codec), the default since [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv ignores `UV_LEGACY_TAR_BACKEND` and always uses `tar-codec`, which applies stricter validation when reading archives.
 
   You can no longer opt out of using `tar-codec`. If uv rejects a source distribution that worked with the legacy backend, please [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
