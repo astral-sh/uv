@@ -80,6 +80,17 @@ fn unzip_inner(
     if hash_contents {
         validate_unique_output_paths(archive.file().entries())?;
     }
+    // On NTFS, creating `file:stream` can modify `file` even with exclusive creation.
+    // Keep the whole wheel private during extraction if it may contain such entries.
+    #[cfg(windows)]
+    let link = link.filter(|_| {
+        archive.file().entries().iter().all(|entry| {
+            entry
+                .filename()
+                .as_str()
+                .is_ok_and(|name| !name.contains(':'))
+        })
+    });
 
     let directories = Mutex::new(FxHashSet::default());
     let skip_validation = insecure_no_validate();
@@ -545,6 +556,26 @@ mod tests {
         });
         assert!(matches!(result, Err(Error::BadCrc32 { .. })));
         assert!(!called.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    /// An alternate stream must disable linking even for the base file.
+    #[cfg(windows)]
+    #[test]
+    fn alternate_stream_disables_linking() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wheel = dir.path().join("wheel.zip");
+        let mut writer = ZipFileWriter::new(Vec::new());
+        for name in ["pkg/file", "pkg/file:stream"] {
+            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+            block_on(writer.write_entry_whole(entry, b"payload"))?;
+        }
+        fs_err::write(&wheel, block_on(writer.close())?)?;
+
+        // Some filesystems reject the stream. Either way, no entry may be linked.
+        let _ = unzip_and_hash_with_links(fs_err::File::open(&wheel)?, dir.path(), &|_, _| {
+            panic!("attempted to link an entry in a wheel with an alternate stream")
+        });
         Ok(())
     }
 }
