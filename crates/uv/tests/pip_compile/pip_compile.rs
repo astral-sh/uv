@@ -7743,6 +7743,126 @@ fn emit_build_options() -> Result<()> {
     Ok(())
 }
 
+/// pip reads top-level constraints first, so their resets apply before the requirements.
+#[test]
+fn emit_build_options_constraints_before_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context
+        .temp_dir
+        .child("constraints.in")
+        .write_str(indoc! {"
+        --only-binary :none:
+        --no-binary a
+    "})?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        --only-binary a
+        --no-binary :none:
+        a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .args(["--constraint", "constraints.in"])
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary a
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A later input can reset both lists and then add new package names.
+#[test]
+fn emit_build_options_resets_across_inputs() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("first.in").write_str(indoc! {"
+        --no-binary :all:
+        --no-binary a
+        --only-binary old
+        a
+    "})?;
+    context.temp_dir.child("second.in").write_str(indoc! {"
+        --no-binary :none:
+        --only-binary :none:
+        --only-binary new
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .args(["first.in", "second.in"])
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary new
+
+    a==1.0.0
+        # via -r first.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A reset in an included file clears earlier entries in its parent, and vice versa.
+#[test]
+fn emit_build_options_resets_across_includes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        --only-binary parent
+        -r child.in
+        --no-binary :none:
+        a
+    "})?;
+    context.temp_dir.child("child.in").write_str(indoc! {"
+        --only-binary :none:
+        --only-binary child
+        --no-binary :all:
+        --no-binary a
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary child
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Package lists accumulate across sources until `:none:` starts a new list.
 #[test]
 fn emit_build_options_from_environment() -> Result<()> {

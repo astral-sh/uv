@@ -7,7 +7,7 @@ use uv_normalize::PackageName;
 /// A specifier used for (e.g.) pip's `--no-binary` flag.
 ///
 /// This is a superset of the package name format, allowing for special values `:all:` and `:none:`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageNameSpecifier {
     All,
     None,

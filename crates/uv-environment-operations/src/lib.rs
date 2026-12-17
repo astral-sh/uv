@@ -14,7 +14,7 @@ use uv_cache_key::cache_digest;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, Constraints, DependencyGroupsWithDefaults, DryRun,
-    ExtrasSpecification, Modifications, Reinstall, TargetTriple, Upgrade,
+    ExtrasSpecification, Modifications, NoBinary, NoBuild, Reinstall, TargetTriple, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, PlatformState, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
@@ -2246,7 +2246,7 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
         no_index,
         find_links,
         no_binary,
-        no_build,
+        only_binary,
         ..
     } = spec;
 
@@ -2292,14 +2292,16 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
         }
     }
 
-    if !no_binary.is_none() && settings.build_options.no_binary() != no_binary {
+    let no_binary = NoBinary::from_pip_args(no_binary.clone());
+    if !no_binary.is_none() && settings.build_options.no_binary() != &no_binary {
         warn_user_once!(
             "Ignoring `--no-binary` setting from requirements file";
             hint: requirements_setting_hint("no-binary"),
         );
     }
 
-    if !no_build.is_none() && settings.build_options.no_build() != no_build {
+    let no_build = NoBuild::from_pip_args(only_binary.clone(), false);
+    if !no_build.is_none() && settings.build_options.no_build() != &no_build {
         warn_user_once!(
             "Ignoring `--only-binary` setting from requirements file";
             hint: requirements_setting_hint("no-build"),

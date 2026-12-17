@@ -122,11 +122,6 @@ impl NoBinary {
         }
     }
 
-    /// Determine the binary installation strategy to use for the given argument from the pip CLI.
-    pub fn from_pip_arg(no_binary: PackageNameSpecifier) -> Self {
-        Self::from_pip_args(vec![no_binary])
-    }
-
     /// Combine a set of [`NoBinary`] values.
     #[must_use]
     pub fn combine(self, other: Self) -> Self {
@@ -146,32 +141,6 @@ impl NoBinary {
         }
     }
 
-    /// Extend a [`NoBinary`] value with another.
-    pub fn extend(&mut self, other: Self) {
-        match (&mut *self, other) {
-            // If either is `All`, the result is `All`.
-            (Self::All, _) | (_, Self::All) => *self = Self::All,
-            // If both are `None`, the result is `None`.
-            (Self::None, Self::None) => {
-                // Nothing to do.
-            }
-            // If one is `None`, the result is the other.
-            (Self::Packages(_), Self::None) => {
-                // Nothing to do.
-            }
-            (Self::None, Self::Packages(b)) => {
-                // Take ownership of `b`.
-                *self = Self::Packages(b);
-            }
-            // If both are `Packages`, the result is the union of the two.
-            (Self::Packages(a), Self::Packages(b)) => {
-                a.extend(b);
-            }
-        }
-    }
-}
-
-impl NoBinary {
     /// Returns `true` if all wheels are allowed.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
@@ -222,11 +191,6 @@ impl NoBuild {
         }
     }
 
-    /// Determine the build strategy to use for the given argument from the pip CLI.
-    pub fn from_pip_arg(no_build: PackageNameSpecifier) -> Self {
-        Self::from_pip_args(vec![no_build], false)
-    }
-
     /// Combine a set of [`NoBuild`] values.
     #[must_use]
     pub fn combine(self, other: Self) -> Self {
@@ -246,32 +210,6 @@ impl NoBuild {
         }
     }
 
-    /// Extend a [`NoBuild`] value with another.
-    pub fn extend(&mut self, other: Self) {
-        match (&mut *self, other) {
-            // If either is `All`, the result is `All`.
-            (Self::All, _) | (_, Self::All) => *self = Self::All,
-            // If both are `None`, the result is `None`.
-            (Self::None, Self::None) => {
-                // Nothing to do.
-            }
-            // If one is `None`, the result is the other.
-            (Self::Packages(_), Self::None) => {
-                // Nothing to do.
-            }
-            (Self::None, Self::Packages(b)) => {
-                // Take ownership of `b`.
-                *self = Self::Packages(b);
-            }
-            // If both are `Packages`, the result is the union of the two.
-            (Self::Packages(a), Self::Packages(b)) => {
-                a.extend(b);
-            }
-        }
-    }
-}
-
-impl NoBuild {
     /// Returns `true` if all builds are allowed.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
