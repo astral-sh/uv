@@ -14,6 +14,7 @@ use reqwest::Request;
 use reqwest::header::{HeaderValue, InvalidHeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use uv_netrc::Netrc;
 use uv_redacted::SafeUrl;
@@ -282,29 +283,10 @@ impl Credentials {
     /// - There must be a `:` separator
     fn from_header_value(header: &HeaderValue) -> Option<Self> {
         // Parse a `Basic` authentication header.
-        if let Some(mut value) = header.as_bytes().strip_prefix(b"Basic ") {
-            let mut buf = String::with_capacity(value.len());
-            let mut decoder = DecoderReader::new(&mut value, &BASE64_STANDARD);
-            let result = decoder.read_to_string(&mut buf);
-            // A failed read can leave partial credentials in the buffer, so wrap it before
-            // checking the result.
-            let buf = Secret::from(buf);
-            result.expect("HTTP Basic Authentication should be base64 encoded");
-            let (username, password) = buf
-                .expose()
-                .split_once(':')
+        if let Some(value) = header.as_bytes().strip_prefix(b"Basic ") {
+            let credentials = Self::from_basic_header(value)
                 .expect("HTTP Basic Authentication should include a `:` separator");
-            let username = if username.is_empty() {
-                None
-            } else {
-                Some(username.to_string())
-            };
-            let password = if password.is_empty() {
-                None
-            } else {
-                Some(password.to_string())
-            };
-            return Some(Self::basic(username, password));
+            return Some(credentials);
         }
 
         // Parse a `Bearer` authentication header.
@@ -315,6 +297,23 @@ impl Credentials {
         }
 
         None
+    }
+
+    /// Return [`None`] if the decoded credentials lack a separator, so the buffer
+    /// is zeroized before the caller panics.
+    fn from_basic_header(value: &[u8]) -> Option<Self> {
+        let mut buf = String::with_capacity(value.len());
+        // Wipe partial credentials before panicking, as release builds abort without unwinding.
+        DecoderReader::new(value, &BASE64_STANDARD)
+            .read_to_string(&mut buf)
+            .inspect_err(|_| buf.zeroize())
+            .expect("HTTP Basic Authentication should be base64 encoded");
+        let decoded = Secret::from(buf);
+        let (username, password) = decoded.expose().split_once(':')?;
+        Some(Self::basic(
+            (!username.is_empty()).then(|| username.to_owned()),
+            (!password.is_empty()).then(|| password.to_owned()),
+        ))
     }
 
     /// Create an HTTP authorization header for the credentials.
