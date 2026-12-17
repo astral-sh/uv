@@ -1,3 +1,4 @@
+pub use dirhash::FileLookup;
 pub use error::{Error, is_transport_error};
 use regex::regex;
 pub use sync::*;

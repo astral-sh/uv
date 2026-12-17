@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::sync::Mutex;
 
 use crate::vendor::CloneableSeekableReader;
-use crate::{Error, LinkExtractedFile, insecure_no_validate};
+use crate::{Error, FileLookup, insecure_no_validate};
 use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
 use async_zip::error::ZipError;
@@ -18,14 +18,16 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
+    BufferedEntry, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
     directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
 /// The reader and scratch space reused across ZIP entries in one Rayon job.
 struct ExtractionJob<'a> {
-    link: Option<&'a LinkExtractedFile<'a>>,
+    hash_contents: bool,
+    skip_validation: bool,
+    lookup: Option<&'a FileLookup<'a>>,
     archive: ZipFileReader<AllowStdIo<CloneableSeekableReader>>,
     buffer: Vec<u8>,
 }
@@ -55,9 +57,9 @@ pub(crate) fn unzip(reader: fs_err::File, target: &Path) -> Result<Vec<UnhashedF
 pub(crate) fn unzip_and_hash(
     reader: fs_err::File,
     target: &Path,
-    link: Option<&LinkExtractedFile<'_>>,
+    lookup: Option<&FileLookup<'_>>,
 ) -> Result<(Vec<HashedFile>, DirhashTree), Error> {
-    let UnzipOutput::Hashed { files, tree } = unzip_inner(reader, target, true, link)? else {
+    let UnzipOutput::Hashed { files, tree } = unzip_inner(reader, target, true, lookup)? else {
         return Err(Error::Io(std::io::Error::other(
             "seekable ZIP hash tree was not computed",
         )));
@@ -69,7 +71,7 @@ fn unzip_inner(
     reader: fs_err::File,
     target: &Path,
     hash_contents: bool,
-    link: Option<&LinkExtractedFile<'_>>,
+    lookup: Option<&FileLookup<'_>>,
 ) -> Result<UnzipOutput, Error> {
     // Parse the central directory once, then clone the archive reader per Rayon job so
     // extraction stays parallel for already-downloaded wheels. AllowStdIo adapts synchronous
@@ -77,13 +79,10 @@ fn unzip_inner(
     let archive = block_on(ZipFileReader::new(AllowStdIo::new(
         CloneableSeekableReader::new(reader),
     )))?;
-    let mut link = link;
-    if hash_contents {
-        validate_output_paths(archive.file().entries(), &mut link)?;
-    }
-
-    let directories = Mutex::new(FxHashSet::default());
     let skip_validation = insecure_no_validate();
+    let can_link = hash_contents && validate_output_paths(archive.file().entries())?;
+    let lookup = lookup.filter(|_| can_link && !skip_validation);
+    let directories = Mutex::new(FxHashSet::default());
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
     // Reuse each reader's buffer across entries instead of allocating it for every file.
@@ -92,19 +91,12 @@ fn unzip_inner(
         .map_init(
             || ExtractionJob {
                 archive: archive.clone(),
-                link,
+                hash_contents,
+                skip_validation,
+                lookup,
                 buffer: Vec::new(),
             },
-            |job, file_number| {
-                extract_entry(
-                    job,
-                    file_number,
-                    target,
-                    &directories,
-                    skip_validation,
-                    hash_contents,
-                )
-            },
+            |job, file_number| extract_entry(job, file_number, target, &directories),
         );
 
     if !hash_contents {
@@ -145,17 +137,16 @@ fn unzip_inner(
 /// Reject entries that would write to the same sanitized output path.
 ///
 /// Duplicate paths can otherwise race to determine which contents are persisted or hashed.
-fn validate_output_paths(
-    entries: &[StoredZipEntry],
-    link: &mut Option<&LinkExtractedFile<'_>>,
-) -> Result<(), Error> {
+/// Return whether the paths are safe for hardlinking.
+fn validate_output_paths(entries: &[StoredZipEntry]) -> Result<bool, Error> {
+    let mut can_link = true;
     let mut paths = FxHashSet::default();
     for (file_number, entry) in entries.iter().enumerate() {
         let file_name = entry_file_name(entry, file_number)?;
         // NTFS streams can also be enabled on Unix mounts. Keep extraction
         // private on every platform if an entry could address a shared fork.
-        if link.is_some() && crate::archive_path::may_name_stream(file_name) {
-            *link = None;
+        if crate::archive_path::may_name_stream(file_name) {
+            can_link = false;
         }
         let Ok(Some(path)) = SanitizedArchivePath::from_archive_member(file_name) else {
             continue;
@@ -166,7 +157,7 @@ fn validate_output_paths(
             });
         }
     }
-    Ok(())
+    Ok(can_link)
 }
 
 /// Extract a single central-directory entry from a seekable ZIP archive.
@@ -175,14 +166,12 @@ fn extract_entry(
     file_number: usize,
     target: &Path,
     directories: &Mutex<FxHashSet<PathBuf>>,
-    skip_validation: bool,
-    hash_contents: bool,
 ) -> Result<Option<ExtractedEntry>, Error> {
     let entry = job.archive.file().entries()[file_number].clone();
     let file_name = entry_file_name(&entry, file_number)?;
     let enclosed_name = match SanitizedArchivePath::from_archive_member(file_name) {
         Ok(path) => path,
-        Err(_) if skip_validation => None,
+        Err(_) if job.skip_validation => None,
         Err(err) => return Err(err),
     };
     let Some(enclosed_name) = enclosed_name else {
@@ -193,8 +182,8 @@ fn extract_entry(
     let path = target.join(enclosed_name.as_path());
     if entry.dir()? {
         create_directory_once(directories, &path)?;
-        if hash_contents {
-            validate_directory_entry(&entry, enclosed_name.as_path(), skip_validation)?;
+        if job.hash_contents {
+            validate_directory_entry(&entry, enclosed_name.as_path(), job.skip_validation)?;
         }
         return Ok(Some(ExtractedEntry::Directory(enclosed_name)));
     }
@@ -203,16 +192,7 @@ fn extract_entry(
         create_directory_once(directories, parent)?;
     }
 
-    extract_file_entry(
-        job,
-        &entry,
-        file_number,
-        enclosed_name,
-        &path,
-        skip_validation,
-        hash_contents,
-    )
-    .map(Some)
+    extract_file_entry(job, &entry, file_number, enclosed_name, &path).map(Some)
 }
 
 /// Return an entry file name from the central directory.
@@ -276,59 +256,28 @@ fn extract_file_entry(
     file_number: usize,
     enclosed_name: SanitizedArchivePath,
     path: &Path,
-    skip_validation: bool,
-    hash_contents: bool,
 ) -> Result<ExtractedEntry, Error> {
     let executable = entry
         .unix_permissions()
         .is_some_and(|mode| mode & 0o111 != 0);
-    // A small entry fits in the existing copy buffer. Read one extra byte to
-    // detect excess output even if a malicious header understates the size.
-    if let Some(link) = job.link
-        && !skip_validation
-        && entry.uncompressed_size() < super::HASH_BUFFER_SIZE as u64
-    {
-        let size = entry.uncompressed_size();
-        let limit = usize::try_from(size + 1).expect("small entry fits in memory");
-        job.buffer.resize(super::HASH_BUFFER_SIZE, 0);
-        let (copied, crc) = block_on(pin!(async {
-            let mut file = job.archive.reader_with_entry(file_number).await?;
-            let copied =
-                super::read_exact_or_eof(pin!((&mut file).compat()), &mut job.buffer[..limit])
-                    .await
-                    .map_err(Error::io_or_zip)?;
-            Ok::<_, Error>((copied, file.compute_hash()))
-        }))?;
-        validate_file_entry(
-            enclosed_name.as_path(),
-            copied as u64,
-            size,
-            crc,
-            entry.crc32(),
-            false,
-        )?;
-        let bytes = &job.buffer[..copied];
-        let mut file = HashedFile::new(enclosed_name, size, blake3::hash(bytes), executable);
-        if link(&file, path) {
-            // The object key already includes executable status. Never change
-            // permissions on a shared inode.
-            file.mark_linked();
-        } else {
-            use std::io::Write;
-
-            fs_err::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(Error::Io)?
-                .write_all(bytes)
-                .map_err(Error::Io)?;
-            #[cfg(unix)]
+    let size = entry.uncompressed_size();
+    if let Some(lookup) = job.lookup.filter(|_| BufferedEntry::fits(size)) {
+        let buffered = block_on(pin!(read_buffered_entry(
+            job,
+            file_number,
+            &enclosed_name,
+            lookup,
+        )))?;
+        let file = buffered.extract(enclosed_name, path, executable)?;
+        // Cached permissions match the object key. Never chmod a shared inode.
+        #[cfg(unix)]
+        if !file.is_linked() {
             preserve_executable_bit(path, entry.unix_permissions())?;
         }
         return Ok(ExtractedEntry::Hashed(file));
     }
-    let outfile = if hash_contents {
+
+    let outfile = if job.hash_contents {
         fs_err::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -337,12 +286,11 @@ fn extract_file_entry(
         fs_err::File::create(path)
     }
     .map_err(Error::Io)?;
-    let size = entry.uncompressed_size();
     let writer = buffered_file_writer(outfile, size);
 
     // Keep the hashing state out of ordinary extraction, and pin both futures here to avoid
     // moving their large state into `block_on`.
-    let (copied, computed_crc32, digest) = if hash_contents {
+    let (copied, computed_crc32, digest) = if job.hash_contents {
         let (copied, computed_crc32, digest) =
             block_on(pin!(copy_and_hash_entry(job, file_number, writer)))?;
         (copied, computed_crc32, Some(digest))
@@ -356,7 +304,7 @@ fn extract_file_entry(
         size,
         computed_crc32,
         entry.crc32(),
-        skip_validation,
+        job.skip_validation,
     )?;
     #[cfg(unix)]
     preserve_executable_bit(path, entry.unix_permissions())?;
@@ -438,6 +386,29 @@ fn directory_lock_error() -> Error {
     Error::Io(std::io::Error::other("directory set lock poisoned"))
 }
 
+/// Read and validate a small file before looking for a shared copy.
+async fn read_buffered_entry<'a>(
+    job: &'a mut ExtractionJob<'_>,
+    file_number: usize,
+    relpath: &SanitizedArchivePath,
+    lookup: &'a FileLookup<'a>,
+) -> Result<BufferedEntry<'a>, Error> {
+    let mut reader = job.archive.reader_with_entry(file_number).await?;
+    let size = reader.entry().uncompressed_size();
+    let buffered = BufferedEntry::read((&mut reader).compat(), size, &mut job.buffer, lookup)
+        .await
+        .map_err(Error::io_or_zip)?;
+    validate_file_entry(
+        relpath.as_path(),
+        buffered.size(),
+        size,
+        reader.compute_hash(),
+        reader.entry().crc32(),
+        false,
+    )?;
+    Ok(buffered)
+}
+
 /// Copy an entry without computing a content digest.
 async fn copy_entry(
     job: &mut ExtractionJob<'_>,
@@ -489,7 +460,7 @@ mod tests {
     use async_zip::{Compression, ZipEntryBuilder};
     use futures::executor::block_on;
 
-    use crate::{Error, unzip_and_hash, unzip_and_hash_with_links};
+    use crate::{Error, unzip_and_hash};
 
     /// Reusing a payload must preserve the directory hash. A declined link still writes
     /// a private file, and large entries bypass the callback.
@@ -509,18 +480,21 @@ mod tests {
         fs_err::write(&wheel, block_on(writer.close())?)?;
 
         let source = dir.path().join("source");
-        let (files, original) = unzip_and_hash(fs_err::File::open(&wheel)?, &source)?;
+        let (files, original) = unzip_and_hash(fs_err::File::open(&wheel)?, &source, None)?;
         let shared = files
             .iter()
             .find(|file| file.path() == Path::new("pkg/hit"))
             .expect("missing shared file");
         let target = dir.path().join("target");
-        let (files, tree) =
-            unzip_and_hash_with_links(fs_err::File::open(&wheel)?, &target, &|file, path| {
+        let (files, tree) = unzip_and_hash(
+            fs_err::File::open(&wheel)?,
+            &target,
+            Some(&|file| {
                 assert_ne!(file.path(), Path::new("pkg/large"));
-                file.object_digest_hex() == shared.object_digest_hex()
-                    && fs_err::hard_link(source.join(shared.path()), path).is_ok()
-            })?;
+                (file.object_digest_hex() == shared.object_digest_hex())
+                    .then(|| source.join(shared.path()))
+            }),
+        )?;
         assert_eq!(tree.hash(), original.hash());
         for file in files {
             assert_eq!(file.is_linked(), file.path() == Path::new("pkg/hit"));
@@ -549,10 +523,14 @@ mod tests {
         fs_err::write(&wheel, bytes)?;
 
         let called = AtomicBool::new(false);
-        let result = unzip_and_hash_with_links(fs_err::File::open(&wheel)?, dir.path(), &|_, _| {
-            called.store(true, Ordering::Relaxed);
-            false
-        });
+        let result = unzip_and_hash(
+            fs_err::File::open(&wheel)?,
+            dir.path(),
+            Some(&|_| {
+                called.store(true, Ordering::Relaxed);
+                None
+            }),
+        );
         assert!(matches!(result, Err(Error::BadCrc32 { .. })));
         assert!(!called.load(Ordering::Relaxed));
         Ok(())
@@ -572,9 +550,11 @@ mod tests {
         fs_err::write(&wheel, block_on(writer.close())?)?;
 
         // Some filesystems reject the stream. Either way, no entry may be linked.
-        let _ = unzip_and_hash_with_links(fs_err::File::open(&wheel)?, dir.path(), &|_, _| {
-            panic!("attempted to link an entry in a wheel with an alternate stream")
-        });
+        let _ = unzip_and_hash(
+            fs_err::File::open(&wheel)?,
+            dir.path(),
+            Some(&|_| panic!("attempted to link an entry in a wheel with an alternate stream")),
+        );
         Ok(())
     }
 }

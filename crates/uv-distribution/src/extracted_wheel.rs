@@ -1,6 +1,6 @@
 use std::fmt::Display;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use either::Either;
 use tempfile::TempDir;
@@ -22,7 +22,7 @@ pub(crate) struct HashedWheel {
 /// A temporary directory and configuration for extracting a wheel.
 pub(crate) struct WheelExtractor {
     temp_dir: TempDir,
-    content_addressed: bool,
+    objects: Option<PathBuf>,
 }
 
 /// An extracted wheel that owns its temporary directory until persistence.
@@ -39,10 +39,10 @@ enum ExtractedFiles {
 
 impl WheelExtractor {
     /// Create a temporary directory under the cache root for extracting a wheel.
-    pub(crate) fn new(root: &Path, content_addressed: bool) -> io::Result<Self> {
+    pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
         Ok(Self {
-            temp_dir: tempfile::tempdir_in(root)?,
-            content_addressed,
+            temp_dir: tempfile::tempdir_in(cache.root())?,
+            objects: content_addressed.then(|| cache.bucket(CacheBucket::Files)),
         })
     }
 
@@ -56,7 +56,7 @@ impl WheelExtractor {
     where
         R: AsyncRead + Unpin,
     {
-        if self.content_addressed {
+        if self.objects.is_some() {
             let (temp_dir, files, tree) =
                 uv_extract::stream::unzip_and_hash(reader, self.temp_dir).await?;
             Ok(ExtractedWheel {
@@ -76,25 +76,13 @@ impl WheelExtractor {
     pub(crate) fn extract_seekable(
         self,
         reader: fs_err::File,
-        cache: &Cache,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
-        let files = if self.content_addressed {
-            let objects = cache.bucket(CacheBucket::Files);
-            let (files, tree) = if objects.is_dir() {
-                uv_extract::unzip_and_hash_with_links(
-                    reader,
-                    self.temp_dir.path(),
-                    &|file, path| {
-                        if !shareable(file) {
-                            return false;
-                        }
-                        let id = ArchiveFileId::from_digest(&file.object_digest_hex());
-                        fs_err::hard_link(objects.join(id), path).is_ok()
-                    },
-                )?
-            } else {
-                uv_extract::unzip_and_hash(reader, self.temp_dir.path())?
-            };
+        let files = if let Some(objects) = self.objects {
+            let (files, tree) = uv_extract::unzip_and_hash(
+                reader,
+                self.temp_dir.path(),
+                file_lookup(objects).as_deref(),
+            )?;
             ExtractedFiles::Hashed(HashedWheel { files, tree })
         } else {
             let files = uv_extract::unzip(reader, self.temp_dir.path())?;
@@ -105,6 +93,16 @@ impl WheelExtractor {
             files,
         })
     }
+}
+
+/// Skip per-file lookups when the cache has no file store yet.
+fn file_lookup(objects: PathBuf) -> Option<Box<uv_extract::FileLookup<'static>>> {
+    if !objects.is_dir() {
+        return None;
+    }
+    Some(Box::new(move |file| {
+        shareable(file).then(|| objects.join(ArchiveFileId::from_digest(&file.object_digest_hex())))
+    }))
 }
 
 impl ExtractedWheel {

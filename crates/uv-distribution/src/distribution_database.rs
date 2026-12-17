@@ -899,11 +899,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
 
                 // Download and unzip the wheel to a temporary directory.
-                let extractor = WheelExtractor::new(
-                    self.build_context.cache().root(),
-                    self.content_addressed_cache,
-                )
-                .map_err(Error::CacheWrite)?;
+                let extractor =
+                    WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                        .map_err(Error::CacheWrite)?;
 
                 let reader = BoundedDownload::new(reader, download_limit);
                 let mut hasher = HashReader::new(reader.compat(), &mut hashers);
@@ -1396,22 +1394,18 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Self::validate_size(dist, expected_size, bytes_retrieved)?;
 
         // Unzip the wheel to a temporary directory.
-        let extractor = WheelExtractor::new(
-            self.build_context.cache().root(),
-            self.content_addressed_cache,
-        )
-        .map_err(Error::CacheWrite)?;
+        let extractor =
+            WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                .map_err(Error::CacheWrite)?;
         let mut file = writer.into_inner();
         file.seek(io::SeekFrom::Start(0))
             .await
             .map_err(Error::CacheWrite)?;
 
         let file = file.into_std().await;
-        let cache = self.build_context.cache().clone();
-        let mut extracted =
-            tokio::task::spawn_blocking(move || extractor.extract_seekable(file, &cache))
-                .await?
-                .map_err(|err| Error::Extract(filename.to_string(), err))?;
+        let mut extracted = tokio::task::spawn_blocking(move || extractor.extract_seekable(file))
+            .await?
+            .map_err(|err| Error::Extract(filename.to_string(), err))?;
         let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
         // Before we make the wheel accessible by persisting it, ensure that the RECORD is
@@ -1514,11 +1508,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             let file = fs_err::tokio::File::open(path)
                 .await
                 .map_err(Error::CacheRead)?;
-            let extractor = WheelExtractor::new(
-                self.build_context.cache().root(),
-                self.content_addressed_cache,
-            )
-            .map_err(Error::CacheWrite)?;
+            let extractor =
+                WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                    .map_err(Error::CacheWrite)?;
 
             let verifier = hash_policy.for_download(index_hashes);
             let algorithms = verifier.algorithms_with(output_hash);
@@ -1584,11 +1576,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             let cache = self.build_context.cache().clone();
             move || -> Result<_, Error> {
                 // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(cache.root(), content_addressed_cache)
+                let extractor = WheelExtractor::new(&cache, content_addressed_cache)
                     .map_err(Error::CacheWrite)?;
                 let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
                 extractor
-                    .extract_seekable(reader, &cache)
+                    .extract_seekable(reader)
                     .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
             }
         })

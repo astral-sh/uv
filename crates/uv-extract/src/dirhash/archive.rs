@@ -1,5 +1,6 @@
 //! Content-addressed identities for extracted wheel archives.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::{DirhashError, DirhashTree};
@@ -115,10 +116,6 @@ impl HashedFile {
         self.linked
     }
 
-    pub(super) fn mark_linked(&mut self) {
-        self.linked = true;
-    }
-
     /// Return whether the archive marks this file executable, or it is a Windows executable.
     pub fn is_executable(&self) -> bool {
         self.executable
@@ -139,6 +136,73 @@ impl HashedFile {
     pub fn size(&self) -> u64 {
         self.size
     }
+}
+
+/// Resolve the immutable object for a file's contents and executable status.
+/// Return `None` for private files. The object does not have to exist.
+pub type FileLookup<'a> = dyn Fn(&HashedFile) -> Option<PathBuf> + Send + Sync + 'a;
+
+/// A small ZIP entry held in the worker's scratch buffer until the reader validates it.
+pub(crate) struct BufferedEntry<'a> {
+    bytes: &'a [u8],
+    lookup: &'a FileLookup<'a>,
+}
+
+impl<'a> BufferedEntry<'a> {
+    /// Leave room for an extra byte to detect a header that understates the size.
+    pub(crate) fn fits(size: u64) -> bool {
+        size < super::HASH_BUFFER_SIZE as u64
+    }
+
+    pub(crate) async fn read(
+        reader: impl tokio::io::AsyncRead,
+        size: u64,
+        buffer: &'a mut Vec<u8>,
+        lookup: &'a FileLookup<'a>,
+    ) -> io::Result<Self> {
+        let limit = usize::try_from(size + 1).expect("small entry fits in memory");
+        buffer.resize(super::HASH_BUFFER_SIZE, 0);
+        let read = super::read_exact_or_eof(std::pin::pin!(reader), &mut buffer[..limit]).await?;
+        Ok(Self {
+            bytes: &buffer[..read],
+            lookup,
+        })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Materialize the validated entry without ever overwriting an existing file.
+    pub(crate) fn extract(
+        self,
+        relpath: SanitizedArchivePath,
+        destination: &Path,
+        executable: bool,
+    ) -> Result<HashedFile, crate::Error> {
+        let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
+        if let Some(source) = (self.lookup)(&file)
+            && fs_err::hard_link(source, destination).is_ok()
+        {
+            file.linked = true;
+        } else {
+            write_new(destination, self.bytes).map_err(|err| match err.kind() {
+                io::ErrorKind::AlreadyExists => crate::Error::DuplicateOutputPath {
+                    path: file.path.to_path_buf(),
+                },
+                _ => crate::Error::Io(err),
+            })?;
+        }
+        Ok(file)
+    }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// Build the shared directory hash tree from extracted file and directory entries.
