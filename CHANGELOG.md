@@ -8,7 +8,7 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 **We expect most users to be able to upgrade without making changes.**
 
-The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now checks the names of console and GUI scripts when building wheels, as described below. If your `[build-system]` table includes an upper bound on `uv_build`, update it to allow `uv_build` 0.14, e.g., `uv_build>=0.14.0,<0.15`.
+The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now checks the names of console and GUI scripts when building wheels, as described below. If your `[build-system]` table requires `uv_build<0.14`, uv may need to download an older backend, which can cause offline builds to fail. To use the backend bundled with uv 0.14, update the requirement to allow it, e.g., `uv_build>=0.14.0,<0.15`.
 
 ### Breaking changes
 
@@ -19,6 +19,8 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
   As a part of this change, uv now rejects wheels containing multiple entries for the same output path, even if the entries have identical contents.
 
   You cannot opt out of this check while ZIP validation is enabled. If you publish an affected wheel, remove the duplicate entries and rebuild it. If a dependency is affected, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
+
+  If you enabled `content-addressed-cache` explicitly, remove it from your list of preview features to avoid a warning.
 
   This stabilizes the `content-addressed-cache` preview feature.
 
@@ -40,7 +42,9 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   If you maintain an affected index, correct the advertised file sizes.
 
-  If you use an affected index, you can opt out of the size limit by setting `ignore-file-sizes = true` in its `[[tool.uv.index]]` entry in `pyproject.toml` or its `[[index]]` entry in `uv.toml`. Without this limit, an index can stall uv by sending data indefinitely. uv still verifies hashes, but it can only do so once the download finishes.
+  If you use an affected index, you can opt out of the size limit by setting `ignore-file-sizes = true` in its `[[tool.uv.index]]` entry in `pyproject.toml` or its `[[index]]` entry in `uv.toml`. In a workspace, configure the index at the workspace root, even if only one member uses it.
+
+  Without this limit, an index can stall uv by sending data indefinitely. uv still verifies hashes, but it can only do so once the download finishes.
 
   With this setting enabled, uv omits sizes from that index when generating `pylock.toml`. Sizes already recorded in a `pylock.toml` file must still match exactly when installing from it.
 
@@ -48,7 +52,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, `uv pip install`, `uv pip sync`, and `uv pip compile` ignored `UV_NO_BUILD` and `UV_NO_BINARY` and their per-package counterparts, `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`. Now, these commands honor the same environment variables as `uv sync` and `uv run`.
 
-  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail when a dependency requires a source build, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel.
+  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail if uv needs to build a source distribution, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel. uv can still build editable requirements with `UV_NO_BUILD=1`.
 
   You can opt out of the restrictions with `--only-binary :none:` to allow source builds or `--no-binary :none:` to allow prebuilt wheels.
 
@@ -70,7 +74,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   If you encounter this error, we recommend upgrading uv to a version that supports the newer revision and using a consistent version of uv across your team and CI.
 
-  You opt out of this behavior by passing `--refresh`, e.g., `uv lock --refresh`. However, the next time a newer version of uv writes the lockfile, it will raise the revision again.
+  To allow a downgrade, run `uv lock --refresh` for a project or `uv lock --script example.py --refresh` for a script. Passing `--refresh` to `uv run` does not allow a downgrade. The next time a newer version of uv writes the lockfile, it will raise the revision again.
 
 - **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
@@ -78,9 +82,11 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, if you set `UV_LOCKED=1` or `UV_FROZEN=1` and ran a script with inline metadata but no lockfile, `uv run` warned and ran the script anyway. Now, uv fails before running the script, matching the behavior of providing `--locked` and `--frozen` directly.
 
-  To lock the dependencies of your script, e.g., `example.py`, run `uv lock --script example.py`. If you run the script in CI, commit `example.py.lock` alongside `example.py`.
+  To lock a script, run `uv lock --script example.py` with `UV_LOCKED` and `UV_FROZEN` unset. If you run the script in CI, commit `example.py.lock` alongside `example.py`.
 
-  You can opt out of this behavior by passing `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
+  uv cannot use a lockfile when reading a script from stdin or a URL. To lock the script, save it locally and run it from that file.
+
+  To run a script without requiring a lockfile, pass `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
 
 - **Reject invalid `exclude-newer` values in `pyproject.toml`** ([astral-sh/uv#23469](https://github.com/astral-sh/uv/pull/23469))
 
@@ -102,11 +108,13 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Replace `--native-tls` with `--tls-ca-store system` and `--no-native-tls` with `--tls-ca-store bundled`. Use the same values for the `UV_TLS_CA_STORE` environment variable and the `tls-ca-store` setting in configuration files.
 
+  For compatibility with uv versions before [0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17), you can still use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting. These options have been available since uv 0.11.0.
+
 - **Require a valid cache tag before cleaning or pruning** ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609), [astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
 
   Previously, if you accidentally set `UV_CACHE_DIR` to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
 
-  You can opt out of this behavior by passing `--force`, e.g., `uv cache clean --force`. Ensure the target directory is correct and that the cache is not in use.
+  If this check fails, run `uv cache dir` and correct `UV_CACHE_DIR` if it points to the wrong directory. If you've confirmed the directory contains only uv's cache and the cache is not in use, you can skip the check with `--force`, e.g., `uv cache clean --force`.
 
 - **Reject invalid console and GUI script names in wheels** ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
 
@@ -128,13 +136,13 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, `uv --isolated pip install requests` skipped configuration discovery. Now, uv rejects the global `--isolated` flag, which has been deprecated since [uv 0.2.32](https://github.com/astral-sh/uv/releases/tag/0.2.32).
 
-  You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in an isolated environment, i.e., with a dedicated virtual environment and lockfile.
+  You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in a fresh virtual environment. In a project, uv can read an existing `uv.lock` but won't create or update it.
 
   To skip configuration discovery, use `--no-config`, e.g., `uv --no-config pip install requests`.
 
 - **Remove the legacy tar backend** ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
 
-  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use `tokio-tar` after we switched to `tar-codec` by default in [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv always uses `tar-codec` and ignores `UV_LEGACY_TAR_BACKEND`. The new tar backend reduces parser differentials and improves performance.
+  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use `astral-tokio-tar` after we switched to `tar-codec` by default in [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv always uses `tar-codec` and ignores `UV_LEGACY_TAR_BACKEND`. The new backend improves performance and rejects some archives that tools interpret differently.
 
   You can no longer opt out of using `tar-codec`. If uv rejects a source distribution that worked with the legacy backend, please [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
@@ -174,17 +182,17 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
   Previously, uv accepted `--python-fetch` but ignored its value. Now, uv rejects `--python-fetch`, which has been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
 
-  Remove use of `--python-fetch`. To disable automatic Python downloads, pass `--no-python-downloads` or set `UV_PYTHON_DOWNLOADS=never`.
+  Remove `--python-fetch` and its value. To disable automatic downloads while still allowing `uv python install`, set `UV_PYTHON_DOWNLOADS=manual`. To disable all Python downloads, pass `--no-python-downloads` or set `UV_PYTHON_DOWNLOADS=never`.
 
 ### Deprecations
 
 - **Deprecate dates and datetimes without a UTC offset in `exclude-newer` configuration** ([astral-sh/uv#23892](https://github.com/astral-sh/uv/pull/23892))
 
-  Previously, uv interpreted dates and datetimes without a UTC offset in `exclude-newer` and `exclude-newer-package` using the system time zone. Now, uv warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error.
+  When a date or datetime in `exclude-newer` or `exclude-newer-package` has no UTC offset, uv uses midnight at the start of the following day in the system time zone. For example, on a system set to UTC, both `2024-01-01` and `2024-01-01T12:34:56` give a cutoff of `2024-01-02T00:00:00Z`.
 
-  Dates passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected and can continue to use localized times.
+  uv now warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. A future version of uv will reject them. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error today. Values passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected.
 
-  To keep the same cutoff, use the timestamp suggested in the warning. A future version of uv will error on these ambiguous values.
+  To keep the same cutoff, use the timestamp suggested in the warning.
 
 - **Deprecate `UV_SYSTEM_PYTHON` in favor of `UV_PIP_SYSTEM_PYTHON`** ([astral-sh/uv#23810](https://github.com/astral-sh/uv/pull/23810), [astral-sh/uv#23917](https://github.com/astral-sh/uv/pull/23917))
 
@@ -205,7 +213,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 ### Bug fixes
 
 - Evaluate markers correctly when `platform_release` is unknown for a targeted macOS environment ([astral-sh/uv#23965](https://github.com/astral-sh/uv/pull/23965))
-- Fall back to GitHub when a managed CPython download from the primary mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
+- Fall back to GitHub when a managed CPython download from the default Astral mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
 - Retry timeouts while streaming wheel metadata ([astral-sh/uv#23992](https://github.com/astral-sh/uv/pull/23992))
 
 ## 0.13.17
