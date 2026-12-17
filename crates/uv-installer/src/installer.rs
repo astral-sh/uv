@@ -5,11 +5,14 @@ use tokio::sync::oneshot;
 use tracing::{instrument, warn};
 
 use uv_cache::Cache;
-use uv_distribution_types::CachedDist;
+use uv_distribution_types::{CachedDist, Resolution};
 use uv_install_wheel::{Layout, LinkMode};
-use uv_preview::Preview;
+use uv_normalize::PackageName;
+use uv_preview::{Preview, PreviewFeature};
 use uv_python_interpreter::PythonEnvironment;
 use uv_threads::initialize_rayon_once;
+
+use crate::install_order::InstallOrder;
 
 /// A failure while installing wheels into a Python environment.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +23,10 @@ pub enum InstallError {
     SymlinkWithoutCache,
     #[error("`install_blocking` task panicked")]
     WorkerPanicked,
+    #[error("More than one wheel was prepared for `{0}`")]
+    DuplicateWheel(PackageName),
+    #[error("Prepared wheel for `{0}` is missing from the resolution")]
+    MissingFromResolution(PackageName),
     #[error("Failed to install: {} ({wheel})", wheel.filename())]
     Wheel {
         wheel: Box<CachedDist>,
@@ -33,7 +40,10 @@ impl InstallError {
     pub fn is_user_failure(&self) -> bool {
         match self {
             Self::Wheel { source, .. } => source.is_user_failure(),
-            Self::SymlinkWithoutCache | Self::WorkerPanicked => false,
+            Self::SymlinkWithoutCache
+            | Self::WorkerPanicked
+            | Self::DuplicateWheel(_)
+            | Self::MissingFromResolution(_) => false,
         }
     }
 }
@@ -42,6 +52,7 @@ pub struct Installer<'a> {
     venv: &'a PythonEnvironment,
     link_mode: LinkMode,
     cache: Option<&'a Cache>,
+    resolution: Option<&'a Resolution>,
     reporter: Option<Arc<dyn Reporter>>,
     /// The name of the [`Installer`].
     name: Option<String>,
@@ -58,6 +69,7 @@ impl<'a> Installer<'a> {
             venv,
             link_mode: LinkMode::default(),
             cache: None,
+            resolution: None,
             reporter: None,
             name: Some("uv".to_string()),
             metadata: true,
@@ -76,6 +88,18 @@ impl<'a> Installer<'a> {
     pub fn with_cache(self, cache: &'a Cache) -> Self {
         Self {
             cache: Some(cache),
+            ..self
+        }
+    }
+
+    /// Use this [`Resolution`] to order wheel installation when `install-ordered` is enabled.
+    #[must_use]
+    pub fn with_resolution(self, resolution: &'a Resolution) -> Self {
+        Self {
+            resolution: self
+                .preview
+                .is_enabled(PreviewFeature::InstallOrdered)
+                .then_some(resolution),
             ..self
         }
     }
@@ -113,6 +137,7 @@ impl<'a> Installer<'a> {
         let Self {
             venv,
             cache,
+            resolution,
             link_mode,
             reporter,
             name: installer_name,
@@ -126,6 +151,7 @@ impl<'a> Installer<'a> {
             }
         }
 
+        let order = InstallOrder::new(&wheels, resolution)?;
         let (tx, rx) = oneshot::channel();
 
         let layout = venv.interpreter().layout();
@@ -135,6 +161,7 @@ impl<'a> Installer<'a> {
         rayon::spawn(move || {
             let result = install(
                 wheels,
+                order,
                 &layout,
                 installer_name.as_deref(),
                 link_mode,
@@ -163,8 +190,10 @@ impl<'a> Installer<'a> {
             }
         }
 
+        let order = InstallOrder::new(&wheels, self.resolution)?;
         install(
             wheels,
+            order,
             &self.venv.interpreter().layout(),
             self.name.as_deref(),
             self.link_mode,
@@ -180,6 +209,7 @@ impl<'a> Installer<'a> {
 #[instrument(skip_all, fields(num_wheels = %wheels.len()))]
 fn install(
     wheels: Vec<CachedDist>,
+    order: Option<InstallOrder>,
     layout: &Layout,
     installer_name: Option<&str>,
     link_mode: LinkMode,
@@ -191,7 +221,7 @@ fn install(
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
     let state = uv_install_wheel::InstallState::new(preview);
-    wheels.par_iter().try_for_each(|wheel| {
+    let install_wheel = |wheel: &CachedDist| {
         uv_install_wheel::install_wheel(
             layout,
             relocatable,
@@ -222,7 +252,12 @@ fn install(
         }
 
         Ok::<(), InstallError>(())
-    })?;
+    };
+    if let Some(order) = order {
+        order.install(|index| install_wheel(&wheels[index]))?;
+    } else {
+        wheels.par_iter().try_for_each(install_wheel)?;
+    }
     if let Err(err) = state.warn_package_conflicts() {
         warn!("Checking for conflicts between packages failed: {err}");
     }
@@ -241,6 +276,7 @@ pub trait Reporter: Send + Sync {
 #[cfg(test)]
 mod tests {
     use uv_cache::Cache;
+    use uv_distribution_types::Resolution;
     use uv_preview::Preview;
     use uv_python_discovery::find_environment;
     use uv_python_interpreter::PythonEnvironment;
@@ -259,6 +295,16 @@ mod tests {
             &cache,
         )
         .expect("Python environment should be available")
+    }
+
+    #[test]
+    fn install_order_is_disabled_by_default() {
+        let environment = environment();
+        let resolution = Resolution::default();
+        let installer =
+            Installer::new(&environment, Preview::default()).with_resolution(&resolution);
+
+        assert!(installer.resolution.is_none());
     }
 
     #[test]

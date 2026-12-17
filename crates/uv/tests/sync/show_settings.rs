@@ -4083,6 +4083,7 @@ fn preview_features() {
     +            PackageConflicts,
     +            ExtraBuildDependencies,
     +            DetectModuleConflicts,
+    +            InstallOrdered,
     +            FormatCommand,
     +            NativeAuth,
     +            S3Endpoint,

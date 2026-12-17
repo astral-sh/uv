@@ -162,6 +162,7 @@ plugins:
           - reference/settings.md
           - reference/storage.md
           - reference/environment.md
+          - reference/package-installer.md
           - reference/installer.md
           - reference/contributing.md
 extra_css:
@@ -261,7 +262,8 @@ nav:
       - Settings: reference/settings.md
       - Environment variables: reference/environment.md
       - Storage: reference/storage.md
-      - Installer options: reference/installer.md
+      - Package installer: reference/package-installer.md
+      - Standalone installer: reference/installer.md
       - Troubleshooting:
           - reference/troubleshooting/index.md
           - Build failures: reference/troubleshooting/build-failures.md
