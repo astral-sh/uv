@@ -6943,6 +6943,78 @@ fn pep_751_index_strips_userinfo_and_preserves_query() -> Result<()> {
     Ok(())
 }
 
+/// The files are hosted separately from the index, so the registry in `uv.lock`
+/// determines which index's `ignore-file-sizes` setting applies.
+#[cfg(feature = "test-universal")]
+#[test]
+fn pep_751_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["example", "other"]
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple"
+        ignore-file-sizes = true
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "example"
+        version = "1.0.0"
+        source = { registry = "https://example.com/simple" }
+        sdist = { url = "https://files.example.com/example-1.0.0.tar.gz", size = 1, hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        wheels = [{ url = "https://files.example.com/example-1.0.0-py3-none-any.whl", size = 2, hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }]
+
+        [[package]]
+        name = "other"
+        version = "1.0.0"
+        source = { registry = "https://other.example.com/simple" }
+        sdist = { url = "https://other.example.com/other-1.0.0.tar.gz", size = 3, hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+        wheels = [{ url = "https://other.example.com/other-1.0.0-py3-none-any.whl", size = 0, hash = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "example" }, { name = "other" }]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .args(["--frozen", "--offline", "--no-header", "--format", "pylock.toml"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    lock-version = "1.0"
+    created-by = "uv"
+    requires-python = ">=3.12"
+
+    [[packages]]
+    name = "example"
+    version = "1.0.0"
+    index = "https://example.com/simple"
+    sdist = { url = "https://files.example.com/example-1.0.0.tar.gz", hashes = { sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }
+    wheels = [{ url = "https://files.example.com/example-1.0.0-py3-none-any.whl", hashes = { sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }]
+
+    [[packages]]
+    name = "other"
+    version = "1.0.0"
+    index = "https://other.example.com/simple"
+    sdist = { url = "https://other.example.com/other-1.0.0.tar.gz", size = 3, hashes = { sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" } }
+    wheels = [{ url = "https://other.example.com/other-1.0.0-py3-none-any.whl", hashes = { sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } }]
+    "#);
+
+    Ok(())
+}
+
 /// Check that relative and absolute paths are preserved in pylock.toml export.
 ///
 /// See: <https://github.com/astral-sh/uv/issues/16514>
