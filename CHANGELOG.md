@@ -8,8 +8,6 @@ uv 0.14.0 enables content-addressed caching by default, reducing the disk space 
 
 **We expect most users to be able to upgrade without making changes.**
 
-The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now checks the names of console and GUI scripts when building wheels, as described below. If your `[build-system]` table includes an upper bound on `uv_build`, update it to allow `uv_build` 0.14, e.g., `uv_build>=0.14.0,<0.15`.
-
 ### Breaking changes
 
 - **Use content-addressed caching by default** ([astral-sh/uv#23819](https://github.com/astral-sh/uv/pull/23819))
@@ -96,9 +94,7 @@ The [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/) now ch
 
 - **Reject invalid console and GUI script names in wheels** ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
 
-  Previously, uv could install wheels with console or GUI script names that PyPI rejects, such as `foo+bar`. Now, uv checks script names when installing wheels and `uv_build` checks them when building wheels. Script names can contain only letters, numbers, `.`, `-`, and `_`. Names consisting entirely of periods are invalid.
-
-  You cannot opt out of these checks. Rename the affected scripts, e.g., from `foo+bar` to `foo-bar`, and rebuild the wheel. If the wheel comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
+  uv 0.14 rejects wheels with invalid script names such as `foo+bar` at install time. `uv_build` 0.14 applies PyPI's character rules at build time. Rename affected scripts and rebuild the wheel. Projects requiring `uv_build<0.14` resolve an older backend.
 
 - **Write `REQUESTED` only for direct requirements** ([astral-sh/uv#23876](https://github.com/astral-sh/uv/pull/23876), [astral-sh/uv#23877](https://github.com/astral-sh/uv/pull/23877), [astral-sh/uv#23878](https://github.com/astral-sh/uv/pull/23878), [astral-sh/uv#23879](https://github.com/astral-sh/uv/pull/23879), [astral-sh/uv#23880](https://github.com/astral-sh/uv/pull/23880))
 
