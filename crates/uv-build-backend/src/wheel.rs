@@ -887,6 +887,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> Write for EntryWriter<'_, W> {
 impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
+        // Set appropriate permissions for metadata files (644 = rw-r--r--)
         self.write_bytes_with_mode(path, bytes, Self::REGULAR_FILE_MODE)
     }
 
