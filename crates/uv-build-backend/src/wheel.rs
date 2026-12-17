@@ -74,7 +74,7 @@ pub fn build_wheel(
     }
 
     let temp_file = uv_fs::tempfile_in(wheel_dir)?;
-    let wheel_writer = ZipDirectoryWriter::new_wheel(temp_file.as_file());
+    let wheel_writer = ZipDirectoryWriter::new(temp_file.as_file(), Compression::Deflate);
 
     write_wheel(
         source_tree,
@@ -280,7 +280,8 @@ pub fn build_editable(
     }
 
     let temp_file = uv_fs::tempfile_in(wheel_dir)?;
-    let mut wheel_writer = ZipDirectoryWriter::new_editable(temp_file.as_file());
+    // Editable wheels are temporary, so skip compression.
+    let mut wheel_writer = ZipDirectoryWriter::new(temp_file.as_file(), Compression::Stored);
 
     debug!("Adding pth file to `{}`", wheel_path.user_display());
     // Check that a module root exists in the directory we're linking from the `.pth` file
@@ -825,22 +826,10 @@ impl<W: Seek + Unpin> AsyncSeek for SyncWriter<W> {
 }
 
 impl<W: Write + Seek + Unpin> ZipDirectoryWriter<SyncWriter<W>> {
-    /// A wheel writer with deflate compression.
-    fn new_wheel(writer: W) -> Self {
+    fn new(file: W, compression: Compression) -> Self {
         Self {
-            writer: ZipFileWriter::new(SyncWriter::new(writer)),
-            compression: Compression::Deflate,
-            record: Vec::new(),
-        }
-    }
-
-    /// A wheel writer with no (stored) compression.
-    ///
-    /// Since editables are temporary, we save time be skipping compression and decompression.
-    fn new_editable(writer: W) -> Self {
-        Self {
-            writer: ZipFileWriter::new(SyncWriter::new(writer)),
-            compression: Compression::Stored,
+            writer: ZipFileWriter::new(SyncWriter::new(file)),
+            compression,
             record: Vec::new(),
         }
     }
