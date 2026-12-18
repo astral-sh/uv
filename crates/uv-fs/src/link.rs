@@ -1,6 +1,7 @@
 //! Utilities for linking a file or directory with various options and automated fallback (e.g., to
 //! copying) when link methods are unsupported.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,8 +70,8 @@ pub enum OnExistingDirectory {
 
 /// Link a directory tree from `src` to `dst` using the mode in `options`.
 ///
-/// With the `rayon` feature enabled, a merge can use an existing pool to populate
-/// newly created subdirectories in parallel.
+/// Merges are serial unless the caller opts into
+/// [parallel traversal](LinkOptions::with_parallel_subdirectories).
 ///
 /// Returns the [`LinkMode`] that was actually used, which may differ from the requested mode if a
 /// fallback was needed, e.g., if hard linking was requested but the source and destination are on
@@ -146,6 +147,8 @@ pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
+    /// Select top-level directories whose descendants can be populated out of order.
+    parallel: Option<fn(&OsStr) -> bool>,
 }
 
 impl LinkOptions<'static> {
@@ -156,6 +159,7 @@ impl LinkOptions<'static> {
             needs_mutable_copy: |_| false,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
+            parallel: None,
         }
     }
 }
@@ -180,6 +184,7 @@ impl<'a, F> LinkOptions<'a, F> {
             needs_mutable_copy: f,
             copy_locks: self.copy_locks,
             on_existing_directory: self.on_existing_directory,
+            parallel: self.parallel,
         }
     }
 
@@ -189,22 +194,29 @@ impl<'a, F> LinkOptions<'a, F> {
     /// lock before writing. This prevents corruption when multiple installations run concurrently.
     #[must_use]
     pub fn with_copy_locks(self, locks: &'a CopyLocks) -> Self {
-        LinkOptions {
-            mode: self.mode,
-            needs_mutable_copy: self.needs_mutable_copy,
+        Self {
             copy_locks: Some(locks),
-            on_existing_directory: self.on_existing_directory,
+            ..self
         }
     }
 
     /// Set the behavior when the destination directory already exists.
     #[must_use]
     pub fn with_on_existing_directory(self, on_existing_directory: OnExistingDirectory) -> Self {
-        LinkOptions {
-            mode: self.mode,
-            needs_mutable_copy: self.needs_mutable_copy,
-            copy_locks: self.copy_locks,
+        Self {
             on_existing_directory,
+            ..self
+        }
+    }
+
+    /// Allow hardlinks and copies to run out of order within selected top-level
+    /// directories. Only applies to newly created directories during a merge
+    /// with the `rayon` feature enabled and an existing multi-worker pool.
+    #[must_use]
+    pub fn with_parallel_subdirectories(self, select: fn(&OsStr) -> bool) -> Self {
+        Self {
+            parallel: Some(select),
+            ..self
         }
     }
 
@@ -381,11 +393,13 @@ where
     // Only use the caller's pool. A standalone filesystem operation should never
     // initialize the global pool before the installer can configure it.
     #[cfg(feature = "rayon")]
-    let split = options.on_existing_directory == OnExistingDirectory::Merge
-        && !options.mode.is_symlink()
-        && uv_threads::has_rayon_workers();
+    let split = options.parallel.filter(|_| {
+        options.on_existing_directory == OnExistingDirectory::Merge
+            && !options.mode.is_symlink()
+            && uv_threads::has_rayon_workers()
+    });
     #[cfg(not(feature = "rayon"))]
-    let split = false;
+    let split = None;
 
     link_entries(src, dst, entries, state, options, split).map(|state| state.mode)
 }
@@ -397,13 +411,13 @@ fn link_entries<F>(
     entries: WalkDir,
     mut state: LinkState,
     options: &LinkOptions<'_, F>,
-    split: bool,
+    split: Option<fn(&OsStr) -> bool>,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool + Sync,
 {
     let mut subtrees = Vec::new();
-    let mut split_package = false;
+    let mut split_directory = false;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -414,21 +428,21 @@ where
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        // Finish this package before installing another top-level entry, which
-        // could be the metadata that marks a wheel as installed.
-        if split && entry.depth() == 1 {
+        // Finish one top-level entry before starting the next.
+        if let Some(select) = split
+            && entry.depth() == 1
+        {
             #[cfg(feature = "rayon")]
             {
                 state = link_subtrees(&mut subtrees, state, options)?;
             }
-            // Only split packages we create. In an existing package, symlinks
+            // Only split directories we create. In an existing tree, symlinks
             // can make two subdirectories refer to the same destination, so
-            // deferring one could change which file wins. Keep metadata such
-            // as `.dist-info` in traversal order even when newly created.
-            split_package = entry.file_type().is_dir()
-                && !entry.file_name().as_encoded_bytes().contains(&b'.')
+            // deferring one could change which file wins.
+            split_directory = entry.file_type().is_dir()
+                && select(entry.file_name())
                 && fs_err::create_dir(&target).is_ok();
-            if split_package {
+            if split_directory {
                 continue;
             }
         }
@@ -437,7 +451,7 @@ where
             // A wheel often has one large package. Split below its subpackages
             // (e.g., `django/contrib/admin`) once we've settled on a strategy.
             // Keep merges into existing directories on the original walk.
-            if split_package && entry.depth() == 3 && state.can_split() {
+            if split_directory && entry.depth() == 3 && state.can_split() {
                 if fs_err::create_dir(&target).is_ok() {
                     subtrees.push((entry.into_path(), target));
                     entries.skip_current_dir();
@@ -489,7 +503,7 @@ where
             // We already created this directory. Unlike the archive root, an
             // interior directory must never be followed as a symlink.
             let entries = WalkDir::new(&from).follow_root_links(false).min_depth(1);
-            link_entries(&from, &to, entries, state, options, false)
+            link_entries(&from, &to, entries, state, options, None)
         })
         .try_reduce(
             || state,
@@ -1147,6 +1161,7 @@ mod tests {
 
         let options = LinkOptions::new(mode)
             .with_mutable_copy_filter(|path: &Path| path.ends_with("RECORD"))
+            .with_parallel_subdirectories(|_| true)
             .with_on_existing_directory(OnExistingDirectory::Merge);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1186,9 +1201,10 @@ mod tests {
         src: &Path,
         dst: &Path,
         options: &LinkOptions<'_, F>,
+        workers: usize,
     ) -> Result<LinkMode, LinkError> {
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
+            .num_threads(workers)
             .build()
             .unwrap();
         pool.install(|| {
@@ -1202,12 +1218,15 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path) {
+    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path, workers: usize, parallel: bool) {
         // Copying a dangling symlink fails even when running as root.
         fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
-        let options =
+        let mut options =
             LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
-        let result = link_in_order(src, dst, &options);
+        if parallel {
+            options = options.with_parallel_subdirectories(|name| name == "demo");
+        }
+        let result = link_in_order(src, dst, &options, workers);
         assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.join(broken));
     }
 
@@ -1225,9 +1244,10 @@ mod tests {
 
         // The alias is one level shallower than the directory we might defer.
         // The second write never encounters an existing depth-three directory.
-        let options =
-            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
-        link_in_order(src.path(), dst.path(), &options).unwrap();
+        let options = LinkOptions::new(LinkMode::Copy)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_parallel_subdirectories(|_| true);
+        link_in_order(src.path(), dst.path(), &options, 2).unwrap();
         assert_eq!(
             fs_err::read_to_string(dst.path().join("pkg/a/sub/data.txt")).unwrap(),
             "last"
@@ -1248,19 +1268,28 @@ mod tests {
         // package, as on a case-insensitive destination. Create the alias
         // when the walker reaches its first file, after it has created pkg.
         fs_err::write(src.path().join("pkg/0.py"), "").unwrap();
+        fs_err::write(src.path().join("pkg/middle.py"), "").unwrap();
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_parallel_subdirectories(|_| true)
             .with_mutable_copy_filter(|path: &Path| {
                 if path.ends_with("0.py") {
                     fs_err::create_dir(dst.path().join("pkg/real")).unwrap();
                     fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
+                } else if path.ends_with("middle.py") {
+                    // The first hardlink enabled deferral. We have created
+                    // alias/sub, but haven't populated it yet.
+                    let sub = dst.path().join("pkg/alias/sub");
+                    assert!(sub.is_dir());
+                    assert!(!sub.join("data.txt").exists());
                 }
                 false
             });
 
         // The sorted walk creates alias/sub first. Deferring its files until
         // after real/sub would reverse the writes to the same destination.
-        link_in_order(src.path(), dst.path(), &options).unwrap();
+        let used = link_in_order(src.path(), dst.path(), &options, 2).unwrap();
+        assert_eq!(used, LinkMode::Hardlink);
         assert_eq!(
             fs_err::read_to_string(dst.path().join("pkg/real/sub/data.txt")).unwrap(),
             "real"
@@ -1268,8 +1297,10 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    #[test]
-    fn failed_subtree_stops_before_next_top_level_entry() {
+    #[test_case(2, true; "parallel")]
+    #[test_case(1, true; "single worker")]
+    #[test_case(2, false; "serial by default")]
+    fn failed_subtree_stops_before_next_top_level_entry(workers: usize, parallel: bool) {
         let src = test_tempdir();
         let dst = test_tempdir();
         fs_err::create_dir_all(src.path().join("demo/modules/branch")).unwrap();
@@ -1282,9 +1313,14 @@ mod tests {
             src.path(),
             dst.path(),
             Path::new("demo/modules/branch/broken.py"),
+            workers,
+            parallel,
         );
-        // The initial walk reached this sibling before the deferred copy failed.
-        assert!(dst.path().join("demo/modules/later").is_dir());
+        // Only a deferred copy reaches this sibling before failing.
+        assert_eq!(
+            dst.path().join("demo/modules/later").exists(),
+            parallel && workers > 1
+        );
         assert!(!dst.path().join(info).exists());
     }
 
@@ -1299,7 +1335,7 @@ mod tests {
         fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
 
         // Sorting case-insensitively visits licenses before METADATA.
-        assert_copy_failure(src.path(), dst.path(), &vendor.join("LICENSE"));
+        assert_copy_failure(src.path(), dst.path(), &vendor.join("LICENSE"), 2, true);
         assert!(!dst.path().join(info).join("METADATA").exists());
     }
 

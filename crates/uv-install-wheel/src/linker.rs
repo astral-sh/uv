@@ -288,6 +288,9 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
+        // Keep wheel metadata in traversal order. In particular, don't install
+        // METADATA ahead of an earlier file in .dist-info that fails to copy.
+        .with_parallel_subdirectories(|name| !name.as_encoded_bytes().contains(&b'.'))
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
