@@ -402,6 +402,7 @@ where
     F: Fn(&Path) -> bool + Sync,
 {
     let mut subtrees = Vec::new();
+    let mut split_package = false;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -411,10 +412,16 @@ where
 
         // Finish this package before installing another top-level entry, which
         // could be the metadata that marks a wheel as installed.
-        #[cfg(feature = "rayon")]
-        if entry.depth() == 1 && !subtrees.is_empty() {
-            state = link_subtrees(&subtrees, state, options)?;
-            subtrees.clear();
+        if split && entry.depth() == 1 {
+            #[cfg(feature = "rayon")]
+            if !subtrees.is_empty() {
+                state = link_subtrees(&subtrees, state, options)?;
+                subtrees.clear();
+            }
+            // Restrict parallelism to package directories. In particular, keep
+            // the original order within `.dist-info` so we don't install
+            // `METADATA` ahead of an earlier file that fails to copy.
+            split_package = !entry.file_name().as_encoded_bytes().contains(&b'.');
         }
 
         let path = entry.path();
@@ -425,7 +432,7 @@ where
             // A wheel often has one large package. Split below its subpackages
             // (e.g., `django/contrib/admin`) once we've settled on a strategy.
             // Keep merges into existing directories on the original walk.
-            if split
+            if split_package
                 && entry.depth() == 3
                 && state.can_split()
                 && fs_err::create_dir(&target).is_ok()
@@ -1157,17 +1164,9 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    #[test]
-    fn failed_subtree_stops_before_next_top_level_entry() {
-        let src = test_tempdir();
-        let dst = test_tempdir();
-        let branch = src.path().join("demo/modules/branch");
-        fs_err::create_dir_all(&branch).unwrap();
-        // Copying this file fails even when running as root.
-        fs_err::os::unix::fs::symlink("missing", branch.join("broken.py")).unwrap();
-        let info = "demo-1.0.dist-info";
-        fs_err::create_dir(src.path().join(info)).unwrap();
-        fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
+    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path) {
+        // Copying a dangling symlink fails even when running as root.
+        fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
         let options =
             LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -1176,17 +1175,51 @@ mod tests {
             .unwrap();
         let result = pool.install(|| {
             link_entries(
-                src.path(),
-                dst.path(),
-                WalkDir::new(src.path()).sort_by_file_name(),
+                src,
+                dst,
+                WalkDir::new(src).sort_by_key(|entry| entry.file_name().to_ascii_lowercase()),
                 LinkState::new(LinkMode::Copy),
                 &options,
                 true,
             )
         });
-        assert!(result.is_err());
-        assert!(dst.path().join("demo/modules/branch").is_dir());
+        assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.join(broken));
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    #[test]
+    fn failed_subtree_stops_before_next_top_level_entry() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        fs_err::create_dir_all(src.path().join("demo/modules/branch")).unwrap();
+        fs_err::create_dir(src.path().join("demo/modules/later")).unwrap();
+        let info = "demo-1.0.dist-info";
+        fs_err::create_dir(src.path().join(info)).unwrap();
+        fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
+
+        assert_copy_failure(
+            src.path(),
+            dst.path(),
+            Path::new("demo/modules/branch/broken.py"),
+        );
+        // The initial walk reached this sibling before the deferred copy failed.
+        assert!(dst.path().join("demo/modules/later").is_dir());
         assert!(!dst.path().join(info).exists());
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    #[test]
+    fn failed_license_copy_stops_before_metadata() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        let info = Path::new("demo-1.0.dist-info");
+        let vendor = info.join("licenses/vendor");
+        fs_err::create_dir_all(src.path().join(&vendor)).unwrap();
+        fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
+
+        // Sorting case-insensitively visits licenses before METADATA.
+        assert_copy_failure(src.path(), dst.path(), &vendor.join("LICENSE"));
+        assert!(!dst.path().join(info).join("METADATA").exists());
     }
 
     #[test]
