@@ -1,25 +1,30 @@
 //! Takes a wheel and installs it into a venv.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
+use itertools::Itertools;
 use owo_colors::OwoColorize;
 use thiserror::Error;
 
 use uv_fs::Simplified;
+use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_pypi_types::Scheme;
+use uv_pypi_types::{MetadataError, Scheme};
 
-pub use install::{install_wheel, installed_dist_info_path};
+pub use install::{InstallerMetadata, install_wheel, installed_dist_info_path};
 pub use linker::{InstallState, LinkMode};
-pub use record::RecordEntry;
+pub use record::{RecordEntry, read_record, read_record_into_iter};
+pub use requested::{PreparedRequestedUpdate, needs_requested_update};
 pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninstall_wheel};
-pub use wheel::{WheelFile, read_record, read_record_into_iter, validate_and_heal_record};
+pub use wheel::{WheelFile, reserved_script_name, validate_and_heal_record};
 
 mod install;
 mod linker;
 mod record;
+mod requested;
 mod script;
 mod uninstall;
 mod wheel;
@@ -38,30 +43,17 @@ pub struct Layout {
 }
 
 /// Note: The caller is responsible for adding the path of the wheel we're installing.
-#[derive(Error, Debug)]
+#[derive(Error, DebugNoInline)]
 pub enum Error {
     #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error(transparent)]
     Io(#[from] io::Error),
-    /// The wheel is broken
-    #[error("The wheel is invalid: {0}")]
-    InvalidWheel(String),
     /// Doesn't follow file name schema
     #[error("Failed to move data files")]
     WalkDir(#[from] walkdir::Error),
-    // This shouldn't be possible anymore, we keep it for better error reporting.
-    #[error(
-        "RECORD file doesn't match wheel contents, could not find entry for: {} ({})",
-        relative.simplified_display(),
-        absolute.simplified_display()
-    )]
-    RecordFile {
-        relative: PathBuf,
-        absolute: PathBuf,
-    },
-    #[error("RECORD file is invalid")]
+    #[error("`RECORD` file is invalid")]
     RecordCsv(#[from] csv::Error),
-    #[error("Non-UTF8 path in {0}: {1:?}")]
-    NonUtf8WheelPath(String, PathBuf),
     #[error("Broken virtual environment: {0}")]
     BrokenVenv(String),
     #[error(
@@ -72,6 +64,104 @@ pub enum Error {
     NotWindows,
     #[error("Invalid `direct_url.json`")]
     DirectUrlJson(#[from] serde_json::Error),
+    #[error(transparent)]
+    LauncherError(#[from] uv_trampoline_builder::Error),
+    #[error(transparent)]
+    Copy(#[from] uv_fs::link::LinkError),
+}
+
+impl Error {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::Format(_) => true,
+            Self::RecordCsv(error) => matches!(
+                error.kind(),
+                csv::ErrorKind::Utf8 { .. }
+                    | csv::ErrorKind::UnequalLengths { .. }
+                    | csv::ErrorKind::Deserialize { .. }
+            ),
+            Self::UnsupportedWindowsArch(_)
+            | Self::DirectUrlJson(_)
+            | Self::Io(_)
+            | Self::WalkDir(_)
+            | Self::BrokenVenv(_)
+            | Self::NotWindows
+            | Self::LauncherError(_)
+            | Self::Copy(_) => false,
+        }
+    }
+}
+
+/// An error in the format of a wheel or an installed distribution.
+#[derive(Error, DebugNoInline)]
+pub enum FormatError {
+    #[error("The wheel is invalid: Missing .dist-info directory")]
+    MissingDistInfo,
+    #[error(
+        "The wheel is invalid: Multiple .dist-info directories found: {}",
+        .0.iter()
+            .filter_map(|path| path.file_stem())
+            .map(|prefix| prefix.to_string_lossy())
+            .format(", ")
+    )]
+    MultipleDistInfo(Vec<PathBuf>),
+    #[error("The wheel is invalid: {0}")]
+    InvalidMetadata(Box<MetadataError>),
+    #[error("The wheel is invalid: Failed to decode `{filename}` file: {error}")]
+    DecodeHeader {
+        filename: &'static str,
+        error: astral_mail_headers::DecodeError,
+    },
+    #[error("The wheel is invalid: Invalid Wheel-Version in `WHEEL` file: {0:?}")]
+    InvalidWheelVersion(Option<String>),
+    #[error("The wheel is invalid: Unsupported wheel major version (expected 1, got {0})")]
+    UnsupportedWheelMajorVersion(String),
+    #[error("The wheel is invalid: Unknown wheel data type: {}", .0.display())]
+    UnknownWheelDataType(OsString),
+    #[error("The wheel is invalid: Expected a directory at `{}`", .0.display())]
+    WheelDataNotDirectory(PathBuf),
+    #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
+    InvalidEntryPoints(astral_ini::Error),
+    #[error("The wheel is invalid: Invalid entry point name in [{section}]: {name:?}")]
+    InvalidEntryPointName { section: &'static str, name: String },
+    #[error("The wheel is invalid: invalid console script: '{0}'")]
+    InvalidConsoleScript(String),
+    #[error(
+        "The wheel is invalid: Script path must resolve to a file within the scripts directory: {0}"
+    )]
+    InvalidScriptPath(String),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (directory) in the `scripts` directory: {}",
+        .0.simplified_display()
+    )]
+    ScriptDirectory(PathBuf),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (broken symlink) in the `scripts` directory: {}",
+        .0.simplified_display()
+    )]
+    BrokenScriptSymlink(PathBuf),
+    #[error(
+        "The wheel is invalid: Wheel contains an invalid entry \
+         (directory symlink) in the `scripts` directory: {} ({})",
+        path.simplified_display(),
+        target.simplified_display()
+    )]
+    ScriptDirectorySymlink { path: PathBuf, target: PathBuf },
+    // This shouldn't be possible anymore, we keep it for better error reporting.
+    #[error(
+        "`RECORD` file doesn't match wheel contents, could not find entry for `{}` (`{}`)",
+        relative.simplified_display(),
+        absolute.simplified_display()
+    )]
+    RecordFile {
+        relative: PathBuf,
+        absolute: PathBuf,
+    },
+    #[error("Non-UTF8 path in {0}: {1:?}")]
+    NonUtf8WheelPath(String, PathBuf),
     #[error("Cannot uninstall package; `RECORD` file not found at: {}", _0.user_display())]
     MissingRecord(PathBuf),
     #[error("Cannot uninstall package; `top_level.txt` file not found at: {}", _0.user_display())]
@@ -84,10 +174,6 @@ pub enum Error {
     MismatchedVersion(Version, Version),
     #[error("Invalid egg-link")]
     InvalidEggLink(PathBuf),
-    #[error(transparent)]
-    LauncherError(#[from] uv_trampoline_builder::Error),
     #[error("Scripts must not use the reserved name `{reserved}`, got: `{declared}`")]
     ReservedScriptName { reserved: String, declared: String },
-    #[error(transparent)]
-    Copy(#[from] uv_fs::link::LinkError),
 }

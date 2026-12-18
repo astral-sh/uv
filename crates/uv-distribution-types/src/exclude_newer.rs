@@ -4,6 +4,9 @@ use std::str::FromStr;
 use jiff::{Span, Timestamp, ToSpan, Unit, tz::TimeZone};
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
+use uv_errors::{Hinted, Hints};
+use uv_macros::DeserializeUntagged;
+use uv_warnings::warn_user_once_with_chain;
 
 #[derive(Debug, Copy, Clone)]
 pub struct ExcludeNewerSpan(Span);
@@ -60,10 +63,63 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerSpan {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The `exclude-newer` value `{input}` in your configuration has no UTC offset.")]
+pub struct MissingExcludeNewerOffset {
+    input: Box<str>,
+    timestamp: Timestamp,
+}
+
+impl Hinted for MissingExcludeNewerOffset {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(format!("Use `{}` to keep this cutoff.", self.timestamp))
+    }
+}
+
+/// An absolute cutoff. Lockfiles and tool receipts store the resolved timestamp,
+/// so comparison and hashing use only that timestamp.
+#[derive(Clone, Eq)]
+pub struct ExcludeNewerTimestamp {
+    timestamp: Timestamp,
+    /// Keep the original local date or datetime for diagnostics until the merged
+    /// preview settings determine whether to warn or reject it.
+    local_input: Option<Box<str>>,
+}
+
+impl std::fmt::Debug for ExcludeNewerTimestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.timestamp.fmt(f)
+    }
+}
+
+impl PartialEq for ExcludeNewerTimestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+    }
+}
+
+impl PartialOrd for ExcludeNewerTimestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExcludeNewerTimestamp {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.timestamp.cmp(&other.timestamp)
+    }
+}
+
+impl std::hash::Hash for ExcludeNewerTimestamp {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.timestamp.hash(state);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExcludeNewerValue {
     /// An absolute timestamp.
-    Absolute(Timestamp),
+    Absolute(ExcludeNewerTimestamp),
     /// A span used to compute a timestamp relative to the current time.
     Relative(ExcludeNewerSpan),
 }
@@ -79,7 +135,7 @@ impl ExcludeNewerValue {
     /// time on each call.
     pub fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Absolute(timestamp) => *timestamp,
+            Self::Absolute(cutoff) => cutoff.timestamp,
             Self::Relative(span) => {
                 let now = current_time();
                 now.checked_sub(span.0.abs())
@@ -98,7 +154,10 @@ impl ExcludeNewerValue {
 
     /// Create a new [`ExcludeNewerValue`] from an absolute timestamp.
     pub fn absolute(timestamp: Timestamp) -> Self {
-        Self::Absolute(timestamp)
+        Self::Absolute(ExcludeNewerTimestamp {
+            timestamp,
+            local_input: None,
+        })
     }
 
     /// Create a new [`ExcludeNewerValue`] from a relative span.
@@ -107,12 +166,12 @@ impl ExcludeNewerValue {
     }
 }
 
-/// Return the current time, respecting the `UV_TEST_CURRENT_TIMESTAMP` override.
+/// Return the current time, respecting the `UV_INTERNAL__TEST_CURRENT_TIMESTAMP` override.
 fn current_time() -> jiff::Zoned {
-    if let Ok(test_time) = std::env::var("UV_TEST_CURRENT_TIMESTAMP") {
+    if let Ok(test_time) = std::env::var("UV_INTERNAL__TEST_CURRENT_TIMESTAMP") {
         test_time
             .parse::<Timestamp>()
-            .expect("UV_TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
+            .expect("UV_INTERNAL__TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
             .to_zoned(TimeZone::UTC)
     } else {
         Timestamp::now().to_zoned(TimeZone::UTC)
@@ -133,24 +192,21 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerValue {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        struct TableForm {
-            timestamp: Timestamp,
-            span: Option<ExcludeNewerSpan>,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Helper {
+        #[derive(DeserializeUntagged)]
+        enum Cutoff {
+            #[untagged(string)]
             String(String),
-            Table(Box<TableForm>),
+            Table {
+                timestamp: Timestamp,
+                span: Option<ExcludeNewerSpan>,
+            },
         }
 
-        match Helper::deserialize(deserializer)? {
-            Helper::String(s) => Self::from_str(&s).map_err(serde::de::Error::custom),
-            Helper::Table(table) => Ok(match table.span {
+        match Cutoff::deserialize(deserializer)? {
+            Cutoff::String(value) => value.parse().map_err(serde::de::Error::custom),
+            Cutoff::Table { timestamp, span } => Ok(match span {
                 Some(span) => Self::relative(span),
-                None => Self::absolute(table.timestamp),
+                None => Self::absolute(timestamp),
             }),
         }
     }
@@ -158,7 +214,7 @@ impl<'de> serde::Deserialize<'de> for ExcludeNewerValue {
 
 impl From<Timestamp> for ExcludeNewerValue {
     fn from(timestamp: Timestamp) -> Self {
-        Self::Absolute(timestamp)
+        Self::absolute(timestamp)
     }
 }
 
@@ -229,17 +285,22 @@ impl FromStr for ExcludeNewerValue {
                             "`{input}` parsed to date `{date}`, but could not be converted to a timestamp: {err}",
                         )
                     })?;
-                return Ok(Self::absolute(timestamp));
+                return Ok(Self::Absolute(ExcludeNewerTimestamp {
+                    timestamp,
+                    local_input: Some(input.into()),
+                }));
             }
             Err(err) => err,
         };
 
         let span_err = match input.parse::<Span>() {
             Ok(span) => {
-                let now = if let Ok(test_time) = std::env::var("UV_TEST_CURRENT_TIMESTAMP") {
+                let now = if let Ok(test_time) =
+                    std::env::var("UV_INTERNAL__TEST_CURRENT_TIMESTAMP")
+                {
                     test_time
                         .parse::<Timestamp>()
-                        .expect("UV_TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
+                        .expect("UV_INTERNAL__TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
                         .to_zoned(TimeZone::UTC)
                 } else {
                     Timestamp::now().to_zoned(TimeZone::UTC)
@@ -295,7 +356,11 @@ impl schemars::JsonSchema for ExcludeNewerValue {
     fn json_schema(_generator: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "Exclude distributions uploaded after the given timestamp.\n\nAccepts both RFC 3339 timestamps (e.g., `2006-12-02T02:07:43Z`) and local dates in the same format (e.g., `2006-12-02`), as well as relative durations (e.g., `1 week`, `30 days`, `6 months`). Relative durations are resolved to a timestamp at lock time.",
+            "description": "Exclude distributions uploaded after the given timestamp.\n\n\
+                Accepts RFC 3339 timestamps (e.g., `2006-12-02T02:07:43Z`) and relative durations \
+                (e.g., `1 week`, `30 days`). Relative durations are resolved to a timestamp at lock time.\n\n\
+                uv warns about dates and datetimes without a UTC offset (e.g., `2006-12-02`). \
+                Enabling the `local-date-exclude-newer` preview feature turns this warning into an error.",
         })
     }
 }
@@ -310,6 +375,31 @@ pub enum ExcludeNewerOverride {
 }
 
 impl ExcludeNewerOverride {
+    /// Warn or fail when a configured cutoff was given without a UTC offset.
+    pub fn validate_offset(
+        &mut self,
+        require_offset: bool,
+    ) -> Result<(), MissingExcludeNewerOffset> {
+        if let Self::Enabled(value) = self
+            && let ExcludeNewerValue::Absolute(cutoff) = value.as_mut()
+            && let Some(input) = cutoff.local_input.take()
+        {
+            let err = MissingExcludeNewerOffset {
+                input,
+                timestamp: cutoff.timestamp,
+            };
+            if require_offset {
+                return Err(err);
+            }
+            let mut hints = err.hints();
+            hints.push(
+                "Pass `--preview-features local-date-exclude-newer` to turn this warning into an error.",
+            );
+            warn_user_once_with_chain!(&err, hints);
+        }
+        Ok(())
+    }
+
     /// Return the configured cutoff, or `None` if `exclude-newer` is disabled.
     pub fn into_value(self) -> Option<ExcludeNewerValue> {
         match self {

@@ -10,16 +10,30 @@ use reqwest::Response;
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::base_client::CertificateSource;
+use crate::base_client::{CertificateSource, TlsCaStores};
 use crate::middleware::OfflineError;
-use crate::{FlatIndexError, html};
+use crate::{DownloadTooLarge, FlatIndexError, html};
 use uv_cache::Error as CacheError;
 use uv_distribution_filename::{WheelFilename, WheelFilenameError};
-use uv_distribution_types::IndexUrl;
-use uv_errors::{Hint, Hints};
+use uv_distribution_types::{IndexUrl, ProxyIndexError};
+use uv_errors::{Hinted, Hints, format_bytes};
 use uv_git::GitError;
+use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
-use uv_redacted::DisplaySafeUrl;
+use uv_pypi_types::HashDigest;
+use uv_redacted::SafeUrl;
+
+/// Returns `true` if a `Content-Type` header value has the given media type, e.g.,
+/// `application/json`.
+///
+/// Media type parameters (e.g., `charset=utf-8`) are ignored and the type is compared
+/// case-insensitively, per [RFC 9110 §8.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1).
+pub fn is_media_type(content_type: &str, media_type: &str) -> bool {
+    let essence = content_type
+        .split_once(';')
+        .map_or(content_type, |(essence, _parameters)| essence);
+    essence.trim().eq_ignore_ascii_case(media_type)
+}
 
 /// RFC 9457 Problem Details for HTTP APIs
 ///
@@ -66,7 +80,8 @@ impl ProblemDetails {
     /// Try to parse a response body as RFC 9457 Problem Details.
     ///
     /// Returns `None` if parsing fails. The caller is responsible for checking
-    /// that the content type is `application/problem+json` before calling this.
+    /// that the content type is `application/problem+json` (see [`is_media_type`])
+    /// before calling this.
     pub fn try_from_response_body(body: &[u8]) -> Option<Self> {
         match serde_json::from_slice(body) {
             Ok(details) => Some(details),
@@ -82,12 +97,12 @@ impl ProblemDetails {
     /// Returns `None` if the content type is not `application/problem+json`
     /// or if parsing fails. Only consumes the response body if the content
     /// type matches.
-    pub(crate) async fn try_from_response(response: Response) -> Option<Self> {
+    pub async fn try_from_response(response: Response) -> Option<Self> {
         let is_problem = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
-            .is_some_and(|ct| ct == Self::CONTENT_TYPE);
+            .is_some_and(|content_type| is_media_type(content_type, Self::CONTENT_TYPE));
         if !is_problem {
             return None;
         }
@@ -158,6 +173,64 @@ impl std::error::Error for Error {
 }
 
 impl Error {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self.kind() {
+            ErrorKind::InvalidUrl(_)
+            | ErrorKind::ProxyIndex(_)
+            | ErrorKind::MissingWheelGitLfsArtifacts(..)
+            | ErrorKind::NonFileUrl(_)
+            | ErrorKind::CannotBeABase(_)
+            | ErrorKind::NoIndex(_)
+            | ErrorKind::RemotePackageNotFound(_)
+            | ErrorKind::LocalPackageNotFound(_)
+            | ErrorKind::LocalIndexNotFound(_)
+            | ErrorKind::DownloadTooLarge(..)
+            | ErrorKind::MismatchedContentLength { .. }
+            | ErrorKind::MetadataHashMismatch { .. }
+            | ErrorKind::MetadataParseError(..)
+            | ErrorKind::BadJson { .. }
+            | ErrorKind::BadHtml { .. }
+            | ErrorKind::MetadataRangeRequestsRequired(..)
+            | ErrorKind::WheelFilename(_)
+            | ErrorKind::NameMismatch { .. }
+            | ErrorKind::MissingContentType(_)
+            | ErrorKind::InvalidContentTypeHeader(..)
+            | ErrorKind::UnsupportedMediaType(..)
+            | ErrorKind::Offline(_) => true,
+            ErrorKind::Metadata(
+                _,
+                uv_metadata::Error::Io(error)
+                | uv_metadata::Error::AsyncZip(ZipError::UpstreamReadError(error)),
+            )
+            | ErrorKind::Zip(_, ZipError::UpstreamReadError(error)) => {
+                // The range reader shares the I/O error across reads, so `source()`
+                // skips the middleware error that carries the HTTP status.
+                if let Some(AsyncHttpRangeReaderError::IoError(io)) = range_reader_error(error) {
+                    io.get_ref()
+                        .and_then(|source| source.downcast_ref::<reqwest_middleware::Error>())
+                        .is_some_and(request_is_user_failure)
+                } else {
+                    !uv_extract::is_transport_error(error)
+                }
+            }
+            kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
+                !uv_extract::is_transport_error(kind)
+            }
+            ErrorKind::Git(error) => error.is_user_failure(),
+            ErrorKind::WrappedReqwestError(_, error) => error.is_user_failure(),
+            ErrorKind::Flat(error) => error.is_user_failure(),
+            ErrorKind::AsyncHttpRangeReader(..)
+            | ErrorKind::CacheWrite(_)
+            | ErrorKind::CacheLock(_)
+            | ErrorKind::Io(_)
+            | ErrorKind::Decode(_)
+            | ErrorKind::Encode(_)
+            | ErrorKind::ArchiveRead(_)
+            | ErrorKind::ArchiveWrite(_) => false,
+        }
+    }
+
     /// Create a new [`Error`] with the given [`ErrorKind`] and number of retries.
     pub fn new(kind: ErrorKind, retries: u32, duration: Duration) -> Self {
         Self {
@@ -194,23 +267,18 @@ impl Error {
     }
 
     /// Create a new error from a JSON parsing error.
-    pub(crate) fn from_json_err(err: serde_json::Error, url: DisplaySafeUrl) -> Self {
+    pub(crate) fn from_json_err(err: serde_json::Error, url: SafeUrl) -> Self {
         ErrorKind::BadJson { source: err, url }.into()
     }
 
     /// Create a new error from an HTML parsing error.
-    pub(crate) fn from_html_err(err: html::Error, url: DisplaySafeUrl) -> Self {
+    pub(crate) fn from_html_err(err: html::Error, url: SafeUrl) -> Self {
         ErrorKind::BadHtml { source: err, url }.into()
-    }
-
-    /// Create a new error from a `MessagePack` parsing error.
-    pub(crate) fn from_msgpack_err(err: rmp_serde::decode::Error, url: DisplaySafeUrl) -> Self {
-        ErrorKind::BadMessagePack { source: err, url }.into()
     }
 
     /// Create an [`Error`] from a [`reqwest_middleware::Error`].
     pub(crate) fn from_reqwest_middleware(
-        url: DisplaySafeUrl,
+        url: SafeUrl,
         err: reqwest_middleware::Error,
         start: Instant,
         certificate_source: CertificateSource,
@@ -263,7 +331,7 @@ impl Error {
     /// Returns `true` if the error is due to the server not supporting HTTP range requests.
     pub(crate) fn is_http_range_requests_unsupported(
         &self,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         index: Option<&IndexUrl>,
     ) -> bool {
         match &*self.kind {
@@ -335,11 +403,9 @@ impl Error {
             // The server doesn't support range requests, but we only discovered this while
             // unzipping due to erroneous server behavior.
             ErrorKind::Zip(_, ZipError::UpstreamReadError(err))
-                if let Some(inner) = err.get_ref()
-                    && let Some(range_reader_error) =
-                        inner.downcast_ref::<AsyncHttpRangeReaderError>() =>
+                if let Some(error) = range_reader_error(err) =>
             {
-                match range_reader_error {
+                match error {
                     AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
                     | AsyncHttpRangeReaderError::ContentLengthMissing
                     | AsyncHttpRangeReaderError::ContentRangeMissing => {
@@ -380,12 +446,16 @@ impl Error {
     }
 }
 
-impl Hint for Error {
+fn range_reader_error(error: &std::io::Error) -> Option<&AsyncHttpRangeReaderError> {
+    error.get_ref()?.downcast_ref()
+}
+
+impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         if self.suggests_system_certs() {
             Hints::from(format!(
                 "Consider enabling use of system TLS certificates with the `{}` command-line flag",
-                "--system-certs".green()
+                "--tls-ca-store system".green()
             ))
         } else {
             Hints::none()
@@ -403,10 +473,13 @@ impl From<ErrorKind> for Error {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(DebugNoInline, thiserror::Error)]
 pub enum ErrorKind {
     #[error(transparent)]
     InvalidUrl(#[from] uv_distribution_types::ToUrlError),
+
+    #[error(transparent)]
+    ProxyIndex(#[from] ProxyIndexError),
 
     #[error(transparent)]
     Flat(#[from] FlatIndexError),
@@ -415,16 +488,30 @@ pub enum ErrorKind {
     Git(#[from] uv_git::GitResolverError),
 
     #[error("The wheel `{0}` is missing Git LFS artifacts.")]
-    MissingWheelGitLfsArtifacts(DisplaySafeUrl, #[source] GitError),
+    MissingWheelGitLfsArtifacts(SafeUrl, #[source] GitError),
 
     #[error("Expected a file URL, but received: {0}")]
-    NonFileUrl(DisplaySafeUrl),
+    NonFileUrl(SafeUrl),
 
     #[error("Expected an index URL, but received non-base URL: {0}")]
-    CannotBeABase(DisplaySafeUrl),
+    CannotBeABase(SafeUrl),
 
-    #[error("Failed to read metadata: `{0}`")]
+    #[error("Failed to read metadata: {0}")]
     Metadata(String, #[source] uv_metadata::Error),
+
+    #[error("Failed to read metadata: {0}")]
+    DownloadTooLarge(SafeUrl, #[source] DownloadTooLarge),
+
+    #[error(
+        "Content-Length mismatch for `{url}`: expected {}, but the server advertised {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
+    )]
+    MismatchedContentLength {
+        url: SafeUrl,
+        expected: u64,
+        actual: u64,
+    },
 
     #[error("{0} isn't available locally, but making network requests to registries was banned")]
     NoIndex(String),
@@ -441,11 +528,21 @@ pub enum ErrorKind {
     LocalPackageNotFound(PackageName),
 
     /// The root was not found in the local (file-based) index.
-    #[error("Local index not found at: `{}`", _0.display())]
+    #[error("Local index not found at: {}", _0.display())]
     LocalIndexNotFound(PathBuf),
 
+    /// The metadata file does not match a hash provided by its package index.
+    #[error(
+        "Hash mismatch for package metadata at `{url}`\n\nExpected:\n  {expected}\n\nComputed:\n  {actual}"
+    )]
+    MetadataHashMismatch {
+        url: SafeUrl,
+        expected: HashDigest,
+        actual: HashDigest,
+    },
+
     /// The metadata file could not be parsed.
-    #[error("Couldn't parse metadata of {0} from {1}")]
+    #[error("Couldn't parse metadata of `{0}` from `{1}`")]
     MetadataParseError(
         WheelFilename,
         String,
@@ -453,29 +550,23 @@ pub enum ErrorKind {
     ),
 
     /// An error that happened while making a request or in a reqwest middleware.
-    #[error("Failed to fetch: `{0}`")]
-    WrappedReqwestError(DisplaySafeUrl, #[source] WrappedReqwestError),
+    #[error("Failed to fetch: {0}")]
+    WrappedReqwestError(SafeUrl, #[source] WrappedReqwestError),
 
-    #[error("Received some unexpected JSON from {}", url)]
+    #[error("Received some unexpected JSON from `{}`", url)]
     BadJson {
         source: serde_json::Error,
-        url: DisplaySafeUrl,
+        url: SafeUrl,
     },
 
-    #[error("Received some unexpected HTML from {}", url)]
-    BadHtml {
-        source: html::Error,
-        url: DisplaySafeUrl,
-    },
+    #[error("Received some unexpected HTML from `{}`", url)]
+    BadHtml { source: html::Error, url: SafeUrl },
 
-    #[error("Received some unexpected MessagePack from {}", url)]
-    BadMessagePack {
-        source: rmp_serde::decode::Error,
-        url: DisplaySafeUrl,
-    },
+    #[error("Failed to read zip with range requests: {0}")]
+    AsyncHttpRangeReader(SafeUrl, #[source] AsyncHttpRangeReaderError),
 
-    #[error("Failed to read zip with range requests: `{0}`")]
-    AsyncHttpRangeReader(DisplaySafeUrl, #[source] AsyncHttpRangeReaderError),
+    #[error("Wheel metadata range requests are required, but not supported for: {0}")]
+    MetadataRangeRequestsRequired(SafeUrl, #[source] Box<Error>),
 
     #[error("{0} is not a valid wheel filename")]
     WheelFilename(#[source] WheelFilenameError),
@@ -504,14 +595,14 @@ pub enum ErrorKind {
     #[error("Cache serialization failed")]
     Encode(#[source] rmp_serde::encode::Error),
 
-    #[error("Missing `Content-Type` header for {0}")]
-    MissingContentType(DisplaySafeUrl),
+    #[error("Missing `Content-Type` header for `{0}`")]
+    MissingContentType(SafeUrl),
 
-    #[error("Invalid `Content-Type` header for {0}")]
-    InvalidContentTypeHeader(DisplaySafeUrl, #[source] http::header::ToStrError),
+    #[error("Invalid `Content-Type` header for `{0}`")]
+    InvalidContentTypeHeader(SafeUrl, #[source] http::header::ToStrError),
 
-    #[error("Unsupported `Content-Type` \"{1}\" for {0}. Expected JSON or HTML.")]
-    UnsupportedMediaType(DisplaySafeUrl, String),
+    #[error("Unsupported `Content-Type` \"{1}\" for `{0}`. Expected JSON or HTML.")]
+    UnsupportedMediaType(SafeUrl, String),
 
     #[error("Reading from cache archive failed: {0}")]
     ArchiveRead(String),
@@ -520,7 +611,7 @@ pub enum ErrorKind {
     ArchiveWrite(String),
 
     #[error(
-        "Network connectivity is disabled, but the requested data wasn't found in the cache for: `{0}`"
+        "Network connectivity is disabled, but the requested data wasn't found in the cache: {0}"
     )]
     Offline(String),
 }
@@ -528,7 +619,7 @@ pub enum ErrorKind {
 impl ErrorKind {
     /// Create an [`ErrorKind`] from a [`reqwest::Error`].
     pub(crate) fn from_reqwest(
-        url: DisplaySafeUrl,
+        url: SafeUrl,
         error: reqwest::Error,
         certificate_source: CertificateSource,
     ) -> Self {
@@ -539,8 +630,8 @@ impl ErrorKind {
     }
 
     /// Create an [`ErrorKind`] from a [`reqwest::Error`] with problem details.
-    pub(crate) fn from_reqwest_with_problem_details(
-        url: DisplaySafeUrl,
+    pub fn from_reqwest_with_problem_details(
+        url: SafeUrl,
         error: reqwest::Error,
         problem_details: Option<ProblemDetails>,
     ) -> Self {
@@ -568,7 +659,17 @@ enum WrappedReqwestErrorContext {
     TlsCertificateSource(CertificateSource),
 }
 
+fn request_is_user_failure(error: &reqwest_middleware::Error) -> bool {
+    WrappedReqwestError::reqwest_error(error).and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
 impl WrappedReqwestError {
+    /// Return whether the request failed because the resource does not exist.
+    pub fn is_user_failure(&self) -> bool {
+        request_is_user_failure(&self.error)
+    }
+
     /// Create a new `WrappedReqwestError` with optional problem details
     pub fn with_problem_details(
         error: reqwest_middleware::Error,
@@ -596,7 +697,7 @@ impl WrappedReqwestError {
         matches!(
             self.context.as_deref(),
             Some(WrappedReqwestErrorContext::TlsCertificateSource(
-                CertificateSource::WebPki
+                CertificateSource::Stores(TlsCaStores::Bundled)
             ))
         )
     }
@@ -623,7 +724,11 @@ impl WrappedReqwestError {
 
     /// Return the inner [`reqwest::Error`] from the error chain, if it exists.
     pub fn inner(&self) -> Option<&reqwest::Error> {
-        match &self.error {
+        Self::reqwest_error(&self.error)
+    }
+
+    fn reqwest_error(error: &reqwest_middleware::Error) -> Option<&reqwest::Error> {
+        match error {
             reqwest_middleware::Error::Reqwest(err) => Some(err),
             reqwest_middleware::Error::Middleware(err) => err.chain().find_map(|err| {
                 if let Some(err) = err.downcast_ref::<reqwest::Error>() {
@@ -750,6 +855,8 @@ impl std::error::Error for WrappedReqwestError {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -780,6 +887,20 @@ mod tests {
             problem_details.instance,
             Some("/account/12345/msgs/abc".to_string())
         );
+    }
+
+    #[test_case("application/problem+json", "application/problem+json", true; "exact")]
+    #[test_case("application/problem+json; charset=utf-8", "application/problem+json", true; "with parameter")]
+    #[test_case("application/problem+json;charset=utf-8", "application/problem+json", true; "with parameter without whitespace")]
+    #[test_case("application/problem+json ; charset=utf-8", "application/problem+json", true; "whitespace before parameter")]
+    #[test_case("Application/Problem+JSON", "application/problem+json", true; "mixed case")]
+    #[test_case("application/json; charset=utf-8", "application/json", true; "json with parameter")]
+    #[test_case("application/json", "application/problem+json", false; "different subtype")]
+    #[test_case("application/problem+json", "application/json", false; "structured syntax suffix")]
+    #[test_case("application/problem+jsonx; charset=utf-8", "application/problem+json", false; "longer subtype")]
+    #[test_case("text/html; charset=utf-8", "application/json", false; "html")]
+    fn test_is_media_type(content_type: &str, media_type: &str, expected: bool) {
+        assert_eq!(is_media_type(content_type, media_type), expected);
     }
 
     #[test]

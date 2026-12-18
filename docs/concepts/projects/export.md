@@ -72,6 +72,10 @@ dependencies. uv can export your project's dependency lockfile to this format.
 $ uv export --format pylock.toml
 ```
 
+Relative local paths are written relative to the output file's directory. When writing to stdout,
+they are relative to the current working directory. Use `--output-file` when writing a `pylock.toml`
+in another directory.
+
 ## CycloneDX SBOM format
 
 uv can export your project's dependency lockfile as a Software Bill of Materials (SBOM) in CycloneDX
@@ -80,7 +84,8 @@ which is useful for security auditing, compliance, and supply chain transparency
 
 !!! important
 
-    Support for exporting to CycloneDX is in [preview](../preview.md), and may change in any future release.
+    Support for exporting to CycloneDX is in [preview](../preview.md), and may change in any future
+    release.
 
 ### What is CycloneDX?
 

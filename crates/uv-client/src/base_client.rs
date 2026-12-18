@@ -4,43 +4,45 @@ use std::num::ParseIntError;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTimeError};
 
-use anyhow::anyhow;
+use anyhow::{Chain, anyhow};
 use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use reqwest::{
-    Certificate, Client, ClientBuilder, IntoUrl, NoProxy, Proxy, Request, Response, multipart,
-};
-use reqwest_middleware::{ClientWithMiddleware, Middleware};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Request, Response, multipart};
+use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
+use reqwest_retry::Jitter;
 use reqwest_retry::policies::ExponentialBackoff;
-use reqwest_retry::{Jitter, RetryTransientMiddleware};
 use thiserror::Error;
 use tracing::{debug, warn};
 use url::ParseError;
-use url::Url;
 
 use uv_auth::{
-    AuthMiddleware, Credentials, CredentialsCache, CredentialsFromUrlError, Indexes, PyxTokenStore,
+    AuthMiddleware, Credentials, CredentialsCache, CredentialsFromUrlError, CredentialsPrompt,
+    Indexes, RealmRef,
 };
 use uv_configuration::ProxyUrlKind;
 use uv_configuration::{Concurrency, KeyringProviderType, ProxyUrl, TrustedHost};
 use uv_distribution_types::IndexCredentialsError;
+use uv_errors::{Hinted, Hints};
 use uv_git::GitHttpSettings;
 use uv_pep508::MarkerEnvironment;
+use uv_platform::{LinuxDistributionId, LinuxOsRelease};
 use uv_platform_tags::Platform;
-use uv_preview::Preview;
-use uv_redacted::DisplaySafeUrl;
-use uv_redacted::DisplaySafeUrlError;
+use uv_preview::{Preview, PreviewFeature};
+use uv_redacted::SafeUrl;
+use uv_redacted::SafeUrlError;
+use uv_redacted::policy::SerializationPolicy;
 use uv_static::EnvVars;
+use uv_threads::min_stack_size;
 use uv_version::version;
-use uv_warnings::warn_user_once;
+use uv_warnings::warn_user_once_with_chain;
 
 use crate::linehaul::LineHaul;
-use crate::middleware::OfflineMiddleware;
+use crate::middleware::{AzureStorageMiddleware, OfflineMiddleware, StatusCodeMiddleware};
 use crate::tls::{Certificates, read_identity};
-use crate::{Connectivity, RetriableError, RetryState, UvRetryableStrategy};
+use crate::{Connectivity, MetadataRangeRequest, RetriableError, RetryState, UvRetryMiddleware};
 
 pub const DEFAULT_RETRIES: u32 = 3;
 
@@ -63,14 +65,89 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// timeout on the entire upload.
 pub const DEFAULT_READ_TIMEOUT_UPLOAD: Duration = Duration::from_mins(15);
 
+/// Returns the HTTP/2 keep-alive PING acknowledgement timeout for a client read timeout.
+///
+/// Scaling with the read timeout gives slow peers longer to acknowledge a PING, while the upper
+/// bound detects a dead connection promptly even with the longer timeout used for uploads.
+fn ping_ack_timeout(read_timeout: Duration) -> Duration {
+    (read_timeout / 3).clamp(Duration::from_secs(10), Duration::from_secs(20))
+}
+
 #[derive(Debug, Error)]
 pub enum ClientBuildError {
     #[error("failed to build HTTP client")]
-    Reqwest(#[from] reqwest::Error),
+    Reqwest(#[source] reqwest::Error),
+    #[error("failed to build HTTP client")]
+    SystemCertificates(#[source] NoSystemCertificates),
     #[error(transparent)]
     Credentials(#[from] CredentialsFromUrlError),
     #[error(transparent)]
     IndexCredentials(#[from] IndexCredentialsError),
+}
+
+impl ClientBuildError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::SystemCertificates(_) | Self::Credentials(_) | Self::IndexCredentials(_) => true,
+            Self::Reqwest(_) => false,
+        }
+    }
+}
+
+impl From<reqwest::Error> for ClientBuildError {
+    fn from(error: reqwest::Error) -> Self {
+        // The platform verifier reports an empty system root store as a general rustls error.
+        if error.is_builder()
+            && Chain::new(&error).any(|cause| {
+                matches!(
+                    cause.downcast_ref::<rustls::Error>(),
+                    Some(rustls::Error::General(message))
+                        if message == "No CA certificates were loaded from the system"
+                )
+            })
+        {
+            Self::SystemCertificates(NoSystemCertificates(error))
+        } else {
+            Self::Reqwest(error)
+        }
+    }
+}
+
+/// The platform verifier could not load usable system CA roots.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct NoSystemCertificates(reqwest::Error);
+
+impl Hinted for NoSystemCertificates {
+    fn hints(&self) -> Hints<'_> {
+        if env::var_os(EnvVars::SSL_CERT_FILE).is_some_and(|path| path.is_empty()) {
+            return Hints::from(
+                "`SSL_CERT_FILE` is set to an empty value. Unset it to allow uv to read the system CA store.",
+            );
+        }
+
+        let distro = LinuxOsRelease::from_env().and_then(|release| release.id);
+        let install_hint = match distro {
+            Some(LinuxDistributionId::Alpine) => {
+                "To install a system CA bundle, run `apk add --no-cache ca-certificates`."
+            }
+            Some(LinuxDistributionId::Debian | LinuxDistributionId::Ubuntu) => {
+                "To install a system CA bundle, run `apt-get update && apt-get install -y ca-certificates`."
+            }
+            Some(
+                LinuxDistributionId::Fedora
+                | LinuxDistributionId::Rocky
+                | LinuxDistributionId::AlmaLinux,
+            ) => "To install a system CA bundle, run `dnf install -y ca-certificates`.",
+            Some(LinuxDistributionId::Other(_)) | None => {
+                "Install or repair the system CA store in the environment running uv."
+            }
+        };
+        Hints::from(format!(
+            "{install_hint} To use bundled Mozilla roots instead, use `--tls-ca-store bundled`."
+        ))
+    }
 }
 
 /// Selectively skip parts or the entire auth middleware.
@@ -92,18 +169,20 @@ pub struct BaseClientBuilder<'a> {
     keyring: KeyringProviderType,
     preview: Preview,
     allow_insecure_host: Vec<TrustedHost>,
-    system_certs: bool,
+    tls_ca_stores: TlsCaStores,
     custom_certificates: Option<Certificates>,
     retries: u32,
-    pub connectivity: Connectivity,
+    connectivity: Connectivity,
     markers: Option<&'a MarkerEnvironment>,
     platform: Option<&'a Platform>,
     auth_integration: AuthIntegration,
+    credentials_prompt: Option<CredentialsPrompt>,
     /// Global authentication cache for a uv invocation to share credentials across uv clients.
     credentials_cache: Arc<CredentialsCache>,
     indexes: Indexes,
     read_timeout: Duration,
     connect_timeout: Duration,
+    metadata_range_request: MetadataRangeRequest,
     extra_middleware: Option<ExtraMiddleware>,
     proxies: Vec<Proxy>,
     http_proxy: Option<ProxyUrl>,
@@ -144,7 +223,7 @@ impl CacheReadRuntime {
         self.runtime.get_or_init(|| {
             tokio::runtime::Builder::new_current_thread()
                 .thread_name("uv-cache-read")
-                .thread_stack_size(uv_configuration::min_stack_size())
+                .thread_stack_size(min_stack_size())
                 .max_blocking_threads(self.workers)
                 .build()
                 .expect("Failed building the cache-read Runtime")
@@ -203,17 +282,19 @@ impl Default for BaseClientBuilder<'_> {
             keyring: KeyringProviderType::default(),
             preview: Preview::default(),
             allow_insecure_host: vec![],
-            system_certs: false,
+            tls_ca_stores: TlsCaStores::platform_default(Preview::default()),
             custom_certificates: None,
             connectivity: Connectivity::Online,
             retries: DEFAULT_RETRIES,
             markers: None,
             platform: None,
             auth_integration: AuthIntegration::default(),
+            credentials_prompt: None,
             credentials_cache: Arc::new(CredentialsCache::default()),
             indexes: Indexes::new(),
             read_timeout: DEFAULT_READ_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            metadata_range_request: MetadataRangeRequest::default(),
             extra_middleware: None,
             proxies: vec![],
             http_proxy: None,
@@ -224,7 +305,7 @@ impl Default for BaseClientBuilder<'_> {
             custom_client: None,
             subcommand: None,
             client_name: None,
-            no_retry_delay: env::var_os(EnvVars::UV_TEST_NO_HTTP_RETRY_DELAY).is_some(),
+            no_retry_delay: env::var_os(EnvVars::UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY).is_some(),
             cache_read_runtime: Arc::new(CacheReadRuntime::new(Concurrency::DEFAULT_CACHE_READS)),
         }
     }
@@ -233,7 +314,7 @@ impl Default for BaseClientBuilder<'_> {
 impl<'a> BaseClientBuilder<'a> {
     pub fn new(
         connectivity: Connectivity,
-        system_certs: bool,
+        tls_ca_stores: TlsCaStores,
         allow_insecure_host: Vec<TrustedHost>,
         preview: Preview,
         read_timeout: Duration,
@@ -243,13 +324,18 @@ impl<'a> BaseClientBuilder<'a> {
         Self {
             preview,
             allow_insecure_host,
-            system_certs,
+            tls_ca_stores,
             retries,
             connectivity,
             read_timeout,
             connect_timeout,
             ..Self::default()
         }
+    }
+
+    /// Return the preview features enabled for this client.
+    pub(crate) fn preview(&self) -> Preview {
+        self.preview
     }
 
     /// Use a custom reqwest client instead of creating a new one.
@@ -293,6 +379,18 @@ impl<'a> BaseClientBuilder<'a> {
         self
     }
 
+    /// Require wheel metadata to be fetched with HTTP range requests when separate metadata is
+    /// unavailable.
+    #[must_use]
+    pub fn metadata_range_request(mut self, request: MetadataRangeRequest) -> Self {
+        self.metadata_range_request = request;
+        self
+    }
+
+    pub(crate) fn configured_metadata_range_request(&self) -> MetadataRangeRequest {
+        self.metadata_range_request
+    }
+
     /// Set the number of workers available for reading cached HTTP responses.
     #[must_use]
     pub fn cache_read_concurrency(mut self, workers: usize) -> Self {
@@ -301,8 +399,8 @@ impl<'a> BaseClientBuilder<'a> {
     }
 
     #[must_use]
-    pub fn with_system_certs(mut self, system_certs: bool) -> Self {
-        self.system_certs = system_certs;
+    pub fn with_tls_ca_stores(mut self, stores: TlsCaStores) -> Self {
+        self.tls_ca_stores = stores;
         self
     }
 
@@ -328,6 +426,13 @@ impl<'a> BaseClientBuilder<'a> {
     #[must_use]
     pub fn auth_integration(mut self, auth_integration: AuthIntegration) -> Self {
         self.auth_integration = auth_integration;
+        self
+    }
+
+    /// Configure a fallback prompt for requests that require authentication.
+    #[must_use]
+    pub fn credentials_prompt(mut self, prompt: CredentialsPrompt) -> Self {
+        self.credentials_prompt = Some(prompt);
         self
     }
 
@@ -416,13 +521,13 @@ impl<'a> BaseClientBuilder<'a> {
     /// See [`CredentialsCache::store_credentials_from_url`].
     pub fn store_credentials_from_url(
         &self,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
     ) -> Result<bool, CredentialsFromUrlError> {
         self.credentials_cache.store_credentials_from_url(url)
     }
 
     /// See [`CredentialsCache::store_credentials`].
-    pub fn store_credentials(&self, url: &DisplaySafeUrl, credentials: Credentials) {
+    pub fn store_credentials(&self, url: &SafeUrl, credentials: Credentials) {
         self.credentials_cache.store_credentials(url, credentials);
     }
 
@@ -533,16 +638,13 @@ impl<'a> BaseClientBuilder<'a> {
             let _ = write!(user_agent_string, " {output}");
         }
 
-        let custom_certs = self
-            .custom_certificates
-            .as_ref()
-            .map(Certificates::to_reqwest_certs);
-        let certificate_source = if custom_certs.is_some() {
-            CertificateSource::Custom
-        } else if self.system_certs {
-            CertificateSource::System
+        let (certificate_source, custom_certs) = if let Some(custom) = &self.custom_certificates {
+            (CertificateSource::Custom, Some(custom.to_reqwest_certs()))
+        } else if self.is_offline() {
+            // An empty override lets offline clients read the cache without loading a CA store.
+            (CertificateSource::Offline, Some(Vec::new()))
         } else {
-            CertificateSource::WebPki
+            (CertificateSource::Stores(self.tls_ca_stores), None)
         };
 
         // Create a secure client that validates certificates.
@@ -586,6 +688,14 @@ impl<'a> BaseClientBuilder<'a> {
             .connect_timeout(connect_timeout)
             .redirect(redirect_policy.reqwest_policy());
 
+        let client_builder = if self.preview.is_enabled(PreviewFeature::Http2KeepAlive) {
+            client_builder
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(ping_ack_timeout(read_timeout))
+        } else {
+            client_builder
+        };
+
         // If necessary, accept invalid certificates.
         let client_builder = match security {
             Security::Secure => client_builder,
@@ -598,20 +708,29 @@ impl<'a> BaseClientBuilder<'a> {
         //
         // Non-empty `SSL_CERT_FILE` and `SSL_CERT_DIR` values override the default certificate
         // source, even when no valid certificates can be loaded from their configured paths.
-        let client_builder = if let Some(custom_certs) = custom_certs {
-            client_builder.tls_certs_only(custom_certs)
-        } else if self.system_certs {
-            client_builder
-        } else {
-            client_builder.tls_certs_only(Certificates::webpki_roots().to_reqwest_certs())
-        };
+        let client_builder =
+            if let Some(custom_certs) = custom_certs {
+                client_builder.tls_certs_only(custom_certs)
+            } else {
+                match self.tls_ca_stores {
+                    TlsCaStores::System => client_builder,
+                    TlsCaStores::Bundled => client_builder
+                        .tls_certs_only(Certificates::webpki_roots().to_reqwest_certs()),
+                    TlsCaStores::SystemAndBundled => client_builder
+                        .tls_certs_merge(Certificates::webpki_roots().to_reqwest_certs()),
+                }
+            };
 
         // Configure mTLS.
         let client_builder = if let Some(ssl_client_cert) = env::var_os(EnvVars::SSL_CLIENT_CERT) {
             match read_identity(&ssl_client_cert) {
                 Ok(identity) => client_builder.identity(identity),
                 Err(err) => {
-                    warn_user_once!("Ignoring invalid `SSL_CLIENT_CERT`: {err}");
+                    warn_user_once_with_chain!(
+                        anyhow::Error::from(err)
+                            .context("Ignoring invalid `SSL_CLIENT_CERT`")
+                            .as_ref()
+                    );
                     client_builder
                 }
             }
@@ -632,13 +751,15 @@ impl<'a> BaseClientBuilder<'a> {
 
         if let Some(http_proxy) = &self.http_proxy {
             let proxy = http_proxy
-                .as_proxy(ProxyUrlKind::Http)
+                .as_proxy(ProxyUrlKind::Http)?
                 .no_proxy(no_proxy.clone());
             client_builder = client_builder.proxy(proxy);
         }
 
         if let Some(https_proxy) = &self.https_proxy {
-            let proxy = https_proxy.as_proxy(ProxyUrlKind::Https).no_proxy(no_proxy);
+            let proxy = https_proxy
+                .as_proxy(ProxyUrlKind::Https)?
+                .no_proxy(no_proxy);
             client_builder = client_builder.proxy(proxy);
         }
 
@@ -648,40 +769,11 @@ impl<'a> BaseClientBuilder<'a> {
     fn apply_middleware(&self, client: Client) -> ClientWithMiddleware {
         match self.connectivity {
             Connectivity::Online => {
-                // Create a base client to using in the authentication middleware.
-                let base_client = {
-                    let mut client = reqwest_middleware::ClientBuilder::new(client.clone());
-
-                    // Avoid uncloneable errors with a streaming body during publish.
-                    if self.retries > 0 {
-                        // Initialize the retry strategy.
-                        let retry_strategy = RetryTransientMiddleware::new_with_policy_and_strategy(
-                            self.retry_policy(),
-                            UvRetryableStrategy,
-                        );
-                        client = client.with(retry_strategy);
-                    }
-
-                    // When supplied, add the extra middleware.
-                    if let Some(extra_middleware) = &self.extra_middleware {
-                        for middleware in &extra_middleware.0 {
-                            client = client.with_arc(middleware.clone());
-                        }
-                    }
-
-                    client.build()
-                };
-
                 let mut client = reqwest_middleware::ClientBuilder::new(client);
 
                 // Avoid uncloneable errors with a streaming body during publish.
                 if self.retries > 0 {
-                    // Initialize the retry strategy.
-                    let retry_strategy = RetryTransientMiddleware::new_with_policy_and_strategy(
-                        self.retry_policy(),
-                        UvRetryableStrategy,
-                    );
-                    client = client.with(retry_strategy);
+                    client = client.with(UvRetryMiddleware(self.retry_policy()));
                 }
 
                 // When supplied, add the extra middleware.
@@ -691,31 +783,29 @@ impl<'a> BaseClientBuilder<'a> {
                     }
                 }
 
+                client = client.with(AzureStorageMiddleware {
+                    preview: self.preview,
+                });
+
                 // Initialize the authentication middleware to set headers.
                 match self.auth_integration {
                     AuthIntegration::Default => {
-                        let mut auth_middleware = AuthMiddleware::new()
+                        let auth_middleware = AuthMiddleware::new()
                             .with_cache_arc(self.credentials_cache.clone())
-                            .with_base_client(base_client)
                             .with_indexes(self.indexes.clone())
                             .with_keyring(self.keyring.to_provider())
+                            .with_credentials_prompt(self.credentials_prompt.clone())
                             .with_preview(self.preview);
-                        if let Ok(token_store) = PyxTokenStore::from_settings() {
-                            auth_middleware = auth_middleware.with_pyx_token_store(token_store);
-                        }
                         client = client.with(auth_middleware);
                     }
                     AuthIntegration::OnlyAuthenticated => {
-                        let mut auth_middleware = AuthMiddleware::new()
+                        let auth_middleware = AuthMiddleware::new()
                             .with_cache_arc(self.credentials_cache.clone())
-                            .with_base_client(base_client)
                             .with_indexes(self.indexes.clone())
                             .with_keyring(self.keyring.to_provider())
+                            .with_credentials_prompt(self.credentials_prompt.clone())
                             .with_preview(self.preview)
                             .with_only_authenticated(true);
-                        if let Ok(token_store) = PyxTokenStore::from_settings() {
-                            auth_middleware = auth_middleware.with_pyx_token_store(token_store);
-                        }
                         client = client.with(auth_middleware);
                     }
                     AuthIntegration::NoAuthMiddleware => {
@@ -723,7 +813,8 @@ impl<'a> BaseClientBuilder<'a> {
                     }
                 }
 
-                client.build()
+                // Check responses before the auth middleware caches credentials.
+                client.with(StatusCodeMiddleware).build()
             }
             Connectivity::Offline => reqwest_middleware::ClientBuilder::new(client)
                 .with(OfflineMiddleware)
@@ -763,13 +854,42 @@ pub struct BaseClient {
     cache_read_runtime: Arc<CacheReadRuntime>,
 }
 
+/// The CA stores to trust when no custom certificates are configured.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TlsCaStores {
+    System,
+    Bundled,
+    SystemAndBundled,
+}
+
+impl TlsCaStores {
+    /// Choose the default store when the user has not selected one.
+    pub fn platform_default(preview: Preview) -> Self {
+        if cfg!(any(target_os = "macos", windows))
+            || (cfg!(target_os = "linux") && preview.is_enabled(PreviewFeature::SystemCertsDefault))
+        {
+            Self::System
+        } else {
+            Self::Bundled
+        }
+    }
+
+    /// The `system-certs` setting selects exactly one store.
+    pub const fn from_system_certs(system_certs: bool) -> Self {
+        if system_certs {
+            Self::System
+        } else {
+            Self::Bundled
+        }
+    }
+}
+
 /// The certificate roots used by a [`BaseClient`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CertificateSource {
-    /// The system certificate roots.
-    System,
-    /// The bundled `WebPKI` certificate roots.
-    WebPki,
+    Stores(TlsCaStores),
+    /// Offline clients do not load a CA store.
+    Offline,
     /// Custom certificate roots.
     Custom,
     /// An externally constructed client whose certificate roots are unknown.
@@ -789,8 +909,18 @@ impl BaseClient {
         self.cache_read_runtime.get()
     }
 
+    /// Adapt to libraries that share one [`ClientWithMiddleware`] across multiple hosts.
+    pub fn for_all_hosts(&self) -> ClientWithMiddleware {
+        if self.allow_insecure_host.is_empty() {
+            return self.client.raw_client().clone();
+        }
+        reqwest_middleware::ClientBuilder::new(self.raw_client.clone())
+            .with(PerHostClient(self.clone()))
+            .build()
+    }
+
     /// Selects the appropriate client based on the host's trustworthiness.
-    pub fn for_host(&self, url: &DisplaySafeUrl) -> &RedirectClientWithMiddleware {
+    pub fn for_host(&self, url: &SafeUrl) -> &RedirectClientWithMiddleware {
         if self.disable_ssl(url) {
             &self.dangerous_client
         } else {
@@ -799,20 +929,20 @@ impl BaseClient {
     }
 
     /// Executes a request, applying redirect policy.
-    pub async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
-        let client = self.for_host(&DisplaySafeUrl::from_url(req.url().clone()));
+    pub(crate) async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
+        let client = self.for_host(&SafeUrl::from_url(req.url().clone()));
         client.execute(req).await
     }
 
     /// Returns `true` if the host is trusted to use the insecure client.
-    fn disable_ssl(&self, url: &DisplaySafeUrl) -> bool {
+    fn disable_ssl(&self, url: &SafeUrl) -> bool {
         self.allow_insecure_host
             .iter()
             .any(|allow_insecure_host| allow_insecure_host.matches(url))
     }
 
     /// Return the [`GitHttpSettings`] for fetching from the given URL.
-    pub fn git_http_settings(&self, url: &DisplaySafeUrl) -> GitHttpSettings {
+    pub fn git_http_settings(&self, url: &SafeUrl) -> GitHttpSettings {
         GitHttpSettings::default()
             .with_disabled_ssl(self.disable_ssl(url))
             .with_offline(self.connectivity().is_offline())
@@ -850,6 +980,31 @@ impl BaseClient {
     }
 }
 
+/// Select the TLS policy once the library has built the request and we know its destination.
+struct PerHostClient(BaseClient);
+
+#[async_trait::async_trait]
+impl Middleware for PerHostClient {
+    async fn handle(
+        &self,
+        request: Request,
+        extensions: &mut Extensions,
+        _next: Next<'_>,
+    ) -> reqwest_middleware::Result<Response> {
+        // TODO(konsti): There's still a gap here: If you use `--allow-insecure-host` with a
+        // sigstore domain, and then sigstore redirects you to another domain, we'll also not
+        // validate the cert for that domain. That does however require an unlikely event
+        // sequence, namely using `--allow-insecure-host` with a sigstore domain, sigstore doing
+        // a redirect and then only the second connection being attacked, while the first
+        // `--allow-insecure-host` was fine.
+        self.0
+            .for_host(SafeUrl::ref_cast(request.url()))
+            .raw_client()
+            .execute_with_extensions(request, extensions)
+            .await
+    }
+}
+
 /// Wrapper around [`ClientWithMiddleware`] that manages redirects.
 #[derive(Debug, Clone)]
 pub struct RedirectClientWithMiddleware {
@@ -865,18 +1020,18 @@ pub struct RedirectClientWithMiddleware {
 
 impl RedirectClientWithMiddleware {
     /// Convenience method to make a `GET` request to a URL.
-    pub fn get<U: IntoUrl>(&self, url: U) -> RequestBuilder<'_> {
-        RequestBuilder::new(self.client.get(url), self)
+    pub fn get<P: SerializationPolicy>(&self, url: SafeUrl<P>) -> RequestBuilder<'_> {
+        RequestBuilder::new(self.client.get(url.into_unsafe_url()), self)
     }
 
     /// Convenience method to make a `POST` request to a URL.
-    pub fn post<U: IntoUrl>(&self, url: U) -> RequestBuilder<'_> {
-        RequestBuilder::new(self.client.post(url), self)
+    pub fn post<P: SerializationPolicy>(&self, url: SafeUrl<P>) -> RequestBuilder<'_> {
+        RequestBuilder::new(self.client.post(url.into_unsafe_url()), self)
     }
 
     /// Convenience method to make a `HEAD` request to a URL.
-    pub(crate) fn head<U: IntoUrl>(&self, url: U) -> RequestBuilder<'_> {
-        RequestBuilder::new(self.client.head(url), self)
+    pub(crate) fn head<P: SerializationPolicy>(&self, url: SafeUrl<P>) -> RequestBuilder<'_> {
+        RequestBuilder::new(self.client.head(url.into_unsafe_url()), self)
     }
 
     /// Executes a request, applying the redirect policy.
@@ -950,7 +1105,7 @@ fn request_into_redirect(
     res: &Response,
     cross_origin_credentials_policy: CrossOriginCredentialsPolicy,
 ) -> reqwest_middleware::Result<Option<Request>> {
-    let original_req_url = DisplaySafeUrl::from_url(req.url().clone());
+    let original_req_url = SafeUrl::from_url(req.url().clone());
     let status = res.status();
     let should_redirect = match status {
         StatusCode::MOVED_PERMANENTLY
@@ -1000,10 +1155,10 @@ fn request_into_redirect(
             ))
         })?;
 
-    let mut redirect_url = match DisplaySafeUrl::parse(location) {
+    let mut redirect_url = match SafeUrl::parse(location) {
         Ok(url) => url,
         // Per RFC 7231, URLs should be resolved against the request URL.
-        Err(DisplaySafeUrlError::Url(ParseError::RelativeUrlWithoutBase)) => original_req_url.join(location).map_err(|err| {
+        Err(SafeUrlError::Url(ParseError::RelativeUrlWithoutBase)) => original_req_url.join(location).map_err(|err| {
             reqwest_middleware::Error::Middleware(anyhow!(
                 "Invalid HTTP {status} 'Location' value `{location}` relative to `{original_req_url}`: {err}"
             ))
@@ -1035,9 +1190,8 @@ fn request_into_redirect(
     let mut headers = HeaderMap::new();
     std::mem::swap(req.headers_mut(), &mut headers);
 
-    let cross_host = redirect_url.host_str() != original_req_url.host_str()
-        || redirect_url.port_or_known_default() != original_req_url.port_or_known_default();
-    if cross_host {
+    let cross_realm = RealmRef::from(&redirect_url) != RealmRef::from(&original_req_url);
+    if cross_realm {
         if cross_origin_credentials_policy == CrossOriginCredentialsPolicy::Secure {
             debug!("Received a cross-origin redirect. Removing sensitive headers.");
             headers.remove(AUTHORIZATION);
@@ -1061,15 +1215,20 @@ fn request_into_redirect(
         {
             let _ = redirect_url.set_username("");
             let _ = redirect_url.set_password(None);
-            headers.insert(AUTHORIZATION, credentials.to_header_value());
+            headers.insert(
+                AUTHORIZATION,
+                credentials
+                    .to_header_value()
+                    .map_err(reqwest_middleware::Error::middleware)?,
+            );
         }
     }
 
     std::mem::swap(req.headers_mut(), &mut headers);
-    *req.url_mut() = Url::from(redirect_url);
+    *req.url_mut() = redirect_url.into_unsafe_url();
     debug!(
-        "Received HTTP {status}. Redirecting to {}",
-        DisplaySafeUrl::ref_cast(req.url())
+        "Received HTTP {status}. Redirecting to `{}`",
+        SafeUrl::ref_cast(req.url())
     );
     Ok(Some(req))
 }
@@ -1077,10 +1236,7 @@ fn request_into_redirect(
 /// Return a Referer [`HeaderValue`] according to RFC 7231.
 ///
 /// Return [`None`] if https has been downgraded in the redirect location.
-fn make_referer(
-    redirect_url: &DisplaySafeUrl,
-    original_url: &DisplaySafeUrl,
-) -> Option<HeaderValue> {
+fn make_referer(redirect_url: &SafeUrl, original_url: &SafeUrl) -> Option<HeaderValue> {
     if redirect_url.scheme() == "http" && original_url.scheme() == "https" {
         return None;
     }
@@ -1179,13 +1335,13 @@ fn retry_policy(retries: u32, no_retry_delay: bool) -> ExponentialBackoff {
 /// URLs have been exhausted. On the next retry attempt the full URL list is tried again from the
 /// beginning.
 pub async fn fetch_with_url_fallback<T, E, F>(
-    urls: &[DisplaySafeUrl],
+    urls: &[SafeUrl],
     retry_policy: ExponentialBackoff,
     subject: &str,
     mut attempt: F,
 ) -> Result<T, E>
 where
-    F: AsyncFnMut(DisplaySafeUrl) -> Result<T, E>,
+    F: AsyncFnMut(SafeUrl) -> Result<T, E>,
     E: RetriableError + From<SystemTimeError>,
 {
     let mut retry_state = RetryState::start(
@@ -1202,7 +1358,7 @@ where
                 Err(err) => {
                     if !is_last && err.should_try_next_url() {
                         warn!(
-                            "Failed to fetch {subject} from {url} ({err}); falling back to {}",
+                            "Failed to fetch {subject} from `{url}` ({err}); falling back to `{}`",
                             urls[i + 1]
                         );
                         continue;
@@ -1236,10 +1392,24 @@ pub enum RetryParsingError {
 mod tests {
     use super::*;
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use reqwest::{Client, Method};
+    use test_case::test_case;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test_case(5, 10)]
+    #[test_case(30, 10)]
+    #[test_case(45, 15)]
+    #[test_case(60, 20)]
+    #[test_case(900, 20)]
+    fn ping_ack_timeout_scales_with_read_timeout(read_timeout: u64, expected: u64) {
+        assert_eq!(
+            ping_ack_timeout(Duration::from_secs(read_timeout)),
+            Duration::from_secs(expected),
+            "read timeout of {read_timeout} seconds"
+        );
+    }
 
     #[tokio::test]
     async fn cache_read_runtime_can_be_dropped_from_an_async_context() {
@@ -1248,115 +1418,159 @@ mod tests {
         drop(runtime);
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_preserves_authorization_header_on_same_origin() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_preserves_authorization_header_on_same_origin(
+        status: u16,
+    ) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::new()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::new()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(request.headers().contains_key(AUTHORIZATION));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
-
-            assert!(request.headers().contains_key(AUTHORIZATION));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-            assert!(redirect_request.headers().contains_key(AUTHORIZATION));
-        }
+        assert!(redirect_request.headers().contains_key(AUTHORIZATION));
 
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_redirect_preserves_fragment() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
-
-            let request = Client::new()
-                .get(format!("{}#fragment", server.uri()))
-                .build()
-                .unwrap();
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
+    /// A scheme change crosses an authentication realm even when the effective port is unchanged.
+    #[test_case("https://example.com:8080/wheel", "http://example.com:8080/wheel"; "https to http")]
+    #[test_case("http://example.com:8080/wheel", "https://example.com:8080/wheel"; "http to https")]
+    #[test_case("https://example.com/wheel", "http://example.com:443/wheel"; "implicit https port")]
+    fn test_redirect_removes_sensitive_headers_on_scheme_change(
+        source: &str,
+        target: &str,
+    ) -> Result<()> {
+        let request = Client::new()
+            .get(source)
+            .header(AUTHORIZATION, "Bearer source-token")
+            .header(COOKIE, "session=source-session")
+            .header(PROXY_AUTHORIZATION, "Basic source-proxy")
+            .header(WWW_AUTHENTICATE, "Basic realm=source")
+            .build()?;
+        let response = Response::from(
+            http::Response::builder()
+                .status(303)
+                .header(LOCATION, target)
+                .body("")?,
+        );
+        let redirected =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
+                .context("expected a redirect request")?;
+        for header in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
             assert!(
-                redirect_request
-                    .url()
-                    .fragment()
-                    .is_some_and(|fragment| fragment == "fragment")
+                !redirected.headers().contains_key(&header),
+                "retained {header} on redirect from {source} to {target}"
             );
         }
+        Ok(())
+    }
+
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
+    #[tokio::test]
+    async fn test_redirect_preserves_fragment(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let request = Client::new()
+            .get(format!("{}#fragment", server.uri()))
+            .build()
+            .unwrap();
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
+                .unwrap();
+        assert!(
+            redirect_request
+                .url()
+                .fragment()
+                .is_some_and(|fragment| fragment == "fragment")
+        );
 
         Ok(())
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_removes_authorization_header_on_cross_origin() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", "https://cross-origin.com/simple"),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_removes_authorization_header_on_cross_origin(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", "https://cross-origin.com/simple"),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::new()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::new()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(request.headers().contains_key(AUTHORIZATION));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
-
-            assert!(request.headers().contains_key(AUTHORIZATION));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-            assert!(!redirect_request.headers().contains_key(AUTHORIZATION));
-        }
+        assert!(!redirect_request.headers().contains_key(AUTHORIZATION));
 
         Ok(())
     }
@@ -1396,43 +1610,46 @@ mod tests {
         Ok(())
     }
 
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
     #[tokio::test]
-    async fn test_redirect_no_referer_if_disabled() -> Result<()> {
-        for status in &[301, 302, 303, 307, 308] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("location", format!("{}/redirect", server.uri())),
-                )
-                .mount(&server)
-                .await;
+    async fn test_redirect_no_referer_if_disabled(status: u16) -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/redirect", server.uri())),
+            )
+            .mount(&server)
+            .await;
 
-            let request = Client::builder()
-                .referer(false)
-                .build()
-                .unwrap()
-                .get(server.uri())
-                .basic_auth("username", Some("password"))
-                .build()
+        let request = Client::builder()
+            .referer(false)
+            .build()
+            .unwrap()
+            .get(server.uri())
+            .basic_auth("username", Some("password"))
+            .build()
+            .unwrap();
+
+        assert!(!request.headers().contains_key(REFERER));
+
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .execute(request.try_clone().unwrap())
+            .await
+            .unwrap();
+
+        let redirect_request =
+            request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
                 .unwrap();
 
-            assert!(!request.headers().contains_key(REFERER));
-
-            let response = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap()
-                .execute(request.try_clone().unwrap())
-                .await
-                .unwrap();
-
-            let redirect_request =
-                request_into_redirect(request, &response, CrossOriginCredentialsPolicy::Secure)?
-                    .unwrap();
-
-            assert!(!redirect_request.headers().contains_key(REFERER));
-        }
+        assert!(!redirect_request.headers().contains_key(REFERER));
 
         Ok(())
     }

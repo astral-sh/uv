@@ -10,8 +10,8 @@ use uv_fs::write_atomic_sync;
 use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
-use crate::wheel::read_record;
-use crate::{Error, Layout};
+use crate::record::read_record;
+use crate::{Error, FormatError, Layout};
 
 /// Uninstall the wheel represented by the given `.dist-info` directory.
 pub fn uninstall_wheel(
@@ -31,7 +31,7 @@ pub fn uninstall_wheel(
         let mut record_file = match fs_err::File::open(&record_path) {
             Ok(record_file) => record_file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::MissingRecord(record_path));
+                return Err(FormatError::MissingRecord(record_path).into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -45,7 +45,7 @@ pub fn uninstall_wheel(
     let itself = std::env::current_exe().ok();
 
     // Uninstall the files, keeping track of any directories that are left empty.
-    let mut visited = BTreeSet::new();
+    let mut directories = BTreeSet::new();
     for entry in &record {
         let path = site_packages.join(&entry.path);
 
@@ -67,7 +67,7 @@ pub fn uninstall_wheel(
                             trace!("Removed file: {}", path.display());
                             file_count += 1;
                             if let Some(parent) = path.parent() {
-                                visited.insert(normalize_path(parent));
+                                directories.insert(normalize_path(parent));
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -83,7 +83,7 @@ pub fn uninstall_wheel(
                 trace!("Removed file: {}", path.display());
                 file_count += 1;
                 if let Some(parent) = path.parent() {
-                    visited.insert(normalize_path(parent));
+                    directories.insert(normalize_path(parent));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -98,60 +98,42 @@ pub fn uninstall_wheel(
         }
     }
 
-    // If any directories were left empty, remove them. Iterate in reverse order such that we visit
-    // the deepest directories first.
-    for path in visited.iter().rev() {
-        // No need to look at directories outside of `site-packages` (like `bin`).
-        if !path.starts_with(site_packages) {
+    // A parent sorts before its descendants. Popping the last path lets us
+    // check each parent once, after removing any empty children.
+    while let Some(mut path) = directories.pop_last() {
+        if path == site_packages || !path.starts_with(site_packages) {
             continue;
         }
 
-        // Iterate up the directory tree, removing any empty directories. It's insufficient to
-        // rely on `visited` alone here, because we may end up removing a directory whose parent
-        // directory doesn't contain any files, leaving the _parent_ directory empty.
-        let mut path = path.as_path();
-        loop {
-            // If we reach the site-packages directory, we're done.
-            if path == site_packages {
-                break;
+        // Python can create bytecode caches that aren't listed in RECORD.
+        let pycache = path.join("__pycache__");
+        match fs_err::remove_dir_all(&pycache) {
+            Ok(()) => {
+                trace!("Removed directory: {}", pycache.display());
+                dir_count += 1;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
 
-            // If the directory contains a `__pycache__` directory, always remove it. `__pycache__`
-            // may or may not be listed in the RECORD, but installers are expected to be smart
-            // enough to remove it either way.
-            let pycache = path.join("__pycache__");
-            match fs_err::remove_dir_all(&pycache) {
-                Ok(()) => {
-                    trace!("Removed directory: {}", pycache.display());
-                    dir_count += 1;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
+        let mut read_dir = match fs_err::read_dir(&path) {
+            Ok(read_dir) => read_dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
 
-            // Try to read from the directory. If it doesn't exist, assume we deleted it in a
-            // previous iteration.
-            let mut read_dir = match fs_err::read_dir(path) {
-                Ok(read_dir) => read_dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                Err(err) => return Err(err.into()),
-            };
+        if read_dir.next().is_some() {
+            continue;
+        }
 
-            // If the directory is not empty, we're done.
-            if read_dir.next().is_some() {
-                break;
-            }
+        fs_err::remove_dir(&path)?;
 
-            fs_err::remove_dir(path)?;
+        trace!("Removed directory: {}", path.display());
+        dir_count += 1;
 
-            trace!("Removed directory: {}", path.display());
-            dir_count += 1;
-
-            if let Some(parent) = path.parent() {
-                path = parent;
-            } else {
-                break;
-            }
+        // A parent with no files of its own may be absent from RECORD.
+        if path.pop() {
+            directories.insert(path);
         }
     }
 
@@ -204,7 +186,7 @@ fn is_path_in_scheme(
             .insert(distribution.to_string())
         {
             warn_user!(
-                "Invalid RECORD entry in {} that escapes the Python environment, skipping: {}",
+                "Invalid `RECORD` entry in `{}` that escapes the Python environment, skipping: {}",
                 distribution,
                 path
             );
@@ -284,7 +266,7 @@ pub fn uninstall_egg(egg_info: &Path, distribution: impl Display) -> Result<Unin
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::MissingTopLevel(top_level_path));
+                return Err(FormatError::MissingTopLevel(top_level_path).into());
             }
             Err(err) => return Err(err.into()),
         }
@@ -366,7 +348,7 @@ pub fn uninstall_legacy_editable(egg_link: &Path) -> Result<Uninstall, Error> {
             let line = line.trim();
             if line.is_empty() { None } else { Some(line) }
         })
-        .ok_or_else(|| Error::InvalidEggLink(egg_link.to_path_buf()))?;
+        .ok_or_else(|| FormatError::InvalidEggLink(egg_link.to_path_buf()))?;
 
     // This comes from `pkg_resources.normalize_path`
     let target_line = normcase(target_line);
@@ -455,6 +437,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use assert_fs::prelude::*;
+    use indoc::formatdoc;
 
     use uv_pypi_types::Scheme;
 
@@ -500,13 +483,14 @@ mod tests {
         assert!(site_packages.join(&target_path).exists());
 
         // Add the invalid path to the RECORD.
-        let record_content = format!(
-            "evilpkg/__init__.py,,0\n\
-             evilpkg-0.1.0.dist-info/METADATA,,0\n\
-             evilpkg-0.1.0.dist-info/RECORD,,\n\
-             {},,0\n",
+        let record_content = formatdoc! {"
+            evilpkg/__init__.py,,0
+            evilpkg-0.1.0.dist-info/METADATA,,0
+            evilpkg-0.1.0.dist-info/RECORD,,
+            {},,0
+        ",
             target_path.display()
-        );
+        };
         dist_info
             .child("RECORD")
             .write_str(&record_content)
@@ -561,7 +545,12 @@ mod tests {
         // Create a fake egg-info directory with a path traversal entry in `top_level.txt`.
         egg_info
             .child("top_level.txt")
-            .write_str(&format!("evilpkg\n{}\n", target_path.display()))
+            .write_str(&formatdoc! {"
+                evilpkg
+                {}
+            ",
+                target_path.display()
+            })
             .unwrap();
 
         // Also create the legitimate package directory so uninstall can remove it.

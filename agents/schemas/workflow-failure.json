@@ -36,6 +36,10 @@
       "type": "string",
       "enum": ["create", "duplicate", "ignore"]
     },
+    "failure_kind": {
+      "type": "string",
+      "enum": ["flaky", "deterministic"]
+    },
     "decision_reason": { "type": "string" },
     "comment_note": { "type": "string" },
     "issue": {
@@ -46,7 +50,7 @@
         "body": { "type": "string" },
         "label": {
           "type": "string",
-          "enum": ["bug", "ci-flake"]
+          "enum": ["bug", "internal:ci", "internal:ci-flake"]
         }
       },
       "required": ["title", "body", "label"]
@@ -55,6 +59,7 @@
   "required": [
     "related",
     "decision",
+    "failure_kind",
     "decision_reason",
     "comment_note",
     "issue"

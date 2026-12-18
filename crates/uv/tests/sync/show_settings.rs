@@ -1,10 +1,12 @@
 use std::process::Command;
 
+use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-use url::Url;
+use test_case::test_case;
+use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
-use uv_test::{capture_uv_snapshot, diff_uv_snapshot, uv_snapshot};
+use uv_test::{TestContext, capture_uv_snapshot, diff_uv_snapshot, get_bin, uv_snapshot};
 
 /// Add shared arguments to a command.
 ///
@@ -12,12 +14,18 @@ use uv_test::{capture_uv_snapshot, diff_uv_snapshot, uv_snapshot};
 /// environment variables to static values.
 fn add_shared_args(mut command: Command) -> Command {
     command
-        .env(EnvVars::UV_LINK_MODE, "clone")
+        .env_remove(EnvVars::UV_LINK_MODE)
         .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "50")
         .env(EnvVars::UV_CONCURRENT_BUILDS, "16")
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        // `--show-settings` includes the CA store for every command. Pin the system store
+        // to match the default on macOS and Windows and keep `--preview` from changing
+        // unrelated snapshots on Linux. Tests of the default or a configured store remove
+        // this override.
+        .env(EnvVars::UV_SYSTEM_CERTS, "1")
+        .env_remove(EnvVars::UV_TLS_CA_STORE)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -25,6 +33,144 @@ fn add_shared_args(mut command: Command) -> Command {
         command.env(EnvVars::LC_ALL, "C");
     }
     command
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn show_settings_returns_before_running_commands() {
+    let context = uv_test::test_context!("3.12");
+
+    let baseline = capture_uv_snapshot!(context.filters(), add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    GlobalSettings {
+        required_version: None,
+        quiet: 0,
+        verbose: 0,
+        color: Auto,
+        network_settings: NetworkSettings {
+            connectivity: Online,
+            offline: Disabled,
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
+            http_proxy: None,
+            https_proxy: None,
+            no_proxy: None,
+            allow_insecure_host: [],
+            read_timeout: [TIME],
+            connect_timeout: [TIME],
+            retries: 3,
+            metadata_range_request: Fallback,
+        },
+        concurrency: Concurrency {
+            downloads: 50,
+            builds: 16,
+            installs: 8,
+            cache_reads: 2,
+        },
+        show_settings: true,
+        preview: Preview {
+            flags: [],
+        },
+        python_preference: Managed,
+        python_arch: None,
+        python_downloads: Automatic,
+        no_progress: false,
+        installer_metadata: true,
+    }
+    CacheSettings {
+        no_cache: false,
+        cache_dir: Some(
+            "[CACHE_DIR]/",
+        ),
+    }
+    "#);
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.cache_size())
+        .arg("--show-settings"), @"
+    ...
+             \"[CACHE_DIR]/\",
+         ),
+     }
+    +SizeArgs {
+    +    output_format: Auto,
+    +    human: false,
+    +}
+    ...
+    ");
+
+    add_shared_args(context.pip_tree())
+        .arg("--python")
+        .arg("does-not-exist")
+        .arg("--show-settings")
+        .assert()
+        .success();
+
+    add_shared_args(context.python_find())
+        .arg("does-not-exist")
+        .arg("--show-settings")
+        .assert()
+        .success();
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.python_pin())
+        .arg("--no-project")
+        .arg("--show-settings")
+        .arg("3.12"), @r#"
+    ...
+             "[CACHE_DIR]/",
+         ),
+     }
+    +PythonPinSettings {
+    +    request: Some(
+    +        "3.12",
+    +    ),
+    +    resolved: false,
+    +    no_project: true,
+    +    global: false,
+    +    rm: false,
+    +    install_mirrors: PythonInstallMirrors {
+    +        python_install_mirror: None,
+    +        pypy_install_mirror: None,
+    +        graalpy_install_mirror: None,
+    +        pyodide_install_mirror: None,
+    +        python_downloads_json_url: None,
+    +    },
+    +}
+    ...
+    "#);
+
+    assert!(!context.temp_dir.child(".python-version").exists());
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.workspace_dir())
+        .arg("--show-settings"), @"
+    ...
+             \"[CACHE_DIR]/\",
+         ),
+     }
+    +WorkspaceDirArgs {
+    +    package: None,
+    +}
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.workspace_list())
+        .arg("--show-settings"), @"
+    ...
+             \"[CACHE_DIR]/\",
+         ),
+     }
+    +WorkspaceListArgs {
+    +    paths: false,
+    +    scripts: false,
+    +}
+    ...
+    ");
 }
 
 #[test]
@@ -48,8 +194,10 @@ fn pip_compile_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -57,6 +205,7 @@ fn pip_compile_baseline() {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -69,6 +218,7 @@ fn pip_compile_baseline() {
             flags: [],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -82,12 +232,15 @@ fn pip_compile_baseline() {
     PipCompileSettings {
         format: None,
         src_file: [
-            "requirements.in",
+            Local(
+                "requirements.in",
+            ),
         ],
         constraints: [],
         overrides: [],
         excludes: [],
         build_constraints: [],
+        build_hash_checking: Verify,
         constraints_from_workspace: [],
         overrides_from_workspace: [],
         excludes_from_workspace: [],
@@ -98,6 +251,7 @@ fn pip_compile_baseline() {
         required_environments: SupportedEnvironments(
             [],
         ),
+        minimum_libc_version: None,
         refresh: None(
             Timestamp(
                 SystemTime {
@@ -107,7 +261,7 @@ fn pip_compile_baseline() {
             ),
         ),
         settings: PipSettings {
-            index_locations: IndexLocations {
+            index_options: IndexLocations {
                 indexes: [],
                 flat_index: [],
                 no_index: false,
@@ -116,6 +270,8 @@ fn pip_compile_baseline() {
             install_mirrors: PythonInstallMirrors {
                 python_install_mirror: None,
                 pypy_install_mirror: None,
+                graalpy_install_mirror: None,
+                pyodide_install_mirror: None,
                 python_downloads_json_url: None,
             },
             system: false,
@@ -169,6 +325,7 @@ fn pip_compile_baseline() {
                 ),
             },
             fork_strategy: RequiresPython,
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -201,7 +358,7 @@ fn pip_compile_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
-            link_mode: Clone,
+            link_mode: None,
             compile_bytecode: false,
             sources: None,
             hash_checking: Some(
@@ -231,6 +388,8 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         .write_str(indoc::indoc! {r#"
         publish-url = "https://test.pypi.org/legacy/"
         trusted-publishing = "never"
+        preview-features = ["pypi-attestations"]
+        attestations = "always"
         check-url = "https://check-user:check-secret@test.pypi.org/simple/"
         keyring-provider = "subprocess"
 
@@ -239,7 +398,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         url = "https://index-user:index-secret@test.pypi.org/simple/"
     "#})?;
 
-    uv_snapshot!(context.filters(), add_shared_args(context.publish())
+    let configured = capture_uv_snapshot!(context.filters(), add_shared_args(context.publish())
         .arg("--show-settings")
         .env(EnvVars::UV_PUBLISH_TOKEN, "publish-secret-token"), @r#"
     exit_code: 0 (success)
@@ -252,8 +411,10 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -261,6 +422,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -270,9 +432,12 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         },
         show_settings: true,
         preview: Preview {
-            flags: [],
+            flags: [
+                PypiAttestations,
+            ],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -296,8 +461,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         index: None,
         dry_run: false,
         no_attestations: false,
-        direct: false,
-        publish_url: DisplaySafeUrl {
+        publish_url: SafeUrl {
             scheme: "https",
             cannot_be_a_base: false,
             username: "",
@@ -313,11 +477,12 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             fragment: None,
         },
         trusted_publishing: Never,
+        attestations: Always,
         keyring_provider: Subprocess,
         check_url: Some(
             Url(
                 VerbatimUrl {
-                    url: DisplaySafeUrl {
+                    url: SafeUrl {
                         scheme: "https",
                         cannot_be_a_base: false,
                         username: "check-user",
@@ -338,6 +503,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
                         "https://check-user:****@test.pypi.org/simple/",
                     ),
                     expanded: false,
+                    force_relative: false,
                 },
             ),
         ),
@@ -351,7 +517,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
                     ),
                     url: Url(
                         VerbatimUrl {
-                            url: DisplaySafeUrl {
+                            url: SafeUrl {
                                 scheme: "https",
                                 cannot_be_a_base: false,
                                 username: "index-user",
@@ -372,8 +538,10 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
                                 "https://index-user:****@test.pypi.org/simple/",
                             ),
                             expanded: false,
+                            force_relative: false,
                         },
                     ),
+                    artifact_base_url: None,
                     explicit: false,
                     default: false,
                     origin: Some(
@@ -383,9 +551,11 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
                     publish_url: None,
                     authenticate: Auto,
                     ignore_error_codes: None,
+                    ignore_file_sizes: false,
                     cache_control: None,
                     hash_algorithm: None,
                     exclude_newer: None,
+                    exclude_newer_package: {},
                 },
             ],
             flat_index: [],
@@ -393,6 +563,26 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         },
     }
     "#);
+
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.publish())
+        .arg("--show-settings")
+        .arg("--trusted-publishing")
+        .arg("always")
+        .args(["--attestations", "automatic"])
+        .env(EnvVars::UV_PUBLISH_TOKEN, "publish-secret-token"), @"
+    ...
+             query: None,
+             fragment: None,
+         },
+    -    trusted_publishing: Never,
+    -    attestations: Always,
+    +    trusted_publishing: Always,
+    +    attestations: Automatic,
+         keyring_provider: Subprocess,
+         check_url: Some(
+             Url(
+    ...
+    ");
 
     Ok(())
 }
@@ -405,7 +595,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
 fn pip_install_baseline() {
     let context = uv_test::test_context!("3.12");
 
-    capture_uv_snapshot!(context.filters(), add_shared_args(context.pip_install())
+    let baseline = capture_uv_snapshot!(context.filters(), add_shared_args(context.pip_install())
         .arg("--show-settings")
         .arg("-r")
         .arg("requirements.in"), @r#"
@@ -419,8 +609,10 @@ fn pip_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -428,6 +620,7 @@ fn pip_install_baseline() {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -440,6 +633,7 @@ fn pip_install_baseline() {
             flags: [],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -453,7 +647,9 @@ fn pip_install_baseline() {
     PipInstallSettings {
         package: [],
         requirements: [
-            "requirements.in",
+            Local(
+                "requirements.in",
+            ),
         ],
         editables: [],
         editable: None,
@@ -461,7 +657,9 @@ fn pip_install_baseline() {
         overrides: [],
         excludes: [],
         build_constraints: [],
+        build_hash_checking: Verify,
         dry_run: Disabled,
+        output_format: Text,
         constraints_from_workspace: [],
         overrides_from_workspace: [],
         excludes_from_workspace: [],
@@ -476,7 +674,7 @@ fn pip_install_baseline() {
             ),
         ),
         settings: PipSettings {
-            index_locations: IndexLocations {
+            index_options: IndexLocations {
                 indexes: [],
                 flat_index: [],
                 no_index: false,
@@ -485,6 +683,8 @@ fn pip_install_baseline() {
             install_mirrors: PythonInstallMirrors {
                 python_install_mirror: None,
                 pypy_install_mirror: None,
+                graalpy_install_mirror: None,
+                pyodide_install_mirror: None,
                 python_downloads_json_url: None,
             },
             system: false,
@@ -538,6 +738,7 @@ fn pip_install_baseline() {
                 ),
             },
             fork_strategy: RequiresPython,
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -570,7 +771,7 @@ fn pip_install_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
-            link_mode: Clone,
+            link_mode: None,
             compile_bytecode: false,
             sources: None,
             hash_checking: Some(
@@ -584,6 +785,26 @@ fn pip_install_baseline() {
         },
     }
     "#);
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .arg("--show-settings")
+        .arg("-r")
+        .arg("requirements.in")
+        .arg("--link-mode")
+        .arg("clone"), @"
+    ...
+             emit_marker_expression: false,
+             emit_index_annotation: false,
+             annotation_style: Split,
+    -        link_mode: None,
+    +        link_mode: Some(
+    +            Clone,
+    +        ),
+             compile_bytecode: false,
+             sources: None,
+             hash_checking: Some(
+    ...
+    ");
 }
 
 #[test]
@@ -606,8 +827,10 @@ fn lock_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -615,6 +838,7 @@ fn lock_baseline() {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -627,6 +851,7 @@ fn lock_baseline() {
             flags: [],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -646,6 +871,8 @@ fn lock_baseline() {
         install_mirrors: PythonInstallMirrors {
             python_install_mirror: None,
             pypy_install_mirror: None,
+            graalpy_install_mirror: None,
+            pyodide_install_mirror: None,
             python_downloads_json_url: None,
         },
         refresh: None(
@@ -667,6 +894,7 @@ fn lock_baseline() {
             config_settings_package: PackageConfigSettings(
                 {},
             ),
+            variants_target: None,
             dependency_metadata: DependencyMetadata(
                 {},
             ),
@@ -684,7 +912,8 @@ fn lock_baseline() {
             },
             index_strategy: FirstIndex,
             keyring_provider: Disabled,
-            link_mode: Clone,
+            link_mode: None,
+            build_hash_checking: Verify,
             build_isolation: Isolate,
             extra_build_dependencies: ExtraBuildDependencies(
                 {},
@@ -732,8 +961,10 @@ fn version_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -741,6 +972,7 @@ fn version_baseline() {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -753,6 +985,7 @@ fn version_baseline() {
             flags: [],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -771,13 +1004,15 @@ fn version_baseline() {
         dry_run: false,
         lock_check: Disabled,
         frozen: None,
-        active: None,
+        active: Warn,
         no_sync: false,
         package: None,
         python: None,
         install_mirrors: PythonInstallMirrors {
             python_install_mirror: None,
             pypy_install_mirror: None,
+            graalpy_install_mirror: None,
+            pyodide_install_mirror: None,
             python_downloads_json_url: None,
         },
         refresh: None(
@@ -800,6 +1035,7 @@ fn version_baseline() {
                 config_settings_package: PackageConfigSettings(
                     {},
                 ),
+                variants_target: None,
                 dependency_metadata: DependencyMetadata(
                     {},
                 ),
@@ -817,7 +1053,8 @@ fn version_baseline() {
                 },
                 index_strategy: FirstIndex,
                 keyring_provider: Disabled,
-                link_mode: Clone,
+                link_mode: None,
+                build_hash_checking: Verify,
                 build_isolation: Isolate,
                 extra_build_dependencies: ExtraBuildDependencies(
                     {},
@@ -873,8 +1110,10 @@ fn tool_install_baseline() {
         network_settings: NetworkSettings {
             connectivity: Online,
             offline: Disabled,
-            system_certs: false,
-            custom_certificates: [CERTIFICATES],
+            certificates: CertificateSettings {
+                custom: [CERTIFICATES],
+                stores: System,
+            },
             http_proxy: None,
             https_proxy: None,
             no_proxy: None,
@@ -882,6 +1121,7 @@ fn tool_install_baseline() {
             read_timeout: [TIME],
             connect_timeout: [TIME],
             retries: 3,
+            metadata_range_request: Fallback,
         },
         concurrency: Concurrency {
             downloads: 50,
@@ -894,6 +1134,7 @@ fn tool_install_baseline() {
             flags: [],
         },
         python_preference: Managed,
+        python_arch: None,
         python_downloads: Automatic,
         no_progress: false,
         installer_metadata: true,
@@ -927,8 +1168,10 @@ fn tool_install_baseline() {
             ),
         ),
         options: ResolverInstallerOptions {
+            variants_target: None,
             indexes: IndexOptions {
                 index: None,
+                proxy_index: None,
                 index_url: None,
                 extra_index_url: None,
                 no_index: None,
@@ -943,14 +1186,13 @@ fn tool_install_baseline() {
             dependency_metadata: None,
             config_settings: None,
             config_settings_package: None,
+            require_build_hashes: None,
             build_isolation: None,
             extra_build_dependencies: None,
             extra_build_variables: None,
             exclude_newer: None,
             exclude_newer_package: None,
-            link_mode: Some(
-                Clone,
-            ),
+            link_mode: None,
             torch_backend: None,
             compile_bytecode: None,
             no_sources: None,
@@ -974,6 +1216,7 @@ fn tool_install_baseline() {
                 config_settings_package: PackageConfigSettings(
                     {},
                 ),
+                variants_target: None,
                 dependency_metadata: DependencyMetadata(
                     {},
                 ),
@@ -991,7 +1234,8 @@ fn tool_install_baseline() {
                 },
                 index_strategy: FirstIndex,
                 keyring_provider: Disabled,
-                link_mode: Clone,
+                link_mode: None,
+                build_hash_checking: Verify,
                 build_isolation: Isolate,
                 extra_build_dependencies: ExtraBuildDependencies(
                     {},
@@ -1023,6 +1267,8 @@ fn tool_install_baseline() {
         install_mirrors: PythonInstallMirrors {
             python_install_mirror: None,
             pypy_install_mirror: None,
+            graalpy_install_mirror: None,
+            pyodide_install_mirror: None,
             python_downloads_json_url: None,
         },
     }
@@ -1064,14 +1310,14 @@ fn resolve_uv_toml() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1090,8 +1336,10 @@ fn resolve_uv_toml() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: Some(
@@ -1101,9 +1349,11 @@ fn resolve_uv_toml() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -1218,14 +1468,14 @@ fn resolve_pyproject_toml() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1244,8 +1494,10 @@ fn resolve_pyproject_toml() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: Some(
@@ -1255,9 +1507,11 @@ fn resolve_pyproject_toml() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -1312,7 +1566,7 @@ fn resolve_pyproject_toml() -> anyhow::Result<()> {
         .arg("--show-settings")
         .arg("requirements.in"), @"
     ...
-                         ),
+                         artifact_base_url: None,
                          explicit: false,
                          default: true,
     -                    origin: Some(
@@ -1377,14 +1631,14 @@ fn resolve_index_url() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1403,8 +1657,10 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: None,
@@ -1412,15 +1668,17 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +                Index {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1439,8 +1697,10 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                                "https://test.pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: None,
@@ -1448,9 +1708,11 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -1474,7 +1736,7 @@ fn resolve_index_url() -> anyhow::Result<()> {
                          name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1493,8 +1755,10 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                                "https://test.pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: Some(
@@ -1504,15 +1768,17 @@ fn resolve_index_url() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +                Index {
     +                    name: None,
                          url: Pypi(
                              VerbatimUrl {
-                                 url: DisplaySafeUrl {
+                                 url: SafeUrl {
     ...
     "#
     );
@@ -1556,7 +1822,7 @@ fn resolve_find_links() -> anyhow::Result<()> {
         .arg("requirements.in"), @r#"
     ...
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
                  indexes: [],
     -            flat_index: [],
     -            no_index: false,
@@ -1565,7 +1831,7 @@ fn resolve_find_links() -> anyhow::Result<()> {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1584,8 +1850,10 @@ fn resolve_find_links() -> anyhow::Result<()> {
     +                                "https://download.pytorch.org/whl/torch_stable.html",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: None,
@@ -1593,9 +1861,11 @@ fn resolve_find_links() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
     +            no_index: true,
@@ -1680,14 +1950,14 @@ fn resolve_top_level() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1706,8 +1976,10 @@ fn resolve_top_level() -> anyhow::Result<()> {
     +                                "https://download.pytorch.org/whl",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: None,
@@ -1715,15 +1987,17 @@ fn resolve_top_level() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +                Index {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -1742,8 +2016,10 @@ fn resolve_top_level() -> anyhow::Result<()> {
     +                                "https://test.pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: None,
@@ -1751,9 +2027,11 @@ fn resolve_top_level() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -2127,14 +2405,14 @@ fn resolve_both() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -2153,8 +2431,10 @@ fn resolve_both() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: Some(
@@ -2164,9 +2444,11 @@ fn resolve_both() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -2242,10 +2524,8 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
         version = "0.0.0"
 
         [dependency-groups]
+        dev = ["pytest"]
         mygroup = ["iniconfig"]
-
-        [tool.uv]
-        dev-dependencies = ["pytest"]
 
         [tool.uv.dependency-groups]
         mygroup = {requires-python = ">=3.12"}
@@ -2254,21 +2534,20 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("anyio>3.0.0")?;
 
-    // Resolution should succeed, but warn that the `pip` section in `pyproject.toml` is ignored.
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_compile())
         .arg("--show-settings")
         .arg("requirements.in"), @r#"
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -2287,8 +2566,10 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: Some(
@@ -2298,9 +2579,11 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -2324,13 +2607,6 @@ fn resolve_both_special_fields() -> anyhow::Result<()> {
              config_setting: ConfigSettings(
                  {},
              ),
-    ...
-             reinstall: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     ...
     "#
     );
@@ -2378,7 +2654,7 @@ fn resolve_both_preview() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
              malware_check_url: None,
          },
@@ -2415,7 +2691,7 @@ fn resolve_both_preview() -> anyhow::Result<()> {
     +        flags: [],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
 
      ----- stderr -----
@@ -2452,12 +2728,12 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.lock()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `pyproject.toml`
-      Caused by: TOML parse error at line 7, column 13
-          |
-        7 | conflicts = [
-          |             ^
-        Each set of conflicts must have at least two entries, but found only one
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 13
+               |
+             7 | conflicts = [
+               |             ^
+             Each set of conflicts must have at least two entries, but found only one
     "
     );
 
@@ -2476,12 +2752,12 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.lock()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `pyproject.toml`
-      Caused by: TOML parse error at line 7, column 13
-          |
-        7 | conflicts = [[]]
-          |             ^^^^
-        Each set of conflicts must have at least two entries, but found none
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 13
+               |
+             7 | conflicts = [[]]
+               |             ^^^^
+             Each set of conflicts must have at least two entries, but found none
     "
     );
 
@@ -2502,12 +2778,12 @@ fn invalid_conflicts() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.lock()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `pyproject.toml`
-      Caused by: TOML parse error at line 7, column 13
-          |
-        7 | conflicts = [
-          |             ^
-        Each set of conflicts must have at least two entries, but found only one
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 13
+               |
+             7 | conflicts = [
+               |             ^
+             Each set of conflicts must have at least two entries, but found only one
     "
     );
 
@@ -2565,6 +2841,81 @@ fn valid_conflicts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Unknown settings must not discard other settings from the same project.
+#[test]
+fn unknown_pyproject_setting() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc::indoc! {r#"
+            [tool.ruff]
+            line-length = 100
+
+            [tool.uv]
+            unknown = "field"
+            "unknown.field" = true
+            cache-dir = "configured-cache"
+            package = false
+        "#})?;
+
+    // The usual test command passes `--cache-dir`, which takes precedence over the file.
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .args(["cache", "dir"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    configured-cache
+
+    ----- stderr -----
+    warning: Ignoring unknown setting `tool.uv.unknown` in `pyproject.toml`
+    warning: Ignoring unknown setting `tool.uv."unknown.field"` in `pyproject.toml`
+    "#);
+
+    Ok(())
+}
+
+/// Distinguish a literal dotted key from the supported nested key of the same spelling.
+#[test]
+fn unknown_uv_toml_settings() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+            cache-dir = "configured-cache"
+            "pip.index-url" = "https://example.com/simple"
+
+            [audit]
+            unknown = true
+
+            [future]
+            nested = { enabled = true }
+
+            [pip]
+            index-url = "https://example.org/simple"
+            unknown = true
+            "unknown\"\\.field\u202E" = true
+        "#})?;
+
+    // The standard filters rewrite backslashes as path separators.
+    let filters: &[(&str, &str)] = &[];
+    uv_snapshot!(filters, context.external_command(get_bin!())
+        .args(["cache", "dir"]), @r#"
+    exit_code: 0 (success)
+    ----- stdout -----
+    configured-cache
+
+    ----- stderr -----
+    warning: Ignoring unknown setting `"pip.index-url"` in `uv.toml`
+    warning: Ignoring unknown setting `audit.unknown` in `uv.toml`
+    warning: Ignoring unknown setting `future` in `uv.toml`
+    warning: Ignoring unknown setting `pip.unknown` in `uv.toml`
+    warning: Ignoring unknown setting `pip."unknown\"\\.field\u202E"` in `uv.toml`
+    "#);
+
+    Ok(())
+}
+
 /// Read from a `--config-file` command line argument.
 #[test]
 #[cfg_attr(
@@ -2607,14 +2958,14 @@ fn resolve_config_file() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Pypi(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -2633,8 +2984,10 @@ fn resolve_config_file() -> anyhow::Result<()> {
     +                                "https://pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: None,
@@ -2642,9 +2995,11 @@ fn resolve_config_file() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -2692,12 +3047,7 @@ fn resolve_config_file() -> anyhow::Result<()> {
         .arg("requirements.in"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `[CACHE_DIR]/uv.toml`
-      Caused by: TOML parse error at line 1, column 2
-          |
-        1 | [project]
-          |  ^^^^^^^
-        unknown field `project`, expected one of `required-version`, `system-certs`, `native-tls`, `offline`, `no-cache`, `cache-dir`, `preview`, `preview-features`, `python-preference`, `python-downloads`, `concurrent-downloads`, `concurrent-builds`, `concurrent-installs`, `index`, `index-url`, `extra-index-url`, `no-index`, `find-links`, `index-strategy`, `keyring-provider`, `http-proxy`, `https-proxy`, `no-proxy`, `allow-insecure-host`, `resolution`, `prerelease`, `prerelease-package`, `fork-strategy`, `dependency-metadata`, `config-settings`, `config-settings-package`, `no-build-isolation`, `no-build-isolation-package`, `extra-build-dependencies`, `extra-build-variables`, `exclude-newer`, `exclude-newer-package`, `link-mode`, `compile-bytecode`, `no-sources`, `no-sources-package`, `upgrade`, `upgrade-package`, `reinstall`, `reinstall-package`, `no-build`, `no-build-package`, `no-binary`, `no-binary-package`, `torch-backend`, `python-install-mirror`, `pypy-install-mirror`, `python-downloads-json-url`, `publish-url`, `trusted-publishing`, `check-url`, `add-bounds`, `audit`, `pip`, `cache-keys`, `override-dependencies`, `exclude-dependencies`, `constraint-dependencies`, `build-constraint-dependencies`, `environments`, `required-environments`, `conflicts`, `workspace`, `sources`, `managed`, `package`, `default-groups`, `dependency-groups`, `dev-dependencies`, `build-backend`
+    error: Failed to parse `[CACHE_DIR]/uv.toml`. The `project` field is not allowed in a `uv.toml` file. `project` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.
     "
     );
 
@@ -2724,12 +3074,12 @@ fn resolve_config_file() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     warning: The `--config-file` argument expects to receive a `uv.toml` file, not a `pyproject.toml`. If you're trying to run a command from another project, use the `--project` argument instead.
-    error: Failed to parse: `[CACHE_DIR]/pyproject.toml`
-      Caused by: TOML parse error at line 9, column 3
-          |
-        9 | ""
-          |   ^
-        key with no value, expected `=`
+    error: Failed to parse: [CACHE_DIR]/pyproject.toml
+      cause: TOML parse error at line 9, column 3
+               |
+             9 | ""
+               |   ^
+             key with no value, expected `=`
     "#
     );
 
@@ -2865,6 +3215,44 @@ fn allow_insecure_host() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn allow_insecure_host_invalid_fields() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let config = context.temp_dir.child("uv.toml");
+
+    config.write_str(r#"allow-insecure-host = [{ scheme = "https" }]"#)?;
+    uv_snapshot!(context.filters(),
+        add_shared_args(context.version()).arg("--show-settings"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 1, column 24
+               |
+             1 | allow-insecure-host = [{ scheme = "https" }]
+               |                        ^^^^^^^^^^^^^^^^^^^^
+             missing field `host`
+    "#);
+
+    config.write_str(r#"allow-insecure-host = [{ host = "example.com", port = "bad" }]"#)?;
+    uv_snapshot!(context.filters(),
+        add_shared_args(context.version()).arg("--show-settings"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 1, column 55
+               |
+             1 | allow-insecure-host = [{ host = "example.com", port = "bad" }]
+               |                                                       ^^^^^
+             invalid type: string "bad", expected u16
+    "#);
+
+    Ok(())
+}
+
 /// Resolve relative CLI indexes and find-links against the directory selected by `--directory`.
 #[test]
 #[cfg_attr(
@@ -2887,7 +3275,8 @@ fn resolve_relative_indexes_with_directory() -> anyhow::Result<()> {
 
     let absolute_index = context.temp_dir.child("absolute-index");
     let absolute_find_links = context.temp_dir.child("absolute-find-links");
-    let file_url = Url::from_directory_path(context.temp_dir.child("file-index").path()).unwrap();
+    let file_url =
+        SafeUrl::from_directory_path(context.temp_dir.child("file-index").path()).unwrap();
 
     let show_settings = || {
         let mut command = add_shared_args(context.pip_install());
@@ -3052,14 +3441,14 @@ fn index_priority() -> anyhow::Result<()> {
     ...
          ),
          settings: PipSettings {
-             index_locations: IndexLocations {
+             index_options: IndexLocations {
     -            indexes: [],
     +            indexes: [
     +                Index {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -3078,8 +3467,10 @@ fn index_priority() -> anyhow::Result<()> {
     +                                "https://cli.pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: true,
     +                    origin: Some(
@@ -3089,15 +3480,17 @@ fn index_priority() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +                Index {
     +                    name: None,
     +                    url: Url(
     +                        VerbatimUrl {
-    +                            url: DisplaySafeUrl {
+    +                            url: SafeUrl {
     +                                scheme: "https",
     +                                cannot_be_a_base: false,
     +                                username: "",
@@ -3116,8 +3509,10 @@ fn index_priority() -> anyhow::Result<()> {
     +                                "https://file.pypi.org/simple",
     +                            ),
     +                            expanded: false,
+    +                            force_relative: false,
     +                        },
     +                    ),
+    +                    artifact_base_url: None,
     +                    explicit: false,
     +                    default: false,
     +                    origin: Some(
@@ -3127,9 +3522,11 @@ fn index_priority() -> anyhow::Result<()> {
     +                    publish_url: None,
     +                    authenticate: Auto,
     +                    ignore_error_codes: None,
+    +                    ignore_file_sizes: false,
     +                    cache_control: None,
     +                    hash_algorithm: None,
     +                    exclude_newer: None,
+    +                    exclude_newer_package: {},
     +                },
     +            ],
                  flat_index: [],
@@ -3160,8 +3557,8 @@ fn index_priority() -> anyhow::Result<()> {
         .arg("--default-index")
         .arg("https://cli.pypi.org/simple"), @"
     ...
-                             },
                          ),
+                         artifact_base_url: None,
                          explicit: false,
     -                    default: false,
     +                    default: true,
@@ -3180,8 +3577,8 @@ fn index_priority() -> anyhow::Result<()> {
         .arg("--index")
         .arg("https://cli.pypi.org/simple"), @"
     ...
-                             },
                          ),
+                         artifact_base_url: None,
                          explicit: false,
     -                    default: true,
     +                    default: false,
@@ -3216,8 +3613,8 @@ fn index_priority() -> anyhow::Result<()> {
         .arg("--extra-index-url")
         .arg("https://cli.pypi.org/simple"), @"
     ...
-                             },
                          ),
+                         artifact_base_url: None,
                          explicit: false,
     -                    default: true,
     +                    default: false,
@@ -3227,6 +3624,360 @@ fn index_priority() -> anyhow::Result<()> {
     ...
     "
     );
+
+    Ok(())
+}
+
+// Combining `explicit` and `default` lets the CLI role override both settings.
+const EXPLICIT_DEFAULT_INDEX_CONFIG: &str = indoc::indoc! {r#"
+    [[index]]
+    name = "internal"
+    url = "https://example.invalid/simple"
+    explicit = true
+    default = true
+"#};
+
+/// Selecting a name must match spelling out its URL with the same CLI role.
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+#[test_case(TestContext::pip_compile, &["requirements.in"], "--index"; "pip_compile_index")]
+#[test_case(TestContext::pip_compile, &["requirements.in"], "--default-index"; "pip_compile_default_index")]
+#[test_case(TestContext::lock, &[], "--index"; "lock_index")]
+#[test_case(TestContext::lock, &[], "--default-index"; "lock_default_index")]
+#[test_case(TestContext::sync, &[], "--index"; "sync_index")]
+#[test_case(TestContext::sync, &[], "--default-index"; "sync_default_index")]
+#[test_case(TestContext::upgrade, &[], "--index"; "upgrade_index")]
+#[test_case(TestContext::upgrade, &[], "--default-index"; "upgrade_default_index")]
+#[test_case(TestContext::venv, &[], "--index"; "venv_index")]
+#[test_case(TestContext::venv, &[], "--default-index"; "venv_default_index")]
+#[test_case(TestContext::pip_list, &[], "--index"; "pip_list_index")]
+#[test_case(TestContext::pip_list, &[], "--default-index"; "pip_list_default_index")]
+fn index_by_name(
+    new_command: fn(&TestContext) -> Command,
+    command_args: &[&str],
+    argument: &str,
+) -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(EXPLICIT_DEFAULT_INDEX_CONFIG)?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(new_command(&context));
+        command
+            .args(command_args)
+            .arg("--show-settings")
+            .arg("--preview-features")
+            .arg("index-by-name");
+        command
+    };
+
+    let named = capture_uv_snapshot!(
+        context.filters(),
+        show_settings().arg(argument).arg("internal")
+    );
+    let explicit = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg(argument)
+            .arg("internal=https://example.invalid/simple")
+    );
+    assert_eq!(named, explicit);
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn index_by_name_preview() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(EXPLICIT_DEFAULT_INDEX_CONFIG)?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(context.pip_compile());
+        command.arg("requirements.in").arg("--show-settings");
+        command
+    };
+
+    let explicit = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg("--index")
+            .arg("internal=https://example.invalid/simple")
+    );
+
+    // Without preview, configured names resolve identically but produce a preview warning.
+    diff_uv_snapshot!(context.filters(), &explicit, show_settings()
+        .arg("--index")
+        .arg("internal"), @"
+    ...
+             reinstall: None,
+         },
+     }
+    +
+    +----- stderr -----
+    +warning: Referencing an index by name is experimental and may change without warning. Pass `--preview-features index-by-name` to disable this warning.
+    ...
+    ");
+
+    // With preview, an unknown name is reported as an index rather than a missing path.
+    uv_snapshot!(context.filters(), add_shared_args(context.pip_compile())
+        .arg("requirements.in")
+        .arg("--index")
+        .arg("missing")
+        .arg("--preview-features")
+        .arg("index-by-name"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Could not find an index named `missing`
+    ");
+
+    Ok(())
+}
+
+/// Preview determines whether a named index or matching directory takes precedence.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn index_by_name_with_matching_path() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+        [[index]]
+        name = "internal"
+        url = "https://example.invalid/simple"
+    "#})?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(context.pip_compile());
+        command.arg("requirements.in").arg("--show-settings");
+        command
+    };
+    context.temp_dir.child("internal").create_dir_all()?;
+
+    let path = capture_uv_snapshot!(
+        context.filters(),
+        show_settings().arg("--index").arg("./internal")
+    );
+
+    // Without preview, an existing path takes precedence and produces a disambiguation warning.
+    diff_uv_snapshot!(context.filters(), &path, show_settings()
+        .arg("--index")
+        .arg("internal"), @"
+    ...
+                                     fragment: None,
+                                 },
+                                 given: Some(
+    -                                \"./internal\",
+    +                                \"internal\",
+                                 ),
+                                 expanded: false,
+                                 force_relative: false,
+    ...
+             reinstall: None,
+         },
+     }
+    +
+    +----- stderr -----
+    +warning: Relative paths passed to `--index` or `--default-index` should be disambiguated from index names (use `./internal`). Support for ambiguous values will be removed in the future
+    ...
+    ");
+
+    let named = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg("--index")
+            .arg("internal")
+            .arg("--preview-features")
+            .arg("index-by-name")
+    );
+    let explicit = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg("--index")
+            .arg("internal=https://example.invalid/simple")
+            .arg("--preview-features")
+            .arg("index-by-name")
+    );
+
+    // With preview, the configured name takes precedence over the existing path.
+    assert_eq!(named, explicit);
+
+    Ok(())
+}
+
+/// User-configured named indexes retain settings that cannot be expressed on the CLI.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn index_by_name_from_user_configuration() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let user_configuration = context.user_config_dir.child("uv");
+    user_configuration.create_dir_all()?;
+    user_configuration
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+        [[index]]
+        name = "internal"
+        url = "https://example.invalid/simple"
+        authenticate = "always"
+    "#})?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(context.pip_compile());
+        command.arg("requirements.in").arg("--show-settings");
+        command
+    };
+
+    let index = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg("--index")
+            .arg("internal=https://example.invalid/simple")
+            .arg("--preview-features")
+            .arg("index-by-name")
+    );
+
+    // User-configured names must preserve index settings that the CLI cannot express.
+    diff_uv_snapshot!(context.filters(), &index, show_settings()
+        .arg("--index")
+        .arg("internal")
+        .arg("--preview-features")
+        .arg("index-by-name"), @"
+    ...
+                         ),
+                         format: Simple,
+                         publish_url: None,
+    -                    authenticate: Auto,
+    +                    authenticate: Always,
+                         ignore_error_codes: None,
+                         ignore_file_sizes: false,
+                         cache_control: None,
+    ...
+    ");
+
+    Ok(())
+}
+
+/// Tool commands resolve configured indexes by name.
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+#[test_case(TestContext::tool_run, "--index"; "tool_run_index")]
+#[test_case(TestContext::tool_run, "--default-index"; "tool_run_default_index")]
+#[test_case(TestContext::tool_install, "--index"; "tool_install_index")]
+#[test_case(TestContext::tool_install, "--default-index"; "tool_install_default_index")]
+#[test_case(TestContext::tool_upgrade, "--index"; "tool_upgrade_index")]
+#[test_case(TestContext::tool_upgrade, "--default-index"; "tool_upgrade_default_index")]
+fn tool_index_by_name(
+    new_command: fn(&TestContext) -> Command,
+    argument: &str,
+) -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let configuration = context.temp_dir.child("uv.toml");
+    configuration.write_str(EXPLICIT_DEFAULT_INDEX_CONFIG)?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(new_command(&context));
+        command
+            .arg("--show-settings")
+            .arg("--config-file")
+            .arg(configuration.path())
+            .arg("--preview-features")
+            .arg("index-by-name");
+        command
+    };
+
+    let named = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg(argument)
+            .arg("internal")
+            .arg("iniconfig")
+    );
+    let explicit = capture_uv_snapshot!(
+        context.filters(),
+        show_settings()
+            .arg(argument)
+            .arg("internal=https://example.invalid/simple")
+            .arg("iniconfig")
+    );
+    assert_eq!(named, explicit);
+
+    Ok(())
+}
+
+/// Named relative indexes remain relative to their configuration under `--directory`.
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+#[test_case("--index"; "index")]
+#[test_case("--default-index"; "default_index")]
+fn index_by_name_with_directory(argument: &str) -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12").with_filter((
+        r#"given: Some\(\s+"file://[^"]+/configuration/configured-index",\s+\)"#,
+        "given: None",
+    ));
+    let configuration_directory = context.temp_dir.child("configuration");
+    configuration_directory.create_dir_all()?;
+    let configuration_file = configuration_directory.child("uv.toml");
+    configuration_file.write_str(indoc::indoc! {r#"
+        [[index]]
+        name = "internal"
+        url = "./configured-index"
+    "#})?;
+
+    let project_directory = context.temp_dir.child("project");
+    project_directory.create_dir_all()?;
+
+    let show_settings = || {
+        let mut command = add_shared_args(context.pip_compile());
+        command
+            .arg("requirements.in")
+            .arg("--show-settings")
+            .arg("--config-file")
+            .arg(configuration_file.path())
+            .arg("--directory")
+            .arg("project")
+            .arg("--preview-features")
+            .arg("index-by-name");
+        command
+    };
+
+    let configured_index = configuration_directory.child("configured-index");
+    let configured_index = SafeUrl::from_file_path(configured_index.path()).map_err(|()| {
+        anyhow::anyhow!("Failed to convert the configured index path to a file URL")
+    })?;
+    let configured_index = format!("internal={configured_index}");
+
+    let named = capture_uv_snapshot!(
+        context.filters(),
+        show_settings().arg(argument).arg("internal")
+    );
+    let explicit = capture_uv_snapshot!(
+        context.filters(),
+        show_settings().arg(argument).arg(&configured_index)
+    );
+
+    // Resolving the configured name must preserve its original configuration directory.
+    assert_eq!(named, explicit);
 
     Ok(())
 }
@@ -3263,7 +4014,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("--no-verify-hashes")
             .arg("--show-settings"), @"
     ...
-             link_mode: Clone,
+             link_mode: None,
              compile_bytecode: false,
              sources: None,
     -        hash_checking: Some(
@@ -3301,20 +4052,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("-r")
             .arg("requirements.in")
             .arg("--no-require-hashes")
-            .arg("--show-settings"), @"
-    ...
-             link_mode: Clone,
-             compile_bytecode: false,
-             sources: None,
-    -        hash_checking: Some(
-    -            Verify,
-    -        ),
-    +        hash_checking: None,
-             upgrade: Upgrade {
-                 strategy: None,
-                 constraints: {},
-    ...
-    "
+            .arg("--show-settings"), @""
     );
 
     // Compare against output of the same command without `UV_NO_VERIFY_HASHES=1`.
@@ -3324,7 +4062,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .env(EnvVars::UV_NO_VERIFY_HASHES, "1")
             .arg("--show-settings"), @"
     ...
-             link_mode: Clone,
+             link_mode: None,
              compile_bytecode: false,
              sources: None,
     -        hash_checking: Some(
@@ -3350,6 +4088,18 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("--show-settings"),
         @""
     );
+
+    // Explicitly configuring the default must also retain verification.
+    context.temp_dir.child("uv.toml").write_str(
+        r"
+        [pip]
+        require-hashes = false
+        ",
+    )?;
+    diff_uv_snapshot!(context.filters(), &default, add_shared_args(context.pip_install())
+        .arg("-r")
+        .arg("requirements.in")
+        .arg("--show-settings"), @"");
 
     Ok(())
 }
@@ -3393,7 +4143,6 @@ fn preview_features() {
     +            WorkspaceList,
     +            SbomExport,
     +            AuthHelper,
-    +            DirectPublish,
     +            TargetWorkspaceDiscovery,
     +            MetadataJson,
     +            GcsEndpoint,
@@ -3413,14 +4162,31 @@ fn preview_features() {
     +            CentralizedProjectEnvs,
     +            ToolInstallLocks,
     +            WorkspaceListScripts,
-    +            NoDistutilsPatch,
     +            IndexHashAlgorithm,
     +            LockfileFormatCheck,
+    +            LockfileNormalization,
     +            LockWithoutMetadata,
+    +            RejectDynamicVersionExact,
+    +            IndexByName,
+    +            ArtifactHashFiltering,
+    +            MissingExcludeNewerPackageLock,
+    +            ResolutionInputs,
+    +            BatchExport,
+    +            FrozenLockfile,
+    +            MinimumLibcVersion,
+    +            BuildDependencyCheck,
+    +            BuildLazyImports,
+    +            BuildDependencyHashes,
+    +            WheelVariants,
+    +            Http2KeepAlive,
+    +            ProxyIndex,
+    +            PypiAttestations,
+    +            LocalDateExcludeNewer,
+    +            SystemCertsDefault,
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -3448,7 +4214,7 @@ fn preview_features() {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -3620,7 +4386,7 @@ fn preview_precedence() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -3696,7 +4462,7 @@ fn preview_precedence() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -3866,7 +4632,7 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -3913,8 +4679,8 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.version()).arg("--show-settings"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `uv.toml`
-      Caused by: cannot specify both `preview` and `preview-features`
+    error: Failed to parse: uv.toml
+      cause: cannot specify both `preview` and `preview-features`
     ");
 
     config.write_str(r#"preview-features = ["unknown-preview-feature"]"#)?;
@@ -3943,12 +4709,12 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.version()).arg("--show-settings"), @r#"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `uv.toml`
-      Caused by: TOML parse error at line 1, column 20
-          |
-        1 | preview-features = ["  "]
-          |                    ^^^^^^
-        preview feature name cannot be empty
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 1, column 20
+               |
+             1 | preview-features = ["  "]
+               |                    ^^^^^^
+             preview feature name cannot be empty
     "#);
 
     config.write_str("preview-features = 123")?;
@@ -3957,12 +4723,12 @@ fn preview_features_uv_toml() -> anyhow::Result<()> {
     uv_snapshot!(context.filters(), add_shared_args(context.version()).arg("--show-settings"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `uv.toml`
-      Caused by: TOML parse error at line 1, column 20
-          |
-        1 | preview-features = 123
-          |                    ^^^
-        invalid type: integer `123`, expected a boolean or a list of preview feature names
+    error: Failed to parse: uv.toml
+      cause: TOML parse error at line 1, column 20
+               |
+             1 | preview-features = 123
+               |                    ^^^
+             invalid type: integer `123`, expected a boolean or a list of preview feature names
     ");
 
     Ok(())
@@ -4006,7 +4772,7 @@ fn preview_features_pyproject_toml() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Automatic,
+         python_arch: None,
     ...
     "
     );
@@ -4138,7 +4904,7 @@ fn run_pep723_script_preview_features() -> anyhow::Result<()> {
     +        ],
          },
          python_preference: Managed,
-         python_downloads: Never,
+         python_arch: None,
     ...
     "
     );
@@ -4214,10 +4980,10 @@ fn run_pep723_script_preview_features() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: TOML parse error at line 4, column 1
-      |
-    4 | [tool.uv]
-      | ^^^^^^^^^
-    invalid type: integer `123`, expected a string
+             |
+           4 | [tool.uv]
+             | ^^^^^^^^^
+           invalid type: integer `123`, expected a string
     ");
 
     context
@@ -4265,10 +5031,10 @@ fn run_pep723_script_preview_features() -> anyhow::Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: TOML parse error at line 4, column 1
-      |
-    4 | [tool.uv]
-      | ^^^^^^^^^
-    cannot specify both `preview` and `preview-features`
+             |
+           4 | [tool.uv]
+             | ^^^^^^^^^
+           cannot specify both `preview` and `preview-features`
     ");
 
     Ok(())
@@ -4279,51 +5045,7 @@ fn run_pep723_script_preview_features() -> anyhow::Result<()> {
     windows,
     ignore = "Configuration tests are not yet supported on Windows"
 )]
-fn system_certs_cli_aliases_override_env() {
-    let context = uv_test::test_context!("3.12");
-
-    let baseline = capture_uv_snapshot!(
-        context.filters(),
-        add_shared_args(context.version()).arg("--show-settings")
-    );
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--no-native-tls")
-        .env(EnvVars::UV_SYSTEM_CERTS, "1"), @"
-    ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead.
-    ...
-    "
-    );
-
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings")
-        .arg("--no-system-certs")
-        .env(EnvVars::UV_NATIVE_TLS, "1"), @"
-    ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead.
-    ...
-    "
-    );
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "Configuration tests are not yet supported on Windows"
-)]
-fn system_certs_config_aliases() -> anyhow::Result<()> {
+fn offline_env_false_overrides_config() -> anyhow::Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let baseline = capture_uv_snapshot!(
@@ -4332,40 +5054,704 @@ fn system_certs_config_aliases() -> anyhow::Result<()> {
     );
 
     let config = context.temp_dir.child("uv.toml");
+    config.write_str("offline = true\n")?;
+
+    assert_eq!(
+        baseline,
+        capture_uv_snapshot!(
+            context.filters(),
+            add_shared_args(context.version())
+                .arg("--show-settings")
+                .env(EnvVars::UV_OFFLINE, "0")
+        )
+    );
+
+    Ok(())
+}
+
+/// `uv lock` shares resolver settings with `uv sync` but never installs packages.
+#[test]
+fn lock_ignores_compile_bytecode() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .lock()
+        .arg("--show-settings")
+        .env(EnvVars::UV_COMPILE_BYTECODE, "invalid")
+        .assert()
+        .success();
+}
+
+#[test]
+fn system_certs_cli_overrides_env() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env(EnvVars::UV_SYSTEM_CERTS, "0")
+    );
+
+    assert_eq!(
+        baseline,
+        capture_uv_snapshot!(
+            context.filters(),
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
+                .arg("--no-system-certs")
+                .env(EnvVars::UV_SYSTEM_CERTS, "1")
+        )
+    );
+}
+
+#[test]
+fn native_tls_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .arg("--native-tls"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--native-tls' found
+
+    Usage: uv [OPTIONS] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn native_tls_env_is_ignored() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .env_remove("UV_NATIVE_TLS")
+    );
+
+    assert_eq!(
+        baseline,
+        capture_uv_snapshot!(
+            context.filters(),
+            add_shared_args(context.command())
+                .args(["cache", "dir", "--show-settings"])
+                .env_remove(EnvVars::UV_SYSTEM_CERTS)
+                .env("UV_NATIVE_TLS", "1")
+        )
+    );
+}
+
+#[test]
+fn native_tls_config_is_unknown() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(indoc::indoc! {r#"
+            cache-dir = "configured-cache"
+            native-tls = true
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.external_command(get_bin!())
+        .args(["cache", "dir"]), @r"
+    exit_code: 0 (success)
+    ----- stdout -----
+    configured-cache
+
+    ----- stderr -----
+    warning: Ignoring unknown setting `native-tls` in `uv.toml`
+    ");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn system_certs_env_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let config = context.temp_dir.child("uv.toml");
     config.write_str("system-certs = true\n")?;
 
-    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env(EnvVars::UV_SYSTEM_CERTS, "0"), @"
     ...
-         network_settings: NetworkSettings {
-             connectivity: Online,
              offline: Disabled,
-    -        system_certs: false,
-    +        system_certs: true,
-             custom_certificates: [CERTIFICATES],
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: Bundled,
+             },
              http_proxy: None,
              https_proxy: None,
     ...
     "
     );
 
-    config.write_str(indoc::indoc! {r"
-        system-certs = false
-        native-tls = true
-    "})?;
+    Ok(())
+}
+
+#[test]
+fn system_certs_platform_default() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows)) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg(expected)
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"]), @"");
+}
+
+#[test]
+fn system_certs_default_preview_feature() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let expected = if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
+        "--system-certs"
+    } else {
+        "--no-system-certs"
+    };
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .arg(expected)
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+
+    // The global preview state does not include features from `uv.toml` until settings are resolved.
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("preview-features = [\"system-certs-default\"]\n")?;
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+
+    let bundled = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .args(["--tls-ca-store", "bundled"])
+    );
+    diff_uv_snapshot!(
+        context.filters(),
+        &bundled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env(EnvVars::UV_SYSTEM_CERTS, "false"),
+        @""
+    );
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("system-certs = false\n")?;
+    diff_uv_snapshot!(
+        context.filters(),
+        &bundled,
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--preview-features", "system-certs-default"])
+            .env_remove(EnvVars::UV_SYSTEM_CERTS),
+        @""
+    );
+    Ok(())
+}
+
+/// With all previews enabled, Linux uses the same default store as macOS and Windows.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn system_certs_all_previews() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .env_remove(EnvVars::UV_SYSTEM_CERTS)
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--preview")
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--preview")
+        .arg("--no-system-certs"), @"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: Bundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+}
+
+#[test]
+fn tls_ca_store() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .args(["--tls-ca-store", "bundled"])
+    );
+
+    let both = diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system,bundled"]), @"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: SystemAndBundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &both, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .env(EnvVars::UV_TLS_CA_STORE, "webpki,system")
+        .env(EnvVars::UV_SYSTEM_CERTS, "1"), @"");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "mozilla"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system"), @"");
+}
+
+#[test]
+fn tls_ca_store_config_precedence() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).args(["--show-settings", "--no-system-certs"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        tls-ca-store = ["system", "bundled"]
+        system-certs = true
+    "#})?;
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
-        .arg("--show-settings"), @"
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
     ...
-             malware_check_url: None,
-         },
-     }
-    +
-    +----- stderr -----
-    +warning: The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead.
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: SystemAndBundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
     ...
-    "
+    ");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env(EnvVars::UV_SYSTEM_CERTS, "0"), @"");
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.version())
+        .arg("--show-settings")
+        .args(["--tls-ca-store", "bundled"]), @"");
+
+    Ok(())
+}
+
+/// A project selecting a single store must not inherit additional roots from the user.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn tls_ca_store_project_replaces_user_selection() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let system = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).args(["--show-settings", "--system-certs"])
     );
+
+    let user_config = context.user_config_dir.child("uv").child("uv.toml");
+    user_config.write_str(r#"tls-ca-store = ["mozilla", "system"]"#)?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: System,
+    +            stores: SystemAndBundled,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    let project_config = context.temp_dir.child("pyproject.toml");
+    project_config.write_str(indoc::indoc! {r#"
+        [tool.uv]
+        tls-ca-store = "system"
+    "#})?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"");
+
+    project_config.write_str(indoc::indoc! {r"
+        [tool.uv]
+        system-certs = true
+    "})?;
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @"");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn tls_ca_store_precedence_across_three_files() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let bundled = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.version()).args(["--show-settings", "--no-system-certs"])
+    );
+
+    let project = context.temp_dir.child("uv.toml");
+    let user = context.user_config_dir.child("uv").child("uv.toml");
+    let system_dir = context.root.child("system");
+    let system = system_dir.child("uv").child("uv.toml");
+    project.write_str("system-certs = true")?;
+    user.write_str(r#"tls-ca-store = "webpki""#)?;
+
+    let project_selection = diff_uv_snapshot!(context.filters(), &bundled, add_shared_args(context.version())
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS), @r#"
+    ...
+             offline: Disabled,
+             certificates: CertificateSettings {
+                 custom: [CERTIFICATES],
+    -            stores: Bundled,
+    +            stores: System,
+             },
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    "#);
+
+    system.write_str("system-certs = false")?;
+    let mut command = add_shared_args(context.version());
+    command
+        .arg("--show-settings")
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env(EnvVars::XDG_CONFIG_DIRS, system_dir.path())
+        .env_remove(EnvVars::UV_NO_SYSTEM_CONFIG);
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
+
+    // The project selection also takes precedence over the same key in the user file.
+    user.write_str("system-certs = false")?;
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
+
+    // The project must still win if the last file is the first to set `tls-ca-store`.
+    system.write_str(r#"tls-ca-store = "bundled""#)?;
+    diff_uv_snapshot!(context.filters(), &project_selection, &mut command, @"");
+
+    Ok(())
+}
+
+#[test]
+fn tls_ca_store_empty_config_list() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("tls-ca-store = []")?;
+
+    uv_snapshot!(context.filters(), add_shared_args(context.version()).arg("--show-settings"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: uv.toml
+      cause: `tls-ca-store` must contain at least one CA store
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn tls_ca_store_cli_overrides_environment() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let system = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.command())
+            .args(["cache", "dir", "--show-settings"])
+            .arg("--system-certs")
+    );
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system,bundled"), @"");
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .arg("--system-certs")
+        .env(EnvVars::UV_TLS_CA_STORE, "bundled"), @"");
+
+    diff_uv_snapshot!(context.filters(), &system, add_shared_args(context.command())
+        .args(["cache", "dir", "--show-settings"])
+        .args(["--tls-ca-store", "system"])
+        .env(EnvVars::UV_TLS_CA_STORE, "unknown"), @"");
+}
+
+#[test]
+fn tls_ca_store_conflicts_with_system_certs_across_subcommands() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), add_shared_args(context.command())
+        .args(["--no-system-certs", "cache", "dir", "--tls-ca-store", "system"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: the argument `--tls-ca-store` cannot be used with `--no-system-certs`
+    ");
+}
+
+#[test]
+fn tls_ca_store_invalid_env_store() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .args(["cache", "dir"])
+        .env(EnvVars::UV_TLS_CA_STORE, "system,unknown"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_TLS_CA_STORE` with invalid value `system,unknown`: unknown CA store `unknown`, expected `system` or `bundled` (aliases `webpki` and `mozilla`)
+    ");
+}
+
+#[test]
+fn pip_tree_ignores_build_environment() {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .pip_tree()
+        .arg("--show-settings")
+        .env(EnvVars::UV_NO_BINARY, "invalid")
+        .env(EnvVars::UV_NO_BUILD, "invalid")
+        .assert()
+        .success();
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_env_false_overrides_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_sync()).args(["--show-settings", "requirements.txt"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary = true
+        no-build = true
+
+        [pip]
+        no-binary = [":all:"]
+        only-binary = [":all:"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_sync())
+        .args(["--show-settings", "requirements.txt"])
+        .env(EnvVars::UV_NO_BINARY, "0")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a")
+        .env(EnvVars::UV_NO_BUILD, "0")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "b"), @"");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_build_cli_overrides_environment() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install()).args(["--show-settings", "-r", "requirements.in"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["a"]
+
+        [pip]
+        only-binary = ["b"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "-r", "requirements.in"])
+        .args(["--no-binary", ":none:", "--only-binary", ":none:"])
+        .env(EnvVars::UV_NO_BINARY, "1")
+        .env(EnvVars::UV_NO_BUILD, "1"), @"");
+
+    config.write_str("[pip]\nno-build = true\n")?;
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .args(["--show-settings", "-r", "requirements.in", "--build"])
+        .env(EnvVars::UV_NO_BUILD, "invalid")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn build_policy_package_lists_extend_environment_and_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync()).arg("--show-settings")
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["configured-binary"]
+        no-build-package = ["configured-build"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "cli-binary other-binary"])
+        .args(["--no-build-package", "cli-build"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "env-binary")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env-build"), @r#"
+    ...
+         settings: ResolverInstallerSettings {
+             resolver: ResolverSettings {
+                 build_options: BuildOptions {
+    -                no_binary: None,
+    -                no_build: None,
+    +                no_binary: Packages(
+    +                    [
+    +                        PackageName(
+    +                            "cli-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "other-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "env-binary",
+    +                        ),
+    +                        PackageName(
+    +                            "configured-binary",
+    +                        ),
+    +                    ],
+    +                ),
+    +                no_build: Packages(
+    +                    [
+    +                        PackageName(
+    +                            "cli-build",
+    +                        ),
+    +                        PackageName(
+    +                            "env-build",
+    +                        ),
+    +                        PackageName(
+    +                            "configured-build",
+    +                        ),
+    +                    ],
+    +                ),
+                 },
+                 config_setting: ConfigSettings(
+                     {},
+    ...
+    "#);
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn build_policy_package_lists_clear_environment_and_config() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .args(["--no-binary-package", "kept"])
+    );
+
+    let config = context.temp_dir.child("uv.toml");
+    config.write_str(indoc::indoc! {r#"
+        no-binary-package = ["configured-binary"]
+        no-build-package = ["configured-build"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.sync())
+        .arg("--show-settings")
+        .args(["--no-binary-package", "discarded", "--no-binary-package", ":none:,kept"])
+        .args(["--no-build-package", ":none:"])
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "env-binary")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env-build"), @"");
 
     Ok(())
 }
@@ -4836,6 +6222,61 @@ fn build_isolation_override() -> anyhow::Result<()> {
              ),
     ...
     "#);
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn no_cache_env_override() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("requirements.in").write_str("")?;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-cache = true")?;
+
+    let configured = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_compile())
+            .arg("--show-settings")
+            .arg("requirements.in")
+            .env_remove(EnvVars::UV_NO_CACHE)
+    );
+
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::UV_NO_CACHE, "false"), @"
+    ...
+         installer_metadata: true,
+     }
+     CacheSettings {
+    -    no_cache: true,
+    +    no_cache: false,
+         cache_dir: Some(
+             \"[CACHE_DIR]/\",
+         ),
+    ...
+    ");
+
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .arg("--no-cache")
+        .env(EnvVars::UV_NO_CACHE, "false"), @"");
+
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("no-cache = false")?;
+    diff_uv_snapshot!(context.filters(), &configured, add_shared_args(context.pip_compile())
+        .arg("--show-settings")
+        .arg("requirements.in")
+        .env(EnvVars::UV_NO_CACHE, "true"), @"");
 
     Ok(())
 }

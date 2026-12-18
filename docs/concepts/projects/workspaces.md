@@ -22,7 +22,9 @@ create a workspace rooted at that package.
 
 !!! tip
 
-    By default, running `uv init` inside an existing package will add the newly created member to the workspace, creating a `tool.uv.workspace` table in the workspace root if it doesn't already exist.
+    By default, running `uv init` inside an existing package will add the newly created member to
+    the workspace, creating a `tool.uv.workspace` table in the workspace root if it doesn't already
+    exist.
 
 In defining a workspace, you must specify the `members` (required) and `exclude` (optional) keys,
 which direct the workspace to include or exclude specific directories as members respectively, and
@@ -52,9 +54,9 @@ Every workspace needs a root, which is _also_ a workspace member. In the above e
 is the workspace root, and the workspace members include all projects under the `packages`
 directory, except `seeds`.
 
-By default, `uv run` and `uv sync` operates on the workspace root. For example, in the above
-example, `uv run` and `uv run --package albatross` would be equivalent, while
-`uv run --package bird-feeder` would run the command in the `bird-feeder` package.
+By default, `uv run` and `uv sync` operate on the workspace root. In the example above, `uv run` and
+`uv run --package albatross` would be equivalent, while `uv run --package bird-feeder` would run the
+command in the `bird-feeder` package.
 
 ## Workspace sources
 
@@ -75,7 +77,7 @@ bird-feeder = { workspace = true }
 members = ["packages/*"]
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -109,7 +111,7 @@ tqdm = { git = "https://github.com/tqdm/tqdm" }
 members = ["packages/*"]
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -191,7 +193,7 @@ dependencies = ["bird-feeder", "tqdm>=4,<5"]
 bird-feeder = { path = "packages/bird-feeder" }
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -206,4 +208,6 @@ to install that member in a separate virtual environment.
 
 !!! note
 
-    As Python does not provide dependency isolation, uv can't ensure that a package uses its declared dependencies and nothing else. For workspaces specifically, uv can't ensure that packages don't import dependencies declared by another workspace member.
+    As Python does not provide dependency isolation, uv can't ensure that a package uses its
+    declared dependencies and nothing else. For workspaces specifically, uv can't ensure that
+    packages don't import dependencies declared by another workspace member.

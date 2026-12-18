@@ -11,81 +11,82 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::error::{ContextKind, ContextValue};
 use clap::{CommandFactory, Error, Parser};
 use futures::FutureExt;
 use owo_colors::OwoColorize;
-use settings::PipTreeSettings;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
 #[cfg(not(feature = "self-update"))]
 use crate::install_source::InstallSource;
 use uv_cache::{Cache, Refresh};
 use uv_cache_info::Timestamp;
+use uv_cli::settings;
+use uv_cli::settings::{
+    CacheSettings, GlobalSettings, PipCheckSettings, PipCompileSettings, PipFreezeSettings,
+    PipInstallSettings, PipListSettings, PipShowSettings, PipSyncSettings, PipTreeSettings,
+    PipUninstallSettings, PublishSettings, resolve_color,
+};
+
 #[cfg(feature = "self-update")]
 use uv_cli::SelfUpdateArgs;
 use uv_cli::{
     AuthCommand, AuthHelperCommand, AuthNamespace, BuildBackendCommand, CacheCommand,
-    CacheNamespace, Cli, Commands, PipCommand, PipNamespace, ProjectCommand, PythonCommand,
-    PythonNamespace, SelfCommand, SelfNamespace, ToolCommand, ToolNamespace, TopLevelArgs,
-    WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
+    CacheNamespace, CacheSizeOutputFormat, Cli, Commands, PipCommand, PipNamespace, ProjectCommand,
+    PythonCommand, PythonNamespace, SelfCommand, SelfNamespace, ToolCommand, ToolNamespace,
+    TopLevelArgs, WorkspaceCommand, WorkspaceNamespace, compat::CompatArgs, options::ArgumentError,
 };
 use uv_client::BaseClientBuilder;
-use uv_configuration::min_stack_size;
+use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
+use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
+use uv_lock_operations::LockfileDowngrade;
 #[cfg(feature = "self-update")]
 use uv_pep440::release_specifiers_to_ranges;
 use uv_pep508::VersionOrUrl;
 use uv_preview::PreviewFeature;
 use uv_pypi_types::{ParsedDirectoryUrl, ParsedUrl};
-use uv_python::{ConfigDiscovery, PythonRequest};
+use uv_python_discovery::ConfigDiscovery;
+use uv_python_types::PythonRequest;
 use uv_requirements::{GroupsSpecification, RequirementsSource};
 use uv_requirements_txt::RequirementsTxtRequirement;
 use uv_scripts::{Pep723Error, Pep723Item, Pep723Script};
 use uv_settings::{Combine, EnvironmentOptions, FilesystemOptions, Options};
 use uv_static::EnvVars;
-use uv_warnings::{warn_user, warn_user_once};
+use uv_threads::{RAYON_PARALLELISM, min_stack_size};
+use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache};
 
-use crate::commands::{
-    ExitStatus, ParsedRunCommand, ProjectError, RunCommand, ScriptPath, ToolRunCommand, UvError,
-};
-use crate::printer::Printer;
-use crate::settings::{
-    CacheSettings, GlobalSettings, PipCheckSettings, PipCompileSettings, PipFreezeSettings,
-    PipInstallSettings, PipListSettings, PipShowSettings, PipSyncSettings, PipUninstallSettings,
-    PublishSettings, resolve_color,
-};
+use crate::commands::{ParsedRunCommand, RunCommand, ScriptPath, diagnostics};
 
-pub(crate) mod child;
-pub mod commands;
+mod commands;
 #[cfg(not(feature = "self-update"))]
 mod install_source;
 mod logging;
-pub(crate) mod printer;
-pub(crate) mod settings;
 
 /// Construct the shared HTTP client builder from the resolved global settings.
-pub(crate) fn base_client_builder<'a>(globals: &GlobalSettings) -> BaseClientBuilder<'a> {
+fn base_client_builder<'a>(globals: &GlobalSettings) -> BaseClientBuilder<'a> {
+    let certificates = &globals.network_settings.certificates;
     let client_builder = BaseClientBuilder::new(
         globals.network_settings.connectivity,
-        globals.network_settings.system_certs,
+        certificates.stores,
         globals.network_settings.allow_insecure_host.clone(),
         globals.preview,
         globals.network_settings.read_timeout,
         globals.network_settings.connect_timeout,
         globals.network_settings.retries,
     )
+    .metadata_range_request(globals.network_settings.metadata_range_request)
     .cache_read_concurrency(globals.concurrency.cache_reads)
     .http_proxy(globals.network_settings.http_proxy.clone())
     .https_proxy(globals.network_settings.https_proxy.clone())
     .no_proxy(globals.network_settings.no_proxy.clone());
 
-    if let Some(certificates) = &globals.network_settings.custom_certificates {
-        client_builder.custom_certificates(certificates.clone())
+    if let Some(custom) = &certificates.custom {
+        client_builder.custom_certificates(custom.clone())
     } else {
         client_builder
     }
@@ -116,7 +117,7 @@ struct ExternallyInstalledError {
 }
 
 #[cfg(not(feature = "self-update"))]
-impl uv_errors::Hint for ExternallyInstalledError {
+impl uv_errors::Hinted for ExternallyInstalledError {
     fn hints(&self) -> uv_errors::Hints<'_> {
         if let Some(source) = &self.install_source {
             uv_errors::Hints::from(format!(
@@ -165,14 +166,17 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }) = **command
     {
         Some(ParsedRunCommand::from_args(
-            command, module, script, gui_script,
+            command.as_slice(),
+            module,
+            script,
+            gui_script,
         )?)
     } else {
         None
     };
 
     // Load environment variables not handled by Clap.
-    let environment = EnvironmentOptions::new()?;
+    let mut environment = EnvironmentOptions::new()?;
 
     // Resolve preview flags before config discovery for decisions that affect the discovery root.
     let early_preview = settings::resolve_preview(&cli.top_level.global_args, None, &environment)?;
@@ -252,49 +256,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }
     }
 
-    // The `--isolated` argument is deprecated on preview APIs, and warns on non-preview APIs.
-    let deprecated_isolated = if cli.top_level.global_args.isolated {
-        match &*cli.command {
-            // Supports `--isolated` as its own argument, so we can't warn either way.
-            Commands::Tool(ToolNamespace {
-                command: ToolCommand::Uvx(_) | ToolCommand::Run(_),
-            }) => false,
-
-            // Supports `--isolated` as its own argument, so we can't warn either way.
-            Commands::Project(command)
-                if matches!(**command, ProjectCommand::Run(_) | ProjectCommand::Check(_)) =>
-            {
-                false
-            }
-
-            // `--isolated` moved to `--no-workspace`.
-            Commands::Project(command) if matches!(**command, ProjectCommand::Init(_)) => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files or `--no-workspace` to prevent uv from adding the initialized project to the containing workspace."
-                );
-                false
-            }
-
-            // Preview APIs. Ignore `--isolated` and warn.
-            Commands::Project(_) | Commands::Tool(_) | Commands::Python(_) => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files."
-                );
-                false
-            }
-
-            // Non-preview APIs. Continue to support `--isolated`, but warn.
-            _ => {
-                warn_user!(
-                    "The `--isolated` flag is deprecated. Instead, use `--no-config` to prevent uv from discovering configuration files."
-                );
-                true
-            }
-        }
-    } else {
-        false
-    };
-
     // Load configuration from the filesystem, prioritizing (in order):
     // 1. The configuration file specified on the command-line.
     // 2. The nearest configuration file (`uv.toml` or `pyproject.toml`) above the workspace root.
@@ -318,7 +279,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             );
         }
         Some(FilesystemOptions::from_file(config_file).map_err(map_settings_error)?)
-    } else if deprecated_isolated || !config_discovery.enabled() {
+    } else if !config_discovery.enabled() {
         None
     } else if matches!(&*cli.command, Commands::Tool(_) | Commands::Self_(_)) {
         // For commands that operate at the user-level, ignore local configuration.
@@ -349,11 +310,15 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     // If the target is a PEP 723 script, parse it.
     let (run_script, run_command) = if let Some(parsed_run_command) = parsed_run_command {
         let (script, run_command) = parsed_run_command
-            .resolve(
-                &cli.top_level.global_args,
-                filesystem.as_ref(),
-                &environment,
-            )
+            .resolve(&|| {
+                let settings = GlobalSettings::resolve(
+                    &cli.top_level.global_args,
+                    filesystem.as_ref(),
+                    &environment,
+                    None,
+                )?;
+                Ok(base_client_builder(&settings))
+            })
             .await?;
         (script, Some(run_command))
     } else {
@@ -475,14 +440,22 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     };
 
     // If the target is a PEP 723 script, merge the metadata into the filesystem metadata.
-    let filesystem = script
+    let script_filesystem = script
         .as_ref()
         .map(Pep723Item::metadata)
         .and_then(|metadata| metadata.tool.as_ref())
         .and_then(|tool| tool.uv.as_ref())
         .map(|uv| Options::simple(uv.globals.clone(), uv.top_level.clone()))
-        .map(FilesystemOptions::from)
-        .combine(filesystem);
+        .map(FilesystemOptions::from);
+    let script_filesystem = if let Some(Pep723Item::Script(script)) = script.as_ref() {
+        let script_dir = script.path.parent().expect("script path has no parent");
+        script_filesystem
+            .map(|options| options.relative_to(script_dir))
+            .transpose()?
+    } else {
+        script_filesystem
+    };
+    let mut filesystem = script_filesystem.combine(filesystem);
 
     let custom_certificate_file = match &*cli.command {
         Commands::Pip(PipNamespace { cert, .. }) => cert.as_deref(),
@@ -496,6 +469,22 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         &environment,
         custom_certificate_file,
     )?;
+
+    if let Some(path) = &cli.top_level.global_args.variants_target {
+        if !globals.preview.is_enabled(PreviewFeature::WheelVariants) {
+            bail!(
+                "Variants target file `{}` requires `--preview-features wheel-variants`",
+                path.user_display()
+            );
+        }
+        let contents = fs_err::read_to_string(path)?;
+        environment.variants_target = Some(toml::from_str(&contents).with_context(|| {
+            format!(
+                "Failed to parse variants target file `{}`",
+                path.user_display()
+            )
+        })?);
+    }
 
     if global_initialization.needs_initialization() {
         // Set the global flags.
@@ -526,7 +515,8 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
     }
 
     // Resolve the cache settings.
-    let cache_settings = CacheSettings::resolve(*cli.top_level.cache_args, filesystem.as_ref());
+    let cache_settings =
+        CacheSettings::resolve(*cli.top_level.cache_args, filesystem.as_ref(), &environment);
 
     if global_initialization.needs_initialization() {
         // Set and finalize the global preview configuration.
@@ -554,24 +544,20 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
     anstream::ColorChoice::write_global(globals.color.into());
 
-    if global_initialization.needs_initialization() {
-        miette::set_hook(Box::new(|_| {
-            Box::new(
-                miette::MietteHandlerOpts::new()
-                    .break_words(false)
-                    .word_separator(textwrap::WordSeparator::AsciiSpace)
-                    .word_splitter(textwrap::WordSplitter::NoHyphenation)
-                    .wrap_lines(std::env::var(EnvVars::UV_NO_WRAP).is_err())
-                    .build(),
-            )
-        }))?;
+    if let Some(filesystem) = &mut filesystem {
+        filesystem.validate_exclude_newer(globals.preview)?;
     }
 
     // Don't initialize the rayon threadpool yet, this is too costly when we're doing a noop sync.
-    uv_configuration::RAYON_PARALLELISM.store(globals.concurrency.installs, Ordering::Relaxed);
+    RAYON_PARALLELISM.store(globals.concurrency.installs, Ordering::Relaxed);
 
     // Write out any resolved settings.
     macro_rules! show_settings {
+        () => {
+            if globals.show_settings {
+                return Ok(ExitStatus::Success);
+            }
+        };
         ($arg:expr) => {
             if globals.show_settings {
                 writeln!(printer.stdout(), "{:#?}", $arg)?;
@@ -652,7 +638,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.username,
                 args.password,
                 args.token,
-                client_builder,
                 printer,
                 globals.preview,
             )
@@ -665,14 +650,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let args = settings::AuthLogoutSettings::resolve(args);
             show_settings!(args);
 
-            commands::auth_logout(
-                args.service,
-                args.username,
-                client_builder,
-                printer,
-                globals.preview,
-            )
-            .await
+            commands::auth_logout(args.service, args.username, printer, globals.preview).await
         }
         Commands::Auth(AuthNamespace {
             command: AuthCommand::Token(args),
@@ -681,19 +659,12 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let args = settings::AuthTokenSettings::resolve(args);
             show_settings!(args);
 
-            commands::auth_token(
-                args.service,
-                args.username,
-                client_builder,
-                printer,
-                globals.preview,
-            )
-            .await
+            commands::auth_token(args.service, args.username, printer, globals.preview).await
         }
         Commands::Auth(AuthNamespace {
-            command: AuthCommand::Dir(args),
+            command: AuthCommand::Dir,
         }) => {
-            commands::auth_dir(args.service.as_ref(), printer)?;
+            commands::auth_dir(printer)?;
             Ok(ExitStatus::Success)
         }
         Commands::Auth(AuthNamespace {
@@ -707,9 +678,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             }
 
             match args.command {
-                AuthHelperCommand::Get => {
-                    commands::auth_helper(client_builder, globals.preview, printer).await
-                }
+                AuthHelperCommand::Get => commands::auth_helper(globals.preview, printer).await,
             }
         }
         Commands::Help(args) => commands::help(
@@ -781,6 +750,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.build_constraints_from_workspace,
                 args.environments,
                 args.required_environments,
+                args.minimum_libc_version,
                 args.settings.extras,
                 groups,
                 args.settings.output_file.as_deref(),
@@ -791,6 +761,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.dependency_mode,
                 args.settings.upgrade,
                 args.settings.generate_hashes,
+                args.build_hash_checking,
                 args.settings.no_emit_package,
                 args.settings.no_strip_extras,
                 args.settings.no_strip_markers,
@@ -802,12 +773,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.emit_build_options,
                 args.settings.emit_marker_expression,
                 args.settings.emit_index_annotation,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "compile".to_owned()]),
                 args.settings.config_setting,
@@ -828,6 +800,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.python,
                 args.settings.system,
                 globals.python_preference,
+                globals.python_arch,
                 globals.concurrency,
                 globals.quiet > 0,
                 cache,
@@ -889,12 +862,14 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.link_mode,
                 args.settings.compile_bytecode,
                 args.settings.hash_checking,
-                args.settings.index_locations,
+                args.build_hash_checking,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "sync".to_owned()]),
                 args.settings.allow_empty_requirements,
@@ -918,10 +893,12 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.prefix,
                 args.settings.sources,
                 globals.python_preference,
+                globals.python_arch,
                 globals.concurrency,
                 cache,
                 workspace_cache,
                 args.dry_run,
+                args.output_format,
                 printer,
                 globals.preview,
             ))
@@ -994,7 +971,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                             }) = &url.parsed_url
                             {
                                 debug!(
-                                    "Marking explicit source tree for reinstall: `{}`",
+                                    "Marking explicit source tree for reinstall: {}",
                                     install_path.display()
                                 );
                                 args.settings.reinstall = args
@@ -1009,7 +986,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                             &requirement.url.parsed_url
                         {
                             debug!(
-                                "Marking explicit source tree for reinstall: `{}`",
+                                "Marking explicit source tree for reinstall: {}",
                                 install_path.display()
                             );
                             args.settings.reinstall =
@@ -1048,18 +1025,20 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.prerelease,
                 args.settings.dependency_mode,
                 args.settings.upgrade,
-                args.settings.index_locations,
+                args.settings.index_options,
                 args.settings.index_strategy,
                 args.settings.torch_backend,
                 args.settings.cuda_driver_version,
                 args.settings.amd_gpu_architecture,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "install".to_owned()]),
                 args.settings.reinstall,
                 args.settings.link_mode,
                 args.settings.compile_bytecode,
                 args.settings.hash_checking,
+                args.build_hash_checking,
                 globals.installer_metadata,
                 &args.settings.config_setting,
                 &args.settings.config_settings_package,
@@ -1081,10 +1060,12 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings.target,
                 args.settings.prefix,
                 globals.python_preference,
+                globals.python_arch,
                 globals.concurrency,
                 cache,
                 workspace_cache,
                 args.dry_run,
+                args.output_format,
                 printer,
                 globals.preview,
             ))
@@ -1114,6 +1095,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     .collect::<Result<Vec<_>, _>>()?,
             );
             commands::pip_uninstall(
+                globals.python_arch,
                 &sources,
                 args.settings.python,
                 args.settings.system,
@@ -1140,6 +1122,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let cache = cache.init().await?;
 
             commands::pip_freeze(
+                globals.python_arch,
                 args.exclude_editable,
                 &args.exclude,
                 args.settings.strict,
@@ -1167,12 +1150,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let cache = cache.init().await?;
 
             commands::pip_list(
+                globals.python_arch,
                 args.editable,
                 &args.exclude,
                 &args.format,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["pip".to_owned(), "list".to_owned()]),
@@ -1201,6 +1185,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let cache = cache.init().await?;
 
             commands::pip_show(
+                globals.python_arch,
                 args.package,
                 args.settings.strict,
                 &args.settings.dependency_metadata,
@@ -1219,11 +1204,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = PipTreeSettings::resolve(args, filesystem, environment)?;
+            show_settings!(args);
 
             // Initialize the cache.
             let cache = cache.init().await?;
 
             commands::pip_tree(
+                globals.python_arch,
                 args.show_version_specifiers,
                 args.depth,
                 &args.prune,
@@ -1232,7 +1219,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.invert,
                 args.outdated,
                 args.settings.prerelease,
-                args.settings.index_locations,
+                args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.keyring_provider,
                 client_builder.subcommand(vec!["pip".to_owned(), "tree".to_owned()]),
@@ -1259,6 +1246,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             let cache = cache.init().await?;
 
             commands::pip_check(
+                globals.python_arch,
                 args.settings.python.as_deref(),
                 args.settings.system,
                 args.settings.python_version.as_ref(),
@@ -1289,10 +1277,21 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }
         Commands::Cache(CacheNamespace {
             command: CacheCommand::Dir,
-        }) => commands::cache_dir(&cache, printer),
+        }) => {
+            show_settings!();
+            commands::cache_dir(&cache, printer)
+        }
         Commands::Cache(CacheNamespace {
             command: CacheCommand::Size(args),
-        }) => commands::cache_size(&cache, args.human, printer, globals.preview),
+        }) => {
+            show_settings!(args);
+            let output_format = if args.human {
+                CacheSizeOutputFormat::Human
+            } else {
+                args.output_format
+            };
+            commands::cache_size(&cache, output_format, printer, globals.preview)
+        }
         Commands::Build(args) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::BuildSettings::resolve(args, filesystem, environment)?;
@@ -1318,6 +1317,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
             commands::build_frontend(
                 &project_dir,
+                args.skip_dependency_check,
                 args.src,
                 args.package,
                 args.all_packages,
@@ -1338,6 +1338,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 &client_builder.subcommand(vec!["build".to_owned()]),
                 config_discovery,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 &cache,
@@ -1349,18 +1350,6 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }
         Commands::Venv(args) => {
             args.compat_args.validate()?;
-
-            if args.no_system {
-                warn_user_once!(
-                    "The `--no-system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--managed-python`?"
-                );
-            }
-
-            if args.system {
-                warn_user_once!(
-                    "The `--system` flag has no effect, `uv venv` always ignores virtual environments when finding a Python interpreter; did you mean `--no-managed-python`?"
-                );
-            }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::VenvSettings::resolve(args, filesystem, environment)?;
@@ -1407,11 +1396,13 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 python_request,
                 args.settings.install_mirrors,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 args.settings.link_mode,
-                &args.settings.index_locations,
+                &args.settings.index_options.into_locations(),
                 args.settings.index_strategy,
                 args.settings.dependency_metadata,
+                args.settings.variants_target.as_ref(),
                 args.settings.keyring_provider,
                 &client_builder.subcommand(vec!["venv".to_owned()]),
                 uv_virtualenv::Prompt::from_args(prompt),
@@ -1441,6 +1432,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 run_command,
                 script,
                 globals,
+                environment,
                 config_discovery,
                 cli.top_level.global_args.project.is_some(),
                 client_builder,
@@ -1605,6 +1597,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 invocation_source,
                 args.isolated,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -1706,6 +1699,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.settings,
                 client_builder.subcommand(vec!["tool".to_owned(), "install".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -1722,7 +1716,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             command: ToolCommand::List(args),
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::ToolListSettings::resolve(args, filesystem)?;
+            let args = settings::ToolListSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             // Initialize the cache.
@@ -1747,7 +1741,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         Commands::Tool(ToolNamespace {
             command: ToolCommand::Audit(args),
         }) => {
-            let args = settings::ToolAuditSettings::resolve(args, filesystem);
+            let args = settings::ToolAuditSettings::resolve(args, filesystem, &environment);
             show_settings!(args);
 
             let cache = cache.init().await?;
@@ -1790,6 +1784,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.filesystem,
                 client_builder.subcommand(vec!["tool".to_owned(), "upgrade".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -1843,10 +1838,9 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.all_arches,
                 args.show_urls,
                 args.output_format,
-                args.python_downloads_json_url,
-                args.python_install_mirror,
-                args.pypy_install_mirror,
+                args.install_mirrors,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 &client_builder.subcommand(vec!["python".to_owned(), "list".to_owned()]),
                 &cache,
@@ -1873,11 +1867,10 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.bin,
                 args.registry,
                 args.force,
-                args.python_install_mirror,
-                args.pypy_install_mirror,
-                args.python_downloads_json_url,
+                args.install_mirrors,
                 client_builder.subcommand(vec!["python".to_owned(), "install".to_owned()]),
                 args.default,
+                globals.python_arch,
                 globals.python_downloads,
                 config_discovery,
                 args.compile_bytecode,
@@ -1894,7 +1887,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::PythonUpgradeSettings::resolve(args, filesystem, environment)?;
             show_settings!(args);
-            let upgrade = commands::PythonUpgrade::Enabled(commands::PythonUpgradeSource::Upgrade);
+            let upgrade = PythonUpgrade::Enabled(PythonUpgradeSource::Upgrade);
 
             // Initialize the cache.
             let cache = cache.init().await?;
@@ -1908,11 +1901,10 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.bin,
                 args.registry,
                 args.force,
-                args.python_install_mirror,
-                args.pypy_install_mirror,
-                args.python_downloads_json_url,
+                args.install_mirrors,
                 client_builder.subcommand(vec!["python".to_owned(), "upgrade".to_owned()]),
                 args.default,
+                globals.python_arch,
                 globals.python_downloads,
                 config_discovery,
                 args.compile_bytecode,
@@ -1937,6 +1929,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::PythonFindSettings::resolve(args, filesystem, environment)?;
+            show_settings!(args);
 
             // Initialize the cache.
             let cache = cache.init().await?;
@@ -1949,6 +1942,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     // TODO(zsol): is this the right thing to do here?
                     &client_builder.subcommand(vec!["python".to_owned(), "find".to_owned()]),
                     globals.python_preference,
+                    globals.python_arch,
                     globals.python_downloads,
                     config_discovery,
                     &cache,
@@ -1965,6 +1959,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     args.system,
                     config_discovery,
                     globals.python_preference,
+                    globals.python_arch,
                     args.python_downloads_json_url.as_deref(),
                     &client_builder.subcommand(vec!["python".to_owned(), "find".to_owned()]),
                     &cache,
@@ -1979,6 +1974,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
         }) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::PythonPinSettings::resolve(args, filesystem, environment)?;
+            show_settings!(args);
 
             // Initialize the cache.
             let cache = cache.init().await?;
@@ -1988,6 +1984,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.request,
                 args.resolved,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 args.no_project,
                 args.global,
@@ -2028,7 +2025,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
             }
 
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = PublishSettings::resolve(args, filesystem);
+            let args = PublishSettings::resolve(args, filesystem, &environment)?;
             show_settings!(args);
 
             let PublishSettings {
@@ -2037,8 +2034,8 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 password,
                 dry_run,
                 no_attestations,
-                direct,
                 publish_url,
+                attestations,
                 trusted_publishing,
                 keyring_provider,
                 check_url,
@@ -2060,8 +2057,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 index_locations,
                 dry_run,
                 no_attestations,
-                direct,
-                globals.preview,
+                attestations,
                 &cache,
                 printer,
             )
@@ -2092,9 +2088,9 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
                 Box::pin(commands::metadata(
                     &project_dir,
+                    args.output_version,
                     args.lock_check,
                     args.frozen,
-                    args.dry_run,
                     args.refresh,
                     args.sync,
                     args.active,
@@ -2105,6 +2101,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                     client_builder.subcommand(vec!["workspace".to_owned(), "metadata".to_owned()]),
                     script,
                     globals.python_preference,
+                    globals.python_arch,
                     globals.python_downloads,
                     globals.concurrency,
                     config_discovery,
@@ -2116,6 +2113,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 .await
             }
             WorkspaceCommand::Dir(args) => {
+                show_settings!(args);
                 commands::dir(
                     args.package,
                     &project_dir,
@@ -2126,6 +2124,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 .await
             }
             WorkspaceCommand::List(args) => {
+                show_settings!(args);
                 commands::list(
                     &project_dir,
                     args.paths,
@@ -2231,6 +2230,7 @@ async fn run_project(
     command: Option<RunCommand>,
     script: Option<Pep723Item>,
     globals: GlobalSettings,
+    environment: EnvironmentOptions,
     config_discovery: ConfigDiscovery,
     explicit_project: bool,
     client_builder: BaseClientBuilder<'_>,
@@ -2248,9 +2248,6 @@ async fn run_project(
             }
         };
     }
-
-    // Load environment variables not handled by Clap
-    let environment = EnvironmentOptions::new()?;
 
     match *project_command {
         ProjectCommand::Init(args) => {
@@ -2291,6 +2288,7 @@ async fn run_project(
                 args.no_workspace,
                 &client_builder.subcommand(vec!["init".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 config_discovery,
                 &cache,
@@ -2309,6 +2307,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let lockfile_downgrade = LockfileDowngrade::from_refresh(&args.refresh);
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2339,6 +2338,7 @@ async fn run_project(
                 args.show_resolution || globals.verbose > 0,
                 args.lock_check,
                 args.frozen,
+                lockfile_downgrade,
                 args.active,
                 args.no_sync,
                 args.isolated,
@@ -2356,6 +2356,7 @@ async fn run_project(
                 args.settings,
                 client_builder.subcommand(vec!["run".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -2364,6 +2365,7 @@ async fn run_project(
                 printer,
                 args.env_file,
                 globals.preview,
+                args.recursion_depth,
                 args.max_recursion_depth,
                 args.malware_settings,
                 #[cfg(unix)]
@@ -2382,6 +2384,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let lockfile_downgrade = LockfileDowngrade::from_refresh(&args.refresh);
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2400,6 +2403,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.dry_run,
+                lockfile_downgrade,
                 args.active,
                 args.all_packages,
                 args.package,
@@ -2412,6 +2416,7 @@ async fn run_project(
                 args.python_platform,
                 args.install_mirrors,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 args.settings,
                 client_builder.subcommand(vec!["sync".to_owned()]),
@@ -2470,6 +2475,7 @@ async fn run_project(
                 client_builder.subcommand(vec!["lock".to_owned()]),
                 script,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 config_discovery,
@@ -2482,7 +2488,7 @@ async fn run_project(
         }
         ProjectCommand::Upgrade(args) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::UpgradeSettings::resolve(args, filesystem, environment);
+            let args = settings::UpgradeSettings::resolve(args, filesystem, environment)?;
             show_settings!(args);
 
             // Initialize the cache.
@@ -2499,6 +2505,7 @@ async fn run_project(
                 args.settings,
                 client_builder.subcommand(vec!["upgrade".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 config_discovery,
@@ -2555,7 +2562,7 @@ async fn run_project(
                             }) = &url.parsed_url
                             {
                                 debug!(
-                                    "Marking explicit source tree for reinstall: `{}`",
+                                    "Marking explicit source tree for reinstall: {}",
                                     install_path.display()
                                 );
                                 args.settings.reinstall = args
@@ -2570,7 +2577,7 @@ async fn run_project(
                             &requirement.url.parsed_url
                         {
                             debug!(
-                                "Marking explicit source tree for reinstall: `{}`",
+                                "Marking explicit source tree for reinstall: {}",
                                 install_path.display()
                             );
                             args.settings.reinstall =
@@ -2633,6 +2640,7 @@ async fn run_project(
                 client_builder.subcommand(vec!["add".to_owned()]),
                 script,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -2683,6 +2691,7 @@ async fn run_project(
                 client_builder.subcommand(vec!["remove".to_owned()]),
                 script,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -2704,7 +2713,8 @@ async fn run_project(
                 .network_settings
                 .check_refresh_conflict(&args.refresh)?;
 
-            // Reading a project version only accesses `pyproject.toml` or the lockfile.
+            // Reading the version only needs `pyproject.toml` or the lockfile, so skip cache
+            // initialization unless the command edits the version.
             let cache = if args.value.is_none() && args.bump.is_empty() {
                 cache
             } else {
@@ -2734,6 +2744,7 @@ async fn run_project(
                 args.settings,
                 client_builder.subcommand(vec!["version".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
@@ -2783,6 +2794,7 @@ async fn run_project(
                 &client_builder.subcommand(vec!["tree".to_owned()]),
                 script,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 config_discovery,
@@ -2817,6 +2829,7 @@ async fn run_project(
                 args.hashes,
                 args.install_options,
                 args.output_file,
+                args.batch,
                 args.extras,
                 args.groups,
                 args.editable,
@@ -2832,6 +2845,7 @@ async fn run_project(
                 args.settings,
                 client_builder.subcommand(vec!["export".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 config_discovery,
@@ -2899,6 +2913,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.no_sync,
+                args.no_install_project,
                 args.isolated,
                 args.all_packages,
                 args.package,
@@ -2909,14 +2924,17 @@ async fn run_project(
                 args.settings,
                 args.ty_version,
                 args.show_version,
+                args.show_command,
                 script,
                 client_builder.subcommand(vec!["check".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.installer_metadata,
                 globals.concurrency,
                 &cache,
                 workspace_cache,
+                globals.color,
                 printer,
                 globals.preview,
                 args.no_project,
@@ -2952,6 +2970,7 @@ async fn run_project(
                 args.settings,
                 client_builder.subcommand(vec!["audit".to_owned()]),
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 globals.concurrency,
                 config_discovery,
@@ -3099,39 +3118,18 @@ where
             let error = match err.downcast::<UvError>() {
                 Ok(error) => error,
                 Err(err) if err.is::<ArgumentError>() => UvError::argument(err),
-                Err(err)
-                    if matches!(
-                        err.downcast_ref::<ProjectError>(),
-                        Some(ProjectError::LockFormat(..))
-                    ) =>
-                {
-                    UvError::User(err)
-                }
                 Err(err) => UvError::unexpected(err),
             };
-            match error {
-                UvError::User(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Failure.into()
-                }
-                UvError::Argument(err) => {
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
-                UvError::Unexpected(err) => {
-                    trace!(
-                        "Error chain:\n{}",
-                        uv_errors::debug_error_chain(err.as_ref())
-                    );
-                    if err.backtrace().status() == std::backtrace::BacktraceStatus::Captured {
-                        trace!("Error backtrace:\n{}", err.backtrace());
-                    }
-                    commands::diagnostics::write_error_chain(&err, printer)
-                        .expect("writing to stderr should not fail");
-                    ExitStatus::Error.into()
-                }
+            diagnostics::write_command_error(
+                &error,
+                &mut Stderr::Enabled,
+                printer == Printer::Silent,
+            )
+            .expect("writing to stderr should not fail");
+            if error.has_user_error() {
+                ExitStatus::Failure.into()
+            } else {
+                ExitStatus::Error.into()
             }
         }
     }

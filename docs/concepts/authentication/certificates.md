@@ -15,20 +15,63 @@ uv supports the following X.509 certificate signature algorithms:
 - RSA PKCS#1 v1.5 (2048–8192 bit) with SHA-256, SHA-384, or SHA-512
 - RSA-PSS (2048–8192 bit) with SHA-256, SHA-384, or SHA-512
 
-## System certificates
+## Certificate authority stores
 
-By default, uv uses bundled Mozilla root certificates for TLS verification. In some cases, you may
-want to use the platform's native certificate store instead — for example, if you're relying on a
-corporate trust root (e.g., for a mandatory proxy) that's included in your system's certificate
-store.
+A certificate authority (CA) store contains the root certificates that uv trusts when verifying
+a server's TLS certificate.
 
-To use system certificates, pass the [`--system-certs`](../../reference/cli.md#uv) flag, set the
-[`UV_SYSTEM_CERTS`](../../reference/environment.md#uv_system_certs) environment variable to `true`,
-or set [`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
+On macOS and Windows, uv uses the system certificate store by default. On Linux, uv uses
+bundled Mozilla root certificates by default.
 
-When using system certificates, certificate verification is performed by
-[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier), which delegates to
-the operating system's certificate verifier.
+!!! note
+
+    A future release will prefer the system store on Linux. Use the
+    [`system-certs-default`](../preview.md#system-certs-default) preview feature to change
+    the default now.
+
+To choose which stores uv trusts, use
+[`--tls-ca-store`](../../reference/cli.md#uv-sync--tls-ca-store), set
+[`UV_TLS_CA_STORE`](../../reference/environment.md#uv_tls_ca_store), or configure
+[`tls-ca-store`](../../reference/settings.md#tls-ca-store) in `uv.toml`.
+
+Use `system` to trust the operating system's store, `bundled` to trust Mozilla's roots, or
+`system,bundled` to trust both. In `uv.toml`, use a string for one store (`tls-ca-store = "system"`)
+or a list for both (`tls-ca-store = ["system", "bundled"]`). The order of the stores does not
+matter.
+
+For example, if your organization installs a private CA in the system store for a corporate
+proxy, run `uv sync --tls-ca-store system`. You can also select the system store with
+[`--system-certs`](../../reference/cli.md#uv-sync--system-certs),
+[`UV_SYSTEM_CERTS=true`](../../reference/environment.md#uv_system_certs), or
+[`system-certs = true`](../../reference/settings.md#system-certs) in `uv.toml`.
+
+!!! warning
+
+    If your organization has removed a root from the system store, including `bundled` can
+    cause uv to trust it again.
+
+Command-line options take precedence over environment variables, which take precedence over
+configuration files. Each selection replaces the entire list of stores. For example, if
+`UV_TLS_CA_STORE=system,bundled`, use `--tls-ca-store bundled` to select only the bundled roots.
+You cannot combine `--tls-ca-store` with `--system-certs` or `--no-system-certs`.
+In the environment, `UV_TLS_CA_STORE` takes precedence over `UV_SYSTEM_CERTS`. Within a
+configuration file, `tls-ca-store` takes precedence over `system-certs`.
+[Custom certificates](#custom-certificates) override the selected stores.
+
+To trust only bundled roots, use `--tls-ca-store bundled`, set `UV_TLS_CA_STORE=bundled`, or
+configure `tls-ca-store = "bundled"` in `uv.toml`. The older `--no-system-certs`,
+`UV_SYSTEM_CERTS=false`, and `system-certs = false` options have the same effect.
+
+!!! warning
+
+    If you only select `system` on Linux, uv does not fall back to bundled roots when the CA
+    store is missing. Install `ca-certificates` or select `bundled`. See
+    [TLS certificates in Docker](../../guides/integration/docker.md#tls-certificates).
+
+When using the system store, uv relies on
+[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier). On macOS and
+Windows, it delegates certificate verification to the operating system. On Linux, it loads the
+system roots and verifies certificates with `webpki`.
 
 ## Custom certificates
 
@@ -53,13 +96,12 @@ dangling symlinks.
 
 DER-encoded files are not supported.
 
-When set to non-empty values, these environment variables **override** the default certificate
-source entirely — only the provided certificates will be trusted. If a configured file or directory
-does not exist or contains no valid certificates, no default certificates will be trusted.
+`SSL_CERT_FILE` can point to a single certificate or a bundle. `SSL_CERT_DIR` can list multiple
+directories. If you set both variables, uv combines the valid certificates from the file and all
+listed directories.
 
-`SSL_CERT_FILE` can point to a single certificate or a bundle containing multiple certificates.
-`SSL_CERT_DIR` can include multiple directory entries; uv will load all valid certificates from each
-directory.
+A non-empty value for either variable **overrides** the default certificate source. If a path
+is missing or contains no valid certificates, uv does not fall back to the default roots.
 
 If client certificate authentication (mTLS) is desired, set the
 [`SSL_CLIENT_CERT`](../../reference/environment.md#ssl_client_cert) environment variable to the path

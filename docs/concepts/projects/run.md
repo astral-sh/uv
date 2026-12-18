@@ -72,7 +72,7 @@ These types of scripts are additional files installed by setuptools in `.venv\Sc
 
 Currently only legacy scripts with the `.ps1`, `.cmd`, and `.bat` extensions are supported.
 
-For example, below is an example running a Command Prompt script.
+For example, to run a Command Prompt script:
 
 ```console
 $ uv run --with nuitka==2.6.7 -- nuitka.cmd --version
@@ -96,5 +96,5 @@ SIGPOLL) to the child process. Since terminals send SIGINT to the foreground pro
 Ctrl-C, uv will only forward a SIGINT to the child process if it is sent more than once or the child
 process group differs from uv's.
 
-On Windows, these concepts do not apply and uv ignores Ctrl-C events, deferring handling to the
-child process so it can exit cleanly.
+On Windows, uv ignores Ctrl-C and Ctrl-Break events so the child process can handle them. uv waits
+for the child to exit and returns its exit code.

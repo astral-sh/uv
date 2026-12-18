@@ -50,13 +50,23 @@ use [`uvx`](../../guides/tools.md) or
 
 !!! tip
 
-    If you don't want uv to manage the project environment, set [`managed = false`](../../reference/settings.md#managed)
-    to disable automatic locking and syncing of the project. For example:
+    If you don't want uv to manage the project environment, set
+    [`managed = false`](../../reference/settings.md#managed) to disable automatic locking and
+    syncing of the project. For example:
 
     ```toml title="pyproject.toml"
     [tool.uv]
     managed = false
     ```
+
+### Virtual environment redirect files
+
+uv also supports [PEP 832](https://peps.python.org/pep-0832/) redirect files. If `.venv` is a
+text file containing the path to an existing virtual environment, uv uses that environment.
+The path can be absolute or relative to the directory containing the redirect file.
+
+For example, if `.venv` contains `../envs/demo`, `uv sync` installs the project's dependencies
+into `../envs/demo` and leaves the redirect file in place.
 
 ### Centralized project environments
 

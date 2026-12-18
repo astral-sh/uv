@@ -1,8 +1,7 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use anstream::println;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use pretty_assertions::StrComparison;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -49,15 +48,15 @@ pub(crate) fn main(args: &Args) -> Result<()> {
                 } else {
                     let comparison = StrComparison::new(&current, &schema_string);
                     bail!(
-                        "{filename} changed, please run `cargo dev generate-json-schema`:\n{comparison}"
+                        "`{filename}` changed, please run `cargo dev generate-json-schema`:\n{comparison}"
                     );
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                bail!("{filename} not found, please run `cargo dev generate-json-schema`");
+                bail!("`{filename}` not found, please run `cargo dev generate-json-schema`");
             }
             Err(err) => {
-                bail!("{filename} changed, please run `cargo dev generate-json-schema`:\n{err}");
+                bail!("`{filename}` changed, please run `cargo dev generate-json-schema`:\n{err}");
             }
         },
         Mode::Write => match fs_err::read_to_string(&schema_path) {
@@ -74,7 +73,7 @@ pub(crate) fn main(args: &Args) -> Result<()> {
                 fs_err::write(schema_path, schema_string.as_bytes())?;
             }
             Err(err) => {
-                bail!("{filename} changed, please run `cargo dev generate-json-schema`:\n{err}");
+                bail!("`{filename}` changed, please run `cargo dev generate-json-schema`:\n{err}");
             }
         },
     }
@@ -96,30 +95,7 @@ fn generate() -> Result<String> {
     let generator = schemars::SchemaGenerator::new(settings);
     let schema = generator.into_root_schema_for::<CombinedOptions>();
 
-    let json = serde_json::to_string_pretty(&schema).unwrap();
-
-    // Format with prettier
-    let output = Command::new("npx")
-        .args(["prettier@3.9.0", "--stdin-filepath", "uv.schema.json"])
-        .current_dir(ROOT_DIR)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("Failed to spawn prettier")?;
-
-    std::io::Write::write_all(&mut output.stdin.as_ref().unwrap(), json.as_bytes())
-        .context("Failed to write to prettier stdin")?;
-
-    let output = output
-        .wait_with_output()
-        .context("Failed to run prettier")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("prettier failed: {stderr}");
-    }
-
-    let mut output = String::from_utf8(output.stdout).context("prettier output is not UTF-8")?;
+    let mut output = serde_json::to_string_pretty(&schema)?;
 
     for (value, replacement) in REPLACEMENTS {
         assert_ne!(
@@ -132,5 +108,6 @@ fn generate() -> Result<String> {
         output = after;
     }
 
+    output.push('\n');
     Ok(output)
 }

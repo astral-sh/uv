@@ -70,9 +70,13 @@ impl<'a> BuiltWheelIndex<'a> {
             return Ok(None);
         };
 
-        // Enforce hash-checking by omitting any wheels that don't satisfy the required hashes.
+        // Omit wheels whose source archive does not satisfy the required hashes and size.
         let revision = pointer.into_revision();
-        if !revision.satisfies(self.hasher.get(source_dist)) {
+        if !revision.satisfies(&self.hasher.expected_for(source_dist))
+            || source_dist
+                .size
+                .is_some_and(|expected| revision.size() != Some(expected))
+        {
             return Ok(None);
         }
 
@@ -124,7 +128,7 @@ impl<'a> BuiltWheelIndex<'a> {
 
         // Enforce hash-checking by omitting any wheels that don't satisfy the required hashes.
         let revision = pointer.into_revision();
-        if !revision.satisfies(self.hasher.get(source_dist)) {
+        if !revision.satisfies(&self.hasher.expected_for(source_dist)) {
             return Ok(None);
         }
 
@@ -178,7 +182,7 @@ impl<'a> BuiltWheelIndex<'a> {
 
         // Enforce hash-checking by omitting any wheels that don't satisfy the required hashes.
         let revision = pointer.into_revision();
-        if !revision.satisfies(self.hasher.get(source_dist)) {
+        if !revision.satisfies(&self.hasher.expected_for(source_dist)) {
             return Ok(None);
         }
 
@@ -206,7 +210,7 @@ impl<'a> BuiltWheelIndex<'a> {
     /// Return the most compatible [`CachedWheel`] for a given source distribution at a git URL.
     pub fn git_directory(&self, source_dist: &GitDirectorySourceDist) -> Option<CachedWheel> {
         // Enforce hash-checking, which isn't supported for Git distributions.
-        if self.hasher.get(source_dist).requires_validation() {
+        if !self.hasher.expected_for(source_dist).is_empty() {
             return None;
         }
 
@@ -258,7 +262,7 @@ impl<'a> BuiltWheelIndex<'a> {
         };
 
         // Enforce hash-checking by omitting any wheels that don't satisfy the required hashes.
-        if !revision.satisfies(self.hasher.get(source_dist)) {
+        if !revision.satisfies(&self.hasher.expected_for(source_dist)) {
             return Ok(None);
         }
 

@@ -6,7 +6,7 @@ use pubgrub::{Ranges, SetRelation, VersionSet};
 
 use uv_pep440::{
     LocalVersionSlice, Version, VersionSpecifiers, canonicalize_version_ranges,
-    strip_local_version_sentinels,
+    display_version_ranges, strip_local_version_sentinels,
 };
 
 /// A PEP 440 version range with encoded and canonical representations.
@@ -176,6 +176,10 @@ impl Range<Version> {
         self.binary_op(other, Ranges::intersection)
     }
 
+    pub(crate) fn difference(&self, other: &Self) -> Self {
+        self.binary_op(other, Ranges::difference)
+    }
+
     pub(crate) fn union(&self, other: &Self) -> Self {
         self.binary_op(other, Ranges::union)
     }
@@ -235,6 +239,10 @@ impl VersionSet for Range<Version> {
         Self::intersection(self, other)
     }
 
+    fn difference(&self, other: &Self) -> Self {
+        Self::difference(self, other)
+    }
+
     fn contains(&self, version: &Self::V) -> bool {
         self.encoded_versions.contains(version)
     }
@@ -261,9 +269,9 @@ impl VersionSet for Range<Version> {
     }
 }
 
-impl<T: Debug + Display + Clone + Eq + Ord> Display for Range<T> {
+impl Display for Range<Version> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.encoded_versions, formatter)
+        Display::fmt(&display_version_ranges(&self.encoded_versions), formatter)
     }
 }
 
@@ -274,6 +282,7 @@ mod tests {
     use std::str::FromStr;
 
     use pubgrub::{Ranges, VersionSet};
+    use test_case::test_case;
 
     use super::Range;
     use uv_pep440::{Version, VersionSpecifiers, canonicalize_version_ranges};
@@ -294,21 +303,17 @@ mod tests {
         hasher.finish()
     }
 
-    #[test]
-    fn equivalent_pep440_ranges_have_canonical_identity() {
-        for (left, right) in [
-            (">1.0a1", ">=1.0a2.dev0"),
-            ("<=1.0", "<1.0.post0.dev0"),
-            ("==1.0", ">=1.0,<1.0.post0.dev0"),
-        ] {
-            let left = range(left);
-            let right = range(right);
+    #[test_case(">1.0a1", ">=1.0a2.dev0"; "exclusive_prerelease_bound")]
+    #[test_case("<=1.0", "<1.0.post0.dev0"; "inclusive_upper_bound")]
+    #[test_case("==1.0", ">=1.0,<1.0.post0.dev0"; "public_version_equality")]
+    fn equivalent_pep440_ranges_have_canonical_identity(left: &str, right: &str) {
+        let left = range(left);
+        let right = range(right);
 
-            assert_eq!(left, right);
-            assert_eq!(hash(&left), hash(&right));
-            assert!(left.subset_of(&right));
-            assert!(right.subset_of(&left));
-        }
+        assert_eq!(left, right);
+        assert_eq!(hash(&left), hash(&right));
+        assert!(left.subset_of(&right));
+        assert!(right.subset_of(&left));
     }
 
     #[test]
@@ -369,6 +374,15 @@ mod tests {
             for right in &ranges {
                 assert_matches_recanonicalized(&left.intersection(right));
                 assert_matches_recanonicalized(&left.union(right));
+                assert_matches_recanonicalized(&left.difference(right));
+                assert_eq!(
+                    left.difference(right),
+                    left.intersection(&right.complement())
+                );
+                assert_eq!(
+                    left.difference(right).encoded_versions(),
+                    left.intersection(&right.complement()).encoded_versions()
+                );
             }
         }
     }

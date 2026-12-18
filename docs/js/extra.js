@@ -104,6 +104,8 @@ document$.subscribe(function () {
       "concepts/authentication/http/#authentication-with-alternative-package-indexes",
     "concepts/authentication/#custom-ca-certificates":
       "concepts/authentication/certificates/",
+    "concepts/authentication/certificates/#system-certificates":
+      "concepts/authentication/certificates/#certificate-authority-stores",
     "concepts/authentication/#hugging-face-support":
       "concepts/authentication/third-party/#hugging-face-support",
   };

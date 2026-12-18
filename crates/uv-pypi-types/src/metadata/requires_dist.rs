@@ -6,7 +6,7 @@ use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::Requirement;
 
 use crate::metadata::pyproject_toml::PyProjectToml;
-use crate::{LenientRequirement, MetadataError, VerbatimParsedUrl};
+use crate::{MetadataError, VerbatimParsedUrl};
 
 /// Python Package Metadata 2.3 as specified in
 /// <https://packaging.python.org/specifications/core-metadata/>.
@@ -61,8 +61,7 @@ impl RequiresDist {
             .dependencies
             .unwrap_or_default()
             .into_iter()
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
+            .map(|requires_dist| Requirement::from_str(&requires_dist))
             .chain(
                 project
                     .optional_dependencies
@@ -72,8 +71,7 @@ impl RequiresDist {
                         index.iter().flat_map(|(extras, requirements)| {
                             requirements
                                 .iter()
-                                .map(|requires_dist| LenientRequirement::from_str(requires_dist))
-                                .map_ok(Requirement::from)
+                                .map(|requires_dist| Requirement::from_str(requires_dist))
                                 .map_ok(move |requirement| {
                                     requirement.with_extra_marker(extras.clone())
                                 })

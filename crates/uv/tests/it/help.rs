@@ -23,6 +23,79 @@ fn cert_is_limited_to_pip() {
 }
 
 #[test]
+fn python_fetch_is_rejected() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .arg("--python-fetch=never")
+        .arg("version"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--python-fetch' found
+
+      tip: a similar argument exists: '--python-preference'
+
+    Usage: uv --cache-dir [CACHE_DIR] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn isolated_is_not_global() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.command()
+        .arg("--isolated")
+        .arg("run")
+        .arg("--help"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--isolated' found
+
+      tip: 'run --isolated' exists
+
+    Usage: uv --cache-dir [CACHE_DIR] <COMMAND>
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn venv_system_is_rejected() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.venv().arg("--system"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--system' found
+
+      tip: a similar argument exists: '--system-certs'
+
+    Usage: uv venv --cache-dir [CACHE_DIR] --system-certs [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn venv_no_system_is_rejected() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.venv().arg("--no-system"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--no-system' found
+
+      tip: a similar argument exists: '--no-system-certs'
+
+    Usage: uv venv --cache-dir [CACHE_DIR] [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
 fn help() {
     let context = uv_test::test_context_with_versions!(&[]);
 
@@ -79,8 +152,9 @@ fn help() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -159,8 +233,9 @@ fn help_flag() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -239,8 +314,9 @@ fn help_short_flag() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -299,8 +375,9 @@ fn help_flag_workspace() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -445,15 +522,37 @@ fn help_subcommand() {
               - never:  Disables colored output
 
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store.
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              [env: UV_SYSTEM_CERTS=]
+
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS.
+
+              Use `system` to trust root certificates in the system store, such as those installed by
+              your organization for a corporate proxy. This is the default on macOS and Windows.
+
+              On Linux, uv uses bundled Mozilla root certificates (`bundled`) by default. These let uv
+              verify HTTPS connections even in minimal containers without a system CA store. A future
+              release will prefer the system store on Linux. To try the new default, enable the
+              `system-certs-default` preview feature.
+
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
+              this combination with caution, as it can restore trust in roots removed from the system
+              store.
+
+              This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+              `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or `SSL_CERT_DIR`
+              override the selected stores.
+
+              Possible values:
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
+
+              [env: UV_TLS_CA_STORE=]
 
           --offline
               Disable network access.
@@ -610,6 +709,24 @@ fn help_subsubcommand() {
 
               Distributions can be read from a local directory by using the `file://` URL scheme.
 
+          --graalpy-mirror <GRAALPY_MIRROR>
+              Set the URL to use as the source for downloading GraalPy installations.
+
+              The provided URL will replace `https://github.com/oracle/graalpython/releases/download`
+              in, e.g.,
+              `https://github.com/oracle/graalpython/releases/download/graal-24.2.2/graalpy-24.2.2-macos-aarch64.tar.gz`.
+
+              Distributions can be read from a local directory by using the `file://` URL scheme.
+
+          --pyodide-mirror <PYODIDE_MIRROR>
+              Set the URL to use as the source for downloading Pyodide installations.
+
+              The provided URL will replace `https://github.com/pyodide/pyodide/releases/download` in,
+              e.g.,
+              `https://github.com/pyodide/pyodide/releases/download/0.29.5/xbuildenv-0.29.5.tar.gz`.
+
+              Distributions can be read from a local directory by using the `file://` URL scheme.
+
           --python-downloads-json-url <PYTHON_DOWNLOADS_JSON_URL>
               URL pointing to JSON of custom Python installations
 
@@ -728,15 +845,37 @@ fn help_subsubcommand() {
               - never:  Disables colored output
 
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store.
 
-              By default, uv uses bundled Mozilla root certificates, which improves portability and
-              performance (especially on macOS).
+              Equivalent to `--tls-ca-store system`. Use `--tls-ca-store bundled` for the Mozilla root
+              certificates included with uv.
 
-              However, in some cases, you may want to use the platform's native certificate store,
-              especially if you're relying on a corporate trust root (e.g., for a mandatory proxy)
-              that's included in your system's certificate store.
+              [env: UV_SYSTEM_CERTS=]
+
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS.
+
+              Use `system` to trust root certificates in the system store, such as those installed by
+              your organization for a corporate proxy. This is the default on macOS and Windows.
+
+              On Linux, uv uses bundled Mozilla root certificates (`bundled`) by default. These let uv
+              verify HTTPS connections even in minimal containers without a system CA store. A future
+              release will prefer the system store on Linux. To try the new default, enable the
+              `system-certs-default` preview feature.
+
+              To trust both stores, separate them with a comma (`--tls-ca-store system,bundled`). Use
+              this combination with caution, as it can restore trust in roots removed from the system
+              store.
+
+              This option replaces the list in `UV_TLS_CA_STORE` and takes precedence over
+              `UV_SYSTEM_CERTS`. Custom CA certificates specified with `SSL_CERT_FILE` or `SSL_CERT_DIR`
+              override the selected stores.
+
+              Possible values:
+              - system:  The operating system's certificate store
+              - bundled: Mozilla roots bundled with uv
+
+              [env: UV_TLS_CA_STORE=]
 
           --offline
               Disable network access.
@@ -852,8 +991,9 @@ fn help_flag_subcommand() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -900,6 +1040,10 @@ fn help_flag_subsubcommand() {
               Set the URL to use as the source for downloading Python installations
           --pypy-mirror <PYPY_MIRROR>
               Set the URL to use as the source for downloading PyPy installations
+          --graalpy-mirror <GRAALPY_MIRROR>
+              Set the URL to use as the source for downloading GraalPy installations
+          --pyodide-mirror <PYODIDE_MIRROR>
+              Set the URL to use as the source for downloading Pyodide installations
           --python-downloads-json-url <PYTHON_DOWNLOADS_JSON_URL>
               URL pointing to JSON of custom Python installations
       -r, --reinstall
@@ -933,8 +1077,9 @@ fn help_flag_subsubcommand() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -962,58 +1107,58 @@ fn help_unknown_subcommand() {
     exit_code: 2 (failure)
     ----- stderr -----
     error: There is no command `foobar` for `uv`. Did you mean one of:
-        auth
-        run
-        init
-        add
-        remove
-        version
-        sync
-        lock
-        export
-        tree
-        format
-        check
-        audit
-        tool
-        python
-        pip
-        venv
-        build
-        publish
-        workspace
-        cache
-        self
-        generate-shell-completion
+           - auth
+           - run
+           - init
+           - add
+           - remove
+           - version
+           - sync
+           - lock
+           - export
+           - tree
+           - format
+           - check
+           - audit
+           - tool
+           - python
+           - pip
+           - venv
+           - build
+           - publish
+           - workspace
+           - cache
+           - self
+           - generate-shell-completion
     ");
 
     uv_snapshot!(context.filters(), context.help().arg("foo").arg("bar"), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: There is no command `foo bar` for `uv`. Did you mean one of:
-        auth
-        run
-        init
-        add
-        remove
-        version
-        sync
-        lock
-        export
-        tree
-        format
-        check
-        audit
-        tool
-        python
-        pip
-        venv
-        build
-        publish
-        workspace
-        cache
-        self
-        generate-shell-completion
+           - auth
+           - run
+           - init
+           - add
+           - remove
+           - version
+           - sync
+           - lock
+           - export
+           - tree
+           - format
+           - check
+           - audit
+           - tool
+           - python
+           - pip
+           - venv
+           - build
+           - publish
+           - workspace
+           - cache
+           - self
+           - generate-shell-completion
     ");
 }
 
@@ -1025,14 +1170,14 @@ fn help_unknown_subsubcommand() {
     exit_code: 2 (failure)
     ----- stderr -----
     error: There is no command `foobar` for `uv python`. Did you mean one of:
-        list
-        install
-        upgrade
-        find
-        pin
-        dir
-        uninstall
-        update-shell
+           - list
+           - install
+           - upgrade
+           - find
+           - pin
+           - dir
+           - uninstall
+           - update-shell
     ");
 }
 
@@ -1092,8 +1237,9 @@ fn help_with_global_option() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>
@@ -1208,8 +1354,9 @@ fn help_with_no_pager() {
           --color <COLOR_CHOICE>
               Control the use of color in output [possible values: auto, always, never]
           --system-certs
-              Whether to load TLS certificates from the platform's native certificate store [env:
-              UV_SYSTEM_CERTS=]
+              Load TLS certificates from the system store [env: UV_SYSTEM_CERTS=]
+          --tls-ca-store <STORE>
+              Choose CA stores for TLS [env: UV_TLS_CA_STORE=] [possible values: system, bundled]
           --offline
               Disable network access [env: UV_OFFLINE=]
           --allow-insecure-host <ALLOW_INSECURE_HOST>

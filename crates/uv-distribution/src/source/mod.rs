@@ -19,45 +19,47 @@ use futures::{FutureExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
-use url::Url;
 
 use uv_auth::CredentialsCache;
-use uv_cache::{Cache, CacheBucket, CacheEntry, CacheShard, Removal, WheelCache};
+use uv_cache::{Cache, CacheBucket, CacheCleanup, CacheEntry, CacheShard, Removal, WheelCache};
 use uv_cache_info::CacheInfo;
 use uv_client::{
-    BaseClientBuilder, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
-    RegistryClient,
+    BaseClientBuilder, BoundedDownload, CacheControl, CachedClientError, Connectivity,
+    DataWithCachePolicy, DownloadTooLarge, RegistryClient, RetryState,
 };
 use uv_configuration::{BuildKind, BuildOutput, NoSources};
 use uv_distribution_filename::{SourceDistExtension, WheelFilename};
 use uv_distribution_types::{
-    BuildInfo, BuildVariables, BuildableSource, ConfigSettings, DirectorySourceUrl,
-    ExtraBuildRequirement, GitDirectorySourceUrl, GitPathSourceUrl, HashPolicy, Hashed, IndexUrl,
+    BuildInfo, BuildVariables, BuildableSource, ConfigSettings, DirectorySourceUrl, ExpectedHashes,
+    ExtraBuildRequirement, GitDirectorySourceUrl, GitPathSourceUrl, Hashed, IndexUrl,
     PathSourceUrl, RemoteSource, RequirementSource, RequiresPython, SourceDist, SourceUrl,
 };
-use uv_extract::hash::Hasher;
 use uv_fs::{Simplified, rename_with_retry, write_atomic};
-use uv_git::{Fetch, GIT_LFS, GitError, GitHttpSettings, GitResolver};
+use uv_git::{Fetch, GitHttpSettings, GitResolver};
 use uv_git_types::{GitHubRepository, GitOid, GitUrl};
 use uv_metadata::read_archive_metadata;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, release_specifiers_to_ranges};
 use uv_platform_tags::Tags;
 use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, PyProjectToml, ResolutionMetadata};
-use uv_redacted::DisplaySafeUrl;
+use uv_redacted::SafeUrl;
 use uv_types::{BuildContext, BuildKey, BuildStack, SourceBuildTrait};
 use uv_workspace::pyproject::ToolUvSources;
 
-use crate::distribution_database::ManagedClient;
+use crate::distribution_database::{ManagedClient, RegistryArtifactRequest};
 use crate::error::Error;
-use crate::hash::http_hash_algorithms;
+use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, GitWorkspaceMember, Metadata};
 use crate::source::built_wheel_metadata::{BuiltWheelFile, BuiltWheelMetadata};
+use crate::source::local_source::{LocalSourceArchive, LocalSourceTree};
 use crate::source::revision::Revision;
-use crate::{Reporter, RequiresDist};
+use crate::source::validated_archive::{ArchiveValidation, ValidatedSourceArchive};
+use crate::{FirstPartyPackages, Reporter, RequiresDist};
 
 mod built_wheel_metadata;
+mod local_source;
 mod revision;
+mod validated_archive;
 
 /// Access distribution metadata without requiring a build interpreter.
 ///
@@ -174,7 +176,7 @@ impl<'a, 'client> StaticMetadataDatabase<'a, 'client> {
 async fn fetch_git_source_tree(
     git_resolver: &GitResolver,
     git: &GitUrl,
-    url: DisplaySafeUrl,
+    url: SafeUrl,
     subdirectory: Option<&Path>,
     http_settings: GitHttpSettings,
     cache: &Cache,
@@ -190,27 +192,21 @@ async fn fetch_git_source_tree(
         return Err(Error::MissingSubdirectory(url, subdirectory.to_path_buf()));
     }
 
-    if git.lfs().enabled() && !fetch.lfs_ready() {
-        if GIT_LFS.is_err() {
-            return Err(Error::MissingSourceDistGitLfsArtifacts(
-                url,
-                GitError::GitLfsNotFound,
-            ));
-        }
-        return Err(Error::MissingSourceDistGitLfsArtifacts(
-            url,
-            GitError::GitLfsNotConfigured,
-        ));
-    }
+    fetch
+        .check_lfs()
+        .map_err(|error| Error::MissingSourceDistGitLfsArtifacts(url, error))?;
 
     Ok(fetch)
 }
 
 /// Fetch and build a source distribution from a remote source, or from a local cache.
+#[derive(Clone)]
 pub(crate) struct SourceDistributionBuilder<'a, T: BuildContext> {
     build_context: &'a T,
     build_stack: Option<&'a BuildStack>,
     reporter: Option<Arc<dyn Reporter>>,
+    output_hash: Option<HashAlgorithm>,
+    metadata_first_party_packages: Option<&'a FirstPartyPackages>,
 }
 
 /// The name of the file that contains the revision ID for a remote distribution, encoded via `MsgPack`.
@@ -235,7 +231,32 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             build_context,
             build_stack: None,
             reporter: None,
+            output_hash: None,
+            metadata_first_party_packages: None,
         }
+    }
+
+    /// Configure hash output and first-party packages for a metadata build.
+    pub(crate) fn for_metadata<'metadata>(
+        &'metadata self,
+        output_hash: Option<HashAlgorithm>,
+        first_party_packages: Option<&'metadata FirstPartyPackages>,
+    ) -> SourceDistributionBuilder<'metadata, T> {
+        SourceDistributionBuilder {
+            build_context: self.build_context,
+            build_stack: self.build_stack,
+            reporter: self.reporter.clone(),
+            output_hash,
+            metadata_first_party_packages: first_party_packages,
+        }
+    }
+
+    /// Return whether the source is eligible for first-party builds.
+    fn is_first_party(&self, source: &BuildableSource<'_>) -> bool {
+        source.is_first_party()
+            || self
+                .metadata_first_party_packages
+                .is_some_and(|packages| packages.contains_source(source))
     }
 
     /// Set the [`BuildStack`] to use for the [`SourceDistributionBuilder`].
@@ -261,32 +282,37 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         &self,
         source: &BuildableSource<'_>,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         let built_wheel_metadata = match &source {
             BuildableSource::Dist(SourceDist::Registry(dist)) => {
+                let request = RegistryArtifactRequest::new(
+                    &dist.index,
+                    &dist.file.location,
+                    client.index_locations(),
+                )?;
+
                 // For registry source distributions, shard by package, then version, for
                 // convenience in debugging.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
-                    WheelCache::Index(&dist.index)
+                    WheelCache::Index(request.index)
                         .wheel_dir(dist.name.as_ref())
                         .join(dist.version.to_string()),
                 );
 
-                let url = dist.file.url.to_url()?;
-
                 // If the URL is a file URL, use the local path directly.
-                if url.scheme() == "file" {
-                    let path = url
+                if request.url.scheme() == "file" {
+                    let path = request
+                        .url
                         .to_file_path()
-                        .map_err(|()| Error::NonFileUrl(url.clone()))?;
+                        .map_err(|()| Error::NonFileUrl(request.url.clone()))?;
                     return self
                         .archive(
                             source,
                             &PathSourceUrl {
-                                url: &url,
+                                url: &request.url,
                                 path: Cow::Owned(path),
                                 ext: dist.ext,
                             },
@@ -300,13 +326,17 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
                 self.url(
                     source,
-                    &url,
-                    Some(&dist.index),
+                    &request.url,
+                    Some(request.index),
                     &cache_shard,
                     None,
                     dist.ext,
                     tags,
-                    hashes,
+                    ArtifactHashPolicy::for_registry(
+                        hashes,
+                        request.is_proxy,
+                        dist.file.hashes.as_slice(),
+                    ),
                     client,
                 )
                 .boxed_local()
@@ -327,7 +357,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     dist.subdirectory.as_deref(),
                     dist.ext,
                     tags,
-                    hashes,
+                    ArtifactHashPolicy::required(hashes),
                     client,
                 )
                 .boxed_local()
@@ -350,9 +380,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await?
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
-                self.source_tree(source, &DirectorySourceUrl::from(dist), tags, hashes)
-                    .boxed_local()
-                    .await?
+                self.source_tree(
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
+                    tags,
+                )
+                .boxed_local()
+                .await?
             }
             BuildableSource::Dist(SourceDist::Path(dist)) => {
                 let cache_shard = self.build_context.cache().shard(
@@ -384,7 +417,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     resource.subdirectory,
                     resource.ext,
                     tags,
-                    hashes,
+                    ArtifactHashPolicy::required(hashes),
                     client,
                 )
                 .boxed_local()
@@ -401,7 +434,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     .await?
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
-                self.source_tree(source, resource, tags, hashes)
+                self.source_tree(LocalSourceTree::new(source, resource, &hashes)?, tags)
                     .boxed_local()
                     .await?
             }
@@ -425,31 +458,36 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     pub(crate) async fn download_and_build_metadata(
         &self,
         source: &BuildableSource<'_>,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         let metadata = match &source {
             BuildableSource::Dist(SourceDist::Registry(dist)) => {
+                let request = RegistryArtifactRequest::new(
+                    &dist.index,
+                    &dist.file.location,
+                    client.index_locations(),
+                )?;
+
                 // For registry source distributions, shard by package, then version.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
-                    WheelCache::Index(&dist.index)
+                    WheelCache::Index(request.index)
                         .wheel_dir(dist.name.as_ref())
                         .join(dist.version.to_string()),
                 );
 
-                let url = dist.file.url.to_url()?;
-
                 // If the URL is a file URL, use the local path directly.
-                if url.scheme() == "file" {
-                    let path = url
+                if request.url.scheme() == "file" {
+                    let path = request
+                        .url
                         .to_file_path()
-                        .map_err(|()| Error::NonFileUrl(url.clone()))?;
+                        .map_err(|()| Error::NonFileUrl(request.url.clone()))?;
                     return self
                         .archive_metadata(
                             source,
                             &PathSourceUrl {
-                                url: &url,
+                                url: &request.url,
                                 path: Cow::Owned(path),
                                 ext: dist.ext,
                             },
@@ -462,12 +500,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
                 self.url_metadata(
                     source,
-                    &url,
-                    Some(&dist.index),
+                    &request.url,
+                    Some(request.index),
                     &cache_shard,
                     None,
                     dist.ext,
-                    hashes,
+                    ArtifactHashPolicy::for_registry(
+                        hashes,
+                        request.is_proxy,
+                        dist.file.hashes.as_slice(),
+                    ),
                     client,
                 )
                 .boxed_local()
@@ -487,7 +529,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     &cache_shard,
                     dist.subdirectory.as_deref(),
                     dist.ext,
-                    hashes,
+                    ArtifactHashPolicy::required(hashes),
                     client,
                 )
                 .boxed_local()
@@ -511,9 +553,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Dist(SourceDist::Directory(dist)) => {
                 self.source_tree_metadata(
-                    source,
-                    &DirectorySourceUrl::from(dist),
-                    hashes,
+                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
@@ -542,7 +582,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     &cache_shard,
                     resource.subdirectory,
                     resource.ext,
-                    hashes,
+                    ArtifactHashPolicy::required(hashes),
                     client,
                 )
                 .boxed_local()
@@ -566,9 +606,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
                 self.source_tree_metadata(
-                    source,
-                    resource,
-                    hashes,
+                    LocalSourceTree::new(source, resource, &hashes)?,
                     client.unmanaged.credentials_cache(),
                 )
                 .boxed_local()
@@ -625,30 +663,21 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn url<'data>(
         &self,
         source: &BuildableSource<'data>,
-        url: &'data DisplaySafeUrl,
+        url: &'data SafeUrl,
         index: Option<&'data IndexUrl>,
         cache_shard: &CacheShard,
         subdirectory: Option<&'data Path>,
         ext: SourceDistExtension,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
+        hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .url_revision(source, ext, url, index, cache_shard, hashes, client)
+            .url_revision(source, ext, url, index, cache_shard, hashes.clone(), client)
             .await?;
-
-        // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -759,29 +788,20 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn url_metadata<'data>(
         &self,
         source: &BuildableSource<'data>,
-        url: &'data DisplaySafeUrl,
+        url: &'data SafeUrl,
         index: Option<&'data IndexUrl>,
         cache_shard: &CacheShard,
         subdirectory: Option<&'data Path>,
         ext: SourceDistExtension,
-        hashes: HashPolicy<'_>,
+        hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .url_revision(source, ext, url, index, cache_shard, hashes, client)
+            .url_revision(source, ext, url, index, cache_shard, hashes.clone(), client)
             .await?;
-
-        // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -800,6 +820,20 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 StaticMetadata::Dynamic => true,
                 StaticMetadata::None => false,
             };
+
+        // Dynamic metadata and wheels must use the same build settings.
+        let config_settings = self.config_settings_for(source.name());
+        let extra_build_deps = self.extra_build_dependencies_for(source.name());
+        let extra_build_variables = self.extra_build_variables_for(source.name());
+        let build_info = BuildInfo::from_settings(
+            config_settings.into_owned(),
+            extra_build_deps.to_vec(),
+            extra_build_variables.cloned(),
+        );
+        let cache_shard = build_info
+            .cache_shard()
+            .map(|digest| cache_shard.shard(digest))
+            .unwrap_or(cache_shard);
 
         // If the cache contains compatible metadata, return it.
         let metadata_entry = cache_shard.entry(METADATA);
@@ -847,97 +881,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         }
 
-        // Otherwise, we either need to build the metadata.
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(
-                source,
-                source_dist_entry.path(),
-                subdirectory,
-                NoSources::None,
-            )
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        // If there are build settings or extra build dependencies, we need to scope to a cache shard.
-        let config_settings = self.config_settings_for(source.name());
-        let extra_build_deps = self.extra_build_dependencies_for(source.name());
-        let extra_build_variables = self.extra_build_variables_for(source.name());
-        let build_info = BuildInfo::from_settings(
-            config_settings.into_owned(),
-            extra_build_deps.to_vec(),
-            extra_build_variables.cloned(),
-        );
-        let cache_shard = build_info
-            .cache_shard()
-            .map(|digest| cache_shard.shard(digest))
-            .unwrap_or(cache_shard);
-
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        // Build the source distribution.
-        let (_disk_filename, _wheel_filename, metadata) = self
-            .build_distribution(
-                source,
-                source_dist_entry.path(),
-                subdirectory,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_dist_entry.path(),
+            subdirectory,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Return the [`Revision`] for a remote URL, refreshing it if necessary.
@@ -945,10 +898,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         &self,
         source: &BuildableSource<'_>,
         ext: SourceDistExtension,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         index: Option<&IndexUrl>,
         cache_shard: &CacheShard,
-        hashes: HashPolicy<'_>,
+        hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<Revision, Error> {
         let cache_entry = cache_shard.entry(HTTP_REVISION);
@@ -959,7 +912,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 if let Some(header) = index.and_then(|index| {
                     self.build_context
                         .locations()
-                        .artifact_cache_control_for(index)
+                        .request_policy(index)
+                        .artifact_cache_control()
                 }) =>
             {
                 CacheControl::Override(header)
@@ -973,7 +927,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             Connectivity::Offline => CacheControl::AllowStale,
         };
 
-        let download = |response| {
+        let download = |response, _: &mut RetryState| {
             async {
                 // At this point, we're seeing a new or updated source distribution. Initialize a
                 // new revision, to collect the source and built artifacts.
@@ -982,13 +936,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 // Download the source distribution.
                 debug!("Downloading source distribution: {source}");
                 let entry = cache_shard.shard(revision.id()).entry(SOURCE);
-                let algorithms = http_hash_algorithms(hashes);
-                let (hashes, size) = self
-                    .download_archive(response, source, ext, entry.path(), &algorithms)
+                let (computed_hashes, size) = self
+                    .download_archive(response, source, ext, entry.path(), hashes.clone(), &[])
                     .await?;
 
                 Ok(revision
-                    .with_hashes(HashDigests::from(hashes))
+                    .with_hashes(HashDigests::from(computed_hashes))
                     .with_size(size))
             }
             .boxed_local()
@@ -1027,8 +980,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             });
         }
 
-        // If the archive is missing the required hashes or size, force a refresh.
-        if revision.has_digests(hashes) && (expected_size.is_none() || revision.size().is_some()) {
+        // Refresh if the cached revision fails verification or lacks a required size.
+        if hashes.can_reuse(&revision, source_index_hashes(source))
+            && revision.has_output_hash(self.output_hash)
+            && (expected_size.is_none() || revision.size().is_some())
+        {
+            hashes.verify_required(source, revision.hashes())?;
             Ok(revision)
         } else {
             client
@@ -1058,26 +1015,21 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         resource: &PathSourceUrl<'_>,
         cache_shard: &CacheShard,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer {
             cache_info,
             revision,
         } = self
-            .archive_revision(source, resource, cache_shard, hashes)
+            .archive_revision(source, &archive, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
+        verify_hashes(&hashes, source, revision.hashes())?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -1116,7 +1068,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let revision = if source_entry.path().is_dir() {
             revision
         } else {
-            self.heal_archive_revision(source, resource, &source_entry, revision, hashes)
+            self.heal_archive_revision(source, &archive, &source_entry, revision, hashes)
                 .await?
         };
 
@@ -1166,23 +1118,18 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         source: &BuildableSource<'_>,
         resource: &PathSourceUrl<'_>,
         cache_shard: &CacheShard,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer { revision, .. } = self
-            .archive_revision(source, resource, cache_shard, hashes)
+            .archive_revision(source, &archive, cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
+        verify_hashes(&hashes, source, revision.hashes())?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -1200,6 +1147,20 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             StaticMetadata::Dynamic => true,
             StaticMetadata::None => false,
         };
+
+        // Dynamic metadata and wheels must use the same build settings.
+        let config_settings = self.config_settings_for(source.name());
+        let extra_build_deps = self.extra_build_dependencies_for(source.name());
+        let extra_build_variables = self.extra_build_variables_for(source.name());
+        let build_info = BuildInfo::from_settings(
+            config_settings.into_owned(),
+            extra_build_deps.to_vec(),
+            extra_build_variables.cloned(),
+        );
+        let cache_shard = build_info
+            .cache_shard()
+            .map(|digest| cache_shard.shard(digest))
+            .unwrap_or(cache_shard);
 
         // If the cache contains compatible metadata, return it.
         let metadata_entry = cache_shard.entry(METADATA);
@@ -1224,124 +1185,44 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let revision = if source_entry.path().is_dir() {
             revision
         } else {
-            self.heal_archive_revision(source, resource, &source_entry, revision, hashes)
+            self.heal_archive_revision(source, &archive, &source_entry, revision, hashes)
                 .await?
         };
 
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(source, source_entry.path(), None, NoSources::None)
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        // If there are build settings or extra build dependencies, we need to scope to a cache shard.
-        let config_settings = self.config_settings_for(source.name());
-        let extra_build_deps = self.extra_build_dependencies_for(source.name());
-        let extra_build_variables = self.extra_build_variables_for(source.name());
-        let build_info = BuildInfo::from_settings(
-            config_settings.into_owned(),
-            extra_build_deps.to_vec(),
-            extra_build_variables.cloned(),
-        );
-        let cache_shard = build_info
-            .cache_shard()
-            .map(|digest| cache_shard.shard(digest))
-            .unwrap_or(cache_shard);
-
-        // Otherwise, we need to build a wheel.
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
-                source,
-                source_entry.path(),
-                None,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_entry.path(),
+            None,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Return the [`Revision`] for a local archive, refreshing it if necessary.
     async fn archive_revision(
         &self,
         source: &BuildableSource<'_>,
-        resource: &PathSourceUrl<'_>,
+        archive: &LocalSourceArchive<'_>,
         cache_shard: &CacheShard,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<LocalRevisionPointer, Error> {
-        // Verify that the archive exists.
-        if !resource.path.is_file() {
-            return Err(Error::NotFound(resource.url.clone()));
-        }
-
-        // Determine the last-modified time of the source distribution.
-        let cache_info = CacheInfo::from_file(&resource.path).map_err(Error::CacheRead)?;
+        let cache_info = archive.cache_info();
 
         // Read the existing metadata from the cache.
         let revision_entry = cache_shard.entry(LOCAL_REVISION);
 
         // If the revision already exists, return it. There's no need to check for freshness, since
         // we use an exact timestamp.
-        if let Some(pointer) = LocalRevisionPointer::read_from(&revision_entry)? {
-            if *pointer.cache_info() == cache_info {
-                if pointer.revision().has_digests(hashes) {
-                    return Ok(pointer);
-                }
-            }
+        if let Some(pointer) = LocalRevisionPointer::read_from(&revision_entry)?
+            && *pointer.cache_info() == cache_info
+            && ArtifactHashPolicy::required(hashes.clone())
+                .can_reuse(pointer.revision(), source_index_hashes(source))
+            && pointer.revision().has_output_hash(self.output_hash)
+        {
+            return Ok(pointer);
         }
 
         // Otherwise, we need to create a new revision.
@@ -1350,9 +1231,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         // Unzip the archive to a temporary directory.
         debug!("Unpacking source distribution: {source}");
         let entry = cache_shard.shard(revision.id()).entry(SOURCE);
-        let algorithms = hashes.algorithms();
         let hashes = self
-            .persist_archive(&resource.path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(source, archive, entry.path(), hashes, &[])
             .await?;
 
         // Include the hashes and cache info in the revision.
@@ -1372,24 +1252,12 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// non-editable.
     async fn source_tree(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
+        tree: LocalSourceTree<'_>,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
-        // Before running the build, check that the hashes match.
-        if hashes.requires_validation() {
-            return Err(Error::HashesNotSupportedSourceTree(source.to_string()));
-        }
+        let source = tree.source();
 
-        let cache_shard = self.build_context.cache().shard(
-            CacheBucket::SourceDistributions,
-            if resource.editable.unwrap_or(false) {
-                WheelCache::Editable(resource.url).root()
-            } else {
-                WheelCache::Path(resource.url).root()
-            },
-        );
+        let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
@@ -1398,9 +1266,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let LocalRevisionPointer {
             cache_info,
             revision,
-        } = self
-            .source_tree_revision(source, resource, &cache_shard)
-            .await?;
+        } = self.source_tree_revision(&tree, &cache_shard).await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
@@ -1443,7 +1309,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let (disk_filename, filename, metadata) = self
             .build_distribution(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
@@ -1479,15 +1345,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// building the wheel.
     async fn source_tree_metadata(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
-        hashes: HashPolicy<'_>,
+        tree: LocalSourceTree<'_>,
         credentials_cache: &CredentialsCache,
     ) -> Result<ArchiveMetadata, Error> {
-        // Before running the build, check that the hashes match.
-        if hashes.requires_validation() {
-            return Err(Error::HashesNotSupportedSourceTree(source.to_string()));
-        }
+        let source = tree.source();
 
         // Project-style resolution always lowers workspace members as editable. Tool-style
         // resolution preserves an explicit local requirement choice instead, defaulting implicit
@@ -1495,15 +1356,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let editable = self
             .build_context
             .source_tree_editable_policy()
-            .workspace_member_editable(resource.editable);
+            .workspace_member_editable(tree.editable());
 
         // If the metadata is static, return it.
-        let dynamic = match StaticMetadata::read(source, resource.install_path, None).await? {
+        let dynamic = match StaticMetadata::read(source, tree.path(), None).await? {
             StaticMetadata::Some(metadata) => {
                 return Ok(ArchiveMetadata::from(
                     Metadata::from_workspace(
                         metadata,
-                        resource.install_path,
+                        tree.path(),
                         None,
                         self.build_context.locations(),
                         self.build_context.sources().clone(),
@@ -1519,26 +1380,32 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             StaticMetadata::None => false,
         };
 
-        let cache_shard = self.build_context.cache().shard(
-            CacheBucket::SourceDistributions,
-            if resource.editable.unwrap_or(false) {
-                WheelCache::Editable(resource.url).root()
-            } else {
-                WheelCache::Path(resource.url).root()
-            },
-        );
+        let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
 
         // Fetch the revision for the source distribution.
-        let LocalRevisionPointer { revision, .. } = self
-            .source_tree_revision(source, resource, &cache_shard)
-            .await?;
+        let LocalRevisionPointer { revision, .. } =
+            self.source_tree_revision(&tree, &cache_shard).await?;
 
         // Scope all operations to the revision. Within the revision, there's no need to check for
         // freshness, since entries have to be fresher than the revision itself.
         let cache_shard = cache_shard.shard(revision.id());
+
+        // Dynamic metadata and wheels must use the same build settings.
+        let config_settings = self.config_settings_for(source.name());
+        let extra_build_deps = self.extra_build_dependencies_for(source.name());
+        let extra_build_variables = self.extra_build_variables_for(source.name());
+        let build_info = BuildInfo::from_settings(
+            config_settings.into_owned(),
+            extra_build_deps.to_vec(),
+            extra_build_variables.cloned(),
+        );
+        let cache_shard = build_info
+            .cache_shard()
+            .map(|digest| cache_shard.shard(digest))
+            .unwrap_or(cache_shard);
 
         // If the cache contains compatible metadata, return it.
         let metadata_entry = cache_shard.entry(METADATA);
@@ -1559,7 +1426,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     return Ok(ArchiveMetadata::from(
                         Metadata::from_workspace(
                             metadata,
-                            resource.install_path,
+                            tree.path(),
                             None,
                             self.build_context.locations(),
                             self.build_context.sources().clone(),
@@ -1583,7 +1450,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         if let Some(metadata) = self
             .build_metadata(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 self.build_context.sources().clone(),
             )
@@ -1611,7 +1478,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             return Ok(ArchiveMetadata::from(
                 Metadata::from_workspace(
                     metadata,
-                    resource.install_path,
+                    tree.path(),
                     None,
                     self.build_context.locations(),
                     self.build_context.sources().clone(),
@@ -1624,20 +1491,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             ));
         }
 
-        // If there are build settings or extra build dependencies, we need to scope to a cache shard.
-        let config_settings = self.config_settings_for(source.name());
-        let extra_build_deps = self.extra_build_dependencies_for(source.name());
-        let extra_build_variables = self.extra_build_variables_for(source.name());
-        let build_info = BuildInfo::from_settings(
-            config_settings.into_owned(),
-            extra_build_deps.to_vec(),
-            extra_build_variables.cloned(),
-        );
-        let cache_shard = build_info
-            .cache_shard()
-            .map(|digest| cache_shard.shard(digest))
-            .unwrap_or(cache_shard);
-
         // Otherwise, we need to build a wheel.
         let task = self
             .reporter
@@ -1647,7 +1500,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let (_disk_filename, _filename, metadata) = self
             .build_distribution(
                 source,
-                resource.install_path,
+                tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
@@ -1678,7 +1531,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         Ok(ArchiveMetadata::from(
             Metadata::from_workspace(
                 metadata,
-                resource.install_path,
+                tree.path(),
                 None,
                 self.build_context.locations(),
                 self.build_context.sources().clone(),
@@ -1694,17 +1547,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// Return the [`Revision`] for a local source tree, refreshing it if necessary.
     async fn source_tree_revision(
         &self,
-        source: &BuildableSource<'_>,
-        resource: &DirectorySourceUrl<'_>,
+        tree: &LocalSourceTree<'_>,
         cache_shard: &CacheShard,
     ) -> Result<LocalRevisionPointer, Error> {
-        // Verify that the source tree exists.
-        if !resource.install_path.is_dir() {
-            return Err(Error::NotFound(resource.url.clone()));
-        }
+        let source = tree.source();
 
         // Determine the last-modified time of the source distribution.
-        let cache_info = CacheInfo::from_directory(resource.install_path)?;
+        let cache_info = CacheInfo::from_directory(tree.path())?;
 
         // Read the existing metadata from the cache.
         let entry = cache_shard.entry(LOCAL_REVISION);
@@ -1793,45 +1642,33 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         resource: &GitPathSourceUrl<'_>,
         fetch: &Fetch,
         cache_shard: &CacheShard,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<RevisionHashes, Error> {
         // Validate that LFS artifacts were fully initialized.
-        if resource.git.lfs().enabled() && !fetch.lfs_ready() {
-            if GIT_LFS.is_err() {
-                return Err(Error::MissingSourceDistGitLfsArtifacts(
-                    resource.url.to_url(),
-                    GitError::GitLfsNotFound,
-                ));
-            }
-            return Err(Error::MissingSourceDistGitLfsArtifacts(
-                resource.url.to_url(),
-                GitError::GitLfsNotConfigured,
-            ));
-        }
+        fetch.check_lfs().map_err(|error| {
+            Error::MissingSourceDistGitLfsArtifacts(resource.url.to_url(), error)
+        })?;
 
-        // Verify that the archive exists.
         let install_path = fetch.path().join(&resource.path);
-        if !install_path.is_file() {
-            return Err(Error::NotFound(resource.url.to_url()));
-        }
+        let archive = LocalSourceArchive::new(&install_path, resource.url, resource.ext)?;
 
         // Read the existing metadata from the cache.
         let revision_entry = cache_shard.entry(HASHES);
 
         // If the revision already exists, return it. There's no need to check for freshness, since
         // everything is scoped to a Git commit.
-        if let Some(revision) = RevisionHashes::read_from(&revision_entry)? {
-            if revision.has_digests(hashes) {
-                return Ok(revision);
-            }
+        if let Some(revision) = RevisionHashes::read_from(&revision_entry)?
+            && hashes.has_algorithms(revision.hashes())
+            && revision.has_output_hash(self.output_hash)
+        {
+            return Ok(revision);
         }
 
         // Otherwise, we need to unzip the archive, or at least compute the hashes.
         debug!("Unpacking source distribution: {source}");
         let entry = cache_shard.entry(SOURCE);
-        let algorithms = hashes.algorithms();
         let hashes = self
-            .persist_archive(&install_path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(source, &archive, entry.path(), hashes, &[])
             .await?;
 
         // Persist the revision.
@@ -1847,7 +1684,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         source: &BuildableSource<'_>,
         resource: &GitPathSourceUrl<'_>,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         // Fetch the Git repository.
@@ -1872,17 +1709,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes)
+            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
+        verify_hashes(&hashes, source, revision.hashes())?;
 
         let source_entry = cache_shard.entry(SOURCE);
 
@@ -1957,7 +1788,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         &self,
         source: &BuildableSource<'_>,
         resource: &GitPathSourceUrl<'_>,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         // Fetch the Git repository.
@@ -1982,17 +1813,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
         // Fetch the revision for the source distribution.
         let revision = self
-            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes)
+            .git_archive_revision(source, resource, &fetch, &cache_shard, hashes.clone())
             .await?;
 
         // Before running the build, check that the hashes match.
-        if !revision.satisfies(hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hashes.digests(),
-                revision.hashes(),
-            ));
-        }
+        verify_hashes(&hashes, source, revision.hashes())?;
 
         let source_entry = cache_shard.entry(SOURCE);
 
@@ -2007,6 +1832,20 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             StaticMetadata::Dynamic => true,
             StaticMetadata::None => false,
         };
+
+        // Dynamic metadata and wheels must use the same build settings.
+        let config_settings = self.config_settings_for(source.name());
+        let extra_build_deps = self.extra_build_dependencies_for(source.name());
+        let extra_build_variables = self.extra_build_variables_for(source.name());
+        let build_info = BuildInfo::from_settings(
+            config_settings.into_owned(),
+            extra_build_deps.to_vec(),
+            extra_build_variables.cloned(),
+        );
+        let cache_shard = build_info
+            .cache_shard()
+            .map(|digest| cache_shard.shard(digest))
+            .unwrap_or(cache_shard);
 
         // If the cache contains compatible metadata, return it.
         let metadata_entry = cache_shard.entry(METADATA);
@@ -2027,91 +1866,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         }
 
-        // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(source, source_entry.path(), None, NoSources::None)
-            .boxed_local()
-            .await?
-        {
-            // If necessary, mark the metadata as dynamic.
-            let metadata = if dynamic {
-                ResolutionMetadata {
-                    dynamic: true,
-                    ..metadata
-                }
-            } else {
-                metadata
-            };
-
-            // Store the metadata.
-            fs::create_dir_all(metadata_entry.dir())
-                .await
-                .map_err(Error::CacheWrite)?;
-            write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-                .await
-                .map_err(Error::CacheWrite)?;
-
-            return Ok(ArchiveMetadata {
-                metadata: Metadata::from_metadata23(metadata),
-                hashes: revision.into_hashes(),
-            });
-        }
-
-        // If there are build settings or extra build dependencies, we need to scope to a cache shard.
-        let config_settings = self.config_settings_for(source.name());
-        let extra_build_deps = self.extra_build_dependencies_for(source.name());
-        let extra_build_variables = self.extra_build_variables_for(source.name());
-        let build_info = BuildInfo::from_settings(
-            config_settings.into_owned(),
-            extra_build_deps.to_vec(),
-            extra_build_variables.cloned(),
-        );
-        let cache_shard = build_info
-            .cache_shard()
-            .map(|digest| cache_shard.shard(digest))
-            .unwrap_or(cache_shard);
-
-        // Otherwise, we need to build a wheel.
-        let task = self
-            .reporter
-            .as_ref()
-            .map(|reporter| reporter.on_build_start(source));
-
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
-                source,
-                source_entry.path(),
-                None,
-                &cache_shard,
-                NoSources::None,
-            )
-            .await?;
-
-        if let Some(task) = task {
-            if let Some(reporter) = self.reporter.as_ref() {
-                reporter.on_build_complete(source, task);
-            }
-        }
-
-        // If necessary, mark the metadata as dynamic.
-        let metadata = if dynamic {
-            ResolutionMetadata {
-                dynamic: true,
-                ..metadata
-            }
-        } else {
-            metadata
-        };
-
-        // Store the metadata.
-        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
-            .await
-            .map_err(Error::CacheWrite)?;
-
-        Ok(ArchiveMetadata {
-            metadata: Metadata::from_metadata23(metadata),
-            hashes: revision.into_hashes(),
-        })
+        self.build_archive_metadata(
+            source,
+            source_entry.path(),
+            None,
+            revision.into_hashes(),
+            dynamic,
+            &cache_shard,
+            &metadata_entry,
+        )
+        .await
     }
 
     /// Build a source distribution from a Git repository.
@@ -2120,11 +1884,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         source: &BuildableSource<'_>,
         resource: &GitDirectorySourceUrl<'_>,
         tags: &Tags,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
         // Before running the build, check that the hashes match.
-        if hashes.requires_validation() {
+        if !hashes.is_empty() {
             return Err(Error::HashesNotSupportedGit(source.to_string()));
         }
 
@@ -2146,7 +1910,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             CacheBucket::SourceDistributions,
             WheelCache::Git(resource.url, git_sha.as_short_str()).root(),
         );
-        let metadata_entry = cache_shard.entry(METADATA);
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
@@ -2206,6 +1969,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         }
 
         // Store the metadata.
+        let metadata_entry = cache_shard.entry(METADATA);
         write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
             .await
             .map_err(Error::CacheWrite)?;
@@ -2228,28 +1992,22 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         &self,
         source: &BuildableSource<'_>,
         resource: &GitDirectorySourceUrl<'_>,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
         client: &ManagedClient<'_>,
         credentials_cache: &CredentialsCache,
     ) -> Result<ArchiveMetadata, Error> {
         // Before running the build, check that the hashes match.
-        if hashes.requires_validation() {
+        if !hashes.is_empty() {
             return Err(Error::HashesNotSupportedGit(source.to_string()));
         }
 
-        // If the reference appears to be a commit, and we've already checked it out, avoid taking
-        // the GitHub fast path.
-        let cache_shard = resource
-            .git
-            .reference()
-            .as_str()
-            .and_then(|reference| GitOid::from_str(reference).ok())
-            .map(|oid| {
-                self.build_context.cache().shard(
-                    CacheBucket::SourceDistributions,
-                    WheelCache::Git(resource.url, oid.as_short_str()).root(),
-                )
-            });
+        // If the commit is known and we've already checked it out, avoid taking the GitHub fast path.
+        let cache_shard = resource.git.precise().map(|oid| {
+            self.build_context.cache().shard(
+                CacheBucket::SourceDistributions,
+                WheelCache::Git(resource.url, oid.as_short_str()).root(),
+            )
+        });
         if cache_shard
             .as_ref()
             .is_some_and(|cache_shard| cache_shard.is_dir())
@@ -2296,7 +2054,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                                 }
                                 Err(err) => {
                                     debug!(
-                                        "Ignoring `pyproject.toml` from GitHub for {source}: {err}"
+                                        "Ignoring `pyproject.toml` from GitHub for `{source}`: {err}"
                                     );
                                 }
                             }
@@ -2338,7 +2096,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             CacheBucket::SourceDistributions,
             WheelCache::Git(resource.url, git_sha.as_short_str()).root(),
         );
-        let metadata_entry = cache_shard.entry(METADATA);
 
         // Acquire the advisory lock.
         let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
@@ -2379,7 +2136,22 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 StaticMetadata::None => false,
             };
 
+        // Dynamic metadata and wheels must use the same build settings.
+        let config_settings = self.config_settings_for(source.name());
+        let extra_build_deps = self.extra_build_dependencies_for(source.name());
+        let extra_build_variables = self.extra_build_variables_for(source.name());
+        let build_info = BuildInfo::from_settings(
+            config_settings.into_owned(),
+            extra_build_deps.to_vec(),
+            extra_build_variables.cloned(),
+        );
+        let cache_shard = build_info
+            .cache_shard()
+            .map(|digest| cache_shard.shard(digest))
+            .unwrap_or(cache_shard);
+
         // If the cache contains compatible metadata, return it.
+        let metadata_entry = cache_shard.entry(METADATA);
         if self
             .build_context
             .cache()
@@ -2470,20 +2242,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 .await?,
             ));
         }
-
-        // If there are build settings or extra build dependencies, we need to scope to a cache shard.
-        let config_settings = self.config_settings_for(source.name());
-        let extra_build_deps = self.extra_build_dependencies_for(source.name());
-        let extra_build_variables = self.extra_build_variables_for(source.name());
-        let build_info = BuildInfo::from_settings(
-            config_settings.into_owned(),
-            extra_build_deps.to_vec(),
-            extra_build_variables.cloned(),
-        );
-        let cache_shard = build_info
-            .cache_shard()
-            .map(|digest| cache_shard.shard(digest))
-            .unwrap_or(cache_shard);
 
         // Otherwise, we need to build a wheel.
         let task = self
@@ -2614,20 +2372,27 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             return Ok(None);
         }
 
-        let Some(GitHubRepository { owner, repo }) = GitHubRepository::parse(git.repository())
+        let Some(GitHubRepository { owner, repo }) =
+            GitHubRepository::parse(git.repository().as_url())
         else {
             return Ok(None);
         };
 
         // Fetch the `pyproject.toml` from the resolved commit.
-        let url =
-            format!("https://raw.githubusercontent.com/{owner}/{repo}/{commit}/pyproject.toml");
+        let url = SafeUrl::parse_relaxed(&format!(
+            "https://raw.githubusercontent.com/{owner}/{repo}/{commit}/pyproject.toml"
+        ))
+        .map_err(anyhow::Error::from)?;
 
         debug!("Attempting to fetch `pyproject.toml` from: {url}");
 
         let content = client
             .managed(async |client| {
-                let response = client.uncached_client(git.url()).get(&url).send().await?;
+                let response = client
+                    .uncached_client(git.url())
+                    .get(url.clone())
+                    .send()
+                    .await?;
 
                 // If the `pyproject.toml` does not exist, the GitHub API will return a 404.
                 if response.status() == StatusCode::NOT_FOUND {
@@ -2701,32 +2466,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     async fn heal_archive_revision(
         &self,
         source: &BuildableSource<'_>,
-        resource: &PathSourceUrl<'_>,
+        archive: &LocalSourceArchive<'_>,
         entry: &CacheEntry,
         revision: Revision,
-        hashes: HashPolicy<'_>,
+        hashes: ExpectedHashes<'_>,
     ) -> Result<Revision, Error> {
         warn!("Re-extracting missing source distribution: {source}");
 
-        // Take the union of the requested and existing hash algorithms.
-        let algorithms = {
-            let mut algorithms = hashes.algorithms();
-            for digest in revision.hashes() {
-                algorithms.push(digest.algorithm());
-            }
-            algorithms.sort();
-            algorithms.dedup();
-            algorithms
-        };
-
         let hashes = self
-            .persist_archive(&resource.path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(source, archive, entry.path(), hashes, revision.hashes())
             .await?;
-        for existing in revision.hashes() {
-            if !hashes.contains(existing) {
-                return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
-            }
-        }
         Ok(revision.with_hashes(HashDigests::from(hashes)))
     }
 
@@ -2735,11 +2484,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         &self,
         source: &BuildableSource<'_>,
         ext: SourceDistExtension,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         index: Option<&IndexUrl>,
         entry: &CacheEntry,
         revision: Revision,
-        hashes: HashPolicy<'_>,
+        hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<Revision, Error> {
         warn!("Re-downloading missing source distribution: {source}");
@@ -2751,7 +2500,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 if let Some(header) = index.and_then(|index| {
                     self.build_context
                         .locations()
-                        .artifact_cache_control_for(index)
+                        .request_policy(index)
+                        .artifact_cache_control()
                 }) =>
             {
                 CacheControl::Override(header)
@@ -2765,30 +2515,21 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             Connectivity::Offline => CacheControl::AllowStale,
         };
 
-        let download = |response| {
+        let download = |response, _: &mut RetryState| {
             async {
-                // Take the union of the requested and existing hash algorithms.
-                let algorithms = {
-                    let mut algorithms = http_hash_algorithms(hashes);
-                    for digest in revision.hashes() {
-                        algorithms.push(digest.algorithm());
-                    }
-                    algorithms.sort();
-                    algorithms.dedup();
-                    algorithms
-                };
-
-                let (hashes, size) = self
-                    .download_archive(response, source, ext, entry.path(), &algorithms)
+                let (computed_hashes, size) = self
+                    .download_archive(
+                        response,
+                        source,
+                        ext,
+                        entry.path(),
+                        hashes.clone(),
+                        revision.hashes(),
+                    )
                     .await?;
-                for existing in revision.hashes() {
-                    if !hashes.contains(existing) {
-                        return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
-                    }
-                }
                 Ok(revision
                     .clone()
-                    .with_hashes(HashDigests::from(hashes))
+                    .with_hashes(HashDigests::from(computed_hashes))
                     .with_size(size))
             }
             .boxed_local()
@@ -2813,42 +2554,20 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
     }
 
-    /// Download and unzip a source distribution into the cache from an HTTP response.
+    /// Download, extract, validate, and persist a source distribution into the cache.
     async fn download_archive(
         &self,
         response: Response,
         source: &BuildableSource<'_>,
         ext: SourceDistExtension,
         target: &Path,
-        algorithms: &[HashAlgorithm],
+        hash_policy: ArtifactHashPolicy<'_>,
+        existing_hashes: &[HashDigest],
     ) -> Result<(Vec<HashDigest>, u64), Error> {
-        let temp_dir = tempfile::tempdir_in(
-            self.build_context
-                .cache()
-                .bucket(CacheBucket::SourceDistributions),
-        )
-        .map_err(Error::CacheWrite)?;
-
         let reader = response
             .bytes_stream()
             .map_err(std::io::Error::other)
             .into_async_read();
-
-        // Create a hasher for each hash algorithm.
-        let mut hashers = algorithms
-            .iter()
-            .copied()
-            .map(Hasher::from)
-            .collect::<Vec<_>>();
-        let mut hasher = uv_extract::hash::HashReader::new(reader.compat(), &mut hashers);
-
-        // Download and unzip the source distribution into a temporary directory.
-        let span = info_span!("download_source_dist", source_dist = %source);
-        uv_extract::stream::archive(&mut hasher, ext, temp_dir.path())
-            .await
-            .map_err(|err| Error::Extract(source.to_string(), err))?;
-        drop(span);
-
         let expected_size = match source {
             BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
                 dist.size()
@@ -2857,117 +2576,59 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             _ => None,
         };
 
-        // If necessary, exhaust the reader to compute the hash or validate the archive size.
-        if !algorithms.is_empty() || expected_size.is_some() {
-            hasher.finish().await.map_err(Error::HashExhaustion)?;
-        }
-        if let Some(expected) = expected_size
-            && hasher.bytes_read() != expected
-        {
-            return Err(Error::MismatchedSize {
-                distribution: source.to_string(),
-                expected,
-                actual: hasher.bytes_read(),
-            });
-        }
-
-        let size = hasher.bytes_read();
-        let hashes = hashers.into_iter().map(HashDigest::from).collect();
-
-        // Extract the top-level directory.
-        let extracted = match uv_extract::strip_component(temp_dir.path()) {
-            Ok(top_level) => top_level,
-            Err(uv_extract::Error::NonSingularArchive(_)) => temp_dir.keep(),
-            Err(err) => {
-                return Err(Error::Extract(
-                    temp_dir.path().to_string_lossy().into_owned(),
-                    err,
-                ));
+        let download_limit = match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) => {
+                dist.download_limit(self.build_context.locations())
             }
+            _ => expected_size,
         };
-
-        // Persist it to the cache.
-        fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
-            .await
-            .map_err(Error::CacheWrite)?;
-        if let Err(err) = rename_with_retry(extracted, target).await {
-            // If the directory already exists, accept it.
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                warn!("Directory already exists: {}", target.display());
-            } else {
-                return Err(Error::CacheWrite(err));
-            }
-        }
-
-        Ok((hashes, size))
+        let reader = BoundedDownload::new(reader, download_limit);
+        let archive = ValidatedSourceArchive::extract(
+            reader.compat(),
+            source,
+            ext,
+            self.build_context.cache(),
+            ArchiveValidation {
+                extra_algorithms: &HTTP_DEFAULT_HASH_ALGORITHMS,
+                hash_policy,
+                existing_hashes,
+                expected_size,
+            },
+        )
+        .instrument(info_span!("download_source_dist", source_dist = %source))
+        .await
+        .map_err(|err| DownloadTooLarge::from_error(&err).map_or(err, Error::DownloadTooLarge))?;
+        let metadata = archive.persist(target).await?;
+        Ok((metadata.hashes, metadata.size))
     }
 
-    /// Extract a local archive, and store it at the given [`CacheEntry`].
+    /// Extract, validate, and persist a local source archive into the cache.
     async fn persist_archive(
         &self,
-        path: &Path,
-        ext: SourceDistExtension,
+        source: &BuildableSource<'_>,
+        archive: &LocalSourceArchive<'_>,
         target: &Path,
-        algorithms: &[HashAlgorithm],
+        hash_policy: ExpectedHashes<'_>,
+        existing_hashes: &[HashDigest],
     ) -> Result<Vec<HashDigest>, Error> {
-        debug!("Unpacking for build: {}", path.display());
-
-        let temp_dir = tempfile::tempdir_in(
-            self.build_context
-                .cache()
-                .bucket(CacheBucket::SourceDistributions),
-        )
-        .map_err(Error::CacheWrite)?;
-        let reader = fs_err::tokio::File::open(&path)
+        debug!("Unpacking for build: {}", archive.path().display());
+        let reader = fs_err::tokio::File::open(archive.path())
             .await
             .map_err(Error::CacheRead)?;
-
-        // Create a hasher for each hash algorithm.
-        let mut hashers = algorithms
-            .iter()
-            .copied()
-            .map(Hasher::from)
-            .collect::<Vec<_>>();
-        let mut hasher = uv_extract::hash::HashReader::new(reader, &mut hashers);
-
-        // Unzip the archive into a temporary directory.
-        uv_extract::stream::archive(&mut hasher, ext, &temp_dir.path())
-            .await
-            .map_err(|err| Error::Extract(temp_dir.path().to_string_lossy().into_owned(), err))?;
-
-        // If necessary, exhaust the reader to compute the hash.
-        if !algorithms.is_empty() {
-            hasher.finish().await.map_err(Error::HashExhaustion)?;
-        }
-
-        let hashes = hashers.into_iter().map(HashDigest::from).collect();
-
-        // Extract the top-level directory from the archive.
-        let extracted = match uv_extract::strip_component(temp_dir.path()) {
-            Ok(top_level) => top_level,
-            Err(uv_extract::Error::NonSingularArchive(_)) => temp_dir.path().to_path_buf(),
-            Err(err) => {
-                return Err(Error::Extract(
-                    temp_dir.path().to_string_lossy().into_owned(),
-                    err,
-                ));
-            }
-        };
-
-        // Persist it to the cache.
-        fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
-            .await
-            .map_err(Error::CacheWrite)?;
-        if let Err(err) = rename_with_retry(extracted, target).await {
-            // If the directory already exists, accept it.
-            if err.kind() == std::io::ErrorKind::DirectoryNotEmpty {
-                warn!("Directory already exists: {}", target.display());
-            } else {
-                return Err(Error::CacheWrite(err));
-            }
-        }
-
-        Ok(hashes)
+        let archive = ValidatedSourceArchive::extract(
+            reader,
+            source,
+            archive.ext(),
+            self.build_context.cache(),
+            ArchiveValidation {
+                extra_algorithms: self.output_hash.as_slice(),
+                hash_policy: ArtifactHashPolicy::required(hash_policy),
+                existing_hashes,
+                expected_size: None,
+            },
+        )
+        .await?;
+        Ok(archive.persist(target).await?.hashes)
     }
 
     /// For Git directories, we check them out into the cache, so we need to avoid workspace
@@ -2976,15 +2637,61 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         source: &BuildableSource<'_>,
         source_root: &'path Path,
     ) -> Option<&'path Path> {
-        if matches!(
-            source,
-            BuildableSource::Dist(SourceDist::GitDirectory(_))
-                | BuildableSource::Url(SourceUrl::GitDirectory(_))
-        ) {
-            Some(source_root)
+        source.is_git_checkout().then_some(source_root)
+    }
+
+    /// Build and cache archive metadata when neither static nor cached metadata is available.
+    async fn build_archive_metadata(
+        &self,
+        source: &BuildableSource<'_>,
+        source_root: &Path,
+        subdirectory: Option<&Path>,
+        hashes: HashDigests,
+        dynamic: bool,
+        cache_shard: &CacheShard,
+        metadata_entry: &CacheEntry,
+    ) -> Result<ArchiveMetadata, Error> {
+        let mut metadata = if let Some(metadata) = self
+            .build_metadata(source, source_root, subdirectory, NoSources::None)
+            .boxed_local()
+            .await?
+        {
+            fs::create_dir_all(metadata_entry.dir())
+                .await
+                .map_err(Error::CacheWrite)?;
+            metadata
         } else {
-            None
-        }
+            // Backends without `prepare_metadata_for_build_wheel` require a full wheel build.
+            let task = self
+                .reporter
+                .as_ref()
+                .map(|reporter| reporter.on_build_start(source));
+            let (_, _, metadata) = self
+                .build_distribution(
+                    source,
+                    source_root,
+                    subdirectory,
+                    cache_shard,
+                    NoSources::None,
+                )
+                .await?;
+            if let Some(task) = task
+                && let Some(reporter) = self.reporter.as_ref()
+            {
+                reporter.on_build_complete(source, task);
+            }
+            metadata
+        };
+
+        metadata.dynamic |= dynamic;
+        write_atomic(metadata_entry.path(), rmp_serde::to_vec(&metadata)?)
+            .await
+            .map_err(Error::CacheWrite)?;
+
+        Ok(ArchiveMetadata {
+            metadata: Metadata::from_metadata23(metadata),
+            hashes,
+        })
     }
 
     /// Build a source distribution, storing the built wheel in the cache.
@@ -3007,8 +2714,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .build_options()
             .no_build_requirement(source.name())
         {
-            if source.is_editable() {
-                debug!("Allowing build for editable source distribution: {source}");
+            if source.is_editable() || self.is_first_party(source) {
+                debug!("Allowing build for first-party or editable source distribution: {source}");
             } else {
                 return Err(Error::NoBuild);
             }
@@ -3104,7 +2811,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         &install_path,
                         stop_discovery_at,
                         Some(&source.to_string()),
-                        source.as_dist(),
+                        Some(source),
                         &no_sources,
                         if source.is_editable() {
                             BuildKind::Editable
@@ -3167,9 +2874,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .build_context
             .build_options()
             .no_build_requirement(source_name)
-            // Editable requirements without a known name need metadata to apply
-            // package-specific build settings; named editables must respect `--no-build`.
+            // Unnamed editables need metadata to apply package-specific build settings.
             && !(source_name.is_none() && source.is_editable())
+            && !self.is_first_party(source)
         {
             return if let Some(name) = source_name {
                 Err(Error::NoBuildPackage(name.clone()))
@@ -3238,7 +2945,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 &install_path,
                 stop_discovery_at,
                 Some(&source.to_string()),
-                source.as_dist(),
+                Some(source),
                 &no_sources,
                 build_kind,
                 if uv_flags::contains(uv_flags::EnvironmentFlags::HIDE_BUILD_OUTPUT) {
@@ -3286,13 +2993,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     }
 
     /// Returns a GET [`reqwest::Request`] for the given URL.
-    fn request(
-        url: DisplaySafeUrl,
-        client: &RegistryClient,
-    ) -> Result<reqwest::Request, reqwest::Error> {
+    fn request(url: SafeUrl, client: &RegistryClient) -> Result<reqwest::Request, reqwest::Error> {
         client
             .uncached_client(&url)
-            .get(Url::from(url))
+            .get(url)
             .header(
                 // `reqwest` defaults to accepting compressed responses.
                 // Specify identity encoding to get consistent .whl downloading
@@ -3305,7 +3009,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 }
 
 /// Prune any unused source distributions from the cache.
-pub fn prune(cache: &Cache) -> Result<Removal, Error> {
+pub fn prune(cache: &CacheCleanup) -> Result<Removal, Error> {
     let mut removal = cache.removal();
 
     let bucket = cache.bucket(CacheBucket::SourceDistributions);
@@ -3420,7 +3124,7 @@ impl StaticMetadata {
                             return Ok(Self::Some(metadata));
                         }
                         Err(err) => {
-                            debug!("Ignoring `pyproject.toml` for {source}: {err}");
+                            debug!("Ignoring `pyproject.toml` for `{source}`: {err}");
                         }
                     }
                 }
@@ -3462,7 +3166,7 @@ impl StaticMetadata {
                         return Ok(Self::Some(metadata));
                     }
                     Err(err) => {
-                        debug!("Ignoring `PKG-INFO` for {source}: {err}");
+                        debug!("Ignoring `PKG-INFO` for `{source}`: {err}");
                     }
                 }
             }
@@ -3481,6 +3185,14 @@ impl StaticMetadata {
         }
 
         Ok(Self::None)
+    }
+}
+
+fn source_index_hashes<'a>(source: &'a BuildableSource<'_>) -> &'a [HashDigest] {
+    if let BuildableSource::Dist(SourceDist::Registry(dist)) = source {
+        dist.file.hashes.as_slice()
+    } else {
+        &[]
     }
 }
 
@@ -3574,7 +3286,7 @@ impl HttpRevisionPointer {
     pub(crate) fn read_from(path: impl AsRef<Path>) -> Result<Option<Self>, Error> {
         match fs_err::File::open(path.as_ref()) {
             Ok(file) => {
-                let data = DataWithCachePolicy::from_reader(file)?.data;
+                let data = DataWithCachePolicy::from_reader(file)?.into_data();
                 let revision = rmp_serde::from_slice::<Revision>(&data)?;
                 Ok(Some(Self { revision }))
             }

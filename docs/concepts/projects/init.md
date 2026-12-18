@@ -19,11 +19,11 @@ confusion with the Python import system. Use of a build system can be disabled b
 
 ## Target directory
 
-uv will create a project in the working directory, or, in a target directory by providing a name,
-e.g., `uv init foo`. The working directory can be modified with the `--directory` option, which will
-cause the target directory path to be interpreted relative to the specified working directory. If
-there's already a project in the target directory, i.e., if there's a `pyproject.toml`, uv will exit
-with an error.
+uv will create a project in the working directory. To create one in a target directory, provide a
+name, e.g., `uv init foo`. The working directory can be modified with the `--directory` option,
+which will cause the target directory path to be interpreted relative to the specified working
+directory. If there's already a project in the target directory, i.e., if there's a
+`pyproject.toml`, uv will exit with an error.
 
 ## Applications
 
@@ -64,7 +64,7 @@ dependencies = []
 example-app = "example_app:main"
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -87,7 +87,7 @@ dependencies = []
 example-app = "example_app:main"
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -147,7 +147,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 ```
 
@@ -155,7 +155,8 @@ build-backend = "uv_build"
 
     You can select a different build backend template by using `--build-backend` with `hatchling`,
     `uv_build`, `flit-core`, `pdm-backend`, `setuptools`, `maturin`, or `scikit-build-core`. An
-    alternative backend is required if you want to create a [library with extension modules](#projects-with-extension-modules).
+    alternative backend is required if you want to create a
+    [library with extension modules](#projects-with-extension-modules).
 
 The created module defines a simple API function:
 
@@ -252,9 +253,10 @@ Hello from example-ext!
 
 !!! important
 
-    When creating a project with maturin or scikit-build-core, uv configures [`tool.uv.cache-keys`](../../reference/settings.md#cache-keys)
-    to include common source file types. To force a rebuild, e.g. when changing files outside
-    `cache-keys` or when not using `cache-keys`, use `--reinstall`.
+    When creating a project with maturin or scikit-build-core, uv configures
+    [`tool.uv.cache-keys`](../../reference/settings.md#cache-keys) to include common source file
+    types. To force a rebuild, e.g. when changing files outside `cache-keys` or when not using
+    `cache-keys`, use `--reinstall`.
 
 ## Creating a project without a build system
 
@@ -279,8 +281,8 @@ example-app/
 └── pyproject.toml
 ```
 
-The `pyproject.toml` includes basic metadata. It does not include a build system, it is not a
-[package](./config.md#project-packaging), and will not be installed into the environment:
+The `pyproject.toml` includes basic metadata but does not define a build system. The project is not
+a [package](./config.md#project-packaging) and will not be installed into the environment:
 
 ```toml title="pyproject.toml"
 [project]
@@ -344,5 +346,5 @@ cases uv will still configure a build system but will not create the expected fi
 When `--bare` is used, additional features can still be used opt-in:
 
 ```console
-$ uv init example-bare --bare --description "Hello world" --author-from git --vcs git --python-pin
+$ uv init example-bare --bare --description "Hello world" --author-from git --vcs git --pin-python
 ```

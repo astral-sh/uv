@@ -13,9 +13,13 @@ For use with GitHub Actions, we recommend the official
 [`astral-sh/setup-uv`](https://github.com/astral-sh/setup-uv) action, which installs uv, adds it to
 PATH, (optionally) persists the cache, and more, with support for all uv-supported platforms.
 
-To install the latest version of uv:
+By default, `astral-sh/setup-uv` will install the newest uv release.
 
-```yaml title="example.yml" hl_lines="11 12"
+For most users, we recommend setting `version: latest-known` to install the newest uv release for
+which the pinned action has a bundled checksum. With `require-checksums: true`, installation fails
+if the action has no checksum for the runner's platform.
+
+```yaml title="example.yml" hl_lines="11-15"
 name: Example
 
 jobs:
@@ -27,12 +31,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
 ```
 
-It is considered best practice to pin to a specific uv version, e.g., with:
+You can also pin uv to a specific release:
 
-```yaml title="example.yml" hl_lines="14 15"
+```yaml title="example.yml" hl_lines="14"
 name: Example
 
 jobs:
@@ -44,17 +51,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          # Install a specific version of uv.
-          version: "0.12.1"
+          version: "0.13.9"
+          require-checksums: true
 ```
 
 ## Setting up Python
 
 Python can be installed with the `python install` command:
 
-```yaml title="example.yml" hl_lines="14 15"
+```yaml title="example.yml" hl_lines="17 18"
 name: Example
 
 jobs:
@@ -66,7 +73,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
 
       - name: Set up Python
         run: uv python install
@@ -98,7 +108,10 @@ jobs:
           python-version-file: ".python-version"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
 ```
 
 Or, specify the `pyproject.toml` file to ignore the pin and use the latest version compatible with
@@ -121,7 +134,10 @@ jobs:
           python-version-file: "pyproject.toml"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
 ```
 
 ## Multiple Python versions
@@ -130,7 +146,7 @@ When using a matrix to test multiple Python versions, set the Python version usi
 `astral-sh/setup-uv`, which will override the Python version specification in the `pyproject.toml`
 or `.python-version` files:
 
-```yaml title="example.yml" hl_lines="17 18"
+```yaml title="example.yml" hl_lines="20"
 jobs:
   build:
     name: continuous-integration
@@ -146,8 +162,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv and set the Python version
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           python-version: ${{ matrix.python-version }}
 ```
 
@@ -175,7 +193,7 @@ jobs:
 Once uv and Python are installed, the project can be installed with `uv sync` and commands can be
 run in the environment with `uv run`:
 
-```yaml title="example.yml" hl_lines="15 17-22"
+```yaml title="example.yml" hl_lines="17 18 20-22"
 name: Example
 
 jobs:
@@ -187,7 +205,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
 
       - name: Install the project
         run: uv sync --locked --all-extras --dev
@@ -200,8 +221,9 @@ jobs:
 !!! tip
 
     The
-    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path) can
-    be used to install to the system Python environment instead of creating a virtual environment.
+    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path)
+    can be used to install to the system Python environment instead of creating a virtual
+    environment.
 
 ## Caching
 
@@ -212,8 +234,10 @@ persisting the cache:
 
 ```yaml title="example.yml"
 - name: Enable caching
-  uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+  uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
   with:
+    version: latest-known
+    require-checksums: true
     enable-cache: true
 ```
 
@@ -279,15 +303,15 @@ Its effect on performance is dependent on the packages being installed.
 
 If using the `uv pip` interface instead of the uv project interface, uv requires a virtual
 environment by default. To allow installing packages into the system environment, use the `--system`
-flag on all `uv` invocations or set the `UV_SYSTEM_PYTHON` variable.
+flag when invoking `uv pip` or set the `UV_PIP_SYSTEM_PYTHON` variable.
 
-The `UV_SYSTEM_PYTHON` variable can be defined in at different scopes.
+The `UV_PIP_SYSTEM_PYTHON` variable can be defined at different scopes.
 
 Opt-in for the entire workflow by defining it at the top level:
 
 ```yaml title="example.yml"
 env:
-  UV_SYSTEM_PYTHON: 1
+  UV_PIP_SYSTEM_PYTHON: 1
 
 jobs: ...
 ```
@@ -298,7 +322,7 @@ Or, opt-in for a specific job in the workflow:
 jobs:
   install_job:
     env:
-      UV_SYSTEM_PYTHON: 1
+      UV_PIP_SYSTEM_PYTHON: 1
     ...
 ```
 
@@ -309,10 +333,10 @@ steps:
   - name: Install requirements
     run: uv pip install -r requirements.txt
     env:
-      UV_SYSTEM_PYTHON: 1
+      UV_PIP_SYSTEM_PYTHON: 1
 ```
 
-To opt-out again, the `--no-system` flag can be used in any uv invocation.
+To opt out for a single invocation, pass `--no-system`.
 
 ## Private repos
 
@@ -339,9 +363,9 @@ steps:
 ```
 
 [PAT]:
-  https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens
+https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens
 [repository secret]:
-  https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions#creating-secrets-for-a-repository
+https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions#creating-secrets-for-a-repository
 
 ## Publishing to PyPI
 
@@ -368,8 +392,10 @@ name: "Publish release to PyPI"
 on:
   push:
     tags:
-      # Publish on any tag starting with a `v`, e.g., v0.1.0
-      - v*
+      # Publish on version tags, e.g. v0.1.0
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+rc[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+[ab][0-9]+"
 
 jobs:
   build:
@@ -383,8 +409,10 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           enable-cache: false
 
       - name: Build
@@ -412,8 +440,10 @@ jobs:
       id-token: write
     steps:
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           enable-cache: false
 
       - name: Download distributions artifact
@@ -421,6 +451,10 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      - name: Generate PEP 740 attestations
+        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+
       - name: Publish
         run: uv publish
 ```

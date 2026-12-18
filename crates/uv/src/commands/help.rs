@@ -10,9 +10,8 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use which::which;
 
-use super::ExitStatus;
-use crate::printer::Printer;
 use uv_cli::Cli;
+use uv_command_support::{ExitStatus, Printer};
 use uv_static::EnvVars;
 
 // hidden subcommands to show in the help command
@@ -36,14 +35,15 @@ pub(crate) fn help(query: &[String], printer: Printer, no_pager: bool) -> Result
             format!("`{}` for `uv {}`", unmatched.join(" "), nearest.get_name())
         };
         anyhow!(
-            "There is no command {}. Did you mean one of:\n    {}",
+            "There is no command {}. Did you mean one of:\n{}",
             missing,
             nearest
                 .get_subcommands()
                 .filter(|cmd| !cmd.is_hide_set())
                 .map(clap::Command::get_name)
                 .filter(|name| *name != "help")
-                .join("\n    "),
+                .map(|name| format!("- {name}"))
+                .join("\n"),
         )
     })?;
 

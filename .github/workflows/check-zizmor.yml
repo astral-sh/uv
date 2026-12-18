@@ -1,16 +1,25 @@
 on:
   workflow_call:
 
-permissions: {}
+permissions:
+  contents: read
+
+env:
+  UV_LOCKED: 1
 
 jobs:
   zizmor:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
     permissions:
+      contents: read
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: zizmorcore/zizmor-action@6fc4b006235f201fdab3722e17240ab420d580e5 # v0.6.1
+      - uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        env:
+          PYTHONSAFEPATH: "1"
+        with:
+          advanced-security: ${{ github.repository == 'astral-sh/uv' }}

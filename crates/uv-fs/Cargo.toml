@@ -1,6 +1,6 @@
 [package]
 name = "uv-fs"
-version = "0.0.68"
+version = "0.0.110"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -40,6 +40,9 @@ walkdir = { workspace = true }
 [target.'cfg(any(unix, target_os = "wasi", target_os = "redox"))'.dependencies]
 rustix = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", not(any(target_arch = "sparc", target_arch = "sparc64"))))'.dependencies]
+linux-raw-sys = { workspace = true }
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 libc = { workspace = true }
 
@@ -54,3 +57,6 @@ windows = { workspace = true }
 default = []
 clap = ["dep:clap"]
 tokio = ["dep:tokio", "fs-err/tokio"]
+
+[dev-dependencies]
+test-case = { workspace = true }

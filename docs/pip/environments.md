@@ -133,18 +133,27 @@ dependencies into the environment and (2) build source distributions.
 
 ## Discovery of Python environments
 
-When running a command that mutates an environment such as `uv pip sync` or `uv pip install`, uv
-will search for a virtual environment in the following order:
+By default, `uv pip` commands that modify an environment, such as `uv pip install` and
+`uv pip sync`, use the first virtual environment they find in the following order.
 
-- An activated virtual environment based on the `VIRTUAL_ENV` environment variable.
-- An activated Conda environment based on the `CONDA_PREFIX` environment variable.
-- A virtual environment at `.venv` in the current directory, or in the nearest parent directory.
+1. The active virtual environment, identified by `VIRTUAL_ENV`.
+2. The active Conda environment, identified by `CONDA_PREFIX`, unless it is the base environment.
+3. A `.venv` in the current directory or the nearest parent directory that contains one.
 
-If no virtual environment is found, uv will prompt the user to create one in the current directory
-via `uv venv`.
+If uv cannot find a virtual environment, it suggests creating one in the current directory with
+`uv venv`.
 
-If the `--system` flag is included, uv will skip virtual environments search for an installed Python
-version. Similarly, when running a command that does not mutate the environment such as
+!!! note
+
+    Conda can activate its base environment automatically when you open a shell. To avoid installing
+    packages there unintentionally, uv treats it as a system Python installation.
+
+    For example, suppose your project has a `.venv` and only Conda's base environment is active.
+    `uv pip install ruff` installs `ruff` into `.venv`, while `uv pip install --system ruff`
+    installs it into the base environment.
+
+If the `--system` flag is included, uv will skip virtual environments and search for an installed
+Python version. Similarly, when running a command that does not mutate the environment such as
 `uv pip compile`, uv does not _require_ a virtual environment — however, a Python interpreter is
 still required. See the documentation on
 [Python discovery](../concepts/python-versions.md#discovery-of-python-versions) for details on the

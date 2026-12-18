@@ -13,6 +13,7 @@ use uv_warnings::warn_user_once;
 pub use wheel::{build_editable, build_wheel, list_wheel, metadata};
 
 use rustc_hash::FxHashSet;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
@@ -20,24 +21,26 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 use tracing::debug;
+use walkdir::DirEntry;
 
 use uv_fs::{Simplified, normalize_path};
 use uv_globfilter::PortableGlobError;
+use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
 use uv_pypi_types::{Identifier, IdentifierParseError};
 
 use crate::metadata::ValidationError;
 use crate::settings::ModuleName;
 
-#[derive(Debug, Error)]
+#[derive(DebugNoInline, Error)]
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("Failed to persist temporary file to {}", _0.user_display())]
+    #[error("Failed to persist temporary file to `{}`", _0.user_display())]
     Persist(PathBuf, #[source] io::Error),
     #[error("Invalid metadata format in: {}", _0.user_display())]
     Toml(PathBuf, #[source] toml::de::Error),
-    #[error("Failed to serialize pyproject.toml")]
+    #[error("Failed to serialize `pyproject.toml`")]
     TomlSerialize(#[source] toml::ser::Error),
     #[error("Invalid project metadata")]
     Validation(#[from] ValidationError),
@@ -66,7 +69,7 @@ pub enum Error {
     },
     #[error("Failed to write wheel zip archive")]
     AsyncZip(#[from] async_zip::error::ZipError),
-    #[error("Failed to write RECORD file")]
+    #[error("Failed to write `RECORD` file")]
     Csv(#[from] csv::Error),
     #[error("Failed to write JSON metadata file")]
     Json(#[source] serde_json::Error),
@@ -84,14 +87,19 @@ pub enum Error {
     VenvInSourceTree(PathBuf),
     #[error("Inconsistent metadata between prepare and build step: {0}")]
     InconsistentSteps(&'static str),
-    #[error("Failed to write to {}", _0.user_display())]
-    TarWrite(PathBuf, #[source] io::Error),
+    #[error("Failed to write tar archive to `{}`", _0.user_display())]
+    TarWrite(
+        PathBuf,
+        #[source] tar_codec::BuildError<tar_codec::EncodeError>,
+    ),
+    #[error("Failed to finish gzip stream for `{}`", _0.user_display())]
+    GzipWrite(PathBuf, #[source] io::Error),
 }
 
-impl uv_errors::Hint for Error {
+impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
-            Self::PortableGlob { source, .. } => uv_errors::Hint::hints(source),
+            Self::PortableGlob { source, .. } => uv_errors::Hinted::hints(source),
             _ => uv_errors::Hints::none(),
         }
     }
@@ -187,9 +195,9 @@ impl DirectoryWriter for ListWriter<'_> {
     }
 }
 
-/// PEP 517 requires that the metadata directory from the prepare metadata call is identical to the
-/// build wheel call. This method performs a prudence check that `METADATA` and `entry_points.txt`
-/// match.
+/// When the frontend passes the metadata directory from `prepare_metadata_for_build_wheel`
+/// to `build_wheel`, PEP 517 requires the wheel to contain identical metadata. We compare
+/// `METADATA` and `entry_points.txt` to catch differences between the two hooks.
 fn check_metadata_directory(
     source_tree: &Path,
     metadata_directory: Option<&Path>,
@@ -200,7 +208,7 @@ fn check_metadata_directory(
     };
 
     debug!(
-        "Checking metadata directory {}",
+        "Checking metadata directory `{}`",
         metadata_directory.user_display()
     );
 
@@ -213,7 +221,8 @@ fn check_metadata_directory(
         return Err(Error::InconsistentSteps("METADATA"));
     }
 
-    // `entry_points.txt` is not written if it would be empty.
+    // We omit `entry_points.txt` when there are no entry points, so a leftover file in the
+    // prepared directory also indicates a mismatch.
     let entrypoints_path = metadata_directory.join("entry_points.txt");
     match pyproject_toml.to_entry_points()? {
         None => {
@@ -448,11 +457,22 @@ fn module_path_from_module_name(src_root: &Path, module_name: &str) -> Result<Pa
     Ok(module_relative)
 }
 
+/// Visit virtual environment markers before archiving their contents, then sort by file name.
+pub(crate) fn compare_build_entries(left: &DirEntry, right: &DirEntry) -> Ordering {
+    is_venv_marker(right.file_name())
+        .cmp(&is_venv_marker(left.file_name()))
+        .then_with(|| left.file_name().cmp(right.file_name()))
+}
+
+fn is_venv_marker(file_name: &OsStr) -> bool {
+    file_name == "pyvenv.cfg" || file_name == "lib64"
+}
+
 /// Error if we're adding a venv to a distribution.
 pub(crate) fn error_on_venv(file_name: &OsStr, path: &Path) -> Result<(), Error> {
     // On 64-bit Unix, `lib64` is a (compatibility) symlink to lib. If we traverse `lib64` before
     // `pyvenv.cfg`, we show a generic error for symlink directories instead.
-    if !(file_name == "pyvenv.cfg" || file_name == "lib64") {
+    if !is_venv_marker(file_name) {
         return Ok(());
     }
 
@@ -472,10 +492,12 @@ pub(crate) fn error_on_venv(file_name: &OsStr, path: &Path) -> Result<(), Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_zip::Compression;
     use async_zip::base::read::mem::ZipFileReader;
     use flate2::bufread::GzDecoder;
     use fs_err::File;
-    use futures_lite::{StreamExt, future::block_on};
+    use futures::io::AllowStdIo;
+    use futures_lite::future::block_on;
     use indoc::indoc;
     use insta::assert_snapshot;
     use itertools::Itertools;
@@ -483,14 +505,14 @@ mod tests {
     use sha2::Digest;
     use std::io::BufReader;
     use std::iter;
-    use std::pin::Pin;
+    use tar_codec::{Archive as _, TarArchive, extract::ExtractPolicy};
     use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
     use uv_distribution_filename::{SourceDistFilename, WheelFilename};
-    use uv_errors::{ErrorWithHints, Hint};
+    use uv_errors::{ErrorWithHints, Hinted};
     use uv_fs::{copy_dir_all, relative_to};
     use uv_preview::PreviewFeature;
-
-    use crate::source_dist::SyncReader;
 
     const MOCK_UV_VERSION: &str = "1.0.0+test";
 
@@ -514,7 +536,7 @@ mod tests {
 
         assert_snapshot!(format_err(&err), @r#"
         Unsupported glob expression in: tool.uv.build-backend.source-include
-          Caused by: Invalid character `@` at position 3 in glob: `**/@test`
+          Caused by: Invalid character `@` at position 3 in glob `**/@test`
 
         hint: Characters can be escaped with a backslash
         "#);
@@ -603,22 +625,12 @@ mod tests {
 
     fn sdist_contents(source_dist_path: &Path) -> Vec<String> {
         let sdist_reader = BufReader::new(File::open(source_dist_path).unwrap());
-        let mut source_dist =
-            tokio_tar::Archive::new(SyncReader::new(GzDecoder::new(sdist_reader)));
+        let source_dist = TarArchive::new(AllowStdIo::new(GzDecoder::new(sdist_reader)).compat());
         let mut source_dist_contents = block_on(async {
-            let mut entries = source_dist.entries().unwrap();
-            let mut entries = Pin::new(&mut entries);
+            let mut members = source_dist.members();
             let mut contents = Vec::new();
-            while let Some(entry) = entries.next().await {
-                contents.push(
-                    entry
-                        .unwrap()
-                        .path()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .replace('\\', "/"),
-                );
+            while let Some(member) = members.next().await.unwrap() {
+                contents.push(member.metadata().path.replace('\\', "/"));
             }
             contents
         });
@@ -628,12 +640,12 @@ mod tests {
 
     fn unpack_sdist(source_dist_path: &Path, target: &Path) -> Result<(), Error> {
         let sdist_reader = BufReader::new(File::open(source_dist_path)?);
-        let mut source_dist =
-            tokio_tar::Archive::new(SyncReader::new(GzDecoder::new(sdist_reader)));
+        let source_dist = TarArchive::new(AllowStdIo::new(GzDecoder::new(sdist_reader)).compat());
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(source_dist.unpack(target))?;
+            .block_on(source_dist.extract_in(target, ExtractPolicy::default()))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -707,13 +719,33 @@ mod tests {
             .join("\n")
     }
 
-    /// Tests that builds are stable and include the right files and.
-    ///
-    /// Tests that both source tree -> source dist -> wheel and source tree -> wheel include the
-    /// right files. Also checks that the resulting archives are byte-by-byte identical
-    /// independent of the build path or platform, with the caveat that we cannot serialize an
-    /// executable bit on Window. This ensures reproducible builds and best-effort
-    /// platform-independent deterministic builds.
+    #[test_case(build_wheel, Compression::Deflate; "wheel")]
+    #[test_case(build_editable, Compression::Stored; "editable")]
+    fn editable_wheel_compression(
+        build: impl FnOnce(&Path, &Path, Option<&Path>, &str, bool) -> Result<WheelFilename, Error>,
+        compression: Compression,
+    ) -> Result<(), Error> {
+        let _preview = uv_preview::test::with_features(&[]);
+        let source = Path::new("../../test/packages/built-by-uv");
+        let dist = TempDir::new()?;
+
+        let filename = build(source, dist.path(), None, MOCK_UV_VERSION, false)?;
+        let archive = block_on(read_wheel(&dist.path().join(filename.to_string())));
+
+        assert!(!archive.file().entries().is_empty());
+        for entry in archive.file().entries() {
+            let expected = if entry.dir()? {
+                Compression::Stored
+            } else {
+                compression
+            };
+            assert_eq!(entry.compression(), expected);
+        }
+        Ok(())
+    }
+
+    /// Check that the source distribution and wheel are reproducible across platforms, and
+    /// that building the wheel directly or from the source distribution gives identical results.
     #[test]
     fn built_by_uv_building() {
         let _preview = uv_preview::test::with_features(&[]);
@@ -787,8 +819,10 @@ mod tests {
         );
         // Check that the source dist is reproducible across platforms.
         assert_snapshot!(
-            hex::encode(sha2::Sha256::digest(fs_err::read(&source_dist_path).unwrap())),
-            @"1d9ce1ce63195fbee07314c0b595ba9e063670da8d10c252c351b21e94e3f508"
+            hex::encode(sha2::Sha256::digest(
+                fs_err::read(&source_dist_path).unwrap()
+            )),
+            @"bc037b4272cc90e8b24cebcc8ba6ee7000409a1a22fb45bb40b60c6deeea1de5"
         );
         // Check both the files we report and the actual files
         assert_snapshot!(format_file_list(build.source_dist_list_files, src.path()), @"
@@ -844,7 +878,7 @@ mod tests {
         // Check that the wheel is reproducible across platforms.
         assert_snapshot!(
             hex::encode(sha2::Sha256::digest(fs_err::read(&wheel_path).unwrap())),
-            @"9e8d80fef76be79a7fe73a2ccac3bdd0132b10fdcff7271ca8b868c99061b8ce"
+            @"bc078876a822eeb12f7bf3f339dc1cb39c64c49cc15f56b1709876960101e96f"
         );
         assert_snapshot!(build.wheel_contents.join("\n"), @"
         built_by_uv-0.1.0.data/data/
@@ -896,7 +930,7 @@ mod tests {
         built_by_uv/arithmetic/pi.txt,sha256=-4HqoLoIrSKGf0JdTrM8BTTiIz8rq-MSCDL6LeF0iuU,8
         built_by_uv/cli.py,sha256=Jcm3PxSb8wTAN3dGm5vKEDQwCgoUXkoeggZeF34QyKM,44
         built_by_uv-0.1.0.dist-info/licenses/LICENSE-APACHE,sha256=QwcOLU5TJoTeUhuIXzhdCEEDDvorGiC6-3YTOl4TecE,11356
-        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT,sha256=F5Z0Cpu8QWyblXwXhrSo0b9WmYXQxd1LwLjVLJZwbiI,1077
+        built_by_uv-0.1.0.dist-info/licenses/LICENSE-MIT,sha256=HMRfDZkGYkyS2DT3iQx18fb8blIWdDqKJssIndDKcrM,1108
         built_by_uv-0.1.0.dist-info/licenses/third-party-licenses/PEP-401.txt,sha256=KN-KAx829G2saLjVmByc08RFFtIDWvHulqPyD0qEBZI,270
         built_by_uv-0.1.0.data/headers/built_by_uv.h,sha256=p5-HBunJ1dY-xd4dMn03PnRClmGyRosScIp8rT46kg4,144
         built_by_uv-0.1.0.data/scripts/whoami.sh,sha256=T2cmhuDFuX-dTkiSkuAmNyIzvv8AKopjnuTCcr9o-eE,20
@@ -938,7 +972,10 @@ mod tests {
         .unwrap();
         fs_err::write(
             src.path().join("license.txt"),
-            "Copy carefully.\nSincerely, the authors",
+            indoc! {"
+                Copy carefully.
+                Sincerely, the authors
+            "},
         )
         .unwrap();
 
@@ -1971,96 +2008,6 @@ mod tests {
     /// compatibility with older tools. The original file is preserved as pyproject.toml.orig.
     #[test]
     fn toml_1_1_backward_compatibility() {
-        let _preview = uv_preview::test::with_features(&[]);
-        let src = TempDir::new().unwrap();
-
-        // A `pyproject.toml` with a TOML 1.1 feature, trailing commas in inline tables.
-        let pyproject_toml = indoc! {r#"
-            [project]
-            name = "toml11-project"
-            version = "0.1.0"
-            description = "A test package using TOML 1.1 features"
-            requires-python = ">=3.12"
-            # TOML 1.1 feature: Trailing comma in inline table
-            authors = [
-                { name = "Ferris", email = "ferris@example.com", },
-                { name = "Platypus", email = "platypus@example.com", },
-            ]
-
-            [tool.foo]
-            when = 1969-06-20T20:17Z
-
-            [build-system]
-            requires = ["uv_build>=0.5.15,<0.6.0"]
-            build-backend = "uv_build"
-        "#};
-
-        fs_err::write(src.path().join("pyproject.toml"), pyproject_toml).unwrap();
-        fs_err::create_dir_all(src.path().join("src").join("toml11_project")).unwrap();
-        File::create(
-            src.path()
-                .join("src")
-                .join("toml11_project")
-                .join("__init__.py"),
-        )
-        .unwrap();
-
-        let dist = TempDir::new().unwrap();
-        let build = build(src.path(), dist.path()).unwrap();
-
-        // Check that both `pyproject.toml` and `pyproject.toml.orig` are in the sdist.
-        assert_snapshot!(build.source_dist_contents.join("\n"), @"
-        toml11_project-0.1.0/
-        toml11_project-0.1.0/PKG-INFO
-        toml11_project-0.1.0/pyproject.toml
-        toml11_project-0.1.0/pyproject.toml.orig
-        toml11_project-0.1.0/src
-        toml11_project-0.1.0/src/toml11_project
-        toml11_project-0.1.0/src/toml11_project/__init__.py
-        ");
-
-        // Extract the sdist to verify the contents of both files.
-        let source_dist_path = dist.path().join(build.source_dist_filename.to_string());
-        let sdist_tree = TempDir::new().unwrap();
-        unpack_sdist(&source_dist_path, sdist_tree.path()).unwrap();
-        let sdist_top_level_directory = sdist_tree.path().join(format!(
-            "{}-{}",
-            build.source_dist_filename.name.as_dist_info_name(),
-            build.source_dist_filename.version
-        ));
-        let pyproject_toml_content =
-            fs_err::read_to_string(sdist_top_level_directory.join("pyproject.toml")).unwrap();
-        let pyproject_toml_orig_content =
-            fs_err::read_to_string(sdist_top_level_directory.join("pyproject.toml.orig")).unwrap();
-
-        assert_eq!(pyproject_toml_orig_content, pyproject_toml);
-        assert_snapshot!(pyproject_toml_content, @r#"
-        [project]
-        name = "toml11-project"
-        version = "0.1.0"
-        description = "A test package using TOML 1.1 features"
-        requires-python = ">=3.12"
-
-        [[project.authors]]
-        name = "Ferris"
-        email = "ferris@example.com"
-
-        [[project.authors]]
-        name = "Platypus"
-        email = "platypus@example.com"
-
-        [tool.foo]
-        when = 1969-06-20T20:17:00Z
-
-        [build-system]
-        requires = ["uv_build>=0.5.15,<0.6.0"]
-        build-backend = "uv_build"
-        "#);
-    }
-
-    /// Test that TOML 1.1 features in pyproject.toml are rewritten by default.
-    #[test]
-    fn toml_1_1_backward_compatibility_auto_detection() {
         let _preview = uv_preview::test::with_features(&[]);
         let src = TempDir::new().unwrap();
 

@@ -1,278 +1,246 @@
 # Changelog
 
-<!-- prettier-ignore-start -->
+## 0.14.0
 
+Released on 2026-12-17.
 
-## 0.12.1
+As uv matures, we're increasingly focused on making its behavior consistent and predictable. Since we released [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0) in October, we've accumulated a number of changes that improve correctness, security, and reproducibility. With this release, we've also realized our long-standing goal of making uv's cache content-addressed, which provides significant space savings at scale.
 
-Released on 2026-07-31.
-
-### Enhancements
-
-- Add package-specific pre-release policies with `--prerelease-package` ([#20837](https://github.com/astral-sh/uv/pull/20837))
-- Support local HTML files as flat indexes ([#20802](https://github.com/astral-sh/uv/pull/20802))
-- Add Xonsh virtual environment activation scripts (`activate.xsh`) ([#19740](https://github.com/astral-sh/uv/pull/19740))
-- Preserve filesystem paths passed to `uv add --index` when updating `pyproject.toml` ([#20817](https://github.com/astral-sh/uv/pull/20817))
-
-### Preview features
-
-- Add automatic fixes to `uv check` with `--fix` ([#20793](https://github.com/astral-sh/uv/pull/20793))
-- Avoid rejecting unchanged metadata-free lockfiles when workspace dependencies share direct sources ([#20847](https://github.com/astral-sh/uv/pull/20847))
-- Honor direct URL constraints when validating metadata-free lockfiles ([#20796](https://github.com/astral-sh/uv/pull/20796))
-- Ignore malformed PEP 723 scripts discovered during project checks ([#20784](https://github.com/astral-sh/uv/pull/20784))
-- Use ty's native script exclusion in `uv check` ([#20742](https://github.com/astral-sh/uv/pull/20742))
-
-### Performance
-
-- Parse canonical uv lockfiles directly, with a fallback for other valid TOML syntax ([#20648](https://github.com/astral-sh/uv/pull/20648))
-- Accelerate SHA-256 hashing on non-Windows ARM64 platforms ([#20805](https://github.com/astral-sh/uv/pull/20805))
-
-### Bug fixes
-
-- Flush shell startup file updates before `uv tool update-shell` and `uv python update-shell` exit ([#20842](https://github.com/astral-sh/uv/pull/20842))
-- Make workspace-root dependency groups available to commands run from workspace members ([#20840](https://github.com/astral-sh/uv/pull/20840))
-- Resolve `--find-links` paths in requirements files relative to the containing file ([#20832](https://github.com/astral-sh/uv/pull/20832))
-- Respect configured indexes in `uv tool list --outdated` ([#20770](https://github.com/astral-sh/uv/pull/20770))
-
-### Documentation
-
-- Document Astral GPU indexes in the PyTorch guide ([#20785](https://github.com/astral-sh/uv/pull/20785))
-- Use consistent dependency-group argument descriptions throughout the CLI documentation ([#20823](https://github.com/astral-sh/uv/pull/20823))
-
-## 0.12.0
-
-Released on 2026-07-28.
-
-Since we released uv [0.11.0](https://github.com/astral-sh/uv/releases/tag/0.11.0) in March, we've accumulated changes that improve correctness, safety, and compatibility with specifications, but could break some workflows. This release contains those changes; many have been marked as breaking out of an abundance of caution.
-
-**We expect most users to be able to upgrade without making changes.**
-
-There are no breaking changes to the configuration of the [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/). If your `[build-system]` table includes an upper bound on `uv_build`, update it to allow `uv_build` 0.12, e.g., `uv_build>=0.11.32,<0.13`.
+As in previous releases, we've marked many of these changes as breaking out of an abundance of caution. **We expect most users to be able to upgrade without making changes.**
 
 ### Breaking changes
 
-- **Define build systems by default with `uv init`** ([#19197](https://github.com/astral-sh/uv/pull/19197))
+- **Use content-addressed caching by default** ([astral-sh/uv#23819](https://github.com/astral-sh/uv/pull/23819), [astral-sh/uv#23948](https://github.com/astral-sh/uv/pull/23948))
 
-  Projects created with `uv init` now declare a build system and are packaged by default. This was the default project layout all the way back in [v0.3](https://github.com/astral-sh/uv/releases/tag/0.3.0), but we found that the use of the `hatchling` build system was confusing to newcomers and consequently dropped use of a build system by default in [v0.4](https://github.com/astral-sh/uv/releases/tag/0.4.0). Since then, we've created our own build system (`uv_build`) with tight integration with uv and are excited to restore the default to a best-practice project layout.
+  Previously, uv cached separate copies of the same wheel when installed from different indexes. Now, uv stores a single copy based on the wheel's contents. On filesystems that support hardlinks, uv can also share identical files across wheels, which can significantly reduce disk usage.
 
-  Previously, `uv init example` created an unpackaged layout containing `main.py` and a `pyproject.toml` without a build system. The project could declare dependencies but was not itself installed into its virtual environment.
+  You don't need to clear your cache when upgrading. uv reuses existing entries as-is and only deduplicates newly cached wheels. You can still [share the cache](https://docs.astral.sh/uv/concepts/cache/#cache-versioning) with older versions of uv.
 
-  Now, `uv init example` defines a `[build-system]` using `uv_build`, places application source code in `src/example`, and includes a `[project.scripts]` entry named `example`. Defining a build system allows the project to be imported from tests or other code, installed as a dependency, and run as a command:
+  To ensure that a wheel's contents can be identified unambiguously, uv now rejects wheels containing multiple entries for the same output path, even if their contents are identical. On case-insensitive filesystems, this includes files whose names differ only in case.
 
-  ```console
-  $ uv init example
-  $ cd example
-  $ uv run example
-  Hello from example!
-  ```
+  You cannot opt out of this check while ZIP validation is enabled. If you publish an affected wheel, remove or rename the conflicting entries and rebuild it. If a dependency is affected, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version. To opt out temporarily, set `UV_INSECURE_NO_ZIP_VALIDATION=1`.
 
-  Existing projects are unaffected. Use [`uv init --no-package example`](https://docs.astral.sh/uv/concepts/projects/init/#creating-a-project-without-a-build-system) to create the previous unpackaged layout without a build system.
+  This stabilizes the `content-addressed-cache` preview feature.
 
-  See the [project creation documentation](https://docs.astral.sh/uv/concepts/projects/init/#applications) for more details.
+- **Use system certificates by default on macOS and Windows** ([astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
 
-  This stabilizes the `packaged-init` preview feature.
-- **Reject unsupported source distribution and wheel archive formats** ([#18927](https://github.com/astral-sh/uv/pull/18927))
+  Previously, uv used its bundled copy of Mozilla's root certificates by default on all platforms. On macOS and Windows, uv now uses the [system certificate store](https://docs.astral.sh/uv/concepts/authentication/certificates/#certificate-authority-stores) and benefits from the operating system's checks for revoked certificates.
 
-  [PEP 625](https://peps.python.org/pep-0625/) requires [source distributions](https://docs.astral.sh/uv/concepts/resolution/#source-distribution) to use `.tar.gz` archives. Previously, uv also accepted legacy formats such as `.tar.bz2` and `.tar.xz`. Those formats are now rejected, including when referenced by an existing lockfile. Legacy `.zip` source distributions remain supported for backwards compatibility.
+  This improves uv's default security posture, e.g., when we removed an eMudhra root certificate in [uv 0.13.4](https://github.com/astral-sh/uv/releases/tag/0.13.4), you had to upgrade uv to pick up the change. Now, if a certificate authority is compromised, uv can stop trusting it as soon as your system does, without waiting for a new uv release.
 
-  Wheels and other ZIP archives can no longer contain entries compressed with bzip2, LZMA, or XZ. Entries must use the stored, DEFLATE, or zstd compression methods.
+  We also expect this to improve uv's default behavior on corporate networks, especially on Windows. Some organizations require all HTTPS traffic to pass through a proxy that issues its own certificates. If your organization has installed the proxy's root certificate in the system store, you should now be able to download Python and install packages from PyPI without passing `--system-certs`.
 
-  Removing support for uncommon compression methods reduces uv's compression dependencies and the attack surface exposed when processing untrusted packages.
+  HTTPS requests may now fail if your system doesn't trust a root certificate in uv's bundle. To restore the previous behavior, pass `--tls-ca-store bundled` or set `UV_TLS_CA_STORE=bundled`. For scripts that also run on older versions of uv, set `UV_SYSTEM_CERTS=false`.
 
-  You cannot opt out of this behavior. If you depend on a legacy source distribution that uses an unsupported format, we recommend rebuilding it as a `.tar.gz` archive and regenerating any lockfile containing references to the legacy archive.
-- **Reject wheel files that could replace the Python interpreter** ([#20748](https://github.com/astral-sh/uv/pull/20748), [#20749](https://github.com/astral-sh/uv/pull/20749))
+  On Linux, uv still uses the bundled roots by default because minimal container images often lack system certificates. However, we are considering changing to the system CA store in the future. You can try that change today with `--preview-features system-certs-default`.
 
-  uv already rejected wheel entry points named `python`, but case variants such as `Python` were still accepted. On case-insensitive filesystems, including common macOS and Windows setups, these entry points could overwrite the virtual environment's interpreter.
+- **Enforce download size limits for package indexes** ([astral-sh/uv#23972](https://github.com/astral-sh/uv/pull/23972), [astral-sh/uv#23971](https://github.com/astral-sh/uv/pull/23971))
 
-  Wheels could also place interpreter files in their `.data/scripts` directory or in paths such as `.data/data/bin/python`, bypassing the entry-point check and replacing the interpreter during installation.
+  Previously, uv treated file sizes reported by package indexes as advisory. Now, uv uses the size advertised by the index or recorded in `uv.lock` as an upper limit for wheel and source distribution downloads. If an index underreports file sizes, dependency resolution or installation can fail.
 
-  uv now rejects case-insensitive variants of reserved interpreter names and wheel data files that would be installed over an interpreter. This includes names such as `Python`, `python.py`, and `Python.exe`, along with other reserved interpreter names and their versioned variants.
+  If you maintain an affected index, correct the advertised file sizes.
 
-  You cannot opt out of these checks. Rename conflicting entry points or wheel data files and rebuild the affected wheel.
-- **Prefer stable releases before falling back to pre-releases** ([#19993](https://github.com/astral-sh/uv/pull/19993))
+  If you use an affected index, you can opt out of the size limit by setting [`ignore-file-sizes = true`](https://docs.astral.sh/uv/concepts/indexes/#ignoring-incorrect-file-sizes) in its `[[tool.uv.index]]` entry in `pyproject.toml` or its `[[index]]` entry in `uv.toml`. Without this limit, an index can stall uv by sending data indefinitely. uv still verifies hashes, but it can only do so once the download finishes.
 
-  A dependency can introduce a [pre-release requirement](https://docs.astral.sh/uv/concepts/resolution/#pre-release-handling) after resolution starts. uv previously required each package's pre-release eligibility to be known before resolution began: the default `if-necessary-or-explicit` mode allowed them for direct requirements that explicitly requested a pre-release, or for packages that only published pre-releases.
+  With this setting enabled, uv omits sizes from that index when generating `pylock.toml`. Sizes already recorded in a `pylock.toml` file must still match exactly when installing from it.
 
-  This meant that a pre-release requirement discovered in a dependency's metadata, e.g., `example>=2.0.0b1`, would fail to resolve even when a compatible pre-release existed. To resolve it, you had to add that dependency as a direct requirement or allow pre-releases across your entire dependency graph.
+- **Honor build policy environment variables in `uv pip`** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794))
 
-  The default mode is now `if-necessary`. uv tries stable candidates first and falls back to pre-releases when no stable candidate satisfies the active constraints. Like pip, uv now supports [pre-release requirements discovered transitively](https://docs.astral.sh/uv/pip/compatibility/#pre-release-compatibility), but can select different versions than previous uv releases when both stable and pre-release candidates are available.
+  Previously, `uv pip install`, `uv pip sync`, and `uv pip compile` ignored `UV_NO_BUILD` and `UV_NO_BINARY` and their per-package counterparts, `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`. Now, these commands honor the same environment variables as `uv sync` and `uv run`.
 
-  You can opt out of automatic pre-release selection with `--prerelease disallow`. Alternatively, `--prerelease allow` considers pre-releases without first preferring stable releases, and `--prerelease explicit` only allows them for direct requirements that mention a pre-release.
+  This lets you enforce a build policy in CI even when another tool invokes `uv pip`. For example, jobs with `UV_NO_BUILD=1` will now fail if uv needs to build a source distribution, and jobs with `UV_NO_BINARY=1` will now fail when a dependency is only available as a wheel. Note that uv can still build local editable requirements with `UV_NO_BUILD=1`.
 
-  The old `if-necessary-or-explicit` mode distinguished between explicitly requested pre-releases and packages with no stable releases. That distinction is unnecessary now that `if-necessary` handles both cases, including transitive requirements. The old name remains available as an alias but is deprecated and will be removed in a future release.
-- **Respect `--require-hashes` directives in `requirements.txt`** ([#19336](https://github.com/astral-sh/uv/pull/19336))
+  You can opt out of the restrictions with `--only-binary :none:` to allow source builds or `--no-binary :none:` to allow prebuilt wheels.
 
-  Previously, `uv pip install` and `uv pip sync` warned about `--require-hashes` inside a `requirements.txt` file but still installed dependencies without checking their hashes. Now, the directive enables hash-checking mode, just as if `--require-hashes` had been passed on the command line.
+  To enforce the same policy in scripts that also run on older versions of uv, use `--only-binary :all:` to disable source builds or `--no-binary :all:` to disable prebuilt wheels. Pass package names in place of `:all:` to restrict specific packages.
 
-  For example, this requirements file is no longer accepted because the requirement is neither pinned nor hashed:
+- **Combine per-package build restrictions** ([astral-sh/uv#23794](https://github.com/astral-sh/uv/pull/23794), [astral-sh/uv#24025](https://github.com/astral-sh/uv/pull/24025))
 
-  ```text
-  --require-hashes
-  anyio
-  ```
+  Previously, `--no-build-package` and `--no-binary-package` replaced the package lists from `UV_NO_BUILD_PACKAGE` and `UV_NO_BINARY_PACKAGE`, respectively.
 
-  You cannot opt out while the directive is present. Pin every requirement with `==` and provide its hash, or remove `--require-hashes` if hash checking is not intended.
-- **Reject MD5-only hashes in hash-checking mode** ([#20758](https://github.com/astral-sh/uv/pull/20758))
+  Now, uv combines package names from the command line, environment, and configuration files. For example, with `UV_NO_BINARY_PACKAGE=numpy`, passing `--no-binary-package scipy` to `uv sync` or `--no-binary scipy` to `uv pip install` requires source distributions for both `numpy` and `scipy`.
 
-  Previously, `uv pip install --require-hashes` and `uv pip sync --require-hashes` accepted requirements whose only available digest used MD5. MD5 is not collision-resistant, so relying on it undermined installations that require hash verification and differed from pip's behavior.
+  You can opt out of extending a list by passing `:none:` before the package names, e.g., `--no-binary-package :none:,scipy` would only require a source distribution for `scipy` regardless of other entries in the list. This clears the list from the environment, configuration files, and earlier uses of the same flag.
 
-  Hash-checking mode now requires at least one secure digest for every requirement. For example, the following requirement is rejected unless a secure hash, such as SHA-256, is also supplied:
+- **Require `--refresh` to downgrade a lockfile revision** ([astral-sh/uv#23607](https://github.com/astral-sh/uv/pull/23607))
 
-  ```text
-  anyio==4.0.0 --hash=md5:420d85e19168705cdf0223621b18831a
-  ```
+  The `version` and `revision` fields at the top of `uv.lock` describe the [lockfile format](https://docs.astral.sh/uv/concepts/resolution/#lockfile-versioning). uv increments the `revision` for backwards-compatible changes to the format. For example, when uv began recording upload times for wheels and source distributions, the `revision` increased from `1` to `2` while the `version` remained at `1`.
 
-  A secure hash can be supplied directly on the requirement or in a matching constraints file. Ordinary hash verification without `--require-hashes` continues to support MD5.
+  Older versions of uv can read newer revisions of a lockfile format they support by ignoring fields they do not recognize. Previously, an older version of uv could silently discard those fields when rewriting the lockfile. Now, uv refuses to update a project or script lockfile if doing so would lower its revision.
 
-  You cannot opt out while hash checking is required. Regenerate affected hashes with SHA-256 or another supported secure hash.
-- **Reject invalid `pylock.toml` files and artifacts** ([#20402](https://github.com/astral-sh/uv/pull/20402), [#20440](https://github.com/astral-sh/uv/pull/20440), [#20443](https://github.com/astral-sh/uv/pull/20443))
+  If you encounter this error, we recommend upgrading uv to a version that supports the newer revision and using a consistent version of uv across your team and CI.
 
-  uv now validates additional requirements from the [`pylock.toml` specification](https://packaging.python.org/en/latest/specifications/pylock-toml/):
+  You can opt out of this behavior by passing `--refresh`, e.g., `uv lock --refresh`. However, the next time a newer version of uv writes the lockfile, it will raise the revision again.
 
-  - The `packages` array must be present. Previously, uv interpreted a missing array as an empty lockfile, so `uv pip sync` could uninstall an environment instead of rejecting malformed input. An explicitly empty `packages = []` array remains valid.
-  - Lockfile filenames must be `pylock.toml` or a single-name variant such as `pylock.dev.toml`. Names such as `pylock..toml` and `pylock.foo.bar.toml` are rejected.
-  - If a wheel, source distribution, or other artifact declares a `size`, the downloaded or cached artifact must match. Previously, an incorrect size was accepted when the hash was correct. Sizes reported by package indexes remain advisory.
+- **Require script lockfiles with `UV_LOCKED` and `UV_FROZEN`** ([astral-sh/uv#23795](https://github.com/astral-sh/uv/pull/23795), [astral-sh/uv#23797](https://github.com/astral-sh/uv/pull/23797))
 
-  You cannot opt out of these checks. Regenerate malformed lockfiles, rename invalid filenames, and either correct or remove an incorrect optional `size` value.
-- **Honor explicit certificate overrides even when no certificates can be loaded** ([#20741](https://github.com/astral-sh/uv/pull/20741), [#20767](https://github.com/astral-sh/uv/pull/20767))
+  Scripts with inline metadata use their own lockfiles, even when run inside a project.
 
-  Previously, uv ignored [`SSL_CERT_FILE` or `SSL_CERT_DIR`](https://docs.astral.sh/uv/concepts/authentication/certificates/#custom-certificates) values that pointed to missing or inaccessible paths, empty files or directories, or sources without valid certificates. Instead, it fell back to its default trust roots, potentially allowing HTTPS connections that the configured override was intended to reject.
+  Previously, if you set `UV_LOCKED=1` or `UV_FROZEN=1` and ran a script with inline metadata but no lockfile, `uv run` warned and ran the script anyway. Now, uv fails before running the script, matching the behavior of providing `--locked` and `--frozen` directly.
 
-  Now, any non-empty `SSL_CERT_FILE` or `SSL_CERT_DIR` value replaces uv's default certificate roots, even when no valid certificates can be loaded. In that case, HTTPS requests fail because no certificates are trusted. This applies to package downloads and remote scripts, including GitHub Gists.
+  To [lock a script](https://docs.astral.sh/uv/guides/scripts/#locking-dependencies), run `uv lock --script example.py`. If you run the script in CI, commit `example.py.lock` alongside `example.py`.
 
-  Fix or unset the certificate override. Unsetting it restores the default trust store; empty environment-variable values continue to be ignored.
-- **Support pip-compatible `--cert` handling in `uv pip`** ([#20418](https://github.com/astral-sh/uv/pull/20418))
+  You can opt out of this behavior by passing `--no-locked` to override `UV_LOCKED` or `--no-frozen` to override `UV_FROZEN`.
 
-  The `uv pip` interface now accepts [`--cert <path>`](https://docs.astral.sh/uv/concepts/authentication/certificates/#custom-certificates), e.g.:
+- **Reject invalid `exclude-newer` values in `pyproject.toml`** ([astral-sh/uv#23469](https://github.com/astral-sh/uv/pull/23469))
 
-  ```console
-  $ uv pip install --cert ./company-ca.pem example
-  ```
+  Previously, an invalid `exclude-newer` or `exclude-newer-package` value in `pyproject.toml` caused uv to warn and ignore the file's uv settings. As a result, uv could resolve dependencies without the intended cutoff. Now, uv exits with an error.
 
-  As in pip, the provided PEM bundle replaces all other certificate sources for that invocation, including system certificates and `SSL_CERT_FILE` or `SSL_CERT_DIR`. This change has no effect unless you pass `--cert`. Include the necessary certificate authorities in the bundle.
+  You cannot opt out of this behavior. Correct the invalid value, e.g., replace `exclude-newer = "7 dayz"` with [`exclude-newer = "7 days"`](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns).
 
-  `--cert` is only supported by `uv pip` commands; other uv commands continue to use their existing certificate configuration.
-- **Discover projects relative to the script passed to `uv run`** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+- **Honor conditional index pins when locking workspaces** ([astral-sh/uv#23937](https://github.com/astral-sh/uv/pull/23937))
 
-  Previously, `uv run project/script.py` discovered its project from the current directory, even when the script belonged to another project. uv now starts project and workspace discovery from the script's directory instead.
+  Previously, when a workspace requested the same package with and without a [conditional index pin](https://docs.astral.sh/uv/concepts/projects/dependencies/#multiple-sources), uv could lock it from the wrong index for some environments. Now, uv honors the pin only in environments where its condition is met.
 
-  For example, running `uv run other-project/script.py` now uses `other-project` and its dependencies. This fixes scripts that previously failed because their own dependencies were not installed, but can select a different environment than before.
+  For example, if a project depends on `torch` and a dependency group pins `torch` to a CPU index on Linux, uv can lock the CPU build on Linux and use the default index elsewhere.
 
-  You can opt out of script-relative discovery by selecting a project explicitly, e.g., `uv run --project . other-project/script.py`.
+  You cannot opt out of this behavior.
 
-  This stabilizes the `target-workspace-discovery` preview feature.
-- **Require `--force` before clearing a directory that is not a virtual environment** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+- **Remove the deprecated `native-tls` options** ([astral-sh/uv#23800](https://github.com/astral-sh/uv/pull/23800), [astral-sh/uv#23655](https://github.com/astral-sh/uv/pull/23655))
 
-  `uv venv --clear` previously removed any existing target directory, even if it was not a virtual environment. uv emitted a warning but still deleted the directory and its contents. Now, uv refuses to clear directories that do not contain a virtual environment.
+  Previously, uv accepted `native-tls` as an alias for `system-certs`. The `native-tls` options have been deprecated since [uv 0.11.0](https://github.com/astral-sh/uv/releases/tag/0.11.0). Now, uv rejects `--native-tls` and `--no-native-tls`, ignores `UV_NATIVE_TLS`, and no longer recognizes the `native-tls` setting.
 
-  You can opt out of this safety check by explicitly passing `--force`, e.g., `uv venv --clear --force ./not-a-virtualenv`.
+  Replace `--native-tls` with `--tls-ca-store system` and `--no-native-tls` with `--tls-ca-store bundled`. Use the same values for the `UV_TLS_CA_STORE` environment variable and the `tls-ca-store` setting in configuration files.
 
-  This stabilizes the `venv-safe-clear` preview feature.
-- **Reject `--project` when initializing a project** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+  While we recommend using `tls-ca-store`, you may want to use `--system-certs` and `--no-system-certs`, `UV_SYSTEM_CERTS`, or the `system-certs` setting for compatibility with versions before [uv 0.13.17](https://github.com/astral-sh/uv/releases/tag/0.13.17).
 
-  `--project` selects an existing project, so it is not meaningful when initializing a new one. Previously, `uv init --project example` warned and initialized `example` anyway; if a positional path was also provided, `--project` was ignored.
+- **Require a valid cache tag before cleaning or pruning** ([astral-sh/uv#23609](https://github.com/astral-sh/uv/pull/23609), [astral-sh/uv#23944](https://github.com/astral-sh/uv/pull/23944))
 
-  This usage is now an error. Use `uv init example` to initialize a project at the requested path, or `uv init --directory example` to change the working directory first.
+  Previously, if you accidentally set [`UV_CACHE_DIR`](https://docs.astral.sh/uv/concepts/cache/#cache-directory) to a directory containing unrelated files, `uv cache clean` or `uv cache prune` could delete files in that directory. Now, both commands check for a valid `CACHEDIR.TAG` file before removing files from a nonempty directory.
 
-  This stabilizes the `init-project-flag` preview feature.
-- **Reject missing or invalid `--project` paths** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+  You can opt out of this behavior by passing `--force`, e.g., `uv cache clean --force`. First, check the target directory with `uv cache dir` and ensure the cache is not in use.
 
-  uv previously warned when `--project` referred to a missing directory or a file other than `pyproject.toml`, but then attempted to continue. This could produce confusing errors later or run against an unintended project.
+- **Reject invalid console and GUI script names in wheels** ([astral-sh/uv#23558](https://github.com/astral-sh/uv/pull/23558))
 
-  Now, `uv run --project missing python` fails immediately instead of continuing. You cannot opt out of this behavior. Create the directory first or select an existing project. Passing `--project path/to/pyproject.toml` remains supported and selects the file's parent directory.
+  Previously, uv could install wheels with console or GUI script names that PyPI rejects, such as `foo+bar`. Now, uv checks script names when installing wheels and `uv_build` checks them when building wheels. Script names can contain only letters, numbers, `.`, `-`, and `_`. Names consisting entirely of periods are invalid.
 
-  This stabilizes the `project-directory-must-exist` preview feature.
-- **Skip distributions with non-normalized filenames when publishing** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+  You cannot opt out of these checks. Rename the affected scripts, e.g., from `foo+bar` to `foo-bar`, and rebuild the wheel. If the wheel comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
-  Distribution filenames must use [normalized package names](https://packaging.python.org/en/latest/specifications/name-normalization/) and versions. For example, a wheel for version `1.01.0` should be named `example-1.1.0-py3-none-any.whl`, not `example-1.01.0-py3-none-any.whl`.
+- **Resolve `uv_build` separately for projects that require an older backend** ([astral-sh/uv#24006](https://github.com/astral-sh/uv/pull/24006))
 
-  Previously, `uv publish` warned about non-normalized filenames but still attempted to upload them. It now skips the affected wheels and source distributions instead.
+  Previously, uv could use its [bundled build backend](https://docs.astral.sh/uv/concepts/build-backend/#bundled-build-backend) for projects that required an older, compatible version of `uv_build`. With the new script name checks, uv may need to download an older backend for projects that require `uv_build<0.14`, which can cause offline builds to fail.
 
-  You cannot opt out of this behavior. Rebuild distributions with normalized filenames before publishing.
+  To use the bundled backend, update your `[build-system]` table to allow `uv_build` 0.14, e.g., `uv_build>=0.14.0,<0.15`.
 
-  This stabilizes the `publish-require-normalized` preview feature.
-- **Classify Conda environments named `base` and `root` by their paths** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+- **Write `REQUESTED` only for direct requirements** ([astral-sh/uv#23876](https://github.com/astral-sh/uv/pull/23876), [astral-sh/uv#23877](https://github.com/astral-sh/uv/pull/23877), [astral-sh/uv#23878](https://github.com/astral-sh/uv/pull/23878), [astral-sh/uv#23879](https://github.com/astral-sh/uv/pull/23879), [astral-sh/uv#23880](https://github.com/astral-sh/uv/pull/23880))
 
-  Conda environments named `base` or `root` were previously assumed to be the base Conda environment, even when they were ordinary child environments. uv now recognizes child Conda environments named `base` or `root` based on their paths, as it already does for other names.
+  Previously, uv wrote a `REQUESTED` file to the `.dist-info` directory of every package it installed. Now, uv only writes this file for direct requirements. For example, in a fresh environment, `uv pip install requests` marks `requests` but leaves its dependency `urllib3` unmarked.
 
-  You can opt out of automatic interpreter selection by requesting an interpreter explicitly with `--python /path/to/python`.
+  When installing from a `requirements.txt` file, uv treats each applicable requirement as a direct requirement.
 
-  This stabilizes the `special-conda-env-names` preview feature.
-- **Reject broken `.venv` symlinks during environment discovery** ([#20433](https://github.com/astral-sh/uv/pull/20433))
+  If an installed package becomes a direct requirement, uv adds the `REQUESTED` file without reinstalling the package. During an exact install, uv also removes the file from packages that are now only transitive dependencies.
 
-  Previously, uv could ignore a broken `.venv` symlink and continue searching parent directories for another virtual environment. As a result, commands such as `uv pip install` could unexpectedly modify an unrelated ancestor environment.
+  You cannot opt back into marking every package. You can disable writing `REQUESTED` files entirely (and other installer metadata) by setting [`UV_NO_INSTALLER_METADATA=1`](https://docs.astral.sh/uv/reference/environment/#uv_no_installer_metadata).
 
-  uv now stops at a broken `.venv` symlink and reports its exact path. Errors encountered while reading virtual environment metadata, including permission failures, are also reported immediately instead of being ignored.
+- **Remove the deprecated global `--isolated` flag** ([astral-sh/uv#23805](https://github.com/astral-sh/uv/pull/23805))
 
-  You cannot opt out of this behavior. Repair or remove the broken `.venv` symlink and correct any permissions that prevent uv from inspecting the environment.
-- **Reinstall matching installed Python patch versions instead of upgrading implicitly** ([#20659](https://github.com/astral-sh/uv/pull/20659))
+  Previously, `uv --isolated pip install requests` skipped configuration discovery. Now, uv rejects the global `--isolated` flag, which has been deprecated since [uv 0.2.32](https://github.com/astral-sh/uv/releases/tag/0.2.32).
 
-  Before [Python upgrades](https://docs.astral.sh/uv/guides/install-python/#upgrading-python-versions) were supported, `uv python install 3.12 --reinstall` doubled as a way to install the latest Python 3.12 patch release. Now that `--upgrade` is available, `--reinstall` reinstalls the matching patch releases that are already present.
+  You can still use `uv run --isolated` or set `UV_ISOLATED=1` to run a command in a fresh virtual environment without creating or updating the project lockfile.
 
-  For example, if Python 3.12.6 and 3.12.7 are installed, `uv python install 3.12 --reinstall` reinstalls both versions instead of installing the latest available 3.12 release.
+  To [skip configuration discovery](https://docs.astral.sh/uv/concepts/configuration-files/), use `--no-config`, e.g., `uv --no-config pip install requests`.
 
-  You can recover the previous upgrade behavior with `uv python install 3.12 --upgrade`. Combine `--upgrade --reinstall` to reinstall only the latest patch.
-- **Require `--upgrade-group` to name an existing dependency group** ([#18957](https://github.com/astral-sh/uv/pull/18957))
+- **Remove the legacy tar backend** ([astral-sh/uv#23375](https://github.com/astral-sh/uv/pull/23375))
 
-  Previously, `uv lock --upgrade-group docs` silently succeeded even if no `docs` [dependency group](https://docs.astral.sh/uv/concepts/projects/dependencies/#dependency-groups) existed. uv now validates the requested group against the project, its workspace members, and workspace-level dependency groups.
+  Previously, you could set `UV_LEGACY_TAR_BACKEND=1` to use [`astral-tokio-tar`](https://github.com/astral-sh/tokio-tar) instead of [`tar-codec`](https://github.com/astral-sh/astral-codec/tree/main/crates/tar-codec), the default since [uv 0.13.0](https://github.com/astral-sh/uv/releases/tag/0.13.0). Now, uv ignores `UV_LEGACY_TAR_BACKEND` and always uses `tar-codec`, which applies stricter validation when reading archives.
 
-  You cannot opt out of this behavior. Correct the group name or add it to `[dependency-groups]`. Legacy `tool.uv.dev-dependencies` still satisfies `--upgrade-group dev`.
-- **Resolve relative indexes and find-links against `--directory`** ([#20740](https://github.com/astral-sh/uv/pull/20740))
+  You can no longer opt out of using `tar-codec`. If uv rejects a source distribution that worked with the legacy backend, please [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
-  The `--directory` option changes the directory in which uv operates. Previously, relative index and find-links paths supplied on the command line were still resolved against the original working directory.
+- **Resolve relative publish check paths against `--directory`** ([astral-sh/uv#23943](https://github.com/astral-sh/uv/pull/23943))
 
-  uv now resolves `--index`, `--default-index`, `--index-url`, `--extra-index-url`, and `--find-links` relative to the directory selected by `--directory`. For example:
+  Previously, `uv publish` resolved relative local index paths from `--check-url` and `UV_PUBLISH_CHECK_URL` against the original working directory. Now, uv resolves them against the directory selected by `--directory`. This is consistent with the way relative paths are resolved throughout uv.
 
-  ```console
-  $ uv add --directory project --index ./packages example
-  ```
+  For example, `uv publish --directory work --check-url ./simple` previously checked `./simple` and now checks `work/simple`.
 
-  This now uses `project/packages` instead of `./packages` in the original working directory. Absolute paths and indexes loaded from configuration files are unaffected.
+  To keep checking the same index across uv versions, pass its absolute path via `--check-url` or `UV_PUBLISH_CHECK_URL`.
 
-  To preserve the previous target, pass an absolute path or adjust the relative path, e.g., `--index ../packages`.
-- **Preserve absolute paths provided to `uv add`** ([#18402](https://github.com/astral-sh/uv/pull/18402))
+- **Reject invalid dependency and Python version specifiers** ([astral-sh/uv#23678](https://github.com/astral-sh/uv/pull/23678))
 
-  `uv add` previously converted every local dependency into a project-relative path, even when the original request used an absolute path or a literal `file://` URL. It now preserves the form of the request in `pyproject.toml` and `uv.lock`:
+  Previously, uv repaired some invalid specifiers in package metadata. For example, uv interpreted `torch (>=1.9.*)` in `Requires-Dist` as `torch>=1.9` and `>=3.9.*` in `Requires-Python` as `>=3.9`.
 
-  ```console
-  $ uv add ../library             # remains relative
-  $ uv add /projects/library      # remains absolute
-  ```
+  Like [pip 24.1](https://pip.pypa.io/en/stable/news/#v24-1b1), uv now skips distributions with invalid `Requires-Dist` specifiers during resolution. uv also skips distributions with invalid `Requires-Python` specifiers. As a result, a pinned version that uv previously installed may now be unavailable.
 
-  Absolute paths make a project less portable. Use a relative path to avoid recording an absolute path. URLs containing expanded variables retain their existing relative-path behavior.
-- **Remove older PyPy distributions that are only available as bzip2 archives** ([#20423](https://github.com/astral-sh/uv/pull/20423))
+  You cannot opt out of this behavior. If your pin is affected, update it to a version with valid metadata or relax the pin so uv can select another version.
 
-  Older PyPy patch releases that are only distributed as `.tar.bz2` archives are no longer available through `uv python install`. These releases require unsupported bzip2 archives.
+- **Limit nesting in environment markers** ([astral-sh/uv#23654](https://github.com/astral-sh/uv/pull/23654))
 
-  The latest PyPy release for each supported Python minor version is available as a gzip-compressed archive and remains supported. For example, `uv python list 3.10 --all-versions` still includes the latest PyPy 3.10 release, but older bzip2-only patch releases are omitted.
+  Previously, deeply nested parentheses in a PEP 508 environment marker could cause uv to overflow the stack and crash. Now, uv rejects markers with more than 32 levels of nested parentheses. This limit does not apply to the number of conditions joined by `and` or `or`.
 
-  You cannot opt out of this behavior. Request a newer PyPy patch release instead.
-- **Omit excluded-package comments when annotations are disabled** ([#20085](https://github.com/astral-sh/uv/pull/20085))
+  You cannot opt out of this behavior. Remove redundant parentheses from the marker. If the marker comes from a dependency, please report it to the package maintainer and [open an issue](https://github.com/astral-sh/uv/issues/new?template=1_bug_report.yaml) with the package name and version.
 
-  `uv pip compile --no-annotate` suppresses comments describing the generated requirements file. Previously, a footer listing packages excluded with `--unsafe-package` was still included, even though annotations were disabled. That footer is now omitted.
+- **Limit nesting in dependency group includes** ([astral-sh/uv#23679](https://github.com/astral-sh/uv/pull/23679))
 
-  You can recover the footer by removing `--no-annotate`.
+  Previously, a long chain of [`include-group`](https://docs.astral.sh/uv/concepts/projects/dependencies/#nesting-groups) entries in `[dependency-groups]` could cause uv to overflow the stack. Now, uv limits nesting to 32 levels. A group can still include more than 32 other groups directly.
 
-### Stabilizations
+  You cannot opt out of this behavior. To shorten the chain, replace an `include-group` entry with the requirements and includes from the referenced group.
 
-- **TOML 1.0-compatible source distributions** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+- **Remove the deprecated `--virtual` flag from `uv init`** ([astral-sh/uv#23804](https://github.com/astral-sh/uv/pull/23804))
 
-  `uv_build` now writes a TOML 1.0-compatible `pyproject.toml` when building source distributions, allowing older Python build frontends to consume projects that use newer TOML syntax. The original project file remains available in the archive as `pyproject.toml.orig`.
+  Previously, `uv init --virtual example` created a project without a build system. Now, `uv init` rejects the `--virtual` flag, which has been deprecated since [uv 0.4.0](https://github.com/astral-sh/uv/releases/tag/0.4.0).
 
-  This stabilizes the `toml-backwards-compatibility` preview feature.
-- **Automatic open-file limit adjustment on Unix** ([#20225](https://github.com/astral-sh/uv/pull/20225))
+  Use [`uv init --no-package`](https://docs.astral.sh/uv/concepts/projects/init/#creating-a-project-without-a-build-system) instead.
 
-  On Linux and macOS, uv now attempts to raise the soft open-file limit at startup toward the hard limit, capped at 1,048,576 descriptors. The new limit also applies to subprocesses and reduces failures caused by running out of file descriptors. If the limit cannot be raised, uv continues running with the existing limit.
+- **Remove the deprecated `--system` and `--no-system` flags from `uv venv`** ([astral-sh/uv#23815](https://github.com/astral-sh/uv/pull/23815))
 
-  This stabilizes the `adjust-ulimit` preview feature.
+  Previously, `uv venv` accepted `--system` and `--no-system` but warned that they had no effect. Now, `uv venv` rejects both flags, which have been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
 
-### Preview features
+  Remove these flags from `uv venv` invocations.
 
-- Allow `uv upgrade` to target multiple packages, upgrade all production dependencies, and exclude selected dependencies ([#20338](https://github.com/astral-sh/uv/pull/20338))
+- **Remove the deprecated `--python-fetch` option** ([astral-sh/uv#23806](https://github.com/astral-sh/uv/pull/23806))
+
+  Previously, uv accepted `--python-fetch` but ignored its value. Now, uv rejects `--python-fetch`, which has been deprecated since [uv 0.2.35](https://github.com/astral-sh/uv/releases/tag/0.2.35).
+
+  Remove `--python-fetch` and its value. To [disable automatic Python downloads](https://docs.astral.sh/uv/concepts/python-versions/#disabling-automatic-python-downloads), set `UV_PYTHON_DOWNLOADS=manual`. To disable all Python downloads, pass `--no-python-downloads` or set `UV_PYTHON_DOWNLOADS=never`.
+
+### Deprecations
+
+- **Deprecate dates and datetimes without a UTC offset in `exclude-newer` configuration** ([astral-sh/uv#23892](https://github.com/astral-sh/uv/pull/23892))
+
+  Previously, uv interpreted dates and datetimes without a UTC offset in [`exclude-newer`](https://docs.astral.sh/uv/concepts/resolution/#reproducible-resolutions) and `exclude-newer-package` using the system time zone. Now, uv warns about these values in configuration files because the same configuration can produce different cutoffs across time zones. Pass `--preview-features local-date-exclude-newer` to turn the warning into an error.
+
+  Dates passed on the command line or through `UV_EXCLUDE_NEWER` are unaffected and can continue to use localized times.
+
+  To keep the same cutoff, use the timestamp suggested in the warning. A future version of uv will error on these ambiguous values.
+
+- **Deprecate `UV_SYSTEM_PYTHON` in favor of `UV_PIP_SYSTEM_PYTHON`** ([astral-sh/uv#23810](https://github.com/astral-sh/uv/pull/23810), [astral-sh/uv#23917](https://github.com/astral-sh/uv/pull/23917))
+
+  Previously, uv used `UV_SYSTEM_PYTHON` to select the system Python environment for `uv pip` commands and `uv python find` without `--script`. We've renamed the variable to `UV_PIP_SYSTEM_PYTHON`. uv now warns when it uses `UV_SYSTEM_PYTHON`.
+
+  Replace `UV_SYSTEM_PYTHON` with [`UV_PIP_SYSTEM_PYTHON`](https://docs.astral.sh/uv/reference/environment/#uv_pip_system_python). To support older versions of uv, you can set both variables to the same value without triggering a deprecation warning. A future version of uv will ignore `UV_SYSTEM_PYTHON`.
+
+### Enhancements
+
+- Stop streaming and resumable `pylock.toml` downloads as soon as they exceed the locked size ([astral-sh/uv#23961](https://github.com/astral-sh/uv/pull/23961), [astral-sh/uv#23964](https://github.com/astral-sh/uv/pull/23964))
+- Suggest recovery steps when the selected system certificate store is unavailable ([astral-sh/uv#23656](https://github.com/astral-sh/uv/pull/23656))
+- Show human-readable byte counts in `pylock.toml` size mismatch errors ([astral-sh/uv#23960](https://github.com/astral-sh/uv/pull/23960))
+
+### Performance
+
+- Avoid downloading or building unnamed requirements excluded by their environment markers ([astral-sh/uv#23967](https://github.com/astral-sh/uv/pull/23967))
+- Avoid redundant hardlinks when reusing a cached wheel archive ([astral-sh/uv#24015](https://github.com/astral-sh/uv/pull/24015))
+- Speed up installation of wheels with many files in their `.data` directory ([astral-sh/uv#24012](https://github.com/astral-sh/uv/pull/24012))
+- Speed up validation of wheel `RECORD` entries ([astral-sh/uv#24011](https://github.com/astral-sh/uv/pull/24011))
+- Speed up wheel extraction by reusing buffers across ZIP entries ([astral-sh/uv#24013](https://github.com/astral-sh/uv/pull/24013), [astral-sh/uv#24016](https://github.com/astral-sh/uv/pull/24016))
 
 ### Bug fixes
 
-- Include extras activated by dependency groups when evaluating conflicts ([#20237](https://github.com/astral-sh/uv/pull/20237))
+- Avoid reusing a cached wheel archive if a partial cache restore left it without a `RECORD` file ([astral-sh/uv#24005](https://github.com/astral-sh/uv/pull/24005))
+- Avoid spurious warnings in `uv build` for compatible `uv_build` version ranges ([astral-sh/uv#24003](https://github.com/astral-sh/uv/pull/24003))
+- Emit `--only-binary :all:` before per-package `--no-binary` exceptions in `uv pip compile --emit-build-options` ([astral-sh/uv#24009](https://github.com/astral-sh/uv/pull/24009))
+- Evaluate markers correctly when `platform_release` is unknown for a targeted macOS environment ([astral-sh/uv#23965](https://github.com/astral-sh/uv/pull/23965))
+- Fall back to GitHub when a managed CPython download from the default Astral mirror is interrupted ([astral-sh/uv#23975](https://github.com/astral-sh/uv/pull/23975))
+- Preserve executable permissions when caching wheels with otherwise identical contents ([astral-sh/uv#24014](https://github.com/astral-sh/uv/pull/24014))
+- Prevent wheel metadata from corrupting the shared file cache on case-insensitive filesystems ([astral-sh/uv#24010](https://github.com/astral-sh/uv/pull/24010))
+- Retry timeouts while streaming wheel metadata ([astral-sh/uv#23992](https://github.com/astral-sh/uv/pull/23992))
+- Use exit code `1` consistently when the system certificate store has no usable roots or index credentials are malformed ([astral-sh/uv#23997](https://github.com/astral-sh/uv/pull/23997))
+
+## 0.13.x
+
+See [changelogs/0.13.x](./changelogs/0.13.x.md)
+
+## 0.12.x
+
+See [changelogs/0.12.x](./changelogs/0.12.x.md)
 
 ## 0.11.x
 
@@ -317,6 +285,3 @@ See [changelogs/0.2.x](./changelogs/0.2.x.md)
 ## 0.1.x
 
 See [changelogs/0.1.x](./changelogs/0.1.x.md)
-
-<!-- prettier-ignore-end -->
-

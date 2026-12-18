@@ -50,34 +50,6 @@ pub enum Operator {
 }
 
 impl Operator {
-    /// Negates this operator, if a negation exists, so that it has the
-    /// opposite meaning.
-    ///
-    /// This returns a negated operator in every case except for the `~=`
-    /// operator. In that case, `None` is returned and callers may need to
-    /// handle its negation at a higher level. (For example, if it's negated
-    /// in the context of a marker expression, then the "compatible" version
-    /// constraint can be split into its component parts and turned into a
-    /// disjunction of the negation of each of those parts.)
-    ///
-    /// Note that this routine is not reversible in all cases. For example
-    /// `Operator::ExactEqual` negates to `Operator::NotEqual`, and
-    /// `Operator::NotEqual` in turn negates to `Operator::Equal`.
-    pub fn negate(self) -> Option<Self> {
-        Some(match self {
-            Self::Equal => Self::NotEqual,
-            Self::EqualStar => Self::NotEqualStar,
-            Self::ExactEqual => Self::NotEqual,
-            Self::NotEqual => Self::Equal,
-            Self::NotEqualStar => Self::EqualStar,
-            Self::TildeEqual => return None,
-            Self::LessThan => Self::GreaterThanEqual,
-            Self::LessThanEqual => Self::GreaterThan,
-            Self::GreaterThan => Self::LessThanEqual,
-            Self::GreaterThanEqual => Self::LessThan,
-        })
-    }
-
     /// Returns true if and only if this operator can be used in a version
     /// specifier with a version containing a non-empty local segment.
     ///
@@ -846,6 +818,32 @@ impl Version {
         }
     }
 
+    /// Compare this version, without its post and dev components, to another version.
+    #[inline]
+    pub(crate) fn without_post_and_dev_eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (VersionInner::Small { small }, VersionInner::Small { small: other }) => {
+                // Copy the inline representation without allocating.
+                let mut base = small.clone();
+                let _ = base.set_post(None);
+                let _ = base.set_dev(None);
+                base.repr == other.repr
+            }
+            (VersionInner::Small { .. }, VersionInner::Full { .. })
+            | (VersionInner::Full { .. }, VersionInner::Small { .. } | VersionInner::Full { .. }) => {
+                self.without_post_and_dev_eq_slow(other)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn without_post_and_dev_eq_slow(&self, other: &Self) -> bool {
+        self.epoch() == other.epoch()
+            && compare_release(&self.release(), &other.release()) == Ordering::Equal
+            && sortable_tuple_with(self, None, None) == sortable_tuple(other)
+    }
+
     /// Performs a "slow" but complete comparison between two versions.
     ///
     /// This comparison is done using only the public API of a `Version`, and
@@ -1239,10 +1237,7 @@ impl VersionSmall {
     #[inline]
     #[expect(clippy::unused_self)]
     fn set_epoch(&mut self, value: u64) -> bool {
-        if value != 0 {
-            return false;
-        }
-        true
+        value == 0
     }
 
     #[inline]
@@ -2234,8 +2229,8 @@ impl<'a> Parser<'a> {
     /// Parses the dev-release component of a version.
     ///
     /// If this version has no dev-release component, then this is a no-op.
-    /// Otherwise, it sets `self.dev` and positions the parser to the first
-    /// byte immediately following the post-release.
+    /// Otherwise, it sets `self.dev` and positions the parser at the first
+    /// byte immediately following the dev-release.
     fn parse_dev(&mut self) -> Result<(), VersionPatternParseError> {
         let oldpos = self.i;
         self.bump_if_byte_set(&Parser::SEPARATOR);
@@ -2247,8 +2242,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.bump_if_byte_set(&Parser::SEPARATOR);
-        // Under the normalization rules, a post-release without an
-        // explicit number defaults to `0`.
+        // Use zero for an omitted dev-release number so `1.0.dev` normalizes to `1.0.dev0`.
         self.dev = Some(self.parse_number()?.unwrap_or(0));
         Ok(())
     }
@@ -2461,7 +2455,7 @@ impl ReleaseNumbers {
                 if *len == 4 {
                     let mut numbers = numbers.to_vec();
                     numbers.push(n);
-                    *self = Self::Vec(numbers.clone());
+                    *self = Self::Vec(numbers);
                 } else {
                     numbers[*len] = n;
                     *len += 1;
@@ -2760,7 +2754,7 @@ impl From<VersionParseError> for VersionPatternParseError {
 
 /// Compare the release parts of two versions, e.g. `4.3.1` > `4.2`, `1.1.0` ==
 /// `1.1` and `1.16` < `1.19`
-pub(crate) fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
+fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
     if this.len() == other.len() {
         return this.cmp(other);
     }
@@ -2801,13 +2795,21 @@ pub(crate) fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
 ///
 /// [pep440-suffix-ordering]: https://peps.python.org/pep-0440/#summary-of-permitted-suffixes-and-relative-ordering
 fn sortable_tuple(version: &Version) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
+    sortable_tuple_with(version, version.post(), version.dev())
+}
+
+fn sortable_tuple_with(
+    version: &Version,
+    post: Option<u64>,
+    dev: Option<u64>,
+) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
     // If the version is a "max" version, use a post version larger than any possible post version.
     let post = if version.max().is_some() {
         Some(u64::MAX)
     } else {
-        version.post()
+        post
     };
-    match (version.pre(), post, version.dev(), version.min()) {
+    match (version.pre(), post, dev, version.min()) {
         // min release
         (_pre, post, _dev, Some(n)) => (0, 0, post, n, version.local()),
         // dev release
@@ -2900,6 +2902,8 @@ pub static MIN_VERSION: LazyLock<Version> =
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+
+    use test_case::test_case;
 
     use crate::VersionSpecifier;
 
@@ -4340,12 +4344,14 @@ mod tests {
         assert_eq!(version.only_release_at_precision(0), None);
     }
 
-    #[test]
-    fn only_release_trimmed_discards_non_release_segments() {
-        for version in ["1.2a1", "1.2.post1", "1!1.2", "1.2+local", "1.2.dev1"] {
-            let version = version.parse::<Version>().unwrap();
-            assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
-        }
+    #[test_case("1.2a1"; "prerelease")]
+    #[test_case("1.2.post1"; "post_release")]
+    #[test_case("1!1.2"; "epoch")]
+    #[test_case("1.2+local"; "local_version")]
+    #[test_case("1.2.dev1"; "development_release")]
+    fn only_release_trimmed_discards_non_release_segments(version: &str) {
+        let version = version.parse::<Version>().unwrap();
+        assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
 
         assert_eq!(
             Version::new([1, 2])

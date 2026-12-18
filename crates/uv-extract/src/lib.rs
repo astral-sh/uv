@@ -1,8 +1,10 @@
-pub use error::Error;
+pub use error::{Error, is_transport_error};
 use regex::regex;
 pub use sync::*;
 use uv_static::EnvVars;
 
+mod archive_path;
+pub mod dirhash;
 mod error;
 pub mod hash;
 pub mod stream;
@@ -30,6 +32,11 @@ pub(crate) fn validate_archive_member_name(name: &str) -> Result<(), Error> {
         return Err(Error::EmptyFilename);
     }
 
+    // Printable ASCII never matches \p{C}, so most wheels don't need the Unicode regex.
+    if name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Ok(());
+    }
+
     match regex!(r"\p{C}").replace_all(name, REPLACEMENT_CHARACTER) {
         // No replacements mean no control characters.
         std::borrow::Cow::Borrowed(_) => Ok(()),
@@ -40,7 +47,7 @@ pub(crate) fn validate_archive_member_name(name: &str) -> Result<(), Error> {
 }
 
 /// Returns `true` if ZIP validation is disabled.
-pub(crate) fn insecure_no_validate() -> bool {
+pub fn insecure_no_validate() -> bool {
     // TODO(charlie) Parse this in `EnvironmentOptions`.
     let Some(value) = std::env::var_os(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION) else {
         return false;
@@ -56,33 +63,28 @@ pub(crate) fn insecure_no_validate() -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_validate_archive_member_name() {
-        for (testcase, ok) in &[
-            // Valid cases.
-            ("normal.txt", true),
-            ("__init__.py", true),
-            ("fine i guess.py", true),
-            ("🌈.py", true),
-            // Invalid cases.
-            ("", false),
-            ("new\nline.py", false),
-            ("carriage\rreturn.py", false),
-            ("tab\tcharacter.py", false),
-            ("null\0byte.py", false),
-            ("control\x01code.py", false),
-            ("control\x02code.py", false),
-            ("control\x03code.py", false),
-            ("control\x04code.py", false),
-            ("backspace\x08code.py", false),
-            ("delete\x7fcode.py", false),
-        ] {
-            assert_eq!(
-                super::validate_archive_member_name(testcase).is_ok(),
-                *ok,
-                "testcase: {testcase}"
-            );
-        }
+    use test_case::test_case;
+
+    // Valid cases.
+    #[test_case("normal.txt", true; "plain_file")]
+    #[test_case("__init__.py", true; "dunder_file")]
+    #[test_case("fine i guess.py", true; "spaces")]
+    #[test_case("🌈.py", true; "emoji")]
+    // Invalid cases.
+    #[test_case("", false; "empty")]
+    #[test_case("new\nline.py", false; "newline")]
+    #[test_case("carriage\rreturn.py", false; "carriage_return")]
+    #[test_case("tab\tcharacter.py", false; "tab")]
+    #[test_case("null\0byte.py", false; "null")]
+    #[test_case("control\x01code.py", false; "start_of_heading")]
+    #[test_case("control\x02code.py", false; "start_of_text")]
+    #[test_case("control\x03code.py", false; "end_of_text")]
+    #[test_case("control\x04code.py", false; "end_of_transmission")]
+    #[test_case("backspace\x08code.py", false; "backspace")]
+    #[test_case("delete\x7fcode.py", false; "delete")]
+    #[test_case("zero\u{200b}width.py", false; "zero_width_space")]
+    fn test_validate_archive_member_name(name: &str, valid: bool) {
+        assert_eq!(super::validate_archive_member_name(name).is_ok(), valid);
     }
 
     #[test]

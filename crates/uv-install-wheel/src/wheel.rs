@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use astral_mail_headers::Message;
 use data_encoding::BASE64URL_NOPAD;
 use fs_err as fs;
 use fs_err::{DirEntry, File};
 use itertools::Itertools;
-use mailparse::parse_headers;
+use regex_automata::dfa::{Automaton, dense};
+use regex_automata::{Input, util::syntax};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use tracing::{debug, instrument, trace, warn};
@@ -21,9 +24,45 @@ use uv_shell::escape_posix_for_single_quotes;
 use uv_trampoline_builder::windows_script_launcher;
 use uv_warnings::warn_user_once;
 
-use crate::record::RecordEntry;
+use crate::record::{RecordEntry, read_record, write_record};
+use crate::requested::remove_requested_entries;
 use crate::script::{EntryPoints, Script};
-use crate::{Error, Layout};
+use crate::{Error, FormatError, Layout};
+
+const SHELL_SHEBANG: &str = "#!/bin/sh\n";
+
+/// A Python source encoding declaration, as defined by <https://peps.python.org/pep-0263/#defining-the-encoding>.
+static SCRIPT_ENCODING: LazyLock<dense::DFA<Vec<u32>>> = LazyLock::new(|| {
+    dense::Builder::new()
+        .syntax(syntax::Config::new().utf8(false))
+        .build(r"(?-u)^[ \t\x0c]*#[^\r\n]*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)")
+        .expect("valid script encoding regex")
+});
+
+/// Find a Python source encoding declaration, restoring the reader's position afterward.
+fn find_script_encoding(script: &mut (impl BufRead + Seek)) -> io::Result<Option<Range<u64>>> {
+    let dfa = &*SCRIPT_ENCODING;
+    let mut state = dfa
+        .start_state_forward(&Input::new(b""))
+        .expect("valid script encoding start state");
+    let script_start = script.stream_position()?;
+    let mut position = script_start;
+    let mut encoding_start = None;
+    for byte in (&mut *script).bytes() {
+        let byte = byte?;
+        state = dfa.next_state(state, byte);
+        // The encoding name is the final part of the pattern. The first matching prefix ends
+        // at its first byte, and each subsequent matching prefix extends it by one byte.
+        if dfa.is_match_state(dfa.next_eoi_state(state)) {
+            encoding_start.get_or_insert(position);
+        } else if encoding_start.is_some() || dfa.is_dead_state(state) {
+            break;
+        }
+        position += 1;
+    }
+    script.seek(SeekFrom::Start(script_start))?;
+    Ok(encoding_start.map(|start| start..position))
+}
 
 /// Wrapper script template function
 ///
@@ -50,30 +89,6 @@ if __name__ == "__main__":
     sys.exit({function}())
 "#
     )
-}
-
-/// Part of entrypoints parsing
-pub(crate) fn read_scripts_from_section(
-    scripts_section: &HashMap<String, Option<String>>,
-    section_name: &str,
-    extras: Option<&[String]>,
-) -> Result<Vec<Script>, Error> {
-    let mut scripts = Vec::new();
-    for (script_name, python_location) in scripts_section {
-        match python_location {
-            Some(value) => {
-                if let Some(script) = Script::from_value(script_name, value, extras)? {
-                    scripts.push(script);
-                }
-            }
-            None => {
-                return Err(Error::InvalidWheel(format!(
-                    "[{section_name}] key {script_name} must have a value"
-                )));
-            }
-        }
-    }
-    Ok(scripts)
 }
 
 /// Shamelessly stolen (and updated for recent sha2)
@@ -124,21 +139,40 @@ fn format_shebang(executable: impl AsRef<Path>, os_name: &str, relocatable: bool
         // Same applies for relocatable scripts (executable is relative to script dir, hence `dirname` trick)
         // (note: the Windows trampoline binaries natively support relative paths to executable)
         if shebang_length > 127 || executable.contains(' ') || relocatable {
-            let prefix = if relocatable {
-                r#""$(dirname -- "$(realpath -- "$0")")"/"#
-            } else {
-                ""
-            };
-            let executable = format!(
-                "{}'{}'",
-                prefix,
-                escape_posix_for_single_quotes(&executable)
-            );
-            return format!("#!/bin/sh\n'''exec' {executable} \"$0\" \"$@\"\n' '''");
+            let executable = format!("'{}'", escape_posix_for_single_quotes(&executable));
+            return format_shell_shebang(&executable, relocatable);
         }
     }
 
     format!("#!{executable}")
+}
+
+fn format_shell_shebang(executable: &str, relocatable: bool) -> String {
+    let prefix = if relocatable {
+        r#""$(dirname -- "$(realpath -- "$0")")"/"#
+    } else {
+        ""
+    };
+    format!("{SHELL_SHEBANG}'''exec' {prefix}{executable} \"$0\" \"$@\"\n' '''")
+}
+
+/// Quote a shell executable so its path cannot become Python syntax after source decoding.
+fn quote_executable_for_encoded_script(executable: &Path) -> String {
+    let path_bytes = executable.as_os_str().as_encoded_bytes();
+    // Command substitution removes trailing newlines, so leave them outside the substitution.
+    let trailing_newlines = path_bytes
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\n')
+        .count();
+    // Only octal digits inside the substitution depend on the path. Quote the backslash
+    // separately so a source codec such as `unicode_escape` cannot decode the octal sequence.
+    let octal = path_bytes[..path_bytes.len() - trailing_newlines]
+        .iter()
+        .format_with(" ", |byte, formatter| {
+            formatter(&format_args!(r"'\'0{byte:03o}"))
+        });
+    format!("\"$(printf %b {octal}){}\"", "\n".repeat(trailing_newlines))
 }
 
 /// Returns a [`PathBuf`] to `python[w].exe` for script execution.
@@ -167,7 +201,10 @@ const RESERVED_VERSIONED_SCRIPT_NAME_PREFIX_ERROR: &str = "python3.";
 const RESERVED_FREE_THREADED_SCRIPT_NAME_PREFIXES_ERROR: &[&str; 2] = &["python3.", "pythonw3."];
 const RESERVED_SCRIPT_NAMES_WARN: &[&str; 2] = &["activate", "activate_this.py"];
 
-fn reserved_script_name(name: &str) -> Option<&str> {
+/// Return the reserved interpreter name if a script would overwrite a Python executable.
+///
+/// Expects a lowercase string.
+pub fn reserved_script_name(name: &str) -> Option<&str> {
     let normalized_name = name.strip_suffix(".py").unwrap_or(name);
     (RESERVED_SCRIPT_NAMES_ERROR.contains(&normalized_name)
         || normalized_name
@@ -177,8 +214,7 @@ fn reserved_script_name(name: &str) -> Option<&str> {
             .iter()
             .any(|prefix| {
                 normalized_name
-                    .strip_prefix(prefix)
-                    .and_then(|minor| minor.strip_suffix('t'))
+                    .strip_circumfix(*prefix, 't')
                     .is_some_and(|minor| minor.parse::<u8>().is_ok())
             }))
     .then_some(normalized_name)
@@ -226,7 +262,7 @@ impl<'wheel> ValidatedWheel<'wheel> {
     }
 }
 
-fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), Error> {
+fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), FormatError> {
     let Some(name) = target
         .strip_prefix(scripts)
         .ok()
@@ -241,7 +277,7 @@ fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(),
         .strip_suffix(".exe")
         .unwrap_or(&normalized_name);
     if let Some(reserved) = reserved_script_name(normalized_name) {
-        return Err(Error::ReservedScriptName {
+        return Err(FormatError::ReservedScriptName {
             reserved: reserved.to_string(),
             declared: name.to_string(),
         });
@@ -263,10 +299,7 @@ impl<'script> ValidatedScript<'script> {
             layout.scheme.scripts.join(&script.name),
             &layout.scheme.scripts,
         ) else {
-            return Err(Error::InvalidWheel(format!(
-                "Script path must resolve to a file within the scripts directory: `{}`",
-                script.name
-            )));
+            return Err(FormatError::InvalidScriptPath(script.name.clone()).into());
         };
 
         let name = relative_to(&path, &layout.scheme.scripts)?
@@ -284,10 +317,11 @@ impl<'script> ValidatedScript<'script> {
         // Normalize casing before checking so wheel validity is portable.
         let lowercase_name = name.to_ascii_lowercase();
         if let Some(reserved) = reserved_script_name(&lowercase_name) {
-            return Err(Error::ReservedScriptName {
+            return Err(FormatError::ReservedScriptName {
                 reserved: reserved.to_string(),
                 declared: script.name.clone(),
-            });
+            }
+            .into());
         }
 
         let path = if cfg!(windows) {
@@ -326,16 +360,15 @@ impl<'script> ValidatedScript<'script> {
     }
 }
 
-/// Create the wrapper scripts in the bin folder of the venv for launching console scripts.
+/// Create the console and GUI wrappers in the virtual environment's scripts directory.
 pub(crate) fn write_script_entrypoints(
     layout: &Layout,
     relocatable: bool,
     site_packages: &Path,
-    entrypoints: &[Script],
+    entry_points: &EntryPoints,
     record: &mut Vec<RecordEntry>,
-    is_gui: bool,
 ) -> Result<(), Error> {
-    for script in entrypoints {
+    for (script, is_gui) in entry_points.iter() {
         let script = ValidatedScript::try_from_script(script, layout)?;
         let entrypoint_relative = script.relative_to_site_package(site_packages)?;
 
@@ -394,31 +427,26 @@ impl WheelFile {
         // {distribution}-{version}.dist-info/WHEEL is metadata about the archive itself in the same email message format:
         let data = parse_email_message_file(&mut wheel_text.as_bytes(), "WHEEL")?;
 
-        // mkl_fft-1.3.6-58-cp310-cp310-manylinux2014_x86_64.whl has multiple Wheel-Version entries, we have to ignore that
-        // like pip
+        // Some wheels, such as `mkl_fft-1.3.6-58-cp310-cp310-manylinux2014_x86_64.whl`,
+        // repeat `Wheel-Version`. Follow `pip` and use the first value.
         let wheel_version = data
             .get("Wheel-Version")
             .and_then(|wheel_versions| wheel_versions.first());
         let wheel_version = wheel_version
             .and_then(|wheel_version| wheel_version.split_once('.'))
-            .ok_or_else(|| {
-                Error::InvalidWheel(format!(
-                    "Invalid Wheel-Version in WHEEL file: {wheel_version:?}"
-                ))
-            })?;
-        // pip has some test wheels that use that ancient version,
-        // and technically we only need to check that the version is not higher
+            .ok_or_else(|| FormatError::InvalidWheelVersion(wheel_version.cloned()))?;
+        // Some `pip` test wheels use `0.1`, so accept that version with a warning before checking
+        // the major version.
         if wheel_version == ("0", "1") {
             warn!("Ancient wheel version 0.1 (expected is 1.0)");
             return Ok(Self(data));
         }
-        // Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
-        // Wheel-Version: 1.0
+        // We support `Wheel-Version: 1.0`. Reject a different major version, but only warn
+        // if the minor version is newer.
         if wheel_version.0 != "1" {
-            return Err(Error::InvalidWheel(format!(
-                "Unsupported wheel major version (expected {}, got {})",
-                1, wheel_version.0
-            )));
+            return Err(
+                FormatError::UnsupportedWheelMajorVersion(wheel_version.0.to_owned()).into(),
+            );
         }
         if wheel_version.1 > "0" {
             warn!(
@@ -468,8 +496,18 @@ fn move_folder_recorded(
     site_packages: &Path,
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
+    // Index only the subtree we relocate. Scanning the entire RECORD for every file
+    // is quadratic for wheels that ship many files in .data.
+    let prefix = src_dir
+        .strip_prefix(site_packages)
+        .expect("prefix must not change");
+    let mut entries = FxHashMap::default();
+    for entry in record {
+        if let Ok(relative) = Path::new(&entry.path).strip_prefix(prefix) {
+            entries.entry(relative.to_path_buf()).or_insert(entry);
+        }
+    }
     let mut rename_or_copy = RenameOrCopy::default();
-    fs::create_dir_all(dest_dir)?;
     for entry in WalkDir::new(src_dir) {
         let entry = entry?;
         let src = entry.path();
@@ -478,24 +516,23 @@ fn move_folder_recorded(
         let relative_to_data = src
             .strip_prefix(src_dir)
             .expect("walkdir prefix must not change");
-        // This is the path stored in RECORD
-        // e.g. for data it's with .data/data/
-        let relative_to_site_packages = src
-            .strip_prefix(site_packages)
-            .expect("prefix must not change");
         let target = dest_dir.join(relative_to_data);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
+        } else if entry.depth() == 0 {
+            // The root maps to the destination directory itself. Copying a file there would
+            // stage it in the destination's parent, potentially outside the environment.
+            return Err(FormatError::WheelDataNotDirectory(prefix.to_path_buf()).into());
         } else {
             validate_data_script_destination(&target, scripts)?;
             rename_or_copy.rename_or_copy(src, &target)?;
-            let entry = record
-                .iter_mut()
-                .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
-                .ok_or_else(|| Error::RecordFile {
-                    relative: relative_to_site_packages.to_path_buf(),
-                    absolute: src.to_path_buf(),
-                })?;
+            let entry =
+                entries
+                    .remove(relative_to_data)
+                    .ok_or_else(|| FormatError::RecordFile {
+                        relative: prefix.join(relative_to_data),
+                        absolute: src.to_path_buf(),
+                    })?;
             entry.path = relative_to(&target, site_packages)?
                 .portable_display()
                 .to_string();
@@ -518,25 +555,19 @@ fn install_script(
     let file_type = file.file_type()?;
 
     if file_type.is_dir() {
-        return Err(Error::InvalidWheel(format!(
-            "Wheel contains an invalid entry (directory) in the `scripts` directory: {}",
-            file.path().simplified_display()
-        )));
+        return Err(FormatError::ScriptDirectory(file.path()).into());
     }
 
     if file_type.is_symlink() {
         let Ok(target) = file.path().canonicalize() else {
-            return Err(Error::InvalidWheel(format!(
-                "Wheel contains an invalid entry (broken symlink) in the `scripts` directory: {}",
-                file.path().simplified_display(),
-            )));
+            return Err(FormatError::BrokenScriptSymlink(file.path()).into());
         };
         if target.is_dir() {
-            return Err(Error::InvalidWheel(format!(
-                "Wheel contains an invalid entry (directory symlink) in the `scripts` directory: {} ({})",
-                file.path().simplified_display(),
-                target.simplified_display()
-            )));
+            return Err(FormatError::ScriptDirectorySymlink {
+                path: file.path(),
+                target,
+            }
+            .into());
         }
     }
 
@@ -551,7 +582,7 @@ fn install_script(
         })?;
 
     let path = file.path();
-    let mut script = File::open(&path)?;
+    let mut script = BufReader::new(File::open(&path)?);
 
     // https://sphinx-locales.github.io/peps/pep-0427/#recommended-installer-features
     // > In wheel, scripts are packaged in {distribution}-{version}.data/scripts/.
@@ -571,21 +602,22 @@ fn install_script(
         Err(err) => return Err(Error::Io(err)),
     }
     let size_and_encoded_hash = if start == placeholder_python {
+        // `#!pythonw` denotes a GUI script.
+        let is_gui = script.fill_buf()?.first() == Some(&b'w');
+
         // Read the rest of the first line, one byte at a time, until we hit a newline.
-        let mut is_gui = false;
-        let mut first = true;
         let mut byte = [0u8; 1];
         loop {
             match script.read_exact(&mut byte) {
                 Ok(()) => {
-                    if byte[0] == b'\n' || byte[0] == b'\r' {
+                    if byte[0] == b'\n' {
                         break;
                     }
-
-                    // Check if this is a GUI script (starts with 'w').
-                    if first {
-                        is_gui = byte[0] == b'w';
-                        first = false;
+                    if byte[0] == b'\r' {
+                        if script.fill_buf()?.first() == Some(&b'\n') {
+                            script.consume(1);
+                        }
+                        break;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -595,19 +627,36 @@ fn install_script(
 
         let executable = get_script_executable(&layout.sys_executable, is_gui);
         let executable = get_relocatable_executable(executable, layout, relocatable)?;
-        let mut start = format_shebang(&executable, &layout.os_name, relocatable)
-            .as_bytes()
-            .to_vec();
-
-        // Use appropriate line ending for the platform.
-        if layout.os_name == "nt" {
-            start.extend_from_slice(b"\r\n");
+        let mut shebang = format_shebang(&executable, &layout.os_name, relocatable);
+        let encoding = if shebang.starts_with(SHELL_SHEBANG) {
+            // A multi-line launcher displaces the script's second line. Copy any source
+            // encoding declaration into the launcher so Python still recognizes it.
+            find_script_encoding(&mut script)?
         } else {
-            start.push(b'\n');
-        }
+            None
+        };
 
         let mut target = uv_fs::tempfile_in(&layout.scheme.scripts)?;
-        let size_and_encoded_hash = copy_and_hash(&mut start.chain(script), &mut target)?;
+        let size_and_encoded_hash = if let Some(encoding) = encoding {
+            let mut encoding_source = File::open(&path)?;
+            encoding_source.seek(SeekFrom::Start(encoding.start))?;
+            let executable = quote_executable_for_encoded_script(&executable);
+            let shebang = format_shell_shebang(&executable, relocatable);
+            let (shebang, launcher) = shebang.split_at(SHELL_SHEBANG.len());
+            let mut contents = shebang
+                .as_bytes()
+                .chain(b"# coding: ".as_slice())
+                .chain(encoding_source.take(encoding.end - encoding.start))
+                .chain(b"\n".as_slice())
+                .chain(launcher.as_bytes())
+                .chain(b"\n".as_slice())
+                .chain(script);
+            copy_and_hash(&mut contents, &mut target)?
+        } else {
+            // Use appropriate line ending for the platform.
+            shebang.push_str(if layout.os_name == "nt" { "\r\n" } else { "\n" });
+            copy_and_hash(&mut shebang.as_bytes().chain(script), &mut target)?
+        };
 
         persist_with_retry_sync(target, &script_absolute)?;
         fs::remove_file(&path)?;
@@ -648,7 +697,7 @@ fn install_script(
                 // If we have to modify the permissions, copy the file, since we might not own it,
                 // and we may not be allowed to change permissions on an unowned moved file.
                 warn!(
-                    "Copying script from {} to {} (permissions: {:o})",
+                    "Copying script from `{}` to `{}` (permissions: {:o})",
                     path.simplified_display(),
                     script_absolute.simplified_display(),
                     permissions.mode()
@@ -665,20 +714,20 @@ fn install_script(
 
         #[cfg(not(unix))]
         {
-            // Here, two wrappers over rename are clashing: We want to retry for security software
-            // blocking the file, but we also need the copy fallback is the problem was trying to
-            // move a file cross-drive.
+            // Retry when security software temporarily blocks the file.
             match uv_fs::with_retry_sync(&path, &script_absolute, "renaming", || {
                 fs_err::rename(&path, &script_absolute)
             }) {
                 Ok(()) => (),
-                Err(err) => {
+                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                    // Fall back to copy only when the rename crosses devices.
                     debug!("Failed to rename, falling back to copy: {err}");
                     uv_fs::with_retry_sync(&path, &script_absolute, "copying", || {
                         fs_err::copy(&path, &script_absolute)?;
                         Ok(())
                     })?;
                 }
+                Err(err) => return Err(Error::Io(err)),
             }
         }
 
@@ -694,7 +743,7 @@ fn install_script(
         .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
         .ok_or_else(|| {
             // It should not be possible to error at this point, but filesystems and such.
-            Error::RecordFile {
+            FormatError::RecordFile {
                 relative: relative_to_site_packages.to_path_buf(),
                 absolute: path.clone(),
             }
@@ -717,8 +766,7 @@ pub(crate) fn install_data(
     site_packages: &Path,
     data_dir: &Path,
     dist_name: &PackageName,
-    console_scripts: &[Script],
-    gui_scripts: &[Script],
+    entry_points: &EntryPoints,
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     for entry in fs::read_dir(data_dir)? {
@@ -729,7 +777,7 @@ pub(crate) fn install_data(
             Some("data") => {
                 trace!(
                     ?dist_name,
-                    "Installing data/data to {}",
+                    "Installing data/data to `{}`",
                     layout.scheme.data.user_display()
                 );
                 // Move the content of the folder to the root of the venv
@@ -744,7 +792,7 @@ pub(crate) fn install_data(
             Some("scripts") => {
                 trace!(
                     ?dist_name,
-                    "Installing data/scripts to {}",
+                    "Installing data/scripts to `{}`",
                     layout.scheme.scripts.user_display()
                 );
                 let mut rename_or_copy = RenameOrCopy::default();
@@ -760,10 +808,9 @@ pub(crate) fn install_data(
                         .or_else(|| name.strip_suffix("-script.py"))
                         .or_else(|| name.strip_suffix(".pya"))
                         .unwrap_or(&name);
-                    if console_scripts
+                    if entry_points
                         .iter()
-                        .chain(gui_scripts)
-                        .any(|script| script.name == match_name)
+                        .any(|(script, _)| script.name == match_name)
                     {
                         continue;
                     }
@@ -788,7 +835,7 @@ pub(crate) fn install_data(
                 let target_path = layout.scheme.include.join(dist_name.as_str());
                 trace!(
                     ?dist_name,
-                    "Installing data/headers to {}",
+                    "Installing data/headers to `{}`",
                     target_path.user_display()
                 );
                 move_folder_recorded(
@@ -802,7 +849,7 @@ pub(crate) fn install_data(
             Some("purelib") => {
                 trace!(
                     ?dist_name,
-                    "Installing data/purelib to {}",
+                    "Installing data/purelib to `{}`",
                     layout.scheme.purelib.user_display()
                 );
                 move_folder_recorded(
@@ -816,7 +863,7 @@ pub(crate) fn install_data(
             Some("platlib") => {
                 trace!(
                     ?dist_name,
-                    "Installing data/platlib to {}",
+                    "Installing data/platlib to `{}`",
                     layout.scheme.platlib.user_display()
                 );
                 move_folder_recorded(
@@ -828,20 +875,14 @@ pub(crate) fn install_data(
                 )?;
             }
             _ => {
-                return Err(Error::InvalidWheel(format!(
-                    "Unknown wheel data type: {}",
-                    entry.file_name().display()
-                )));
+                return Err(FormatError::UnknownWheelDataType(entry.file_name()).into());
             }
         }
     }
     Ok(())
 }
 
-/// Write the content to a file and add the hash to the RECORD list
-///
-/// We still the path in the absolute path to the site packages and the relative path in the
-/// site packages because we must only record the relative path in RECORD
+/// Write a file under `site_packages` and record its relative path and hash in `RECORD`.
 fn write_file_recorded(
     site_packages: &Path,
     relative_path: &Path,
@@ -856,17 +897,11 @@ fn write_file_recorded(
 
     uv_fs::write_atomic_sync(site_packages.join(relative_path), content.as_ref())?;
 
-    let hash = Sha256::new().chain_update(content.as_ref()).finalize();
-    let encoded_hash = format!("sha256={}", BASE64URL_NOPAD.encode(&hash));
-    record.push(RecordEntry {
-        path: relative_path.portable_display().to_string(),
-        hash: Some(encoded_hash),
-        size: Some(content.as_ref().len() as u64),
-    });
+    record.push(RecordEntry::from_bytes(relative_path, content.as_ref()));
     Ok(())
 }
 
-/// Adds `INSTALLER`, `REQUESTED` and `direct_url.json` to the .dist-info dir
+/// Write installer metadata to the wheel's `.dist-info` directory and update its `RECORD` entries.
 pub(crate) fn write_installer_metadata<Cache: serde::Serialize, Build: serde::Serialize>(
     site_packages: &Path,
     dist_info_prefix: &str,
@@ -878,8 +913,15 @@ pub(crate) fn write_installer_metadata<Cache: serde::Serialize, Build: serde::Se
     record: &mut Vec<RecordEntry>,
 ) -> Result<(), Error> {
     let dist_info_dir = PathBuf::from(format!("{dist_info_prefix}.dist-info"));
+    // A marker can come from the wheel or an earlier installation into the same directory.
+    let relative = dist_info_dir.join("REQUESTED");
+    remove_requested_entries(record, site_packages, &relative);
     if requested {
-        write_file_recorded(site_packages, &dist_info_dir.join("REQUESTED"), "", record)?;
+        write_file_recorded(site_packages, &relative, "", record)?;
+    } else if let Err(err) = fs::remove_file(site_packages.join(relative))
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err.into());
     }
     if let Some(direct_url) = direct_url {
         write_file_recorded(
@@ -938,71 +980,45 @@ fn get_relocatable_executable(
     })
 }
 
-/// Reads the record file
-/// <https://www.python.org/dev/peps/pep-0376/#record>
-pub fn read_record_into_iter(
-    record: impl Read,
-) -> impl Iterator<Item = Result<RecordEntry, Error>> {
-    csv::ReaderBuilder::new()
-        .has_headers(false)
-        .escape(Some(b'"'))
-        .from_reader(record)
-        .into_deserialize()
-        .map(|entry| {
-            let entry: RecordEntry = entry?;
-            Ok(RecordEntry {
-                // selenium uses absolute paths for some reason
-                path: entry.path.trim_start_matches('/').to_string(),
-                ..entry
-            })
-        })
-}
-
-pub fn read_record(record: impl Read) -> Result<Vec<RecordEntry>, Error> {
-    read_record_into_iter(record).collect()
-}
-
-pub(crate) fn write_record(
-    site_packages: &Path,
-    dist_info_prefix: &str,
-    mut record: Vec<RecordEntry>,
-) -> Result<(), Error> {
-    let record_file = site_packages.join(format!("{dist_info_prefix}.dist-info/RECORD"));
-    let mut record_writer = csv::WriterBuilder::new()
-        .has_headers(false)
-        .escape(b'"')
-        .from_path(record_file)?;
-    record.sort();
-    for entry in record {
-        record_writer.serialize(entry)?;
-    }
-    Ok(())
-}
-
-/// Validate the RECORD and heal invalid RECORD files.
+/// Validate the RECORD and heal missing or invalid RECORD files.
 ///
-/// This ensures that all unpacked wheels have record that matches the contents, and uninstall can't
+/// The [wheel specification] (currently) requires `RECORD` in the `.dist-info` directory.
+/// uv accepts wheels that omit it because we can generate it from the list of unpacked files.
+/// See the [discussion on deprecating hashes and file sizes in `RECORD`][discussion].
+///
+/// This ensures that all unpacked wheels have a record that matches the contents, and uninstall can't
 /// remove files that don't belong to the wheel.
 ///
 /// This function is given both the location of the unpacked wheel and the list of files from the
 /// wheel that were unpacked to avoid a walkdir for this check.
+///
+/// Returns the relative path to the `RECORD` file if it was created or rewritten.
+///
+/// [wheel specification]: https://packaging.python.org/en/latest/specifications/binary-distribution-format/#the-dist-info-directory
+/// [discussion]: https://discuss.python.org/t/deprecate-hashes-and-file-sizes-in-record/110533
 pub fn validate_and_heal_record<'a>(
     wheel_dir: &Path,
-    unpacked_wheel: impl IntoIterator<Item = &'a (PathBuf, u64)>,
+    unpacked_wheel: impl IntoIterator<Item = (&'a Path, u64)>,
     dist: impl Display,
-) -> Result<(), Error> {
+) -> Result<Option<PathBuf>, Error> {
     // On the filesystem: The unpacked files of the wheel.
-    let mut files: BTreeMap<&Path, u64> = unpacked_wheel
-        .into_iter()
-        .map(|(path, size)| (path.as_path(), *size))
-        .collect();
+    let mut files: FxHashMap<&Path, u64> = unpacked_wheel.into_iter().collect();
 
     // In the record: The files we expect in the wheel.
     let dist_info_prefix = find_dist_info(wheel_dir)?;
     let dist_info_dir = format!("{dist_info_prefix}.dist-info");
-    let record_path = wheel_dir.join(&dist_info_dir).join("RECORD");
-    let mut record_file = File::open(&record_path)?;
-    let mut record = read_record(&mut record_file)?;
+    let record_path = Path::new(&dist_info_dir).join("RECORD");
+    // Generate a missing archive member, but propagate I/O errors opening an extracted file.
+    let has_record_file = files.contains_key(record_path.as_path());
+    let mut record = if has_record_file {
+        read_record(File::open(wheel_dir.join(&record_path))?)?
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(wheel_dir.join(&record_path))?;
+        Vec::new()
+    };
 
     // Remove matching files from both collections.
     let mut extra_record_entries = Vec::new();
@@ -1027,67 +1043,74 @@ pub fn validate_and_heal_record<'a>(
 
     // If the RECORD was correct, there were no extra entries in the record and no missing entries
     // that weren't removed from files.
+    if has_record_file && extra_record_entries.is_empty() && files.is_empty() {
+        return Ok(None);
+    }
+
     if !extra_record_entries.is_empty() {
         debug!(
-            "RECORD contains files not in wheel archive for {}: `{}`",
-            dist,
+            "Files `{}` are listed in `RECORD` but missing from the wheel archive for `{dist}`",
             extra_record_entries
                 .iter()
                 .map(Simplified::simplified_display)
                 .join("`, `")
         );
     }
-    if !files.is_empty() {
-        debug!(
-            "Wheel archive contains files not in RECORD for {}: `{}`",
-            dist,
-            files
-                .keys()
-                .map(Simplified::simplified_display)
-                .join("`, `")
-        );
-    }
-    if !extra_record_entries.is_empty() || !files.is_empty() {
-        debug!("Rewriting RECORD to match actual wheel contents for {dist}");
-        // We already removed RECORD entries with no matching unpacked file, now add files that
-        // were unpacked but not listed in the archive.
-        for (path, size) in files {
-            record.push(RecordEntry {
-                // RECORD entries always use forward slashes, even on Windows.
-                path: PortablePath::from(path).to_string(),
-                // We don't heal the hash. It's not validated anyway (pip doesn't), and by rules of
-                // the spec the wheel would have been rejected anyway (if the spec would have been
-                // enforced).
-                hash: None,
-                size: Some(size),
-            });
+    if has_record_file {
+        if !files.is_empty() {
+            debug!(
+                "Files `{}` are in the wheel archive for `{dist}` but missing from `RECORD`",
+                files
+                    .keys()
+                    .sorted_unstable()
+                    .map(Simplified::simplified_display)
+                    .join("`, `")
+            );
         }
-
-        write_record(wheel_dir, &dist_info_prefix, record)?;
+        debug!("Rewriting `RECORD` to match actual wheel contents for {dist}");
+    } else {
+        debug!("Creating missing `RECORD` for {dist}");
+        record.push(RecordEntry {
+            path: PortablePath::from(record_path.as_path()).to_string(),
+            hash: None,
+            size: None,
+        });
     }
 
-    Ok(())
+    // We already removed RECORD entries with no matching unpacked file, now add files that
+    // were unpacked but not listed in RECORD.
+    for (path, size) in files {
+        record.push(RecordEntry {
+            // RECORD entries always use forward slashes, even on Windows.
+            path: PortablePath::from(path).to_string(),
+            // We don't heal the hash. It's not validated anyway (pip doesn't), and by rules of
+            // the spec the wheel would have been rejected anyway (if the spec would have been
+            // enforced).
+            hash: None,
+            size: Some(size),
+        });
+    }
+    write_record(wheel_dir, &dist_info_prefix, record)?;
+    Ok(Some(record_path))
 }
 
 /// Parse a file with email message format such as WHEEL and METADATA
 fn parse_email_message_file(
     file: impl Read,
-    debug_filename: &str,
+    filename: &'static str,
 ) -> Result<FxHashMap<String, Vec<String>>, Error> {
     let mut data: FxHashMap<String, Vec<String>> = FxHashMap::default();
 
     let file = BufReader::new(file);
     let content = file.bytes().collect::<Result<Vec<u8>, _>>()?;
 
-    let headers = parse_headers(content.as_slice())
-        .map_err(|err| {
-            Error::InvalidWheel(format!("Failed to parse {debug_filename} file: {err}"))
-        })?
-        .0;
-
-    for header in headers {
-        let name = header.get_key(); // Will not be trimmed because if it contains space, mailparse will skip the header
-        let mut value = header.get_value();
+    let message = Message::parse(&content);
+    for header in message.headers() {
+        let name = header.name().to_owned();
+        let mut value = header
+            .decoded_value()
+            .map_err(|error| FormatError::DecodeHeader { filename, error })?
+            .into_owned();
 
         // Trim the value only if needed
         let trimmed_value = value.trim();
@@ -1124,32 +1147,14 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<String, Error> {
         .collect::<Vec<_>>();
     dist_info.sort();
 
-    let dist_info = match dist_info.as_slice() {
-        [] => {
-            return Err(Error::InvalidWheel(
-                "Missing .dist-info directory".to_string(),
-            ));
+    match dist_info.as_slice() {
+        [] => Err(FormatError::MissingDistInfo.into()),
+        [path] => {
+            let prefix = path.file_stem().ok_or(FormatError::MissingDistInfo)?;
+            Ok(prefix.to_string_lossy().into_owned())
         }
-        [dist_info] => dist_info,
-        _ => {
-            return Err(Error::InvalidWheel(format!(
-                "Multiple .dist-info directories found: {}",
-                dist_info
-                    .iter()
-                    .filter_map(|path| path.file_stem())
-                    .map(|prefix| prefix.to_string_lossy())
-                    .join(", ")
-            )));
-        }
-    };
-
-    let Some(dist_info_prefix) = dist_info.file_stem() else {
-        return Err(Error::InvalidWheel(
-            "Missing .dist-info directory".to_string(),
-        ));
-    };
-
-    Ok(dist_info_prefix.to_string_lossy().to_string())
+        _ => Err(FormatError::MultipleDistInfo(dist_info).into()),
+    }
 }
 
 /// Read the `dist-info` metadata from a directory.
@@ -1161,29 +1166,6 @@ pub(crate) fn dist_info_metadata(
         .as_ref()
         .join(format!("{dist_info_prefix}.dist-info/METADATA"));
     Ok(fs::read(metadata_file)?)
-}
-
-/// Parses the `entry_points.txt` entry in the wheel for console scripts
-///
-/// Returns (`script_name`, module, function)
-///
-/// Extras are supposed to be ignored, which happens if you pass None for extras.
-pub(crate) fn parse_scripts(
-    wheel: impl AsRef<Path>,
-    dist_info_prefix: &str,
-    extras: Option<&[String]>,
-    python_minor: u8,
-) -> Result<(Vec<Script>, Vec<Script>), Error> {
-    let entry_points_path = wheel
-        .as_ref()
-        .join(format!("{dist_info_prefix}.dist-info/entry_points.txt"));
-
-    let EntryPoints {
-        console_scripts,
-        gui_scripts,
-    } = EntryPoints::read(entry_points_path, extras, python_minor)?;
-
-    Ok((console_scripts, gui_scripts))
 }
 
 /// Rename a file with a fallback to copy that switches over on the first failure.
@@ -1200,36 +1182,74 @@ impl RenameOrCopy {
     /// Usually, source and target are on the same device, so we can rename, but if that fails, we
     /// have to copy. If renaming failed once, we switch to copy permanently.
     fn rename_or_copy(&mut self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-        match self {
-            Self::Rename => match fs_err::rename(from.as_ref(), to.as_ref()) {
-                Ok(()) => {}
+        if let Self::Rename = self {
+            match fs_err::rename(from.as_ref(), to.as_ref()) {
+                Ok(()) => return Ok(()),
                 Err(err) => {
                     *self = Self::Copy;
                     debug!("Failed to rename, falling back to copy: {err}");
-                    fs_err::copy(from.as_ref(), to.as_ref())?;
                 }
-            },
-            Self::Copy => {
-                fs_err::copy(from.as_ref(), to.as_ref())?;
             }
         }
-        Ok(())
+        // Like rename, replace the destination even if it links to a cached file.
+        uv_fs::copy_atomic_sync(from, to)
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::io::{Cursor, ErrorKind};
+    use std::assert_matches;
+    use std::io::{BufReader, Cursor, ErrorKind, Seek};
     use std::path::Path;
 
     use anyhow::Result;
     use assert_fs::prelude::*;
     use indoc::{formatdoc, indoc};
 
+    #[cfg(unix)]
+    use super::RenameOrCopy;
     use super::{
-        Error, RecordEntry, Script, WheelFile, format_shebang, get_script_executable,
-        parse_email_message_file, parse_scripts, read_record, write_installer_metadata,
+        EntryPoints, Error, RecordEntry, Script, WheelFile, find_script_encoding, format_shebang,
+        get_script_executable, parse_email_message_file, read_record, write_installer_metadata,
+        write_record,
     };
+
+    #[test]
+    fn test_write_record_replaces_hardlink() -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let cached = dir.child("cached");
+        cached.write_str("original")?;
+        let dist_info = dir.child("foo-1.0.dist-info");
+        dist_info.create_dir_all()?;
+        let record = dist_info.child("RECORD");
+        fs_err::hard_link(&cached, &record)?;
+
+        let entries = read_record(b"foo.py,,4\n".as_slice())?;
+        write_record(dir.path(), "foo-1.0", entries)?;
+
+        cached.assert("original");
+        record.assert("foo.py,,4\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_data_copy_replaces_symlink() -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let cached = dir.child("cached");
+        cached.write_str("original")?;
+        let destination = dir.child("destination");
+        fs_err::os::unix::fs::symlink(&cached, &destination)?;
+        let source = dir.child("source");
+        source.write_str("new")?;
+
+        // Start in copy mode to exercise the fallback without a second filesystem.
+        RenameOrCopy::Copy.rename_or_copy(&source, &destination)?;
+
+        cached.assert("original");
+        destination.assert("new");
+        Ok(())
+    }
 
     #[test]
     fn test_parse_email_message_file() {
@@ -1309,86 +1329,38 @@ mod test {
     #[test]
     fn invalid_utf8_entry_points() -> Result<()> {
         let wheel = assert_fs::TempDir::new()?;
-        wheel
-            .child("example-1.0.0.dist-info/entry_points.txt")
-            .write_binary(&[0xff])?;
+        let path = wheel.child("example-1.0.0.dist-info/entry_points.txt");
+        path.write_binary(&[0xff])?;
 
-        let error = parse_scripts(&wheel, "example-1.0.0", None, 13)
+        let error = EntryPoints::read(&path, 13)
             .err()
             .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 should fail to parse"))?;
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::Io(err) if err.kind() == ErrorKind::InvalidData
-        ));
+        );
 
         Ok(())
     }
 
     #[test]
-    fn record_with_absolute_paths() {
-        let record: &str = indoc! {"
-            /selenium/__init__.py,sha256=l8nEsTP4D2dZVula_p4ZuCe8AGnxOq7MxMeAWNvR0Qc,811
-            /selenium/common/exceptions.py,sha256=oZx2PS-g1gYLqJA_oqzE4Rq4ngplqlwwRBZDofiqni0,9309
-            selenium-4.1.0.dist-info/METADATA,sha256=jqvBEwtJJ2zh6CljTfTXmpF1aiFs-gvOVikxGbVyX40,6468
-            selenium-4.1.0.dist-info/RECORD,,
-        "};
-
-        let entries = read_record(&mut record.as_bytes()).unwrap();
-        let expected = [
-            "selenium/__init__.py",
-            "selenium/common/exceptions.py",
-            "selenium-4.1.0.dist-info/METADATA",
-            "selenium-4.1.0.dist-info/RECORD",
-        ]
-        .map(ToString::to_string)
-        .to_vec();
-        let actual = entries
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect::<Vec<String>>();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn test_script_from_value() {
         assert_eq!(
-            Script::from_value("launcher", "foo.bar:main", None).unwrap(),
-            Some(Script {
+            Script::from_value("launcher", "foo.bar:main").unwrap(),
+            Script {
                 name: "launcher".to_string(),
                 module: "foo.bar".to_string(),
                 function: "main".to_string(),
-            })
+            }
         );
         assert_eq!(
-            Script::from_value(
-                "launcher",
-                "foo.bar:main",
-                Some(&["bar".to_string(), "baz".to_string()]),
-            )
-            .unwrap(),
-            Some(Script {
-                name: "launcher".to_string(),
-                module: "foo.bar".to_string(),
-                function: "main".to_string(),
-            })
-        );
-        assert_eq!(
-            Script::from_value("launcher", "foomod:main_bar [bar,baz]", Some(&[])).unwrap(),
-            None
-        );
-        assert_eq!(
-            Script::from_value(
-                "launcher",
-                "foomod:main_bar [bar,baz]",
-                Some(&["bar".to_string(), "baz".to_string()]),
-            )
-            .unwrap(),
-            Some(Script {
+            Script::from_value("launcher", "foomod:main_bar [bar,baz]").unwrap(),
+            Script {
                 name: "launcher".to_string(),
                 module: "foomod".to_string(),
                 function: "main_bar".to_string(),
-            })
+            }
         );
     }
 
@@ -1407,7 +1379,11 @@ mod test {
         let os_name = "posix";
         assert_eq!(
             format_shebang(executable, os_name, false),
-            "#!/bin/sh\n'''exec' '/usr/bin/path to python3' \"$0\" \"$@\"\n' '''"
+            indoc! {r#"
+                #!/bin/sh
+                '''exec' '/usr/bin/path to python3' "$0" "$@"
+                ' '''"#
+            }
         );
 
         // And if we want a relocatable script, we should use the `exec` trick with `dirname`.
@@ -1415,7 +1391,11 @@ mod test {
         let os_name = "posix";
         assert_eq!(
             format_shebang(executable, os_name, true),
-            "#!/bin/sh\n'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")\"/'python3' \"$0\" \"$@\"\n' '''"
+            indoc! {r#"
+                #!/bin/sh
+                '''exec' "$(dirname -- "$(realpath -- "$0")")"/'python3' "$0" "$@"
+                ' '''"#
+            }
         );
 
         // Except on Windows...
@@ -1441,8 +1421,24 @@ mod test {
         let os_name = "posix";
         assert_eq!(
             format_shebang(executable, os_name, false),
-            "#!/bin/sh\n'''exec' '/usr/bin/path/to/a/very/long/executable/executable/executable/executable/executable/executable/executable/executable/name/python3' \"$0\" \"$@\"\n' '''"
+            indoc! {r#"
+                #!/bin/sh
+                '''exec' '/usr/bin/path/to/a/very/long/executable/executable/executable/executable/executable/executable/executable/executable/name/python3' "$0" "$@"
+                ' '''"#
+            }
         );
+    }
+
+    #[test]
+    fn test_script_encoding_across_buffers() -> Result<()> {
+        let mut source = vec![b' '; 16_384];
+        source.extend_from_slice(b"# \xff coding: ");
+        let start = source.len() as u64;
+        source.extend_from_slice(b"latin-1\r# coding: ascii\n");
+        let mut script = BufReader::with_capacity(2, Cursor::new(source));
+        assert_eq!(find_script_encoding(&mut script)?, Some(start..start + 7));
+        assert_eq!(script.stream_position()?, 0);
+        Ok(())
     }
 
     #[test]

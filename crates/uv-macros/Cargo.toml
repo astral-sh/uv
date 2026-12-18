@@ -1,6 +1,6 @@
 [package]
 name = "uv-macros"
-version = "0.0.68"
+version = "0.0.110"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -11,14 +11,19 @@ license = { workspace = true }
 
 [lib]
 proc-macro = true
-doctest = false
 test = false
 
 [lints]
 workspace = true
 
 [dependencies]
+uv-version = { workspace = true }
+
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true, features = ["full"] }
 textwrap = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

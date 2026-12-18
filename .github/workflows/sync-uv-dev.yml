@@ -1,4 +1,4 @@
-name: Sync uv-dev
+name: Automations
 
 on:
   push:
@@ -11,18 +11,23 @@ concurrency:
   group: sync-uv-dev-main
   cancel-in-progress: false
 
+env:
+  UV_LOCKED: 1
+
 jobs:
   sync:
-    name: Sync uv-dev
-    if: github.repository == 'astral-sh/uv'
-    runs-on: ubuntu-slim
-    environment: automations
+    name: sync uv-dev
+    if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
+    environment:
+      name: automations
+      deployment: false
     permissions:
       id-token: write # for the credential broker
     steps:
       - name: Get uv-dev token
         id: token
-        uses: open-security-tools/ost-simple-sts@9e012247e07c39080fb6a832dbfbcfeacebc19c4
+        uses: astral-sh/github-actions/simple-token-service@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -33,10 +38,7 @@ jobs:
             workflows: write
 
       - name: Sync main
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          gh api \
-            --method POST \
-            repos/astral-sh/uv-dev/merge-upstream \
-            --field branch=main
+        uses: astral-sh/github-actions/sync-fork@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
+        with:
+          destination-repository: ${{ steps.token.outputs.repository }}
+          token: ${{ steps.token.outputs.token }}

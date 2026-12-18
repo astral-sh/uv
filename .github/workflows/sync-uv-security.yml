@@ -1,0 +1,44 @@
+name: Automations
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-uv-security-main
+  cancel-in-progress: false
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  sync:
+    name: sync uv-security
+    if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
+    environment:
+      name: automations
+      deployment: false
+    permissions:
+      id-token: write # for the credential broker
+    steps:
+      - name: Get uv-security token
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
+        with:
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: astral-sh/uv-security
+          # Workflow permission is required to sync changes to `.github/workflows`.
+          permissions: |
+            contents: write
+            workflows: write
+
+      - name: Sync main
+        uses: astral-sh/github-actions/fast-forward-main@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
+        with:
+          destination-repository: ${{ steps.token.outputs.repository }}
+          token: ${{ steps.token.outputs.token }}

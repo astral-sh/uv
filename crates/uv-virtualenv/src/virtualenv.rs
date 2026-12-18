@@ -3,26 +3,25 @@
 use std::borrow::Cow;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::io::{BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use console::Term;
-use fs_err::File;
 use itertools::Itertools;
 use owo_colors::OwoColorize;
+use regex::{Captures, regex};
 
 use tracing::{debug, trace};
 
 use crate::{Error, Prompt};
-use uv_fs::{CWD, PythonExt, Simplified, cachedir};
+use uv_fs::cachedir::ensure_cachedir_tag;
+use uv_fs::{CWD, PythonExt, Simplified};
 use uv_platform_tags::Os;
-use uv_preview::PreviewFeature;
 use uv_pypi_types::Scheme;
-use uv_python::managed::{
-    ManagedPythonInstallation, PythonMinorVersionLink, replace_link_to_executable,
+use uv_python_interpreter::{Interpreter, VirtualEnvironment};
+use uv_python_managed::{
+    PythonExecutable, PythonMinorVersionLink, UpgradePolicy, replace_link_to_executable,
 };
-use uv_python::{Interpreter, VirtualEnvironment};
 use uv_shell::escape_posix_for_single_quotes;
 use uv_version::version;
 
@@ -44,21 +43,23 @@ const ACTIVATE_TEMPLATES: &[(&str, &str)] = &[
 ];
 const VIRTUALENV_PATCH: &str = include_str!("_virtualenv.py");
 
+/// Replace `{{ NAME }}` placeholders.
+fn render_template<'a>(template: &'a str, replacements: &[(&str, &str)]) -> Cow<'a, str> {
+    regex!(r"\{\{ ([A-Z0-9_]+) \}\}").replace_all(template, |captures: &Captures<'_>| {
+        let (placeholder, [key]) = captures.extract();
+        match replacements.iter().find(|(name, _)| *name == key) {
+            Some((_, value)) => Cow::Borrowed(*value),
+            None => Cow::Owned(placeholder.to_owned()),
+        }
+    })
+}
+
 /// Python 3.10 and later already ignore the distutils install config keys this hook guards
 /// against, while the last pip release supporting Python 3.9 still needs the workaround.
 ///
 /// See <https://github.com/pypa/virtualenv/issues/3181>
 fn install_distutils_patch(interpreter: &Interpreter) -> bool {
     interpreter.python_tuple() < (3, 10)
-        || !uv_preview::is_enabled(PreviewFeature::NoDistutilsPatch)
-}
-
-/// Very basic `.cfg` file format writer.
-fn write_cfg(f: &mut impl Write, data: &[(String, String)]) -> io::Result<()> {
-    for (key, value) in data {
-        writeln!(f, "{key} = {value}")?;
-    }
-    Ok(())
 }
 
 /// Create a [`VirtualEnvironment`] at the given location.
@@ -70,17 +71,22 @@ pub(crate) fn create(
     on_existing: OnExisting,
     relocatable: bool,
     seed: Seed,
-    upgradeable: bool,
+    upgrade_policy: UpgradePolicy,
 ) -> Result<VirtualEnvironment, Error> {
     // Determine the base Python executable; that is, the Python executable that should be
     // considered the "base" for the virtual environment.
     //
     // For consistency with the standard library, rely on `sys._base_executable`, _unless_ we're
     // using a uv-managed Python (in which case, we can do better for symlinked executables).
-    let base_python = if cfg!(unix) && interpreter.is_standalone() {
-        interpreter.find_base_python()?
-    } else {
-        interpreter.to_base_python()?
+    let base_python = cfg_select! {
+        unix => {
+            if interpreter.is_standalone() {
+                interpreter.find_base_python()?
+            } else {
+                interpreter.to_base_python()?
+            }
+        }
+        _ => { interpreter.to_base_python()? }
     };
 
     debug!(
@@ -206,37 +212,26 @@ pub(crate) fn create(
     let scripts = location.join(&interpreter.virtualenv().scripts);
 
     // Add the CACHEDIR.TAG.
-    cachedir::ensure_tag(&location)?;
+    ensure_cachedir_tag(&location)?;
 
     // Create a `.gitignore` file to ignore all files in the venv.
-    fs_err::write(location.join(".gitignore"), "*")?;
+    uv_fs::write_new_or_replace(location.join(".gitignore"), "*")?;
 
-    let mut using_minor_version_link = false;
-    let executable_target = if upgradeable {
-        if let Some(minor_version_link) =
-            ManagedPythonInstallation::try_from_interpreter(interpreter)
-                .and_then(|installation| PythonMinorVersionLink::from_installation(&installation))
-        {
-            if !minor_version_link.exists() {
-                base_python.clone()
-            } else {
-                let debug_symlink_term = if cfg!(windows) {
-                    "junction"
-                } else {
-                    "symlink directory"
-                };
-                debug!(
-                    "Using {} {} instead of base Python path: {}",
-                    debug_symlink_term,
-                    &minor_version_link.symlink_directory.display(),
-                    &base_python.display()
-                );
-                using_minor_version_link = true;
-                minor_version_link.symlink_executable.clone()
-            }
+    let minor_version_link = PythonMinorVersionLink::from_interpreter(interpreter, upgrade_policy);
+    let using_minor_version_link = minor_version_link.is_some();
+    let executable_target = if let Some(minor_version_link) = minor_version_link {
+        let debug_symlink_term = if cfg!(windows) {
+            "junction"
         } else {
-            base_python.clone()
-        }
+            "symlink directory"
+        };
+        debug!(
+            "Using {} `{}` instead of base Python path `{}`",
+            debug_symlink_term,
+            &minor_version_link.symlink_directory.display(),
+            &base_python.display()
+        );
+        minor_version_link.symlink_executable
     } else {
         base_python.clone()
     };
@@ -305,18 +300,33 @@ pub(crate) fn create(
     if cfg!(windows) {
         if using_minor_version_link {
             let target = scripts.join(WindowsExecutable::Python.exe(interpreter));
-            replace_link_to_executable(target.as_path(), &executable_target)
-                .map_err(Error::Python)?;
-            let targetw = scripts.join(WindowsExecutable::Pythonw.exe(interpreter));
-            replace_link_to_executable(targetw.as_path(), &executable_target)
-                .map_err(Error::Python)?;
+            replace_link_to_executable(
+                target.as_path(),
+                PythonExecutable::console(&executable_target),
+            )
+            .map_err(Error::Python)?;
+            let windowed_executable_name = WindowsExecutable::Pythonw.exe(interpreter);
+            let targetw = scripts.join(&windowed_executable_name);
+            let windowed_executable_target =
+                executable_target.with_file_name(windowed_executable_name);
+            replace_link_to_executable(
+                targetw.as_path(),
+                PythonExecutable::windowed(&windowed_executable_target),
+            )
+            .map_err(Error::Python)?;
             if interpreter.gil_disabled() {
                 let targett = scripts.join(WindowsExecutable::PythonMajorMinort.exe(interpreter));
-                replace_link_to_executable(targett.as_path(), &executable_target)
-                    .map_err(Error::Python)?;
+                replace_link_to_executable(
+                    targett.as_path(),
+                    PythonExecutable::console(&executable_target),
+                )
+                .map_err(Error::Python)?;
                 let targetwt = scripts.join(WindowsExecutable::PythonwMajorMinort.exe(interpreter));
-                replace_link_to_executable(targetwt.as_path(), &executable_target)
-                    .map_err(Error::Python)?;
+                replace_link_to_executable(
+                    targetwt.as_path(),
+                    PythonExecutable::windowed(&windowed_executable_target),
+                )
+                .map_err(Error::Python)?;
             }
         } else if matches!(
             interpreter.platform().os(),
@@ -325,8 +335,11 @@ pub(crate) fn create(
             // For PyEmscripten, link only `python.exe`.
             // This should not be copied as `python.exe` is a wrapper that launches Pyodide.
             let target = scripts.join(WindowsExecutable::Python.exe(interpreter));
-            replace_link_to_executable(target.as_path(), &executable_target)
-                .map_err(Error::Python)?;
+            replace_link_to_executable(
+                target.as_path(),
+                PythonExecutable::console(&executable_target),
+            )
+            .map_err(Error::Python)?;
         } else {
             // Always copy `python.exe`.
             copy_launcher_windows(
@@ -486,6 +499,9 @@ pub(crate) fn create(
                 r#"'"$(dirname -- "$(dirname -- "$(realpath -- "$SCRIPT_PATH")")")"'"#,
             ),
             (true, "activate.bat") => Cow::Borrowed(r"%~dp0.."),
+            // Batch files use double-quoted paths, so POSIX single-quote escaping
+            // would become part of the value (for example, around apostrophes).
+            (false, "activate.bat") => Cow::Borrowed(location_string),
             (true, "activate.fish") => {
                 Cow::Borrowed(r"'(dirname -- (dirname -- (realpath -- (status -f))))'")
             }
@@ -512,13 +528,18 @@ pub(crate) fn create(
             _ => Cow::Borrowed(bin_name),
         };
 
-        let activator = template
-            .replace("{{ VIRTUAL_ENV_DIR }}", &virtual_env_dir)
-            .replace("{{ BIN_NAME }}", &bin_name)
-            .replace("{{ VIRTUAL_PROMPT }}", &virtual_prompt)
-            .replace("{{ PATH_SEP }}", path_sep)
-            .replace("{{ RELATIVE_SITE_PACKAGES }}", &relative_site_packages);
-        fs_err::write(scripts.join(name), activator)?;
+        let activator = render_template(
+            template,
+            &[
+                ("RELOCATABLE", if relocatable { "true" } else { "false" }),
+                ("VIRTUAL_ENV_DIR", &virtual_env_dir),
+                ("BIN_NAME", &bin_name),
+                ("VIRTUAL_PROMPT", &virtual_prompt),
+                ("PATH_SEP", path_sep),
+                ("RELATIVE_SITE_PACKAGES", &relative_site_packages),
+            ],
+        );
+        uv_fs::write_new_or_replace(scripts.join(name), activator.as_bytes())?;
     }
 
     let mut pyvenv_cfg_data: Vec<(String, String)> = vec![
@@ -541,6 +562,10 @@ pub(crate) fn create(
             } else {
                 interpreter.markers().python_full_version().string.clone()
             },
+        ),
+        (
+            "python-version".to_string(),
+            interpreter.python_minor_version().to_string(),
         ),
         (
             "include-system-site-packages".to_string(),
@@ -575,9 +600,11 @@ pub(crate) fn create(
         ));
     }
 
-    let mut pyvenv_cfg = BufWriter::new(File::create(location.join("pyvenv.cfg"))?);
-    write_cfg(&mut pyvenv_cfg, &pyvenv_cfg_data)?;
-    drop(pyvenv_cfg);
+    let mut pyvenv_cfg = Vec::new();
+    for (key, value) in pyvenv_cfg_data {
+        writeln!(pyvenv_cfg, "{key} = {value}")?;
+    }
+    uv_fs::write_new_or_replace(location.join("pyvenv.cfg"), pyvenv_cfg)?;
 
     // Construct the path to the `site-packages` directory.
     let site_packages = location.join(&interpreter.virtualenv().purelib);
@@ -600,8 +627,8 @@ pub(crate) fn create(
     }
 
     if install_distutils_patch(interpreter) {
-        fs_err::write(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
-        fs_err::write(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
+        uv_fs::write_new_or_replace(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
+        uv_fs::write_new_or_replace(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
     }
 
     Ok(VirtualEnvironment {
@@ -836,8 +863,8 @@ fn copy_launcher_windows(
         .join("scripts")
         .join("nt")
         .join(executable.exe(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -853,8 +880,8 @@ fn copy_launcher_windows(
         .join("scripts")
         .join("nt")
         .join(executable.launcher(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -864,8 +891,8 @@ fn copy_launcher_windows(
     // Third priority: on Conda at least, we can look for the launcher shim next to
     // the Python executable itself.
     let shim = base_python.with_file_name(executable.launcher(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -875,11 +902,11 @@ fn copy_launcher_windows(
     // Fourth priority: if the launcher shim doesn't exist, assume this is
     // an embedded Python. Copy the Python executable itself, along with
     // the DLLs, `.pyd` files, and `.zip` files in the same directory.
-    match fs_err::copy(
+    match uv_fs::copy_atomic_sync(
         base_python.with_file_name(executable.exe(interpreter)),
         scripts.join(executable.exe(interpreter)),
     ) {
-        Ok(_) => {
+        Ok(()) => {
             // Copy `.dll` and `.pyd` files from the top-level, and from the
             // `DLLs` subdirectory (if it exists).
             for directory in [
@@ -902,7 +929,7 @@ fn copy_launcher_windows(
                         ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("pyd")
                     }) {
                         if let Some(file_name) = path.file_name() {
-                            fs_err::copy(&path, scripts.join(file_name))?;
+                            uv_fs::copy_atomic_sync(&path, scripts.join(file_name))?;
                         }
                     }
                 }
@@ -919,7 +946,7 @@ fn copy_launcher_windows(
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
                         {
                             if let Some(file_name) = path.file_name() {
-                                fs_err::copy(&path, scripts.join(file_name))?;
+                                uv_fs::copy_atomic_sync(&path, scripts.join(file_name))?;
                             }
                         }
                     }

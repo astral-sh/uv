@@ -1,5 +1,7 @@
 //! Resolve the current [`ProjectWorkspace`] or [`Workspace`].
 
+use std::assert_matches;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -7,17 +9,19 @@ use std::fmt::Display;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use uv_distribution_types::RequirementScope;
 
-use glob::{GlobError, PatternError, glob};
+use glob::{GlobError, MatchOptions, Pattern, PatternError, glob};
 use itertools::Itertools;
 use rustc_hash::{FxHashSet, FxHasher};
 use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
-use uv_configuration::{DependencyGroupsWithDefaults, ExcludeDependency};
-use uv_distribution_types::{Index, Requirement, RequirementSource};
+use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults, ExcludeDependency};
+use uv_distribution_types::{Index, MinimumLibcVersion, Requirement, RequirementSource};
 use uv_fs::{CWD, Simplified, normalize_path};
-use uv_normalize::{DEV_DEPENDENCIES, GroupName, PackageName};
+use uv_macros::DebugNoInline;
+use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, GroupName, PackageName};
 use uv_once_map::OnceMap;
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerTree, VerbatimUrl};
@@ -27,39 +31,105 @@ use uv_warnings::warn_user_once;
 
 use crate::dependency_groups::{DependencyGroupError, FlatDependencyGroup, FlatDependencyGroups};
 use crate::pyproject::{
-    OverrideDependency, Project, PyProjectToml, PyprojectTomlError, Source, Sources, ToolUvSources,
-    ToolUvWorkspace, WorkspaceReference,
+    BuildConstraintDependency, OverrideDependency, Project, PyProjectToml, PyprojectTomlError,
+    Source, Sources, ToolUvSources, ToolUvWorkspace, WorkspaceReference,
 };
 
 /// The workspace project environment selected by configuration and command-line options.
 #[derive(Debug)]
 pub enum ProjectEnvironmentSelection {
-    /// Use the workspace's default project environment.
-    Default,
-    /// A path selected by `UV_PROJECT_ENVIRONMENT`.
-    Override(PathBuf),
+    /// Use the workspace's project environment.
+    Project {
+        /// The path set by `UV_PROJECT_ENVIRONMENT`, or `None` for the default environment.
+        override_path: Option<PathBuf>,
+        /// Whether to warn if `VIRTUAL_ENV` differs from the resolved project environment.
+        warn_on_active_mismatch: bool,
+    },
     /// The active virtual environment selected by `VIRTUAL_ENV` and `--active`.
     Active(PathBuf),
 }
 
 impl ProjectEnvironmentSelection {
-    /// Returns `true` if the workspace's default project environment was selected.
-    pub fn is_default(&self) -> bool {
-        matches!(self, Self::Default)
+    /// Select the project environment for a workspace rooted at `install_path`.
+    pub fn from_install_path(install_path: &Path, active: ActiveEnvironment) -> Self {
+        /// Resolve the `UV_PROJECT_ENVIRONMENT` value, if any.
+        fn from_project_environment_variable(install_path: &Path) -> Option<PathBuf> {
+            let value = std::env::var_os(EnvVars::UV_PROJECT_ENVIRONMENT)?;
+            if value.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(value);
+            Some(if path.is_absolute() {
+                path
+            } else {
+                install_path.join(path)
+            })
+        }
+
+        if active == ActiveEnvironment::Prefer {
+            if let Some(path) = Self::active_path() {
+                debug!(
+                    "Using active virtual environment at `{}`",
+                    path.user_display()
+                );
+                return Self::Active(path);
+            }
+            debug!(
+                "Use of the active virtual environment was requested, but `VIRTUAL_ENV` is not set"
+            );
+        }
+
+        Self::Project {
+            override_path: from_project_environment_variable(install_path),
+            warn_on_active_mismatch: active == ActiveEnvironment::Warn,
+        }
     }
 
-    /// Returns the explicitly selected environment path, if any.
-    pub fn explicit_path(&self) -> Option<&Path> {
+    /// Resolve the `VIRTUAL_ENV` variable, if any.
+    pub fn active_path() -> Option<PathBuf> {
+        let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
+        if value.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(value);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            // Unlike `UV_PROJECT_ENVIRONMENT`, resolve this against the current directory.
+            CWD.join(path)
+        })
+    }
+
+    /// Returns `true` if the workspace's default project environment was selected.
+    pub fn is_default(&self) -> bool {
         match self {
-            Self::Default => None,
-            Self::Override(path) | Self::Active(path) => Some(path),
+            Self::Project { override_path, .. } => override_path.is_none(),
+            Self::Active(_) => false,
+        }
+    }
+
+    /// Return the project environment path before resolving any redirect.
+    pub fn path(&self, install_path: &Path) -> PathBuf {
+        match self {
+            Self::Project { override_path, .. } => override_path
+                .clone()
+                .unwrap_or_else(|| install_path.join(".venv")),
+            Self::Active(path) => path.clone(),
         }
     }
 }
 
 type WorkspaceMembers = Arc<BTreeMap<PackageName, WorkspaceMember>>;
 type FxOnceMap<K, V> = OnceMap<K, V, BuildHasherDefault<FxHasher>>;
-type CachedWorkspaceResult = Result<Arc<Workspace>, WorkspaceError>;
+type CachedWorkspaceResult = Result<CachedWorkspace, WorkspaceError>;
+
+/// A workspace and the project at the cache key's path, if it is a project root.
+#[derive(Debug, Clone)]
+struct CachedWorkspace {
+    workspace: Arc<Workspace>,
+    /// `None` for a virtual workspace root without a project.
+    project_name: Option<PackageName>,
+}
 
 /// Cache for workspace discovery.
 ///
@@ -84,10 +154,16 @@ impl WorkspaceCache {
     ///
     /// Once an error is inserted, it will be returned to all future callers that query the failed
     /// query path.
-    fn insert(&self, result: CachedWorkspaceResult, install_path: &Path) {
+    fn insert(&self, result: Result<Arc<Workspace>, WorkspaceError>, install_path: &Path) {
         match result {
             Ok(workspace) => {
-                for package in workspace.packages.values() {
+                let mut root_project_name = None;
+                for (name, package) in workspace.packages.iter() {
+                    // Publish the root once below, even when it is also a project member.
+                    if package.root == workspace.install_path {
+                        root_project_name = Some(name.clone());
+                        continue;
+                    }
                     // Historically, upward workspace discovery stopped at an intermediate
                     // `pyproject.toml`, so don't map this member to the outer workspace in that
                     // case.
@@ -95,11 +171,21 @@ impl WorkspaceCache {
                     if has_intermediate_pyproject(&workspace.install_path, &package.root) {
                         continue;
                     }
-                    self.workspaces
-                        .done(package.root.clone(), Ok(workspace.clone()));
+                    self.workspaces.done(
+                        package.root.clone(),
+                        Ok(CachedWorkspace {
+                            workspace: workspace.clone(),
+                            project_name: Some(name.clone()),
+                        }),
+                    );
                 }
-                self.workspaces
-                    .done(workspace.install_path.clone(), Ok(workspace));
+                self.workspaces.done(
+                    workspace.install_path.clone(),
+                    Ok(CachedWorkspace {
+                        workspace,
+                        project_name: root_project_name,
+                    }),
+                );
             }
             Err(err) => {
                 self.workspaces.done(install_path.to_path_buf(), Err(err));
@@ -111,8 +197,14 @@ impl WorkspaceCache {
     ///
     /// Calling this function ensures that - given a workspace root - the discovery is only done by
     /// one thread.
-    async fn register_or_wait(&self, workspace_root: &PathBuf) -> Option<CachedWorkspaceResult> {
-        self.workspaces.register_or_wait(workspace_root).await
+    async fn register_or_wait(
+        &self,
+        workspace_root: &PathBuf,
+    ) -> Option<Result<Arc<Workspace>, WorkspaceError>> {
+        self.workspaces
+            .register_or_wait(workspace_root)
+            .await
+            .map(|result| result.map(|cached| cached.workspace))
     }
 
     /// Get the cached workspace, if any, from the path to the workspace root or to a member root.
@@ -140,8 +232,8 @@ impl WorkspaceCache {
     /// Contract: There are no parallel workspace operations, this is the only thread operating on
     /// workspaces.
     fn invalidate_workspace(&self, workspace: &Workspace) {
-        if let Some(Ok(workspace)) = self.workspaces.remove(workspace.install_path()) {
-            for member in workspace.packages.values() {
+        if let Some(Ok(cached)) = self.workspaces.remove(workspace.install_path()) {
+            for member in cached.workspace.packages.values() {
                 self.workspaces.remove(&member.root);
             }
         }
@@ -196,7 +288,18 @@ impl Error for WorkspaceError {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+impl uv_errors::Hinted for WorkspaceError {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        match self.as_ref() {
+            WorkspaceErrorKind::MissingPyprojectToml => {
+                uv_errors::Hints::from("To create a project, run `uv init`.")
+            }
+            _ => uv_errors::Hints::none(),
+        }
+    }
+}
+
+#[derive(thiserror::Error, DebugNoInline)]
 pub enum WorkspaceErrorKind {
     // Workspace structure errors.
     #[error("No `pyproject.toml` found in current directory or any parent directory")]
@@ -219,21 +322,21 @@ pub enum WorkspaceErrorKind {
         first: PathBuf,
         second: PathBuf,
     },
-    #[error("pyproject.toml section is declared as dynamic, but must be static: `{0}`")]
+    #[error("`pyproject.toml` section is declared as dynamic, but must be static: `{0}`")]
     DynamicNotAllowed(&'static str),
     #[error(
         "Workspace member `{}` was requested as both `editable = true` and `editable = false`",
         _0
     )]
     EditableConflict(PackageName),
-    #[error("Failed to find directories for glob: `{0}`")]
+    #[error("Failed to find directories for glob `{0}`")]
     Pattern(String, #[source] PatternError),
     // Syntax and other errors.
-    #[error("Directory walking failed for `tool.uv.workspace.members` glob: `{0}`")]
+    #[error("Directory walking failed for `tool.uv.workspace.members` glob `{0}`")]
     GlobWalk(String, #[source] GlobError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("Failed to parse: `{}`", _0.user_display())]
+    #[error("Failed to parse: {}", _0.user_display())]
     Toml(PathBuf, #[source] Box<PyprojectTomlError>),
     #[error(transparent)]
     Conflicts(#[from] ConflictError),
@@ -241,6 +344,17 @@ pub enum WorkspaceErrorKind {
     // fail.
     #[error("Failed to normalize workspace member path")]
     Normalize(#[source] std::io::Error),
+}
+
+/// An error selecting the default dependency groups for a project.
+#[derive(Debug, thiserror::Error)]
+pub enum DefaultGroupsError {
+    #[error("Package `{0}` not found in workspace")]
+    MissingPackage(PackageName),
+    #[error(
+        "Default group `{0}` (from `tool.uv.default-groups`) is not defined in the project's `dependency-groups` table"
+    )]
+    MissingGroup(GroupName),
 }
 
 #[derive(Debug, Default, Clone, Hash, PartialEq, Eq)]
@@ -268,7 +382,26 @@ pub struct DiscoveryOptions {
     pub members: MemberDiscovery,
 }
 
-pub type RequiresPythonSources = BTreeMap<(PackageName, Option<GroupName>), VersionSpecifiers>;
+/// The declaration contributing a workspace Python requirement.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RequiresPythonDeclaration {
+    /// A member's project requirement or dependency group requirement.
+    Member(PackageName, Option<GroupName>),
+    /// A dependency group on a workspace root without a `[project]` table.
+    Workspace(GroupName),
+}
+
+impl std::fmt::Display for RequiresPythonDeclaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Member(package, Some(group)) => write!(f, "{package}:{group}"),
+            Self::Member(package, None) => package.fmt(f),
+            Self::Workspace(group) => write!(f, "workspace:{group}"),
+        }
+    }
+}
+
+pub type RequiresPythonSources = BTreeMap<RequiresPythonDeclaration, VersionSpecifiers>;
 
 pub type Editability = Option<bool>;
 
@@ -317,8 +450,8 @@ impl Workspace {
     /// [tool.uv.workspace]
     /// members = ["packages/*"]
     ///
-    /// [tool.uv]
-    /// dev-dependencies = ["ruff"]
+    /// [dependency-groups]
+    /// dev = ["ruff"]
     /// ```
     pub async fn discover(
         path: &Path,
@@ -343,7 +476,7 @@ impl Workspace {
         // synchronize them after finding the workspace root and allow only one of them to perform
         // the full discovery.
         if let Some(workspace) = workspace_cache.get(&project_path, &options.members) {
-            return workspace;
+            return workspace.map(|cached| cached.workspace);
         }
 
         let pyproject_path = project_path.join("pyproject.toml");
@@ -415,7 +548,7 @@ impl Workspace {
         }
 
         debug!(
-            "Found workspace root: `{}`",
+            "Found workspace root: {}",
             workspace_root.simplified_display()
         );
 
@@ -573,6 +706,7 @@ impl Workspace {
                         url,
                     }
                 },
+                scope: RequirementScope::Global,
                 origin: None,
             })
         })
@@ -708,6 +842,7 @@ impl Workspace {
                         url,
                     }
                 },
+                scope: RequirementScope::Global,
                 origin: None,
             })
         })
@@ -731,6 +866,15 @@ impl Workspace {
             .and_then(|uv| uv.required_environments.as_ref())
     }
 
+    /// Returns the workspace's libc baselines and exclusions.
+    pub fn minimum_libc_version(&self) -> Option<MinimumLibcVersion> {
+        self.pyproject_toml
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.uv.as_ref())
+            .and_then(|uv| uv.minimum_libc_version)
+    }
+
     /// Returns the set of conflicts for the workspace.
     pub fn conflicts(&self) -> Result<Conflicts, WorkspaceError> {
         let mut conflicting = Conflicts::empty();
@@ -751,7 +895,7 @@ impl Workspace {
         Ok(conflicting)
     }
 
-    /// Returns an iterator over the `requires-python` values for each member of the workspace.
+    /// Returns Python requirements from workspace members and selected workspace-root groups.
     pub fn requires_python(
         &self,
         groups: &DependencyGroupsWithDefaults,
@@ -768,7 +912,12 @@ impl Workspace {
                 .project
                 .as_ref()
                 .and_then(|project| project.requires_python.as_ref())
-                .map(|requires_python| ((name.to_owned(), None), requires_python.clone()));
+                .map(|requires_python| {
+                    (
+                        RequiresPythonDeclaration::Member(name.to_owned(), None),
+                        requires_python.clone(),
+                    )
+                });
             requires.extend(top_requires);
 
             // Get the requires-python for each enabled group on this package
@@ -781,13 +930,26 @@ impl Workspace {
                     .filter_map(move |(group_name, flat_group)| {
                         if groups.contains(&group_name) {
                             flat_group.requires_python.map(|requires_python| {
-                                ((name.to_owned(), Some(group_name)), requires_python)
+                                (
+                                    RequiresPythonDeclaration::Member(
+                                        name.to_owned(),
+                                        Some(group_name),
+                                    ),
+                                    requires_python,
+                                )
                             })
                         } else {
                             None
                         }
                     });
             requires.extend(group_requires);
+        }
+        for (group, flat_group) in self.workspace_dependency_groups()? {
+            if groups.contains(&group)
+                && let Some(requires_python) = flat_group.requires_python
+            {
+                requires.insert(RequiresPythonDeclaration::Workspace(group), requires_python);
+            }
         }
         Ok(requires)
     }
@@ -871,7 +1033,7 @@ impl Workspace {
     }
 
     /// Returns the set of build constraints for the workspace.
-    pub fn build_constraints(&self) -> Vec<uv_pep508::Requirement<VerbatimParsedUrl>> {
+    pub fn build_constraints(&self) -> Vec<BuildConstraintDependency> {
         let Some(build_constraints) = self
             .pyproject_toml
             .tool
@@ -890,92 +1052,15 @@ impl Workspace {
         &self.install_path
     }
 
-    /// The workspace project environment selection.
+    /// Select the workspace's project environment, ignoring `VIRTUAL_ENV`.
     ///
-    /// If `UV_PROJECT_ENVIRONMENT` is set, it will take precedence. If a relative path is provided,
-    /// it is resolved relative to the install path.
-    ///
-    /// If `active` is `true`, the `VIRTUAL_ENV` variable will be preferred. If it is `false`, any
-    /// warnings about mismatch between the active environment and the project environment will be
-    /// silenced.
-    pub fn environment_selection(&self, active: Option<bool>) -> ProjectEnvironmentSelection {
-        /// Resolve the `UV_PROJECT_ENVIRONMENT` value, if any.
-        fn from_project_environment_variable(workspace: &Workspace) -> Option<PathBuf> {
-            let value = std::env::var_os(EnvVars::UV_PROJECT_ENVIRONMENT)?;
-
-            if value.is_empty() {
-                return None;
-            }
-
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                return Some(path);
-            }
-
-            // Resolve the path relative to the install path.
-            Some(workspace.install_path.join(path))
-        }
-
-        /// Resolve the `VIRTUAL_ENV` variable, if any.
-        fn from_virtual_env_variable() -> Option<PathBuf> {
-            let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
-
-            if value.is_empty() {
-                return None;
-            }
-
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                return Some(path);
-            }
-
-            // Resolve the path relative to current directory.
-            // Note this differs from `UV_PROJECT_ENVIRONMENT`
-            Some(CWD.join(path))
-        }
-
-        let selection = from_project_environment_variable(self)
-            .map(ProjectEnvironmentSelection::Override)
-            .unwrap_or(ProjectEnvironmentSelection::Default);
-        let project_environment_path = selection
-            .explicit_path()
-            .map_or_else(|| self.install_path.join(".venv"), Path::to_path_buf);
-
-        // Warn if it conflicts with `VIRTUAL_ENV`
-        if let Some(from_virtual_env) = from_virtual_env_variable() {
-            let matches_project =
-                uv_fs::is_same_file_allow_missing(&from_virtual_env, &project_environment_path)
-                    .unwrap_or(false);
-            match active {
-                Some(true) => {
-                    if !matches_project {
-                        debug!(
-                            "Using active virtual environment `{}` instead of project environment `{}`",
-                            from_virtual_env.user_display(),
-                            project_environment_path.user_display()
-                        );
-                    }
-                    return ProjectEnvironmentSelection::Active(from_virtual_env);
-                }
-                Some(false) => {}
-                None if !matches_project => {
-                    warn_user_once!(
-                        "`VIRTUAL_ENV={}` does not match the project environment path `{}` and will be ignored; use `--active` to target the active environment instead",
-                        from_virtual_env.user_display(),
-                        project_environment_path.user_display()
-                    );
-                }
-                None => {}
-            }
-        } else {
-            if active.unwrap_or_default() {
-                debug!(
-                    "Use of the active virtual environment was requested, but `VIRTUAL_ENV` is not set"
-                );
-            }
-        }
-
-        selection
+    /// If `UV_PROJECT_ENVIRONMENT` is set, it takes precedence over the default. Relative paths
+    /// are resolved against the workspace install path.
+    pub fn environment_selection(&self) -> ProjectEnvironmentSelection {
+        ProjectEnvironmentSelection::from_install_path(
+            &self.install_path,
+            ActiveEnvironment::Ignore,
+        )
     }
 
     /// The members of the workspace.
@@ -996,6 +1081,11 @@ impl Workspace {
     /// The `pyproject.toml` of the workspace.
     pub fn pyproject_toml(&self) -> &PyProjectToml {
         &self.pyproject_toml
+    }
+
+    /// Return the default dependency groups for the workspace root.
+    pub fn default_groups(&self) -> Result<DefaultGroups, DefaultGroupsError> {
+        self.pyproject_toml.default_groups()
     }
 
     /// Returns `true` if the path is excluded by the workspace.
@@ -1038,7 +1128,7 @@ impl Workspace {
         cache: &Cache,
     ) -> Result<Arc<Self>, WorkspaceError> {
         trace!(
-            "Discovering workspace members for: `{}`",
+            "Discovering workspace members for: {}",
             &workspace_root.simplified_display()
         );
         let workspace_members = Self::collect_members_only(
@@ -1055,12 +1145,12 @@ impl Workspace {
         if let Some(root_member) = current_project
             && !workspace_members.contains_key(&root_member.project.name)
         {
-            assert!(matches!(
+            assert_matches!(
                 options.members,
                 MemberDiscovery::None | MemberDiscovery::Ignore(_)
-            ));
+            );
             debug!(
-                "Adding current workspace member: `{}`",
+                "Adding current workspace member: {}",
                 root_member.root.simplified_display()
             );
 
@@ -1148,7 +1238,7 @@ impl Workspace {
         // project. If it is the current project, it is added as such in the next step.
         if let Some(project) = &workspace_pyproject_toml.project {
             debug!(
-                "Adding root workspace member: `{}`",
+                "Adding root workspace member: {}",
                 workspace_root.simplified_display()
             );
 
@@ -1163,8 +1253,11 @@ impl Workspace {
             );
         }
 
+        // Prepare exclusions only after finding a member that is not explicitly ignored.
+        let mut exclusions = None;
+
         // Add all other workspace members.
-        for member_glob in workspace_definition.clone().members.unwrap_or_default() {
+        for member_glob in workspace_definition.members.as_deref().unwrap_or_default() {
             // Normalize the member glob to remove leading `./` and other relative path components
             let normalized_glob = normalize_path(Path::new(member_glob.as_str()));
             let absolute_glob = PathBuf::from(glob::Pattern::escape(
@@ -1183,7 +1276,7 @@ impl Workspace {
                     .is_some_and(|cache_root| member_root.starts_with(cache_root))
                 {
                     debug!(
-                        "Ignoring cache directory while discovering workspace members: `{}`",
+                        "Ignoring cache directory while discovering workspace members: {}",
                         member_root.simplified_display()
                     );
                     continue;
@@ -1191,9 +1284,8 @@ impl Workspace {
                 if !seen.insert(member_root.clone()) {
                     continue;
                 }
-                let member_root = std::path::absolute(&member_root)
-                    .map_err(WorkspaceErrorKind::Normalize)?
-                    .clone();
+                let member_root =
+                    std::path::absolute(&member_root).map_err(WorkspaceErrorKind::Normalize)?;
 
                 // If the directory is explicitly ignored, skip it.
                 let skip = match &options.members {
@@ -1203,23 +1295,30 @@ impl Workspace {
                 };
                 if skip {
                     debug!(
-                        "Ignoring workspace member: `{}`",
+                        "Ignoring workspace member: {}",
                         member_root.simplified_display()
                     );
                     continue;
                 }
 
                 // If the member is excluded, ignore it.
-                if is_excluded_from_workspace(&member_root, workspace_root, workspace_definition)? {
+                if exclusions
+                    .get_or_insert_with(|| {
+                        WorkspaceExclusions::new(workspace_root, workspace_definition)
+                    })
+                    .as_ref()
+                    .map_err(WorkspaceError::clone)?
+                    .matches(&member_root)
+                {
                     debug!(
-                        "Ignoring workspace member: `{}`",
+                        "Ignoring workspace member: {}",
                         member_root.simplified_display()
                     );
                     continue;
                 }
 
                 trace!(
-                    "Processing workspace member: `{}`",
+                    "Processing workspace member: {}",
                     member_root.user_display()
                 );
 
@@ -1235,7 +1334,7 @@ impl Workspace {
                                     && err.kind() == std::io::ErrorKind::NotFound =>
                             {
                                 debug!(
-                                    "Ignoring missing workspace member: `{}`",
+                                    "Ignoring missing workspace member: {}",
                                     member_root.simplified_display()
                                 );
                                 continue;
@@ -1244,7 +1343,7 @@ impl Workspace {
                         };
                         if !metadata.is_dir() {
                             warn!(
-                                "Ignoring non-directory workspace member: `{}`",
+                                "Ignoring non-directory workspace member: {}",
                                 member_root.simplified_display()
                             );
                             continue;
@@ -1258,7 +1357,7 @@ impl Workspace {
                                 .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
                             {
                                 debug!(
-                                    "Ignoring hidden workspace member: `{}`",
+                                    "Ignoring hidden workspace member: {}",
                                     member_root.simplified_display()
                                 );
                                 continue;
@@ -1268,7 +1367,7 @@ impl Workspace {
                             // (e.g., `__pycache__`), skip it.
                             if has_only_gitignored_files(&member_root) {
                                 debug!(
-                                    "Ignoring workspace member with only gitignored files: `{}`",
+                                    "Ignoring workspace member with only gitignored files: {}",
                                     member_root.simplified_display()
                                 );
                                 continue;
@@ -1276,7 +1375,7 @@ impl Workspace {
 
                             if matches!(options.members, MemberDiscovery::Existing) {
                                 debug!(
-                                    "Ignoring missing workspace member: `{}`",
+                                    "Ignoring missing workspace member: {}",
                                     member_root.simplified_display()
                                 );
                                 continue;
@@ -1328,7 +1427,7 @@ impl Workspace {
                 };
 
                 debug!(
-                    "Adding discovered workspace member: `{}`",
+                    "Adding discovered workspace member: {}",
                     member_root.simplified_display()
                 );
 
@@ -1397,6 +1496,13 @@ impl WorkspaceMember {
     /// The `pyproject.toml` of the project, found at `<root>/pyproject.toml`.
     pub fn pyproject_toml(&self) -> &PyProjectToml {
         &self.pyproject_toml
+    }
+
+    /// Return the default dependency groups for this workspace member.
+    ///
+    /// Returns an error if an explicitly configured group is not declared by the member.
+    pub fn default_groups(&self) -> Result<DefaultGroups, DefaultGroupsError> {
+        self.pyproject_toml.default_groups()
     }
 }
 
@@ -1494,23 +1600,19 @@ impl ProjectWorkspace {
         options: &DiscoveryOptions,
         cache: &WorkspaceCache,
     ) -> Result<Option<Self>, WorkspaceError> {
-        let workspace = match cache.get(project_root, &options.members) {
-            Some(Ok(workspace)) => workspace,
+        let cached = match cache.get(project_root, &options.members) {
+            Some(Ok(cached)) => cached,
             Some(Err(error)) => return Err(error),
             None => return Ok(None),
         };
-        let Some((project_name, _member)) = workspace
-            .packages
-            .iter()
-            .find(|(_project_name, member)| member.root() == project_root)
-        else {
+        let Some(project_name) = cached.project_name else {
             return Ok(None);
         };
 
         Ok(Some(Self {
             project_root: project_root.to_path_buf(),
-            project_name: project_name.clone(),
-            workspace,
+            project_name,
+            workspace: cached.workspace,
         }))
     }
 
@@ -1541,10 +1643,7 @@ impl ProjectWorkspace {
             .find(|path| path.join("pyproject.toml").is_file())
             .ok_or_else(|| WorkspaceErrorKind::MissingPyprojectToml)?;
 
-        debug!(
-            "Found project root: `{}`",
-            project_root.simplified_display()
-        );
+        debug!("Found project root: {}", project_root.simplified_display());
 
         Self::from_project_root(project_root, options, cache, workspace_cache).await
     }
@@ -1611,14 +1710,15 @@ impl ProjectWorkspace {
             return Ok(None);
         };
 
-        match Self::from_project(
+        // Keep uncached workspace discovery out of the cache-hit future.
+        match Box::pin(Self::from_project(
             project_root,
             &project,
             &pyproject_toml,
             options,
             cache,
             workspace_cache,
-        )
+        ))
         .await
         {
             Ok(workspace) => Ok(Some(workspace)),
@@ -1646,6 +1746,11 @@ impl ProjectWorkspace {
     /// Returns the current project as a [`WorkspaceMember`].
     pub fn current_project(&self) -> &WorkspaceMember {
         &self.workspace().packages[&self.project_name]
+    }
+
+    /// Return the default dependency groups for the current project.
+    fn default_groups(&self) -> Result<DefaultGroups, DefaultGroupsError> {
+        self.current_project().default_groups()
     }
 
     /// Set the `pyproject.toml` for the current project.
@@ -1768,7 +1873,7 @@ impl ProjectWorkspace {
         }
 
         debug!(
-            "Found workspace root: `{}`",
+            "Found workspace root: {}",
             workspace_root.simplified_display()
         );
 
@@ -1815,7 +1920,7 @@ async fn find_workspace(
         && project_root.starts_with(cache_root)
     {
         debug!(
-            "Project is contained in cache directory: `{}`",
+            "Project is contained in cache directory: {}",
             project_root.simplified_display()
         );
         return Ok(None);
@@ -1839,7 +1944,7 @@ async fn find_workspace(
             continue;
         }
         trace!(
-            "Found `pyproject.toml` at: `{}`",
+            "Found `pyproject.toml` at: {}",
             pyproject_path.simplified_display()
         );
 
@@ -1896,14 +2001,14 @@ async fn find_workspace(
             // we ignore all `albatross` is doing and any potential workspace it might be
             // contained in.
             debug!(
-                "Project is contained in non-workspace project: `{}`",
+                "Project is contained in non-workspace project: {}",
                 workspace_root.simplified_display()
             );
             Ok(None)
         } else {
             // We require that a `project.toml` file either declares a workspace or a project.
             warn!(
-                "`pyproject.toml` does not contain a `project` table: `{}`",
+                "`pyproject.toml` does not contain a `project` table: {}",
                 pyproject_path.simplified_display()
             );
             Ok(None)
@@ -1951,21 +2056,77 @@ fn is_excluded_from_workspace(
     workspace_root: &Path,
     workspace: &ToolUvWorkspace,
 ) -> Result<bool, WorkspaceError> {
-    for exclude_glob in workspace.exclude.iter().flatten() {
-        // Normalize the exclude glob to remove leading `./` and other relative path components
+    Ok(WorkspaceExclusions::new(workspace_root, workspace)?.matches(project_path))
+}
+
+/// Compiled workspace exclusion patterns.
+#[derive(Debug)]
+struct WorkspaceExclusions<'workspace> {
+    workspace_root: &'workspace Path,
+    patterns: Vec<WorkspaceExclusion<'workspace>>,
+}
+
+/// A workspace exclusion that can reuse its parsed pattern or requires normalization.
+#[derive(Debug)]
+enum WorkspaceExclusion<'workspace> {
+    Relative(&'workspace Pattern),
+    Absolute(Pattern),
+}
+
+impl<'workspace> WorkspaceExclusions<'workspace> {
+    /// Compile the normalized workspace exclusion patterns.
+    fn new(
+        workspace_root: &'workspace Path,
+        workspace: &'workspace ToolUvWorkspace,
+    ) -> Result<Self, WorkspaceError> {
+        let patterns = workspace
+            .exclude
+            .iter()
+            .flatten()
+            .map(|exclude_glob| Self::compile_pattern(workspace_root, exclude_glob))
+            .collect::<Result<_, _>>()?;
+
+        Ok(Self {
+            workspace_root,
+            patterns,
+        })
+    }
+
+    /// Return whether any workspace exclusion matches the project path.
+    fn matches(&self, project_path: &Path) -> bool {
+        let relative_path = project_path
+            .simplified()
+            .strip_prefix(self.workspace_root.simplified())
+            .ok();
+
+        self.patterns.iter().any(|pattern| match pattern {
+            WorkspaceExclusion::Relative(pattern) => {
+                relative_path.is_some_and(|relative_path| pattern.matches_path(relative_path))
+            }
+            WorkspaceExclusion::Absolute(pattern) => pattern.matches_path(project_path),
+        })
+    }
+
+    /// Reuse an already compiled relative pattern or compile its normalized absolute equivalent.
+    fn compile_pattern(
+        workspace_root: &Path,
+        exclude_glob: &'workspace Pattern,
+    ) -> Result<WorkspaceExclusion<'workspace>, WorkspaceError> {
+        // Normalize the exclude glob to remove leading `./` and other relative path components.
         let normalized_glob = normalize_path(Path::new(exclude_glob.as_str()));
-        let absolute_glob = PathBuf::from(glob::Pattern::escape(
+        if matches!(&normalized_glob, Cow::Borrowed(_)) && normalized_glob.is_relative() {
+            return Ok(WorkspaceExclusion::Relative(exclude_glob));
+        }
+
+        let absolute_glob = PathBuf::from(Pattern::escape(
             workspace_root.simplified().to_string_lossy().as_ref(),
         ))
         .join(normalized_glob.as_ref());
         let absolute_glob = absolute_glob.to_string_lossy();
-        let exclude_pattern = glob::Pattern::new(&absolute_glob)
-            .map_err(|err| WorkspaceErrorKind::Pattern(absolute_glob.to_string(), err))?;
-        if exclude_pattern.matches_path(project_path) {
-            return Ok(true);
-        }
+        Pattern::new(&absolute_glob)
+            .map(WorkspaceExclusion::Absolute)
+            .map_err(|err| WorkspaceErrorKind::Pattern(absolute_glob.to_string(), err).into())
     }
-    Ok(false)
 }
 
 /// Check if we're in the `tool.uv.workspace.members` of a workspace.
@@ -1974,6 +2135,10 @@ fn is_included_in_workspace(
     workspace_root: &Path,
     workspace: &ToolUvWorkspace,
 ) -> Result<bool, WorkspaceError> {
+    let options = MatchOptions {
+        require_literal_separator: true,
+        ..MatchOptions::new()
+    };
     for member_glob in workspace.members.iter().flatten() {
         // Normalize the member glob to remove leading `./` and other relative path components
         let normalized_glob = normalize_path(Path::new(member_glob.as_str()));
@@ -1984,7 +2149,7 @@ fn is_included_in_workspace(
         let absolute_glob = absolute_glob.to_string_lossy();
         let include_pattern = glob::Pattern::new(&absolute_glob)
             .map_err(|err| WorkspaceErrorKind::Pattern(absolute_glob.to_string(), err))?;
-        if include_pattern.matches_path(project_path) {
+        if include_pattern.matches_path_with(project_path, options) {
             return Ok(true);
         }
     }
@@ -2034,26 +2199,19 @@ impl VirtualProject {
             .find(|path| path.join("pyproject.toml").is_file())
             .ok_or(WorkspaceErrorKind::MissingPyprojectToml)?;
 
-        debug!(
-            "Found project root: `{}`",
-            project_root.simplified_display()
-        );
+        debug!("Found project root: {}", project_root.simplified_display());
 
         // Fast path: The workspace is already cached.
-        if let Some(workspace) = workspace_cache.get(project_root, &options.members) {
-            let workspace = workspace?;
-            let virtual_project = if let Some((project_name, _member)) = workspace
-                .packages
-                .iter()
-                .find(|(_package_name, member)| member.root == project_root)
-            {
+        if let Some(cached) = workspace_cache.get(project_root, &options.members) {
+            let cached = cached?;
+            let virtual_project = if let Some(project_name) = cached.project_name {
                 Self::Project(ProjectWorkspace {
                     project_root: project_root.to_path_buf(),
-                    project_name: project_name.clone(),
-                    workspace,
+                    project_name,
+                    workspace: cached.workspace,
                 })
             } else {
-                Self::NonProject(workspace.clone())
+                Self::NonProject(cached.workspace)
             };
             return Ok(virtual_project);
         }
@@ -2185,22 +2343,6 @@ impl VirtualProject {
         })
     }
 
-    /// Clone while detaching from the original workspace `Arc`, freeing the original state for
-    /// modification.
-    ///
-    /// This is intended for rollbacks only.
-    #[must_use]
-    pub fn clone_detach(&self) -> Self {
-        match self {
-            Self::Project(project) => Self::Project(ProjectWorkspace {
-                project_root: project.project_root.clone(),
-                project_name: project.project_name.clone(),
-                workspace: Arc::new((*project.workspace).clone()),
-            }),
-            Self::NonProject(workspace) => Self::NonProject(Arc::new((**workspace).clone())),
-        }
-    }
-
     /// Return the root of the project.
     pub fn root(&self) -> &Path {
         match self {
@@ -2214,6 +2356,38 @@ impl VirtualProject {
         match self {
             Self::Project(project) => project.current_project().pyproject_toml(),
             Self::NonProject(workspace) => &workspace.pyproject_toml,
+        }
+    }
+
+    /// Return the default dependency groups for the current project.
+    pub fn default_groups(&self) -> Result<DefaultGroups, DefaultGroupsError> {
+        match self {
+            Self::Project(project) => project.default_groups(),
+            Self::NonProject(workspace) => workspace.default_groups(),
+        }
+    }
+
+    /// Return the default dependency groups for a package selection.
+    ///
+    /// A single selected package uses that member's defaults. With zero or multiple packages,
+    /// use the current project's defaults. Every selected package must belong to the workspace.
+    pub fn default_groups_for_packages(
+        &self,
+        packages: &[PackageName],
+    ) -> Result<DefaultGroups, DefaultGroupsError> {
+        if let [name] = packages {
+            self.workspace()
+                .packages()
+                .get(name)
+                .ok_or_else(|| DefaultGroupsError::MissingPackage(name.clone()))?
+                .default_groups()
+        } else {
+            for name in packages {
+                if !self.workspace().packages().contains_key(name) {
+                    return Err(DefaultGroupsError::MissingPackage(name.clone()));
+                }
+            }
+            self.default_groups()
         }
     }
 
@@ -2248,7 +2422,7 @@ mod tests {
     use std::str::FromStr;
     use std::sync::Arc;
 
-    use anyhow::Result;
+    use anyhow::{Result, bail};
     use assert_fs::fixture::ChildPath;
     use assert_fs::prelude::*;
     use insta::{assert_json_snapshot, assert_snapshot};
@@ -2258,7 +2432,9 @@ mod tests {
     use uv_pypi_types::DependencyGroupSpecifier;
 
     use crate::pyproject::PyProjectToml;
-    use crate::workspace::{DiscoveryOptions, MemberDiscovery, ProjectWorkspace, Workspace};
+    use crate::workspace::{
+        DiscoveryOptions, MemberDiscovery, ProjectWorkspace, VirtualProject, Workspace,
+    };
     use crate::{WorkspaceCache, WorkspaceError};
 
     async fn workspace_test(folder: &str) -> (ProjectWorkspace, String) {
@@ -2506,6 +2682,7 @@ mod tests {
                         ]
                       },
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -2523,6 +2700,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -2607,6 +2785,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -2624,6 +2803,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -2696,6 +2876,103 @@ mod tests {
         .expect("cached workspace member ignores invalid change in the meantime");
 
         assert!(Arc::ptr_eq(&root_workspace, &member_project.workspace));
+        assert_eq!(
+            member_project.project_name(),
+            &PackageName::from_str("seeds")?
+        );
+
+        let root_project = ProjectWorkspace::discover(
+            root.as_ref(),
+            &DiscoveryOptions::default(),
+            &cache,
+            &workspace_cache,
+        )
+        .await?;
+
+        assert!(Arc::ptr_eq(&root_workspace, &root_project.workspace));
+        assert_eq!(
+            root_project.project_name(),
+            &PackageName::from_str("albatross")?
+        );
+
+        Ok(())
+    }
+
+    /// A cached virtual root must not acquire the name of one of its members.
+    #[tokio::test]
+    async fn workspace_cache_preserves_virtual_root() -> Result<()> {
+        let root = tempfile::TempDir::new()?;
+        let root = ChildPath::new(root.path());
+
+        root.child("pyproject.toml").write_str(
+            r#"
+            [tool.uv.workspace]
+            members = ["packages/*"]
+            "#,
+        )?;
+
+        root.child("packages")
+            .child("seeds")
+            .child("pyproject.toml")
+            .write_str(
+                r#"
+            [project]
+            name = "seeds"
+            version = "1.0.0"
+            requires-python = ">=3.12"
+            "#,
+            )?;
+
+        let cache = Cache::from_path(env::temp_dir().join("uv-workspace-cache"));
+        let workspace_cache = WorkspaceCache::default();
+        let root_workspace = Workspace::discover(
+            root.as_ref(),
+            &DiscoveryOptions::default(),
+            &cache,
+            &workspace_cache,
+        )
+        .await?;
+
+        root.child("pyproject.toml")
+            .write_str("not valid toml >.<")?;
+        let virtual_root = VirtualProject::discover(
+            root.as_ref(),
+            &DiscoveryOptions::default(),
+            &cache,
+            &workspace_cache,
+        )
+        .await?;
+
+        match virtual_root {
+            VirtualProject::NonProject(workspace) => {
+                assert!(Arc::ptr_eq(&root_workspace, &workspace));
+            }
+            VirtualProject::Project(_) => bail!("expected a cached virtual workspace root"),
+        }
+        assert!(
+            ProjectWorkspace::from_cache(
+                root.as_ref(),
+                &DiscoveryOptions::default(),
+                &workspace_cache,
+            )?
+            .is_none()
+        );
+
+        let member = VirtualProject::discover(
+            root.child("packages").child("seeds").as_ref(),
+            &DiscoveryOptions::default(),
+            &cache,
+            &workspace_cache,
+        )
+        .await?;
+
+        match member {
+            VirtualProject::Project(project) => {
+                assert!(Arc::ptr_eq(&root_workspace, &project.workspace));
+                assert_eq!(project.project_name(), &PackageName::from_str("seeds")?);
+            }
+            VirtualProject::NonProject(_) => bail!("expected a cached workspace member project"),
+        }
 
         Ok(())
     }
@@ -2940,6 +3217,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/*"
@@ -2959,6 +3237,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -3049,6 +3328,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",
@@ -3069,6 +3349,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -3172,6 +3453,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",
@@ -3192,6 +3474,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -3269,6 +3552,7 @@ mod tests {
                     "uv": {
                       "sources": null,
                       "index": null,
+                      "proxy-index": null,
                       "workspace": {
                         "members": [
                           "packages/seeds",
@@ -3289,6 +3573,7 @@ mod tests {
                       "build-constraint-dependencies": null,
                       "environments": null,
                       "required-environments": null,
+                      "minimum-libc-version": null,
                       "conflicts": null,
                       "build-backend": null
                     }
@@ -3299,6 +3584,80 @@ mod tests {
             }
             "#);
         });
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exclude_package_with_normalized_glob_and_escaped_root() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let temp_dir_root = ChildPath::new(temp_dir.path());
+        let root = temp_dir_root.child("workspace[glob]?");
+
+        root.child("pyproject.toml").write_str(
+            r#"
+            [project]
+            name = "albatross"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+
+            [tool.uv.workspace]
+            members = ["./packages/*", "../external-*"]
+            exclude = [
+                "packages/excluded-borrowed-*",
+                "./ignored/../packages/excluded",
+                "./packages/./excluded-glob-*",
+                "../external-excluded",
+            ]
+            "#,
+        )?;
+
+        for member in [
+            "included",
+            "excluded",
+            "excluded-glob-one",
+            "excluded-borrowed-one",
+        ] {
+            root.child("packages")
+                .child(member)
+                .child("pyproject.toml")
+                .write_str(&format!(
+                    r#"
+                    [project]
+                    name = "{member}"
+                    version = "0.1.0"
+                    requires-python = ">=3.12"
+                    "#,
+                ))?;
+        }
+
+        for member in ["external-included", "external-excluded"] {
+            temp_dir_root
+                .child(member)
+                .child("pyproject.toml")
+                .write_str(&format!(
+                    r#"
+                    [project]
+                    name = "{member}"
+                    version = "0.1.0"
+                    requires-python = ">=3.12"
+                    "#,
+                ))?;
+        }
+
+        let (project, _) = temporary_test(root.as_ref())
+            .await
+            .map_err(|(error, _)| error)?;
+        assert_json_snapshot!(
+            project.workspace().packages().keys().collect::<Vec<_>>(),
+            @r#"
+        [
+          "albatross",
+          "external-included",
+          "included"
+        ]
+        "#
+        );
 
         Ok(())
     }

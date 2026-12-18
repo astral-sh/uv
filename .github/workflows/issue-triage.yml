@@ -1,5 +1,6 @@
 # Analyze newly opened issues and persist their triage context.
 name: "issue-triage"
+run-name: Issue context for ${{ github.event.issue.number || inputs.issue }}
 
 on:
   issues:
@@ -13,22 +14,32 @@ on:
 
 permissions: {}
 
+env:
+  UV_LOCKED: 1
+
 jobs:
-  triage:
+  initialize-context:
     if: github.repository == 'astral-sh/uv'
-    runs-on: ubuntu-latest
-    environment: automations
-    timeout-minutes: 15
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 10
     permissions:
       contents: read
+      id-token: write # for the cross-repository issue-context credential broker
       issues: read
     outputs:
       issue-context: ${{ steps.issue.outputs.context }}
-      result: ${{ steps.triage.outputs.final-message }}
+      prompt-title: ${{ steps.issue.outputs.prompt-title }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
 
       - name: "Collect issue context"
         id: issue
@@ -36,108 +47,21 @@ jobs:
           gh issue view "$ISSUE" \
             --repo "$GITHUB_REPOSITORY" \
             --json number,title,body,author,url \
-            > .issue-triage-event.json
+            > "$RUNNER_TEMP/issue.json"
 
-          if ! jq --exit-status \
-            --arg repository "$GITHUB_REPOSITORY" \
-            '.url | startswith("https://github.com/\($repository)/issues/")' \
-            .issue-triage-event.json > /dev/null; then
-            echo "The issue must belong to $GITHUB_REPOSITORY." >&2
-            exit 1
-          fi
-
-          jq --raw-output '"context=\(tojson)"' \
-            .issue-triage-event.json >> "$GITHUB_OUTPUT"
-
-          {
-            printf 'Issue triage for #%s: %s\n\n' \
-              "$(jq -r '.number' .issue-triage-event.json)" \
-              "$(jq -r '.title | gsub("[\r\n]+"; " ")' .issue-triage-event.json)"
-            cat agents/prompts/triage-issue.md
-          } > "$RUNNER_TEMP/triage-issue-prompt.md"
+          jaq -er --arg repository "$GITHUB_REPOSITORY" '
+            if .url | startswith("https://github.com/\($repository)/issues/") then
+              "context=\(tojson)", "prompt-title=\(.title | gsub("[\r\n]+"; " "))"
+            else error("The issue must belong to \($repository).")
+            end
+          ' "$RUNNER_TEMP/issue.json" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ inputs.issue || github.event.issue.number }}
 
-      - name: "Triage issue"
-        id: triage
-        uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-home: "agents/codex"
-          effort: high
-          permission-profile: "issue-triage"
-          safety-strategy: drop-sudo
-          allow-users: "*"
-          prompt-file: "${{ runner.temp }}/triage-issue-prompt.md"
-          output-schema-file: "agents/schemas/issue-triage.json"
-
-      - name: "Upload Codex thread"
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: codex-thread-issue-triage-${{ github.run_id }}-${{ github.run_attempt }}
-          path: agents/codex/sessions
-          if-no-files-found: warn
-
-  context:
-    needs: triage
-    if: needs.triage.outputs.result != ''
-    runs-on: ubuntu-latest
-    environment: automations
-    timeout-minutes: 10
-    concurrency:
-      group: issue-context-${{ fromJSON(needs.triage.outputs.issue-context).number }}
-      cancel-in-progress: false
-    permissions:
-      id-token: write # for the cross-repository issue-context credential broker
-    steps:
-      - name: "Prepare issue context"
-        run: |
-          printf '%s\n' "$ISSUE_CONTEXT" > "$RUNNER_TEMP/issue.json"
-          printf '%s\n' "$TRIAGE_RESULT" | jq '.' > "$RUNNER_TEMP/triage.json"
-          jq --null-input --raw-output \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --slurpfile issue "$RUNNER_TEMP/issue.json" \
-            --slurpfile triage "$RUNNER_TEMP/triage.json" '
-              $issue[0] as $issue |
-              $triage[0] as $triage |
-              [
-                "# \($issue.title)",
-                "",
-                "Issue: \($repository)#\($issue.number)",
-                "Classification: \($triage.type)",
-                "",
-                "## Summary",
-                "",
-                $triage.summary,
-                "",
-                "## Classification",
-                "",
-                $triage.type_reason,
-                "",
-                "## Related",
-                "",
-                (
-                  if $triage.related.items | length > 0 then
-                    $triage.related.items[] |
-                    "- \(.url) (\(.state) \(.kind | gsub("_"; " "))): \(.title)\n  \(.reason)"
-                  else
-                    "No related issues or pull requests found."
-                  end
-                )
-              ] | join("\n")
-            ' > "$RUNNER_TEMP/README.md"
-          printf '%s\n%s\n%s\n' '```json' "$TRIAGE_RESULT" '```' >> "$GITHUB_STEP_SUMMARY"
-        env:
-          ISSUE_CONTEXT: ${{ needs.triage.outputs.issue-context }}
-          TRIAGE_RESULT: ${{ needs.triage.outputs.result }}
-
       - name: "Get issue context token"
         id: token
-        uses: open-security-tools/ost-simple-sts@974a63a2daaaa40f7c6dec40d334f3da4421469e
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -149,24 +73,107 @@ jobs:
             contents: write
             issues: write
 
-      - name: "Persist issue context"
+      - name: "Initialize issue context"
         run: |
-          issue_number="$(jq --raw-output '.number' "$RUNNER_TEMP/issue.json")"
-          branch="issue/$issue_number"
+          branch="issue/$ISSUE_NUMBER"
 
           git init --quiet "$RUNNER_TEMP/issue-context"
           cd "$RUNNER_TEMP/issue-context"
           git remote add origin \
             "https://x-access-token:${GH_TOKEN}@github.com/astral-sh/uv-dev.git"
 
-          gh issue develop "$issue_number" \
+          gh issue develop "$ISSUE_NUMBER" \
             --repo "$GITHUB_REPOSITORY" \
             --branch-repo astral-sh/uv-dev \
             --base issue/base \
             --name "$branch" \
             --checkout
 
-          cp "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/triage.json" "$RUNNER_TEMP/README.md" .
+          if [ -f README.md ]; then
+            echo "The existing issue context has already been initialized."
+            exit 0
+          fi
+
+          cp "$GITHUB_WORKSPACE/agents/templates/issue-context-template.md" README.md
+          cp "$RUNNER_TEMP/issue.json" issue.json
+          git add issue.json README.md
+
+          git \
+            -c user.name="astral-automations-bot[bot]" \
+            -c user.email="305554984+astral-automations-bot[bot]@users.noreply.github.com" \
+            commit --message "Initialize issue context"
+          git push origin "HEAD:refs/heads/$branch"
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          ISSUE_NUMBER: ${{ fromJSON(steps.issue.outputs.context).number }}
+
+  triage:
+    needs: initialize-context
+    if: github.repository == 'astral-sh/uv'
+    permissions:
+      contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+      issues: read
+    uses: $/.github/workflows/codex-issue-triage.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      issue-context: ${{ needs.initialize-context.outputs.issue-context }}
+      prompt-title: ${{ needs.initialize-context.outputs.prompt-title }}
+
+  context:
+    needs: triage
+    if: needs.triage.outputs.result != ''
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 10
+    concurrency:
+      group: issue-context-${{ fromJSON(needs.triage.outputs.issue-context).number }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write # for the uv-dev issue-context credential broker
+    steps:
+      - name: "Download issue context"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: issue-triage-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/issue-context-update
+
+      - name: "Prepare issue context"
+        run: |
+          printf '%s\n' "$ISSUE_CONTEXT" > "$RUNNER_TEMP/issue.json"
+          printf '%s\n' "$TRIAGE_RESULT" > "$RUNNER_TEMP/triage.json"
+          printf '%s\n%s\n%s\n' '```json' "$TRIAGE_RESULT" '```' >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ISSUE_CONTEXT: ${{ needs.triage.outputs.issue-context }}
+          TRIAGE_RESULT: ${{ toJSON(fromJSON(needs.triage.outputs.result)) }}
+
+      - name: "Get issue context token"
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        with:
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: astral-sh/uv-dev
+          permissions: |
+            contents: write
+
+      - name: "Persist issue context"
+        run: |
+          branch="issue/$ISSUE_NUMBER"
+
+          git init --quiet "$RUNNER_TEMP/issue-context"
+          cd "$RUNNER_TEMP/issue-context"
+          git remote add origin \
+            "https://x-access-token:${GH_TOKEN}@github.com/astral-sh/uv-dev.git"
+          git fetch --quiet origin "refs/heads/$branch"
+          git checkout --quiet FETCH_HEAD
+
+          cp "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/triage.json" .
+          cp "$RUNNER_TEMP/issue-context-update/README.md" README.md
           git add issue.json triage.json README.md
 
           if git diff --cached --quiet; then
@@ -175,15 +182,16 @@ jobs:
           fi
 
           git \
-            -c user.name="github-actions[bot]" \
-            -c user.email="github-actions[bot]@users.noreply.github.com" \
-            commit --message "Update issue context for $GITHUB_REPOSITORY#$issue_number"
+            -c user.name="astral-automations-bot[bot]" \
+            -c user.email="305554984+astral-automations-bot[bot]@users.noreply.github.com" \
+            commit --message "Update issue context"
           git push origin "HEAD:refs/heads/$branch"
 
           printf 'Issue context: https://github.com/astral-sh/uv-dev/tree/%s\n' "$branch" \
             >> "$GITHUB_STEP_SUMMARY"
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
+          ISSUE_NUMBER: ${{ fromJSON(needs.triage.outputs.issue-context).number }}
 
   reproduce-bug:
     needs: [triage, context]
@@ -197,9 +205,42 @@ jobs:
       contents: read
       id-token: write
       issues: read
-    uses: ./.github/workflows/reproduce-bug.yml
+    uses: $/.github/workflows/reproduce-bug.yml
     with:
       issue: ${{ inputs.issue || github.event.issue.number }}
       issue-type: ${{ fromJSON(needs.triage.outputs.result).type }}
-      runner: ubuntu-latest
-    secrets: inherit # zizmor: ignore[secrets-inherit] -- protected environment secrets are needed for reproduction
+      runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
+
+  fix-bug:
+    needs:
+      - triage
+      - reproduce-bug
+    if: >-
+      needs.triage.outputs.result != '' &&
+      fromJSON(needs.triage.outputs.result).type == 'bug' &&
+      needs.reproduce-bug.outputs.result != '' &&
+      fromJSON(needs.reproduce-bug.outputs.result).reproduction == 'reproducible' &&
+      needs.reproduce-bug.outputs.pull-request != ''
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      issues: read
+    uses: $/.github/workflows/fix-bug.yml
+    with:
+      issue: ${{ inputs.issue || github.event.issue.number }}
+      issue-number: ${{ needs.reproduce-bug.outputs.issue-number }}
+      reproduction-result: ${{ needs.reproduce-bug.outputs.result }}
+      reproduction-thread-artifact-id: ${{ needs.reproduce-bug.outputs.thread-artifact-id }}
+      parent-pull-request: ${{ needs.reproduce-bug.outputs.pull-request }}
+      parent-head-ref: ${{ needs.reproduce-bug.outputs.head-ref }}
+      parent-head-sha: ${{ needs.reproduce-bug.outputs.head-sha }}
+      runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}

@@ -21,6 +21,11 @@ The specifics of uv's caching semantics vary based on the nature of the dependen
   name (e.g., rebuilding a wheel into a `--find-links` directory) will not be picked up until the
   cache is refreshed.
 
+uv identifies extracted wheels by a hash of their contents. For example, if you download the same
+wheel from two different indexes, uv caches the HTTP responses separately but stores a single copy
+of the extracted wheel. On file systems that support hardlinks, uv can also share identical files
+across different wheels.
+
 If you're running into caching issues, uv includes a few escape hatches:
 
 - To clear the cache entirely, run `uv cache clean`. To clear the cache for a specific package, run
@@ -89,8 +94,8 @@ cache-keys = [{ file = "**/*.toml" }]
 
 !!! note
 
-    The use of globs can be expensive, as uv may need to walk the filesystem to determine whether any files have changed.
-    This may, in turn, requiring traversal of large or deeply nested directories.
+    Globs can be expensive because uv may need to traverse large or deeply nested directories to
+    determine whether any files have changed.
 
 Similarly, if a project relies on an environment variable, you can add the following to the
 project's `pyproject.toml` to invalidate the cache whenever the environment variable changes:
@@ -126,9 +131,17 @@ package's `pyproject.toml`, `setup.py`, or `setup.cfg` file has changed.
 ## Cache safety
 
 It's safe to run multiple uv commands concurrently, even against the same virtual environment. uv's
-cache is designed to be thread-safe and append-only, and thus robust to multiple concurrent readers
-and writers. uv applies a file-based lock to the target virtual environment when installing, to
-avoid concurrent modifications across processes.
+cache supports multiple concurrent readers and writers. uv applies a file-based lock to the target
+virtual environment when installing, to avoid concurrent modifications across processes.
+
+!!! note
+
+    If you share a cache across breaking releases of uv, avoid cleaning or pruning the cache
+    while another version is using it. See [Cache versioning](#cache-versioning) for details.
+
+Interrupted or overlapping HTTP cache refreshes can invalidate individual cache entries. uv detects
+incomplete policy updates and downloads the response again instead of using the invalid entry. With
+`--offline`, an affected entry is unavailable until it can be refreshed online.
 
 Note that it's _never_ safe to modify the cache directly (e.g., by removing a file or directory).
 
@@ -137,6 +150,7 @@ Note that it's _never_ safe to modify the cache directly (e.g., by removing a fi
 uv provides a few different mechanisms for removing entries from the cache:
 
 - `uv cache clean` removes _all_ cache entries from the cache directory, clearing it out entirely.
+  The directory and its lock file remain so that other uv processes can safely share the cache.
 - `uv cache clean ruff` removes all cache entries for the `ruff` package, useful for invalidating
   the cache for a single or finite set of packages.
 - `uv cache prune` removes all _unused_ cache entries and all centralized project environments. For
@@ -144,9 +158,9 @@ uv provides a few different mechanisms for removing entries from the cache:
   longer necessary and can be safely removed. Centralized project environments are recreated as
   needed. `uv cache prune` is safe to run periodically, to keep the cache directory clean.
 
-By default, cache cleanup reports the logical size of removed entries. Enable the
-`cache-physical-space` [preview feature](./preview.md) to instead report the physical disk space
-reclaimed, accounting for hardlinks and copy-on-write clones:
+By default, cache cleanup estimates the disk space reclaimed. Enable the `cache-physical-space`
+[preview feature](./preview.md) for a more accurate estimate that accounts for hardlinks and
+copy-on-write clones:
 
 ```console
 $ uv cache clean --preview-features cache-physical-space
@@ -154,7 +168,8 @@ $ uv cache clean --preview-features cache-physical-space
 
 If an entry's allocated size cannot be measured, such as a compressed extent on Btrfs, uv reports a
 lower bound for the space reclaimed from the remaining entries. The preview feature is currently
-supported on macOS and Linux; other platforms continue reporting the logical removed size.
+supported on macOS and Linux; other platforms continue reporting a coarser estimate of the space
+reclaimed.
 
 uv blocks cache-modifying operations while other uv commands are running. By default, those
 `uv cache` commands have a 5 min timeout waiting for other uv processes to terminate to avoid
@@ -184,7 +199,7 @@ integration job to ensure maximum cache efficiency. For an example, see the
 
 ## Cache directory
 
-uv determines the cache directory according to, in order:
+uv determines the cache directory in the following order:
 
 1. A temporary cache directory, if `--no-cache` was requested.
 2. The specific cache directory specified via `--cache-dir`, `UV_CACHE_DIR`, or
@@ -200,9 +215,9 @@ uv determines the cache directory according to, in order:
     In most cases, `--refresh` should be used instead of `--no-cache` — as it will update the cache
     for subsequent operations but not read from the cache.
 
-It is important for performance for the cache directory to be located on the same file system as the
-Python environment uv is operating on. Otherwise, uv will not be able to link files from the cache
-into the environment and will instead need to fallback to slow copy operations.
+For best performance, locate the cache directory on the same file system as the Python environment
+uv is operating on. Otherwise, uv cannot link files from the cache into the environment and must
+fall back to slower copy operations.
 
 ## Cache versioning
 
@@ -222,3 +237,9 @@ underlying cache entries.
 
 For example, it's safe to use a single shared cache for uv 0.4.12 and uv 0.4.13, though the cache
 itself may contain duplicate entries in the core metadata bucket due to the change in cache version.
+
+Across [breaking releases of uv](../reference/policies/versioning.md), cache maintenance operations
+such as `uv cache clean` and `uv cache prune` are not guaranteed to be race-free.
+
+For example, if a breaking release changes how uv locks the cache, running `uv cache clean` with an
+older version of uv could remove files that a newer version is still using.

@@ -13,6 +13,7 @@ use uv_workspace::{
     WorkspaceErrorKind,
 };
 
+use crate::metadata::lowering::ProjectIndexes;
 use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError};
 
 /// Like [`crate::RequiresDist`] but only supporting dependency-groups.
@@ -115,15 +116,7 @@ impl SourcedDependencyGroups {
             });
         }
 
-        // Collect any `tool.uv.index` entries.
-        let empty = vec![];
-        let project_indexes = project
-            .pyproject_toml()
-            .tool
-            .as_ref()
-            .and_then(|tool| tool.uv.as_ref())
-            .and_then(|uv| uv.index.as_deref())
-            .unwrap_or(&empty);
+        let indexes = ProjectIndexes::new(project.pyproject_toml(), project.workspace(), locations);
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -157,10 +150,9 @@ impl SourcedDependencyGroups {
                         project.project_name(),
                         project.root(),
                         project_sources,
-                        project_indexes,
+                        &indexes,
                         None,
                         Some(&name),
-                        locations,
                         project.workspace(),
                         git_member,
                         true,

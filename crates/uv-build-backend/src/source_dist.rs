@@ -2,25 +2,28 @@ use crate::metadata::DEFAULT_EXCLUDES;
 use crate::wheel::build_exclude_matcher;
 use crate::{
     BuildBackendSettings, DirectoryWriter, Error, FileList, ListWriter, PyProjectToml,
-    error_on_venv, find_roots, write_directory_once, write_file_with_directories,
+    compare_build_entries, error_on_venv, find_roots, write_directory_once,
+    write_file_with_directories,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use fs_err::File;
+use futures::io::AllowStdIo;
 use futures_lite::future::block_on;
 use globset::{Glob, GlobSet};
+use itertools::Itertools;
 use rustc_hash::FxHashSet;
-use std::io;
-use std::io::{BufReader, Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_tar::{EntryType, Header};
+use tar_codec::{ArchiveBuilder as _, Builder, EntryMetadata, FilePayload, TarEncoder};
+use tokio::io::AsyncWrite;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::{debug, trace};
 use uv_distribution_filename::{SourceDistExtension, SourceDistFilename};
 use uv_fs::{Simplified, normalize_path};
 use uv_globfilter::{GlobDirFilter, PortableGlobParser};
+use uv_pypi_types::BuildKind;
 use uv_warnings::warn_user_once;
 use walkdir::WalkDir;
 
@@ -44,8 +47,14 @@ pub fn build_source_dist(
     }
 
     let temp_file = uv_fs::tempfile_in(source_dist_directory)?;
-    let writer = TarGzWriter::new(temp_file.as_file(), &source_dist_path);
+    let mut gzip = GzEncoder::new(temp_file.as_file(), Compression::default());
+    let writer = TarWriter {
+        path: &source_dist_path,
+        tar: TarEncoder::new(AllowStdIo::new(&mut gzip).compat_write()).builder(),
+    };
     write_source_dist(source_tree, writer, uv_version, show_warnings)?;
+    gzip.finish()
+        .map_err(|err| Error::GzipWrite(source_dist_path.clone(), err))?;
     temp_file
         .persist(&source_dist_path)
         .map_err(|err| Error::Persist(source_dist_path.clone(), err.error))?;
@@ -75,14 +84,12 @@ pub fn list_source_dist(
 fn source_dist_matcher(
     source_tree: &Path,
     pyproject_toml: &PyProjectToml,
-    settings: BuildBackendSettings,
+    settings: &BuildBackendSettings,
+    license_files: &[String],
     show_warnings: bool,
 ) -> Result<(GlobDirFilter, GlobSet), Error> {
     // File and directories to include in the source directory
     let mut include_globs = Vec::new();
-    let mut includes: Vec<String> = settings.source_include;
-    // pyproject.toml is always included.
-    includes.push(globset::escape("pyproject.toml"));
 
     // Check that the source tree contains a module.
     let (src_root, modules_relative) = find_roots(
@@ -93,6 +100,9 @@ fn source_dist_matcher(
         settings.namespace,
         show_warnings,
     )?;
+    let mut includes = Vec::with_capacity(modules_relative.len() + 1);
+    // pyproject.toml is always included.
+    includes.push(globset::escape("pyproject.toml"));
     for module_relative in modules_relative {
         // The wheel must not include any files included by the source distribution (at least until we
         // have files generated in the source dist -> wheel build step).
@@ -101,9 +111,9 @@ fn source_dist_matcher(
         let import_path = normalize_path(path).portable_display().to_string();
         includes.push(format!("{}/**", globset::escape(&import_path)));
     }
-    for include in includes {
+    for include in settings.source_include.iter().chain(&includes) {
         let glob = PortableGlobParser::Uv
-            .parse(&include)
+            .parse(include)
             .map_err(|err| Error::PortableGlob {
                 field: "tool.uv.build-backend.source-include".to_string(),
                 source: err,
@@ -125,10 +135,14 @@ fn source_dist_matcher(
     }
 
     // Include the license files
-    for license_files in pyproject_toml.license_files_source_dist() {
-        trace!("Including license files at: {license_files}`");
+    for license_file in license_files {
+        trace!("Including license file at: {license_file}");
+        let glob = Glob::new(&globset::escape(license_file)).expect("escaped globset is parseable");
+        include_globs.push(glob);
+    }
+    if let Some(license_file) = pyproject_toml.legacy_license_file() {
         let glob = PortableGlobParser::Pep639
-            .parse(license_files)
+            .parse(license_file)
             .map_err(|err| Error::PortableGlob {
                 field: "project.license-files".to_string(),
                 source: err,
@@ -173,17 +187,19 @@ fn source_dist_matcher(
             source: err,
         })?;
 
-    let mut excludes: Vec<String> = Vec::new();
-    if settings.default_excludes {
-        excludes.extend(DEFAULT_EXCLUDES.iter().map(ToString::to_string));
-    }
-    for exclude in settings.source_exclude {
-        // Avoid duplicate entries.
-        if !excludes.contains(&exclude) {
-            excludes.push(exclude);
-        }
-    }
-    debug!("Source dist excludes: {:?}", excludes);
+    let defaults = if settings.default_excludes {
+        DEFAULT_EXCLUDES
+    } else {
+        &[]
+    };
+    let excludes = defaults
+        .iter()
+        .copied()
+        .chain(settings.source_exclude.iter().map(String::as_str));
+    debug!(
+        "Source dist excludes: {:?}",
+        excludes.clone().unique().collect::<Vec<_>>()
+    );
     let exclude_matcher = build_exclude_matcher(excludes)?;
     if exclude_matcher.is_match("pyproject.toml") {
         return Err(Error::PyprojectTomlExcluded);
@@ -199,13 +215,8 @@ fn write_source_dist(
     show_warnings: bool,
 ) -> Result<SourceDistFilename, Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
-    for warning in pyproject_toml.check_build_system(uv_version) {
-        warn_user_once!("{warning}");
-    }
-    let settings = pyproject_toml
-        .settings()
-        .cloned()
-        .unwrap_or_else(BuildBackendSettings::default);
+    pyproject_toml.warn_build_system(uv_version, BuildKind::Sdist);
+    let settings = pyproject_toml.settings();
 
     let filename = SourceDistFilename {
         name: pyproject_toml.name().clone(),
@@ -263,15 +274,20 @@ fn write_source_dist(
         &pyproject_path,
     )?;
 
-    let (include_matcher, exclude_matcher) =
-        source_dist_matcher(source_tree, &pyproject_toml, settings, show_warnings)?;
+    let (include_matcher, exclude_matcher) = source_dist_matcher(
+        source_tree,
+        &pyproject_toml,
+        &settings,
+        &metadata.license_files,
+        show_warnings,
+    )?;
 
     let mut files_visited = 0;
     let mut written_directories = FxHashSet::<PathBuf>::default();
     let top_level_directory = PathBuf::from(&top_level).join("");
     write_directory_once(&mut writer, &mut written_directories, &top_level_directory)?;
     for entry in WalkDir::new(source_tree)
-        .sort_by_file_name()
+        .sort_by(compare_build_entries)
         .into_iter()
         .filter_entry(|entry| {
             // TODO(konsti): This should be prettier.
@@ -297,8 +313,8 @@ fn write_source_dist(
         files_visited += 1;
         if files_visited > 10000 {
             warn_user_once!(
-                "Visited more than 10,000 files for source distribution build. \
-                Consider using more constrained includes or more excludes."
+                "Visited more than 10,000 files for source distribution build";
+                hint: "Consider narrowing the includes or adding more excludes"
             );
         }
         // TODO(konsti): This should be prettier.
@@ -307,7 +323,7 @@ fn write_source_dist(
             .strip_prefix(source_tree)
             .expect("walkdir starts with root");
 
-        if !include_matcher.match_path(relative) || exclude_matcher.is_match(relative) {
+        if !include_matcher.match_path(relative, &entry) || exclude_matcher.is_match(relative) {
             trace!("Excluding from sdist: {}", relative.user_display());
             continue;
         }
@@ -343,75 +359,9 @@ fn write_source_dist(
     Ok(filename)
 }
 
-pub(crate) struct SyncReader<R> {
-    reader: R,
-}
-
-impl<R> SyncReader<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self { reader }
-    }
-}
-
-impl<R: Read + Unpin> AsyncRead for SyncReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let read = self.reader.read(buffer.initialize_unfilled())?;
-        buffer.advance(read);
-        Poll::Ready(Ok(()))
-    }
-}
-
-struct SyncWriter<W> {
-    writer: W,
-}
-
-impl<W> SyncWriter<W> {
-    fn new(writer: W) -> Self {
-        Self { writer }
-    }
-
-    fn into_inner(self) -> W {
-        self.writer
-    }
-}
-
-impl<W: Write + Unpin> AsyncWrite for SyncWriter<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.writer.write(buffer))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // `tokio::io::copy` flushes after each copied entry. Forwarding those flushes to the gzip
-        // encoder changes the deflate stream, even though the tar payload is identical. The
-        // encoder is finalized by `GzEncoder::finish` when the archive is closed.
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(context)
-    }
-}
-
-struct TarGzWriter<W: Write + Unpin + Send> {
-    path: PathBuf,
-    tar: tokio_tar::Builder<SyncWriter<GzEncoder<W>>>,
-}
-
-impl<W: Write + Unpin + Send> TarGzWriter<W> {
-    fn new(writer: W, path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let enc = GzEncoder::new(writer, Compression::default());
-        let tar = tokio_tar::Builder::new_non_terminated(SyncWriter::new(enc));
-        Self { path, tar }
-    }
+struct TarWriter<'a, W> {
+    path: &'a Path,
+    tar: Builder<TarEncoder<W>>,
 }
 
 fn normalize_toml10_datetimes(value: &mut toml::Value) {
@@ -440,82 +390,40 @@ fn normalize_toml10_datetimes(value: &mut toml::Value) {
     }
 }
 
-impl<W: Write + Unpin + Send> DirectoryWriter for TarGzWriter<W> {
+impl<W: AsyncWrite + Unpin> DirectoryWriter for TarWriter<'_, W> {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        let mut header = Header::new_gnu();
-        // Work around bug in Python's std tar module
-        // https://github.com/python/cpython/issues/141707
-        // https://github.com/astral-sh/uv/pull/17043#issuecomment-3636841022
-        header.set_entry_type(EntryType::Regular);
-        header.set_size(bytes.len() as u64);
-        // Reasonable default to avoid 0o000 permissions, the user's umask will be applied on
-        // unpacking.
-        header.set_mode(0o644);
-        block_on(
-            self.tar
-                .append_data(&mut header, path, SyncReader::new(Cursor::new(bytes))),
-        )
-        .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+        block_on(self.tar.add_file(path, bytes, EntryMetadata::default()))
+            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
     fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
         let metadata = fs_err::metadata(file)?;
-        let mut header = Header::new_gnu();
-        // Work around bug in Python's std tar module
-        // https://github.com/python/cpython/issues/141707
-        // https://github.com/astral-sh/uv/pull/17043#issuecomment-3636841022
-        header.set_entry_type(EntryType::Regular);
         // Preserve the executable bit, especially for scripts
         #[cfg(unix)]
-        let executable_bit = {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
-        };
+        let executable_bit = metadata.permissions().mode() & 0o111 != 0;
         // Windows has no executable bit
         #[cfg(not(unix))]
         let executable_bit = false;
 
-        // Set reasonable defaults to avoid 0o000 permissions, while avoiding adding the exact
-        // filesystem permissions to the archive for reproducibility. Where applicable, the
-        // operating system filters the stored permission by the user's umask when unpacking.
-        if executable_bit {
-            header.set_mode(0o755);
-        } else {
-            header.set_mode(0o644);
-        }
-        header.set_size(metadata.len());
-        let reader = BufReader::new(File::open(file)?);
-        block_on(
-            self.tar
-                .append_data(&mut header, path, SyncReader::new(reader)),
-        )
-        .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+        let reader = AllowStdIo::new(File::open(file)?).compat();
+        let payload = FilePayload::new(metadata.len(), reader);
+        block_on(self.tar.add_file(
+            path,
+            payload,
+            EntryMetadata::default().executable(executable_bit),
+        ))
+        .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
     fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
-        let mut header = Header::new_gnu();
-        // Directories are always executable, which means they can be listed.
-        header.set_mode(0o755);
-        header.set_entry_type(EntryType::Directory);
-        header.set_size(0);
-        block_on(
-            self.tar
-                .append_data(&mut header, directory, SyncReader::new(io::empty())),
-        )
-        .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+        block_on(self.tar.add_directory(directory))
+            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
     fn close(self, _dist_info_dir: &str) -> Result<(), Error> {
-        let path = self.path;
-        let writer =
-            block_on(self.tar.into_inner()).map_err(|err| Error::TarWrite(path.clone(), err))?;
-        writer
-            .into_inner()
-            .finish()
-            .map_err(|err| Error::TarWrite(path, err))?;
-        Ok(())
+        block_on(self.tar.finish()).map_err(|err| Error::TarWrite(self.path.to_owned(), err))
     }
 }

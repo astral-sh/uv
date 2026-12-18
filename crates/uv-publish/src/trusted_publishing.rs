@@ -1,23 +1,21 @@
 //! Trusted publishing (via OIDC) with GitHub Actions and GitLab CI.
 
-use base64::Engine;
-use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use reqwest::StatusCode;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fmt::Display;
 use thiserror::Error;
-use uv_redacted::{DisplaySafeUrl, DisplaySafeUrlError};
+use uv_redacted::{SafeUrl, SafeUrlError};
+use uv_sigstore::SIGSTORE_AUDIENCE;
 use uv_static::EnvVars;
 
 pub(crate) mod pypi;
-pub(crate) mod pyx;
 
 #[derive(Debug, Error)]
 pub enum TrustedPublishingError {
     #[error(transparent)]
-    Url(#[from] DisplaySafeUrlError),
+    Url(#[from] SafeUrlError),
     #[error("Failed to obtain OIDC token: is the `id-token: write` permission missing?")]
     GitHubPermissions(#[source] ambient_id::Error),
     /// A hard failure during OIDC token discovery.
@@ -29,27 +27,26 @@ pub enum TrustedPublishingError {
     /// publishing outside of something like GitHub Actions or GitLab CI.
     #[error("No OIDC token discovered: are you in a supported trusted publishing environment?")]
     NoToken,
-    #[error("Failed to fetch: `{0}`")]
-    Reqwest(DisplaySafeUrl, #[source] reqwest::Error),
-    #[error("Failed to fetch: `{0}`")]
-    ReqwestMiddleware(DisplaySafeUrl, #[source] reqwest_middleware::Error),
+    #[error("The registry requested the `sigstore` audience, which is reserved for signing")]
+    ReservedAudience,
+    #[error("Failed to fetch: {0}")]
+    Reqwest(SafeUrl, #[source] reqwest::Error),
+    #[error("Failed to fetch: {0}")]
+    ReqwestMiddleware(SafeUrl, #[source] reqwest_middleware::Error),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::error::Error),
     #[error(
         "Server returned error code {0}, is trusted publishing correctly configured?\nResponse: {1}\nToken claims, which must match the publisher configuration: {2:#?}"
     )]
-    TokenRejected(StatusCode, String, OidcTokenClaims),
+    TokenRejected(StatusCode, String, Box<OidcTokenClaims>),
     /// When trusted publishing is misconfigured, the error above should occur, not this one.
     #[error(
         "Server returned error code {0}, and the OIDC has an unexpected format.\nResponse: {1}"
     )]
     InvalidOidcToken(StatusCode, String),
-    /// The user gave us a malformed upload URL for trusted publishing with pyx.
-    #[error("The upload URL `{0}` does not look like a valid pyx upload URL")]
-    InvalidPyxUploadUrl(DisplaySafeUrl),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct TrustedPublishingToken(String);
 
@@ -75,6 +72,12 @@ struct MintTokenRequest {
 #[derive(Deserialize)]
 struct PublishToken {
     token: TrustedPublishingToken,
+}
+
+/// The body for querying `https://pypi.org/_/oidc/burn-token`.
+#[derive(Serialize)]
+struct BurnTokenRequest<'a> {
+    token: &'a TrustedPublishingToken,
 }
 
 /// The payload of the OIDC token.
@@ -121,7 +124,7 @@ pub struct BuildkiteTokenClaims {
 
 /// A service (i.e. uploadable index) that supports trusted publishing.
 ///
-/// Interactions should go through the default [`get_token`]; implementors
+/// Token acquisition should go through the default [`Self::get_token`]; implementors
 /// should implement the constituent trait methods.
 pub(crate) trait TrustedPublishingService {
     /// Borrow an HTTP client with middleware.
@@ -136,10 +139,21 @@ pub(crate) trait TrustedPublishingService {
         oidc_token: ambient_id::IdToken,
     ) -> Result<TrustedPublishingToken, TrustedPublishingError>;
 
+    /// Request revocation of a short-lived upload token once publishing has finished.
+    async fn burn_token(
+        &self,
+        token: &TrustedPublishingToken,
+    ) -> Result<(), TrustedPublishingError>;
+
     /// Perform the full trusted publishing token exchange.
     async fn get_token(&self) -> Result<Option<TrustedPublishingToken>, TrustedPublishingError> {
         // Get the OIDC token's audience from the registry.
         let audience = self.audience().await?;
+        // The registry receives this token. Don't let it request a signing credential.
+        // GitLab uppercases the audience to find the token's environment variable.
+        if audience.eq_ignore_ascii_case(SIGSTORE_AUDIENCE) {
+            return Err(TrustedPublishingError::ReservedAudience);
+        }
 
         // Perform ambient OIDC token discovery.
         // Depending on the host (GitHub Actions, GitLab CI, etc.)
@@ -166,7 +180,7 @@ pub(crate) trait TrustedPublishingService {
 }
 
 /// Perform ambient OIDC token discovery.
-async fn get_oidc_token(
+pub(crate) async fn get_oidc_token(
     audience: &str,
     client: &ClientWithMiddleware,
 ) -> Result<Option<ambient_id::IdToken>, TrustedPublishingError> {
@@ -183,16 +197,4 @@ async fn get_oidc_token(
         ) => Err(TrustedPublishingError::GitHubPermissions(err)),
         Err(err) => Err(TrustedPublishingError::Discovery(err)),
     }
-}
-
-/// Parse the JSON Web Token that the OIDC token is.
-///
-/// See: <https://github.com/pypa/gh-action-pypi-publish/blob/db8f07d3871a0a180efa06b95d467625c19d5d5f/oidc-exchange.py#L165-L184>
-fn decode_oidc_token(oidc_token: &str) -> Option<OidcTokenClaims> {
-    let token_segments = oidc_token.splitn(3, '.').collect::<Vec<&str>>();
-    let [_header, payload, _signature] = *token_segments.into_boxed_slice() else {
-        return None;
-    };
-    let decoded = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&decoded).ok()
 }

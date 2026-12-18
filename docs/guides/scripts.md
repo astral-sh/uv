@@ -14,9 +14,10 @@ environments.
 !!! note
 
     If you are not familiar with Python environments: every Python installation has an environment
-    that packages can be installed in. Typically, creating [_virtual_ environments](https://docs.python.org/3/library/venv.html) is recommended to
-    isolate packages required by each script. uv automatically manages virtual environments for you
-    and prefers a [declarative](#declaring-script-dependencies) approach to dependencies.
+    that packages can be installed in. Typically, creating
+    [_virtual_ environments](https://docs.python.org/3/library/venv.html) is recommended to isolate
+    packages required by each script. uv automatically manages virtual environments for you and
+    prefers a [declarative](#declaring-script-dependencies) approach to dependencies.
 
 ## Running a script without dependencies
 
@@ -129,7 +130,7 @@ Constraints can be added to the requested dependency if specific versions are ne
 $ uv run --with 'rich>12,<13' example.py
 ```
 
-Multiple dependencies can be requested by repeating with `--with` option.
+Multiple dependencies can be requested by repeating the `--with` option.
 
 Note that if `uv run` is used in a _project_, these dependencies will be included _in addition_ to
 the project's dependencies. To opt-out of this behavior, use the `--no-project` flag.
@@ -194,7 +195,9 @@ $ uv run example.py
 
 !!! important
 
-    When using inline script metadata, even if `uv run` is [used in a _project_](../concepts/projects/run.md), the project's dependencies will be ignored. The `--no-project` flag is not required.
+    When using inline script metadata, even if `uv run` is
+    [used in a _project_](../concepts/projects/run.md), the project's dependencies will be ignored.
+    The `--no-project` flag is not required.
 
 uv also respects Python version requirements:
 
@@ -222,7 +225,7 @@ more details.
 A shebang can be added to make a script executable without using `uv run` — this makes it easy to
 run scripts that are on your `PATH` or in the current folder.
 
-For example, create a file called `greet` with the following contents
+For example, create a file called `greet` with the following contents:
 
 ```python title="greet"
 #!/usr/bin/env -S uv run --script
