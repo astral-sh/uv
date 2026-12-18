@@ -29738,6 +29738,74 @@ fn lock_non_project_sources() -> Result<()> {
     Ok(())
 }
 
+/// A non-project root records its group requirements by name. When a member's conflicting
+/// extras select different versions of that name, the root group must follow the same fork.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_non_project_group_conflicting_member_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["ok"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["{}"]
+        conflicts = [[
+            {{ package = "member", extra = "docs" }},
+            {{ package = "member", extra = "fast" }},
+        ]]
+    "#, context.workspace_root.join("test/links").portable_display()})?;
+    let member = context.temp_dir.child("member");
+    member.create_dir_all()?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        docs = ["ok==1.0.0"]
+        fast = ["ok==2.0.0"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--all-packages", "--extra", "docs"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - ok==2.0.0
+     + ok==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Lock a non-project workspace root with conflicts declared between members.
 #[cfg(feature = "test-universal")]
 #[test]

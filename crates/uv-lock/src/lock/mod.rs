@@ -985,15 +985,10 @@ impl<'a> LockedDependencyBuilder<'a> {
                 base_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 requested_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 if !dependency.fork_markers.is_empty() {
-                    let dependency_marker = dependency
-                        .fork_markers
-                        .iter()
-                        .fold(MarkerTree::FALSE, |marker, fork_marker| {
-                            marker.or(fork_marker.combined())
-                        });
-                    marker.and(UniversalMarker::from_combined(dependency_marker));
-                    base_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
-                    requested_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
+                    let dependency_marker = dependency.fork_marker();
+                    marker.and(dependency_marker);
+                    base_edge_marker.and(dependency_marker);
+                    requested_edge_marker.and(dependency_marker);
                 }
                 if matches!(dependency.id.source, Source::Registry(_))
                     && candidates.iter().any(|candidate| {
@@ -1801,15 +1796,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         if let Some(marker) = source_requirements.package_markers.get(&package.id) {
             package_marker.and(UniversalMarker::from_combined(marker));
         }
-        if !package.fork_markers.is_empty() {
-            let fork_marker = package
-                .fork_markers
-                .iter()
-                .fold(MarkerTree::FALSE, |fork_marker, marker| {
-                    fork_marker.or(marker.combined())
-                });
-            package_marker.and(UniversalMarker::from_combined(fork_marker));
-        }
+        package_marker.and(package.fork_marker());
         Self {
             lock,
             package,
@@ -2615,7 +2602,21 @@ impl Lock {
                     .filter(|fork_markers| !fork_markers.is_disjoint(dist.marker))
                     .copied()
                     .collect::<Vec<_>>();
-                canonicalize_universal_markers(&fork_markers, &requires_python)
+                // A non-project root records group requirements by name, without a
+                // versioned edge. Keep the conflict conditions that distinguish two
+                // versions selected in the same Python and platform environment.
+                let policy = if dist.marker.has_conflict_marker()
+                    && manifest
+                        .dependency_groups
+                        .values()
+                        .flatten()
+                        .any(|requirement| &requirement.name == dist.name())
+                {
+                    ForkMarkerPolicy::PreserveConflicts
+                } else {
+                    ForkMarkerPolicy::PreferPep508
+                };
+                canonicalize_universal_markers(&fork_markers, &requires_python, policy)
             } else {
                 vec![]
             };
@@ -2746,8 +2747,11 @@ impl Lock {
         // `uv.lock`. In particular, conflict-only fork markers can serialize to
         // nothing at the top level, and `uv lock --check` should compare against
         // that canonical form rather than the raw resolver output.
-        let fork_markers =
-            canonicalize_universal_markers(&resolution.fork_markers, &requires_python);
+        let fork_markers = canonicalize_universal_markers(
+            &resolution.fork_markers,
+            &requires_python,
+            ForkMarkerPolicy::PreferPep508,
+        );
         let lock = Self::new(
             VERSION,
             REVISION,
@@ -3461,7 +3465,9 @@ impl Lock {
             // resolved package IDs. Select the environment-specific package once, then preserve
             // every applicable direct edge that selected it.
             let package = if root_applies || group_applies {
-                self.find_by_markers(dependency_name, marker_environment)?
+                self.find_by_markers(dependency_name, |marker| {
+                    marker.evaluate_no_extras(marker_environment)
+                })?
             } else {
                 None
             };
@@ -4031,22 +4037,15 @@ impl Lock {
     fn find_by_markers(
         &self,
         name: &PackageName,
-        marker_env: &MarkerEnvironment,
+        evaluate: impl Fn(&UniversalMarker) -> bool,
     ) -> Result<Option<&Package>, String> {
         let mut found_dist = None;
-        for dist in &self.packages {
-            if &dist.id.name == name {
-                if dist.fork_markers.is_empty()
-                    || dist
-                        .fork_markers
-                        .iter()
-                        .any(|marker| marker.evaluate_no_extras(marker_env))
-                {
-                    if found_dist.is_some() {
-                        return Err(format!("found multiple packages matching `{name}`"));
-                    }
-                    found_dist = Some(dist);
+        for dist in self.packages_for_name(name) {
+            if dist.fork_markers.is_empty() || dist.fork_markers.iter().any(&evaluate) {
+                if found_dist.is_some() {
+                    return Err(format!("found multiple packages matching `{name}`"));
                 }
+                found_dist = Some(dist);
             }
         }
         Ok(found_dist)
@@ -7848,6 +7847,18 @@ impl Package {
         self.fork_markers.as_slice()
     }
 
+    /// The conditions, including conflicts, under which this package is selected.
+    fn fork_marker(&self) -> UniversalMarker {
+        self.fork_markers
+            .iter()
+            .copied()
+            .reduce(|mut marker, fork| {
+                marker.or(fork);
+                marker
+            })
+            .unwrap_or(UniversalMarker::TRUE)
+    }
+
     /// Intersect a root requirement with the forks that contain this package.
     fn root_requirement_marker(&self, requirement: &Requirement) -> MarkerTree {
         // TODO(konsti): Apply global overrides before evaluating variant markers on script
@@ -10886,71 +10897,60 @@ fn simplify_dependency_marker(
     marker
 }
 
-/// Returns the simplified string-ified version of each marker given.
-///
-/// Note that the marker strings returned will include conflict markers if they
-/// are present.
+/// Format the canonical fork markers without discarding conflict conditions.
 fn simplified_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
 ) -> Vec<String> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .filter_map(MarkerTree::try_to_string)
-        .collect()
-}
-
-/// Canonicalize universal markers to match the form persisted in `uv.lock`.
-///
-/// When the PEP 508 portions of the markers are disjoint, the lockfile stores
-/// only those simplified PEP 508 markers. Otherwise, it stores the simplified
-/// combined markers (including conflict markers). Markers that serialize to
-/// `true` are omitted.
-fn canonicalize_universal_markers(
-    markers: &[UniversalMarker],
-    requires_python: &RequiresPython,
-) -> Vec<UniversalMarker> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .map(|marker| {
-            let simplified = SimplifiedMarkerTree::new(requires_python, marker);
-            UniversalMarker::from_combined(simplified.into_marker(requires_python))
+    markers
+        .iter()
+        .filter_map(|marker| {
+            SimplifiedMarkerTree::new(requires_python, marker.combined()).try_to_string()
         })
         .collect()
 }
 
-/// Return the simplified marker trees that would be persisted in `uv.lock`.
-fn canonical_marker_trees(
+/// Which conditions to retain in the resolution markers written to `uv.lock`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkMarkerPolicy {
+    /// Use only the distinct PEP 508 markers when they are pairwise disjoint.
+    /// If they overlap, keep the conflict conditions to distinguish the forks.
+    PreferPep508,
+    /// Keep each fork's conflict conditions so a root group can select between
+    /// versions with identical PEP 508 markers.
+    PreserveConflicts,
+}
+
+/// Canonicalize universal markers for `uv.lock`, omitting markers that simplify to `true`.
+fn canonicalize_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
-) -> Vec<MarkerTree> {
-    let mut pep508_only = vec![];
-    let mut seen = FxHashSet::default();
-    for marker in markers {
-        let simplified =
-            SimplifiedMarkerTree::new(requires_python, marker.pep508()).as_simplified_marker_tree();
-        if seen.insert(simplified) {
-            pep508_only.push(simplified);
+    policy: ForkMarkerPolicy,
+) -> Vec<UniversalMarker> {
+    let canonicalize = |marker: MarkerTree| {
+        (!marker.is_true())
+            .then(|| UniversalMarker::from_combined(requires_python.complexify_markers(marker)))
+    };
+    if policy != ForkMarkerPolicy::PreserveConflicts {
+        let mut seen = FxHashSet::default();
+        let pep508_only = markers
+            .iter()
+            .map(|marker| requires_python.simplify_markers(marker.pep508()))
+            .filter(|marker| seen.insert(*marker))
+            .collect::<Vec<_>>();
+        if pep508_only
+            .iter()
+            .tuple_combinations()
+            .all(|(&left, &right)| left.is_disjoint(right))
+        {
+            return pep508_only.into_iter().filter_map(canonicalize).collect();
         }
     }
-    let any_overlap = pep508_only
-        .iter()
-        .tuple_combinations()
-        .any(|(&marker1, &marker2)| !marker1.is_disjoint(marker2));
-    let markers = if !any_overlap {
-        pep508_only
-    } else {
-        markers
-            .iter()
-            .map(|marker| {
-                SimplifiedMarkerTree::new(requires_python, marker.combined())
-                    .as_simplified_marker_tree()
-            })
-            .collect()
-    };
+
     markers
-        .into_iter()
-        .filter(|marker| !marker.is_true())
+        .iter()
+        .map(|marker| requires_python.simplify_markers(marker.combined()))
+        .filter_map(canonicalize)
         .collect()
 }
 
