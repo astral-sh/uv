@@ -824,7 +824,7 @@ async fn sdist_metadata_ignores_variant_wheels() -> Result<()> {
 }
 
 #[test]
-fn universal_lock_excludes_variant_wheels() -> Result<()> {
+fn universal_lock_excludes_variant_wheels_without_metadata() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let links = context.temp_dir.child("links");
     links.create_dir_all()?;
@@ -910,7 +910,7 @@ fn universal_lock_excludes_variant_wheels() -> Result<()> {
     hint: Pass `--preview-features wheel-variants` to use this lockfile, or run `uv sync --refresh` to regenerate the lockfile.
     ");
 
-    // Enabling the preview must not make the variant installable.
+    // The filename alone cannot establish compatibility without variant metadata.
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
         .arg("--preview-features")
