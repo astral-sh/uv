@@ -57,7 +57,8 @@ pub async fn audit_lock(
     let auditable = lock.auditable(extras, groups, |_| true);
     let mut projects = auditable.projects(root)?;
 
-    // Flat indexes cannot provide PEP 792 project-status metadata.
+    // Flat indexes lack PEP 792 metadata, so skip them for project status checks. Still
+    // include their packages in vulnerability queries.
     let flat_index_urls: FxHashSet<&IndexUrl> = index_locations
         .flat_indexes()
         .map(|index| &index.url)

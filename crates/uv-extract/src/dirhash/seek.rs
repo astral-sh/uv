@@ -213,9 +213,8 @@ fn create_directory_once(
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
-    if !directories.contains(path) {
+    if directories.insert(path.to_path_buf()) {
         fs_err::create_dir_all(path).map_err(Error::Io)?;
-        directories.insert(path.to_path_buf());
     }
 
     Ok(())

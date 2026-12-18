@@ -558,21 +558,7 @@ impl<'lock, 'settings> VersionChecker<'lock, 'settings> {
                 lock.packages_for_name(&requirement.name)
                     .iter()
                     .filter_map(move |package| {
-                        let marker = if package.fork_markers.is_empty() {
-                            marker
-                        } else {
-                            // The name lookup can return versions selected for other forks.
-                            // Check this version only where it was selected and the
-                            // requirement applies.
-                            marker.and(
-                                package
-                                    .fork_markers
-                                    .iter()
-                                    .fold(MarkerTree::FALSE, |forks, fork| {
-                                        forks.or(fork.combined())
-                                    }),
-                            )
-                        };
+                        let marker = marker.and(package.fork_marker().combined());
                         if marker.is_false() {
                             return None;
                         }

@@ -115,7 +115,8 @@ impl GitRepository {
         // Make sure there is a Git repository at the specified path.
         GIT.as_ref()
             .cloned()?
-            // An incomplete cache entry can be inside a project with its own `.git` directory.
+            // If the cache is inside a Git project, `rev-parse` can find the project's repository
+            // even when the cache entry is incomplete. Point Git at the entry's own `.git`.
             .arg("--git-dir=.git")
             .arg("rev-parse")
             .cwd(path)

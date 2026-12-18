@@ -8,19 +8,17 @@ use crate::{
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use fs_err::File;
+use futures::io::AllowStdIo;
 use futures_lite::future::block_on;
 use globset::{Glob, GlobSet};
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
-use std::io;
-use std::io::{BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use tar_codec::{ArchiveBuilder as _, Builder, EntryMetadata, FilePayload, TarEncoder};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::AsyncWrite;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::{debug, trace};
 use uv_distribution_filename::{SourceDistExtension, SourceDistFilename};
 use uv_fs::{Simplified, normalize_path};
@@ -49,8 +47,14 @@ pub fn build_source_dist(
     }
 
     let temp_file = uv_fs::tempfile_in(source_dist_directory)?;
-    let writer = TarGzWriter::new(temp_file.as_file(), &source_dist_path);
+    let mut gzip = GzEncoder::new(temp_file.as_file(), Compression::default());
+    let writer = TarWriter {
+        path: &source_dist_path,
+        tar: TarEncoder::new(AllowStdIo::new(&mut gzip).compat_write()).builder(),
+    };
     write_source_dist(source_tree, writer, uv_version, show_warnings)?;
+    gzip.finish()
+        .map_err(|err| Error::GzipWrite(source_dist_path.clone(), err))?;
     temp_file
         .persist(&source_dist_path)
         .map_err(|err| Error::Persist(source_dist_path.clone(), err.error))?;
@@ -309,8 +313,8 @@ fn write_source_dist(
         files_visited += 1;
         if files_visited > 10000 {
             warn_user_once!(
-                "Visited more than 10,000 files for source distribution build. \
-                Consider using more constrained includes or more excludes."
+                "Visited more than 10,000 files for source distribution build";
+                hint: "Consider narrowing the includes or adding more excludes"
             );
         }
         // TODO(konsti): This should be prettier.
@@ -355,74 +359,9 @@ fn write_source_dist(
     Ok(filename)
 }
 
-pub(crate) struct SyncReader<R> {
-    reader: R,
-}
-
-impl<R> SyncReader<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self { reader }
-    }
-}
-
-impl<R: Read + Unpin> AsyncRead for SyncReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let read = self.reader.read(buffer.initialize_unfilled())?;
-        buffer.advance(read);
-        Poll::Ready(Ok(()))
-    }
-}
-
-struct SyncWriter<W> {
-    writer: W,
-}
-
-impl<W> SyncWriter<W> {
-    fn new(writer: W) -> Self {
-        Self { writer }
-    }
-
-    fn into_inner(self) -> W {
-        self.writer
-    }
-}
-
-impl<W: Write + Unpin> AsyncWrite for SyncWriter<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.writer.write(buffer))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Per-entry flushes change the deflate stream, even though the tar payload is identical.
-        // The encoder is finalized by `GzEncoder::finish` after the tar archive is closed.
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(context)
-    }
-}
-
-struct TarGzWriter<W: Write + Unpin> {
-    path: PathBuf,
-    tar: Builder<TarEncoder<SyncWriter<GzEncoder<W>>>>,
-}
-
-impl<W: Write + Unpin> TarGzWriter<W> {
-    fn new(writer: W, path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let gzip = GzEncoder::new(writer, Compression::default());
-        let tar = TarEncoder::new(SyncWriter::new(gzip)).builder();
-        Self { path, tar }
-    }
+struct TarWriter<'a, W> {
+    path: &'a Path,
+    tar: Builder<TarEncoder<W>>,
 }
 
 fn normalize_toml10_datetimes(value: &mut toml::Value) {
@@ -451,10 +390,10 @@ fn normalize_toml10_datetimes(value: &mut toml::Value) {
     }
 }
 
-impl<W: Write + Unpin> DirectoryWriter for TarGzWriter<W> {
+impl<W: AsyncWrite + Unpin> DirectoryWriter for TarWriter<'_, W> {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         block_on(self.tar.add_file(path, bytes, EntryMetadata::default()))
-            .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
@@ -467,32 +406,24 @@ impl<W: Write + Unpin> DirectoryWriter for TarGzWriter<W> {
         #[cfg(not(unix))]
         let executable_bit = false;
 
-        let reader = BufReader::new(File::open(file)?);
-        let payload = FilePayload::new(metadata.len(), SyncReader::new(reader));
+        let reader = AllowStdIo::new(File::open(file)?).compat();
+        let payload = FilePayload::new(metadata.len(), reader);
         block_on(self.tar.add_file(
             path,
             payload,
             EntryMetadata::default().executable(executable_bit),
         ))
-        .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+        .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
     fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
         block_on(self.tar.add_directory(directory))
-            .map_err(|err| Error::TarWrite(self.path.clone(), err))?;
+            .map_err(|err| Error::TarWrite(self.path.to_owned(), err))?;
         Ok(())
     }
 
     fn close(self, _dist_info_dir: &str) -> Result<(), Error> {
-        let path = self.path;
-        let encoder = block_on(self.tar.finish_into_inner())
-            .map_err(|err| Error::TarWrite(path.clone(), err))?;
-        encoder
-            .into_inner()
-            .into_inner()
-            .finish()
-            .map_err(|err| Error::GzipWrite(path, err))?;
-        Ok(())
+        block_on(self.tar.finish()).map_err(|err| Error::TarWrite(self.path.to_owned(), err))
     }
 }

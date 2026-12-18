@@ -6152,7 +6152,7 @@ fn lock_conflicting_project_basic1() -> Result<()> {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because your project depends on sortedcontainers==2.3.0 and project:foo depends on sortedcontainers==2.4.0, we can conclude that your project and project:foo are incompatible.
-             And because your project requires your project and project:foo, we can conclude that your project's requirements are unsatisfiable.
+             And because your project requires project:foo, we can conclude that your project's requirements are unsatisfiable.
     ");
 
     // And now with the same group configuration, we tell uv about the
@@ -29738,6 +29738,74 @@ fn lock_non_project_sources() -> Result<()> {
     Ok(())
 }
 
+/// A non-project root records its group requirements by name. When a member's conflicting
+/// extras select different versions of that name, the root group must follow the same fork.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_non_project_group_conflicting_member_extras() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [dependency-groups]
+        dev = ["ok"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv]
+        no-index = true
+        find-links = ["{}"]
+        conflicts = [[
+            {{ package = "member", extra = "docs" }},
+            {{ package = "member", extra = "fast" }},
+        ]]
+    "#, context.workspace_root.join("test/links").portable_display()})?;
+    let member = context.temp_dir.child("member");
+    member.create_dir_all()?;
+    member.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        docs = ["ok==1.0.0"]
+        fast = ["ok==2.0.0"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--frozen", "--all-packages", "--extra", "docs"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - ok==2.0.0
+     + ok==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Lock a non-project workspace root with conflicts declared between members.
 #[cfg(feature = "test-universal")]
 #[test]
@@ -46420,7 +46488,7 @@ fn lock_exclude_newer_hint_compatible_release() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving dependencies
-      cause: Because only iniconfig<=1.1.1 is available and your project depends on iniconfig>=2.0,<3.dev0, we can conclude that your project's requirements are unsatisfiable.
+      cause: Because only iniconfig<=1.1.1 is available and your project depends on iniconfig~=2.0, we can conclude that your project's requirements are unsatisfiable.
 
     hint: `iniconfig` was filtered by `exclude-newer` to only include packages uploaded before 2022-01-01T00:00:00Z. The latest version satisfying the requirement is v2.0.0, published at 2023-01-07T11:08:09.864Z. Consider using `exclude-newer-package` to override the cutoff for this package.
     ");
