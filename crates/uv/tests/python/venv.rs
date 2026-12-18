@@ -21,7 +21,7 @@ use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
 #[cfg(feature = "test-python-patch")]
 use uv_test::LATEST_PYTHON_3_12;
-use uv_test::{assert_link_target, site_packages_path, uv_snapshot};
+use uv_test::{assert_link_target, site_packages_path, uv_snapshot, venv_bin_path};
 
 #[test]
 fn create_venv() {
@@ -1880,6 +1880,31 @@ fn create_venv_then_allow_existing() {
     Activate with: source .venv/[BIN]/activate
     "
     );
+}
+
+/// A wheel can install a hardlink to the cache at `bin/activate` via its `.data/data` directory.
+#[test]
+fn allow_existing_replaces_hardlinked_files() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let scripts = venv_bin_path(&context.venv);
+    fs_err::create_dir_all(&scripts)?;
+    let cached = context.temp_dir.child("cached");
+    cached.write_str("wheel contents")?;
+    let activate = scripts.join("activate");
+    fs_err::hard_link(&cached, &activate)?;
+    fs_err::hard_link(&cached, context.venv.child("pyvenv.cfg"))?;
+    fs_err::hard_link(&cached, context.venv.child(".gitignore"))?;
+
+    context.venv().arg("--allow-existing").assert().success();
+
+    cached.assert("wheel contents");
+    assert!(fs_err::read_to_string(activate)?.contains("VIRTUAL_ENV"));
+    context
+        .venv
+        .child("pyvenv.cfg")
+        .assert(predicates::str::contains("home = "));
+    context.venv.child(".gitignore").assert("*");
+    Ok(())
 }
 
 #[test]

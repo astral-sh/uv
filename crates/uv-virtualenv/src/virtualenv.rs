@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::io::{BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use console::Term;
@@ -64,12 +63,16 @@ fn install_distutils_patch(interpreter: &Interpreter) -> bool {
     interpreter.python_tuple() < (3, 10)
 }
 
-/// Very basic `.cfg` file format writer.
-fn write_cfg(f: &mut impl Write, data: &[(String, String)]) -> io::Result<()> {
-    for (key, value) in data {
-        writeln!(f, "{key} = {value}")?;
+/// Wheels can install hardlinks to the cache at paths like `bin/activate`.
+/// Create new files directly, but replace existing entries without writing through them.
+fn write_venv_file(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    match File::create_new(path.as_ref()) {
+        Ok(mut file) => file.write_all(contents.as_ref()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            uv_fs::write_atomic_sync(path, contents)
+        }
+        Err(err) => Err(err),
     }
-    Ok(())
 }
 
 /// Create a [`VirtualEnvironment`] at the given location.
@@ -225,7 +228,7 @@ pub(crate) fn create(
     ensure_cachedir_tag(&location)?;
 
     // Create a `.gitignore` file to ignore all files in the venv.
-    fs_err::write(location.join(".gitignore"), "*")?;
+    write_venv_file(location.join(".gitignore"), "*")?;
 
     let minor_version_link = PythonMinorVersionLink::from_interpreter(interpreter, upgrade_policy);
     let using_minor_version_link = minor_version_link.is_some();
@@ -549,7 +552,7 @@ pub(crate) fn create(
                 ("RELATIVE_SITE_PACKAGES", &relative_site_packages),
             ],
         );
-        fs_err::write(scripts.join(name), activator.as_bytes())?;
+        write_venv_file(scripts.join(name), activator.as_bytes())?;
     }
 
     let mut pyvenv_cfg_data: Vec<(String, String)> = vec![
@@ -610,9 +613,11 @@ pub(crate) fn create(
         ));
     }
 
-    let mut pyvenv_cfg = BufWriter::new(File::create(location.join("pyvenv.cfg"))?);
-    write_cfg(&mut pyvenv_cfg, &pyvenv_cfg_data)?;
-    drop(pyvenv_cfg);
+    let mut pyvenv_cfg = Vec::new();
+    for (key, value) in pyvenv_cfg_data {
+        writeln!(pyvenv_cfg, "{key} = {value}")?;
+    }
+    write_venv_file(location.join("pyvenv.cfg"), pyvenv_cfg)?;
 
     // Construct the path to the `site-packages` directory.
     let site_packages = location.join(&interpreter.virtualenv().purelib);
@@ -635,8 +640,8 @@ pub(crate) fn create(
     }
 
     if install_distutils_patch(interpreter) {
-        fs_err::write(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
-        fs_err::write(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
+        write_venv_file(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
+        write_venv_file(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
     }
 
     Ok(VirtualEnvironment {
@@ -871,8 +876,8 @@ fn copy_launcher_windows(
         .join("scripts")
         .join("nt")
         .join(executable.exe(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -888,8 +893,8 @@ fn copy_launcher_windows(
         .join("scripts")
         .join("nt")
         .join(executable.launcher(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -899,8 +904,8 @@ fn copy_launcher_windows(
     // Third priority: on Conda at least, we can look for the launcher shim next to
     // the Python executable itself.
     let shim = base_python.with_file_name(executable.launcher(interpreter));
-    match fs_err::copy(shim, scripts.join(executable.exe(interpreter))) {
-        Ok(_) => return Ok(()),
+    match uv_fs::copy_atomic_sync(shim, scripts.join(executable.exe(interpreter))) {
+        Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err.into());
@@ -910,11 +915,11 @@ fn copy_launcher_windows(
     // Fourth priority: if the launcher shim doesn't exist, assume this is
     // an embedded Python. Copy the Python executable itself, along with
     // the DLLs, `.pyd` files, and `.zip` files in the same directory.
-    match fs_err::copy(
+    match uv_fs::copy_atomic_sync(
         base_python.with_file_name(executable.exe(interpreter)),
         scripts.join(executable.exe(interpreter)),
     ) {
-        Ok(_) => {
+        Ok(()) => {
             // Copy `.dll` and `.pyd` files from the top-level, and from the
             // `DLLs` subdirectory (if it exists).
             for directory in [
@@ -937,7 +942,7 @@ fn copy_launcher_windows(
                         ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("pyd")
                     }) {
                         if let Some(file_name) = path.file_name() {
-                            fs_err::copy(&path, scripts.join(file_name))?;
+                            uv_fs::copy_atomic_sync(&path, scripts.join(file_name))?;
                         }
                     }
                 }
@@ -954,7 +959,7 @@ fn copy_launcher_windows(
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
                         {
                             if let Some(file_name) = path.file_name() {
-                                fs_err::copy(&path, scripts.join(file_name))?;
+                                uv_fs::copy_atomic_sync(&path, scripts.join(file_name))?;
                             }
                         }
                     }
