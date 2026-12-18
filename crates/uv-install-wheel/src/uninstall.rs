@@ -105,28 +105,34 @@ pub fn uninstall_wheel(
             continue;
         }
 
-        // Python can create bytecode caches that aren't listed in RECORD.
-        let pycache = path.join("__pycache__");
-        match fs_err::remove_dir_all(&pycache) {
-            Ok(()) => {
-                trace!("Removed directory: {}", pycache.display());
-                dir_count += 1;
+        // On Unix, `rmdir` removes only empty directories. Try that before
+        // checking for bytecode or opening the directory. On Windows,
+        // `RemoveDirectory` can also remove junctions to non-empty directories.
+        let removed = cfg!(unix) && fs_err::remove_dir(&path).is_ok();
+        if !removed {
+            // Python can create bytecode caches that aren't listed in RECORD.
+            let pycache = path.join("__pycache__");
+            match fs_err::remove_dir_all(&pycache) {
+                Ok(()) => {
+                    trace!("Removed directory: {}", pycache.display());
+                    dir_count += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+
+            let mut read_dir = match fs_err::read_dir(&path) {
+                Ok(read_dir) => read_dir,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+
+            if read_dir.next().is_some() {
+                continue;
+            }
+
+            fs_err::remove_dir(&path)?;
         }
-
-        let mut read_dir = match fs_err::read_dir(&path) {
-            Ok(read_dir) => read_dir,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-
-        if read_dir.next().is_some() {
-            continue;
-        }
-
-        fs_err::remove_dir(&path)?;
 
         trace!("Removed directory: {}", path.display());
         dir_count += 1;
