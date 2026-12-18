@@ -34,8 +34,8 @@ use crate::virtualenv_discovery::virtualenv_from_project_or_working_dir;
 #[cfg(windows)]
 use crate::windows_registry::{WindowsPython, registry_pythons};
 use uv_python_interpreter::{
-    BrokenLink, Interpreter, InterpreterError, StatusCodeError, UnexpectedResponseError,
-    VirtualEnvError, virtualenv_python_executable,
+    BrokenLink, Interpreter, InterpreterError, PythonEnvironmentPath, StatusCodeError,
+    UnexpectedResponseError, VirtualEnvError, virtualenv_python_executable,
 };
 use uv_python_managed::ManagedPythonInstallations;
 use uv_python_managed::PythonMinorVersionLink;
@@ -156,13 +156,15 @@ impl uv_errors::Hinted for Error {
 fn python_executables_from_virtual_environments(
     project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
 ) -> impl Iterator<Item = Result<(PythonSource, PathBuf), Error>> {
-    let from_active_environment = iter::once_with(|| {
-        virtualenv_from_env()
-            .into_iter()
-            .map(virtualenv_python_executable)
-            .map(|path| Ok((PythonSource::ActiveEnvironment, path)))
-    })
-    .flatten();
+    let from_active_environment =
+        iter::once_with(virtualenv_from_env)
+            .flatten_ok()
+            .map_ok(|root| {
+                (
+                    PythonSource::ActiveEnvironment,
+                    virtualenv_python_executable(root),
+                )
+            });
 
     // N.B. we prefer the conda environment over discovered virtual environments
     let from_conda_environment = iter::once_with(move || {
@@ -173,16 +175,15 @@ fn python_executables_from_virtual_environments(
     })
     .flatten();
 
-    let from_discovered_environment = iter::once_with(move || {
-        virtualenv_from_project_or_working_dir(project_environment)
-            .map(|path| {
-                path.map(virtualenv_python_executable)
-                    .map(|path| (PythonSource::DiscoveredEnvironment, path))
-                    .into_iter()
-            })
-            .map_err(Error::from)
-    })
-    .flatten_ok();
+    let from_discovered_environment =
+        iter::once_with(move || virtualenv_from_project_or_working_dir(project_environment))
+            .flatten_ok()
+            .map_ok(|root| {
+                (
+                    PythonSource::DiscoveredEnvironment,
+                    virtualenv_python_executable(root),
+                )
+            });
 
     from_active_environment
         .chain(from_conda_environment)
@@ -840,7 +841,8 @@ impl Error {
             // When querying the Python interpreter fails, we will only raise errors that demonstrate that something is broken
             // If the Python interpreter returned a bad response, we'll continue searching for one that works
             Self::Query(err, _, source) => match &**err {
-                InterpreterError::Encode(_)
+                InterpreterError::ConflictingEnvironments { .. }
+                | InterpreterError::Encode(_)
                 | InterpreterError::Io(_)
                 | InterpreterError::CpuDetection(_)
                 | InterpreterError::SpawnFailed { .. } => true,
@@ -897,15 +899,21 @@ impl Error {
     }
 }
 
-/// Create a [`PythonInstallation`] from a Python installation root directory.
-fn python_installation_from_directory(
-    path: &PathBuf,
+/// Create a [`PythonInstallation`] from an explicit environment or executable path.
+fn python_installation_from_path(
+    path: &Path,
     cache: &Cache,
-) -> Result<PythonInstallation, uv_python_interpreter::InterpreterError> {
-    let executable = virtualenv_python_executable(path);
+) -> Result<PythonInstallation, InterpreterError> {
+    // A directory that only exists at the normalized path parses as a file request.
+    let path = PythonEnvironmentPath::new(path)?;
+    let interpreter = if path.is_dir() {
+        Interpreter::query(virtualenv_python_executable(&path), cache)?
+    } else {
+        Interpreter::query(&path, cache)?
+    };
     Ok(PythonInstallation {
         source: PythonSource::ProvidedPath,
-        interpreter: Interpreter::query(&executable, cache)?,
+        interpreter,
     })
 }
 
@@ -976,39 +984,10 @@ fn find_python_installations_with_strategy<'a>(
     .sources(request);
 
     match request {
-        PythonRequest::File(path) => Box::new(iter::once({
+        PythonRequest::File(path) | PythonRequest::Directory(path) => Box::new(iter::once({
             if preference.allows_source(PythonSource::ProvidedPath) {
                 debug!("Checking for Python interpreter at {request}");
-                match Interpreter::query(path, cache) {
-                    Ok(interpreter) => Ok(Ok(PythonInstallation {
-                        source: PythonSource::ProvidedPath,
-                        interpreter,
-                    })),
-                    Err(InterpreterError::NotFound(_) | InterpreterError::BrokenLink(_)) => {
-                        Ok(Err(PythonNotFound {
-                            request: request.clone(),
-                            python_preference: preference,
-                            environment_preference: environments,
-                        }))
-                    }
-                    Err(err) => Err(Error::Query(
-                        Box::new(err),
-                        path.clone(),
-                        PythonSource::ProvidedPath,
-                    )),
-                }
-            } else {
-                Err(Error::SourceNotAllowed(
-                    request.clone(),
-                    PythonSource::ProvidedPath,
-                    preference,
-                ))
-            }
-        })),
-        PythonRequest::Directory(path) => Box::new(iter::once({
-            if preference.allows_source(PythonSource::ProvidedPath) {
-                debug!("Checking for Python interpreter in {request}");
-                match python_installation_from_directory(path, cache) {
+                match python_installation_from_path(path, cache) {
                     Ok(installation) => Ok(Ok(installation)),
                     Err(InterpreterError::NotFound(_) | InterpreterError::BrokenLink(_)) => {
                         Ok(Err(PythonNotFound {

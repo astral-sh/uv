@@ -34,6 +34,7 @@ use uv_warnings::warn_user_once_with_chain;
 
 use crate::PointerSize;
 use crate::PyVenvConfiguration;
+use crate::PythonEnvironmentPath;
 use crate::VirtualEnvironment;
 use crate::virtualenv::virtualenv_python_executable;
 use uv_python_types::{
@@ -68,20 +69,20 @@ pub struct Interpreter {
     prefix: Option<Prefix>,
     pointer_size: PointerSize,
     gil_disabled: bool,
-    real_executable: PathBuf,
+    real_executable: PythonEnvironmentPath,
     debug_enabled: bool,
 }
 
 impl Interpreter {
     /// Detect the interpreter info for the given Python executable.
     pub fn query(executable: impl AsRef<Path>, cache: &Cache) -> Result<Self, Error> {
-        let executable = executable.as_ref();
+        let executable = PythonEnvironmentPath::new(executable.as_ref())?;
         let InterpreterInfo {
             platform,
             metadata: info,
             ..
-        } = InterpreterInfo::query_cached(executable, cache, || {
-            InterpreterInfo::query(executable, cache)
+        } = InterpreterInfo::query_cached(&executable, cache, || {
+            InterpreterInfo::query(&executable, cache)
         })?;
 
         debug_assert!(
@@ -111,7 +112,7 @@ impl Interpreter {
             tags: OnceLock::new(),
             target: None,
             prefix: None,
-            real_executable: executable.to_path_buf(),
+            real_executable: executable,
         })
     }
 
@@ -1010,6 +1011,16 @@ impl Display for StatusCodeError {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error(
+        "The filesystem resolves `{}` to `{}`, but CPython would use `{}` because it collapses `..` before following the symlink",
+        path.user_display(), resolved.user_display(), normalized.user_display()
+    )]
+    ConflictingEnvironments {
+        path: PathBuf,
+        resolved: PathBuf,
+        normalized: PathBuf,
+        variable: Option<&'static str>,
+    },
     #[error("Failed to detect CPU capabilities")]
     CpuDetection(#[source] CpuDetectionError),
     #[error("Failed to query Python interpreter")]
@@ -1054,6 +1065,22 @@ pub enum Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::ConflictingEnvironments {
+                path,
+                resolved,
+                normalized,
+                variable,
+            } => {
+                let action = match variable {
+                    Some(variable) => format!("Set `{variable}` to"),
+                    None => format!("Replace `{}` with", path.user_display()),
+                };
+                Hints::from(format!(
+                    "uv found a different virtual environment at each path. {action} `{}` or `{}`",
+                    resolved.display(),
+                    normalized.display(),
+                ))
+            }
             Self::BrokenLink(err) => err.hints(),
             _ => uv_errors::Hints::none(),
         }
@@ -1203,7 +1230,7 @@ struct InterpreterMetadata {
 impl InterpreterInfo {
     /// Query the given Python executable for its interpreter information.
     fn query(
-        interpreter: &Path,
+        interpreter: &PythonEnvironmentPath,
         cache: &Cache,
     ) -> Result<(InterpreterInfoWire, Option<Timestamp>), Error> {
         let tempdir = tempfile::tempdir_in(cache.root())?;
@@ -1220,7 +1247,7 @@ impl InterpreterInfo {
             r"import sys; sys.path = [{}] + sys.path; from python.get_interpreter_info import main; main()",
             tempdir.path().escape_for_python()
         );
-        let mut command = Command::new(interpreter);
+        let mut command = Command::new(interpreter.as_os_str());
         command
             .arg("-I") // Isolated mode.
             .arg("-B") // Don't write bytecode.
@@ -1456,7 +1483,7 @@ impl InterpreterInfo {
 
     /// Cache the probe result until one of its file inputs changes.
     fn query_cached(
-        executable: &Path,
+        executable: &PythonEnvironmentPath,
         cache: &Cache,
         probe: impl FnOnce() -> Result<(InterpreterInfoWire, Option<Timestamp>), Error>,
     ) -> Result<Self, Error> {
@@ -1810,10 +1837,10 @@ mod tests {
     use uv_pep440::Version;
     use uv_platform_tags::CpuInfo;
 
-    use crate::Interpreter;
     use crate::interpreter::{
         Error, InterpreterInfo, InterpreterInfoResult, InterpreterInfoWire, canonicalize_executable,
     };
+    use crate::{Interpreter, PythonEnvironmentPath};
 
     fn mocked_interpreter_response(executable: &Path) -> Result<InterpreterInfoWire> {
         let InterpreterInfoResult::Success(mut response) = serde_json::from_str(indoc! {r##"
@@ -1888,7 +1915,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_invalidation() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = mock_dir.path().join("python");
+        let mocked_interpreter = PythonEnvironmentPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;
@@ -1971,7 +1998,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_eviction_with_unchanged_executable() -> Result<()> {
         let mock_dir = tempdir()?;
-        let mocked_interpreter = mock_dir.path().join("python");
+        let mocked_interpreter = PythonEnvironmentPath::new(mock_dir.path().join("python"))?;
         fs::write(&mocked_interpreter, [])?;
 
         let cache = Cache::temp()?.init().await?;

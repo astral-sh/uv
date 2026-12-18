@@ -29,7 +29,7 @@ use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::PythonDownloadReporter;
 use uv_python_discovery::PythonInstallation;
 use uv_python_discovery::ScriptInterpreter;
-use uv_python_interpreter::PythonEnvironment;
+use uv_python_interpreter::{PythonEnvironment, PythonEnvironmentPath};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -346,7 +346,7 @@ pub async fn check(
 
         temp_dir = cache.venv_dir()?;
         Some(uv_virtualenv::create_venv(
-            temp_dir.path(),
+            &PythonEnvironmentPath::new(temp_dir.path())?,
             interpreter,
             uv_virtualenv::Prompt::None,
             false,

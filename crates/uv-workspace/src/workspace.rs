@@ -108,6 +108,16 @@ impl ProjectEnvironmentSelection {
         }
     }
 
+    /// The environment variable that selected this path, if any.
+    pub fn env_var(&self) -> Option<&'static str> {
+        match self {
+            Self::Project { override_path, .. } => override_path
+                .as_ref()
+                .map(|_| EnvVars::UV_PROJECT_ENVIRONMENT),
+            Self::Active(_) => Some(EnvVars::VIRTUAL_ENV),
+        }
+    }
+
     /// Return the project environment path before resolving any redirect.
     pub fn path(&self, install_path: &Path) -> PathBuf {
         match self {

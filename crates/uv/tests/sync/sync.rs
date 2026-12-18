@@ -16,6 +16,8 @@ use uv_cache::CacheBucket;
 use uv_fs::Simplified;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
+#[cfg(unix)]
+use uv_test::assert_path_missing;
 use uv_test::package_server::PackageServer;
 use uv_test::packse::{PackseServer, WheelBuilder};
 
@@ -9392,6 +9394,137 @@ fn sync_custom_environment_path() -> Result<()> {
     Ok(())
 }
 
+/// Creation and subsequent interpreter probes must agree on the destination of `link/../env`.
+#[test]
+#[cfg(unix)]
+fn sync_environment_path_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: other/env
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.run()
+        .env_remove(EnvVars::VIRTUAL_ENV)
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env")
+        .args(["--no-sync", "python", "-c", "import sys; print(sys.prefix)"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/other/env
+    ");
+
+    assert_path_missing(context.temp_dir.child("env"));
+    Ok(())
+}
+
+/// Only the path obtained by collapsing `..` before following `link` has an environment.
+#[test]
+#[cfg(unix)]
+fn sync_environment_path_symlink_parent_with_existing_venv() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--active")
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert_path_missing(context.temp_dir.child("other/.venv"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_environment_path_symlink_parent_with_two_venvs() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The filesystem resolves `link/../env` to `other/env`, but CPython would use `env` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Set `UV_PROJECT_ENVIRONMENT` to `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    ");
+    Ok(())
+}
+
+/// Both paths reach the same parent even though one component is a symlink and another
+/// needs to be created.
+#[test]
+#[cfg(unix)]
+fn sync_environment_path_symlink_same_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("child").create_dir_all()?;
+    uv_fs::create_symlink("child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../missing/../env"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: link/../missing/../env
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert!(uv_fs::is_virtualenv_base(context.temp_dir.child("env")));
+    Ok(())
+}
+
 #[test]
 fn sync_active_project_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
@@ -9647,6 +9780,34 @@ fn sync_active_script_environment() -> Result<()> {
      + sniffio==1.3.1
     ");
 
+    Ok(())
+}
+
+/// Discover the normalized active environment before deciding whether to recreate it.
+#[test]
+#[cfg(unix)]
+fn sync_active_script_environment_path_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("script.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        "#
+    })?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--active", "--script", "script.py"])
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using script environment at: .venv
+    Resolved in [TIME]
+    Checked in [TIME]
+    ");
+    assert_path_missing(context.temp_dir.child("other/.venv"));
     Ok(())
 }
 

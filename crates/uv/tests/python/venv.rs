@@ -2440,6 +2440,58 @@ fn venv_python_preference() {
 
 #[test]
 #[cfg(unix)]
+fn create_venv_clear_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
+    let resolved_marker = context.temp_dir.child("other/env/marker");
+    resolved_marker.touch()?;
+    let normalized_marker = context.temp_dir.child("env/marker");
+    normalized_marker.touch()?;
+
+    uv_snapshot!(context.filters(), context.venv()
+        .arg("--clear")
+        .arg("link/../env"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../env` to `other/env`, but CPython would use `env` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    ");
+
+    resolved_marker.assert(predicate::path::is_file());
+    normalized_marker.assert(predicate::path::is_file());
+    Ok(())
+}
+
+/// A valid redirect to conflicting environments must report the conflict before clearing either one.
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_redirect_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
+    context.venv.write_str("link/../env\n")?;
+
+    uv_snapshot!(context.filters(), context.venv().arg("--clear"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../env` to `other/env`, but CPython would use `env` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    ");
+    assert_eq!(context.read(".venv"), "link/../env\n");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn create_venv_symlink_clear_preservation() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
 

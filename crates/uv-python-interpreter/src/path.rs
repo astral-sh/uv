@@ -1,0 +1,122 @@
+use std::ops::Deref;
+use std::path::{Component, Path, PathBuf};
+
+use same_file::is_same_file;
+
+use crate::InterpreterError;
+
+/// A path to an environment directory or interpreter executable that selects the same
+/// environment for uv and Python.
+///
+/// On Unix, suppose `link` is a symlink to `other/child`. The filesystem follows `link`
+/// before resolving `..`, so `link/../env` refers to `other/env`. When invoked as
+/// `link/../env/bin/python`, CPython collapses `link/..` first and looks for
+/// `env/pyvenv.cfg`. As a result, `uv sync` could create `other/env` and later install
+/// packages into `env` based on the interpreter's `sys.prefix`.
+///
+/// Environment creation and interpreter queries require this type so uv selects the
+/// same environment for both operations. If uv creates `other/env`, it invokes the interpreter
+/// using the resolved path `other/env/bin/python`. With no `..` left to collapse, CPython
+/// finds the environment's configuration at `other/env/pyvenv.cfg`.
+#[derive(Debug, Clone)]
+pub struct PythonEnvironmentPath(PathBuf);
+
+impl PythonEnvironmentPath {
+    /// Resolve `path` to an environment directory or interpreter executable.
+    ///
+    /// Return `path` unchanged on non-Unix platforms or when the filesystem and CPython
+    /// agree through the last `..`. Otherwise, compute both paths without `..` and look
+    /// for `pyvenv.cfg` at each environment root without running Python.
+    ///
+    /// If only one virtual environment exists, return the path to it. If neither exists
+    /// or both paths refer to the same environment, return the filesystem path. If the
+    /// paths identify distinct environments, return [`InterpreterError::ConflictingEnvironments`].
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
+        Self::with_env_var(path.into(), None)
+    }
+
+    /// Resolve `path` as in [`Self::new`], optionally naming the variable that supplied it.
+    ///
+    /// If the paths identify distinct environments, the hint suggests setting `variable`
+    /// to an explicit path or replacing `path` directly if `variable` is `None`.
+    pub fn with_env_var(
+        path: PathBuf,
+        variable: Option<&'static str>,
+    ) -> Result<Self, InterpreterError> {
+        if !cfg!(unix) {
+            return Ok(Self(path));
+        }
+
+        // CPython collapses `..` before looking for `pyvenv.cfg`, while Unix follows symlinks first.
+        // Compare only through the last `..` so the environment need not exist and we never follow
+        // the final `bin/python` symlink to the base interpreter.
+        let Some(prefix) = path.ancestors().find(|prefix| prefix.ends_with("..")) else {
+            return Ok(Self(path));
+        };
+        let mut resolved = PathBuf::new();
+        let mut normalized = PathBuf::new();
+        for component in std::path::absolute(prefix)?.components() {
+            if component == Component::ParentDir {
+                // A directory before `..` may itself need to be created. Only a symlink can
+                // change which directory we reach when we go up a level.
+                if resolved.is_symlink() {
+                    resolved = fs_err::canonicalize(&resolved)?;
+                }
+                resolved.pop();
+                normalized.pop();
+            } else {
+                resolved.push(component);
+                normalized.push(component);
+            }
+        }
+        if uv_fs::is_same_file_allow_missing(&resolved, &normalized) == Some(true) {
+            return Ok(Self(path));
+        }
+
+        let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
+        let resolved = resolved.join(suffix);
+        let normalized = normalized.join(suffix);
+
+        // Compare environment directories, since two distinct environments can link their
+        // `bin/python` executables to the same base interpreter.
+        match (virtualenv_root(&resolved), virtualenv_root(&normalized)) {
+            (Some(left), Some(right)) if !is_same_file(left, right)? => {
+                Err(InterpreterError::ConflictingEnvironments {
+                    path,
+                    resolved,
+                    normalized,
+                    variable,
+                })
+            }
+            (None, Some(_)) => Ok(Self(normalized)),
+            (Some(_), _) | (None, None) => Ok(Self(resolved)),
+        }
+    }
+}
+
+/// Return the virtual environment root if it contains `pyvenv.cfg`.
+///
+/// For an executable such as `env/bin/python`, check its grandparent `env`. Following
+/// the executable symlink to the base interpreter would lose the environment's location.
+fn virtualenv_root(path: &Path) -> Option<&Path> {
+    let root = if path.is_file() {
+        path.parent()?.parent()?
+    } else {
+        path
+    };
+    uv_fs::is_virtualenv_base(root).then_some(root)
+}
+
+impl AsRef<Path> for PythonEnvironmentPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Deref for PythonEnvironmentPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}

@@ -26,6 +26,7 @@ use uv_normalize::DefaultGroups;
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
+use uv_python_interpreter::PythonEnvironmentPath;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -40,7 +41,7 @@ use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_environment_operations::{
-    LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
+    EnvironmentError, LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
     centralized_environments_enabled, lock_project_environment, resolve_project_env,
     update_project_environment_link,
 };
@@ -198,6 +199,13 @@ pub(crate) async fn venv(
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
 
+    let path = PythonEnvironmentPath::with_env_var(
+        path,
+        project_environment
+            .as_ref()
+            .and_then(|(_, selection)| selection.env_var()),
+    )?;
+
     // Check if the discovered Python version is incompatible with the current workspace
     if let Err(err) = project_python.check(&interpreter) {
         err.warn_user();
@@ -213,11 +221,17 @@ pub(crate) async fn venv(
     let root = if centralized_workspace.is_some() {
         ProjectEnvironmentRoot::Directory(path)
     } else if project_environment.is_some() || path.ends_with(".venv") {
-        // Let virtual environment creation report an invalid redirect as an existing file.
-        resolve_project_env(&path, cache).unwrap_or(ProjectEnvironmentRoot::Directory(path))
+        match resolve_project_env(path.clone(), cache) {
+            Ok(root) => root,
+            // Let virtual environment creation report an invalid redirect as an existing file.
+            Err(EnvironmentError::InvalidProjectEnvironmentDir(..) | EnvironmentError::Io(_)) => {
+                ProjectEnvironmentRoot::Directory(path)
+            }
+            Err(err) => return Err(err.into()),
+        }
     } else {
         // `uv venv --clear <file>` must not clear a directory named in an unrelated file.
-        ProjectEnvironmentRoot::from_path(path, cache)
+        ProjectEnvironmentRoot::from_path(path, cache)?
     };
     let (path, cache_reference) = match root {
         ProjectEnvironmentRoot::Directory(path) => (path, false),
