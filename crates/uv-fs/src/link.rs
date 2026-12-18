@@ -247,8 +247,7 @@ impl<'a, F> LinkOptions<'a, F> {
 ///
 /// Some linking strategies (reflink, hardlink, symlink) might not be supported on a given
 /// filesystem, but we can't always detect this ahead of time. We try the operation on the
-/// first file — if it succeeds, we know later errors are real failures. If it fails, we
-/// switch to the next fallback strategy for the rest of the operation.
+/// first file. If it fails, we switch to the next fallback strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkAttempt {
     /// The strategy has not yet been attempted on any file.
@@ -261,9 +260,8 @@ enum LinkAttempt {
 ///
 /// When the strategy's [`LinkAttempt`] is [`LinkAttempt::Initial`] and the first
 /// file operation fails, [`Self::next_mode`] transitions to the next fallback.
-/// When the attempt is [`LinkAttempt::Subsequent`] and a file fails, it is
-/// either a hard error (the strategy was confirmed to work, so this is a real failure) or,
-/// for reflink, a transition to the next fallback.
+/// Later errors are generally fatal, but a successful hardlink only confirms
+/// that the strategy works on that filesystem.
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     /// The linking strategy currently in use.
@@ -866,40 +864,29 @@ where
         return Ok(state);
     }
 
-    match state.attempt {
-        LinkAttempt::Initial => {
-            if let Err(err) = try_hardlink_file(path, target) {
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && options.on_existing_directory == OnExistingDirectory::Merge
-                {
-                    atomic_hardlink_overwrite(path, target, state)
-                } else {
-                    debug!(
-                        "Failed to hard link `{}` to `{}`: {}; falling back to copy",
-                        path.display(),
-                        target.display(),
-                        err
-                    );
-                    warn_copy_fallback("hardlink");
-                    link_file(path, target, state.next_mode(), options)
-                }
-            } else {
-                Ok(state.mode_working())
-            }
+    match try_hardlink_file(path, target) {
+        Ok(()) => Ok(state.mode_working()),
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                && options.on_existing_directory == OnExistingDirectory::Merge =>
+        {
+            atomic_hardlink_overwrite(path, target, state)
         }
-        LinkAttempt::Subsequent => {
-            if let Err(err) = try_hardlink_file(path, target) {
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && options.on_existing_directory == OnExistingDirectory::Merge
-                {
-                    atomic_hardlink_overwrite(path, target, state)
-                } else {
-                    Err(LinkError::Io(err))
-                }
-            } else {
-                Ok(state)
-            }
+        // A package symlink can put the package and its metadata on different filesystems.
+        Err(err)
+            if state.attempt == LinkAttempt::Initial
+                || err.kind() == io::ErrorKind::CrossesDevices =>
+        {
+            debug!(
+                "Failed to hard link `{}` to `{}`: {}, falling back to copy",
+                path.display(),
+                target.display(),
+                err
+            );
+            warn_copy_fallback("hardlink");
+            link_file(path, target, state.next_mode(), options)
         }
+        Err(err) => Err(LinkError::Io(err)),
     }
 }
 
