@@ -409,6 +409,9 @@ where
             path: src.to_path_buf(),
             err,
         })?;
+        let path = entry.path();
+        let relative = path.strip_prefix(src).expect("walkdir starts with root");
+        let target = dst.join(relative);
 
         // Finish this package before installing another top-level entry, which
         // could be the metadata that marks a wheel as installed.
@@ -418,15 +421,17 @@ where
                 state = link_subtrees(&subtrees, state, options)?;
                 subtrees.clear();
             }
-            // Restrict parallelism to package directories. In particular, keep
-            // the original order within `.dist-info` so we don't install
-            // `METADATA` ahead of an earlier file that fails to copy.
-            split_package = !entry.file_name().as_encoded_bytes().contains(&b'.');
+            // Only split packages we create. In an existing package, symlinks
+            // can make two subdirectories refer to the same destination, so
+            // deferring one could change which file wins. Keep metadata such
+            // as `.dist-info` in traversal order even when newly created.
+            split_package = entry.file_type().is_dir()
+                && !entry.file_name().as_encoded_bytes().contains(&b'.')
+                && fs_err::create_dir(&target).is_ok();
+            if split_package {
+                continue;
+            }
         }
-
-        let path = entry.path();
-        let relative = path.strip_prefix(src).expect("walkdir starts with root");
-        let target = dst.join(relative);
 
         if entry.file_type().is_dir() {
             // A wheel often has one large package. Split below its subpackages
@@ -1116,13 +1121,19 @@ mod tests {
         let src = test_tempdir();
         let dst = test_tempdir();
         // The walk order is arbitrary. At least one new subtree is encountered
-        // after the first successful link, and one already exists.
-        for name in ["a", "b", "c", "existing"] {
-            let branch = src.path().join("pkg/modules").join(name);
+        // after the first successful link. Another package already exists.
+        let branches = [
+            "pkg/modules/a",
+            "pkg/modules/b",
+            "pkg/modules/c",
+            "other/modules/existing",
+        ];
+        for branch in branches {
+            let branch = src.path().join(branch);
             create_test_tree(&branch);
             fs_err::write(branch.join("RECORD"), "original").unwrap();
         }
-        let existing = dst.path().join("pkg/modules/existing");
+        let existing = dst.path().join("other/modules/existing");
         fs_err::create_dir_all(&existing).unwrap();
         fs_err::write(existing.join("file1.txt"), "old").unwrap();
         fs_err::write(existing.join("other.txt"), "keep").unwrap();
@@ -1142,9 +1153,9 @@ mod tests {
             fs_err::read_to_string(existing.join("other.txt")).unwrap(),
             "keep"
         );
-        for name in ["a", "b", "c", "existing"] {
-            let branch = Path::new("pkg/modules").join(name);
-            verify_test_tree(&dst.path().join(&branch));
+        for branch in branches {
+            let branch = Path::new(branch);
+            verify_test_tree(&dst.path().join(branch));
             let file = branch.join("file1.txt");
             assert_eq!(
                 same_file::is_same_file(src.path().join(&file), dst.path().join(&file)).unwrap(),
@@ -1164,16 +1175,14 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path) {
-        // Copying a dangling symlink fails even when running as root.
-        fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
+    fn copy_in_order(src: &Path, dst: &Path) -> Result<LinkState, LinkError> {
         let options =
             LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
-        let result = pool.install(|| {
+        pool.install(|| {
             link_entries(
                 src,
                 dst,
@@ -1182,8 +1191,37 @@ mod tests {
                 &options,
                 true,
             )
-        });
+        })
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path) {
+        // Copying a dangling symlink fails even when running as root.
+        fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
+        let result = copy_in_order(src, dst);
         assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.join(broken));
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    #[test]
+    fn existing_package_keeps_write_order_through_symlink() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        for name in ["alias", "real"] {
+            let sub = src.path().join("pkg").join(name).join("sub");
+            fs_err::create_dir_all(&sub).unwrap();
+            fs_err::write(sub.join("data.txt"), name).unwrap();
+        }
+        fs_err::create_dir_all(dst.path().join("pkg/real")).unwrap();
+        fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
+
+        // The sorted walk creates alias/sub first. Deferring its files until
+        // after real/sub would reverse the writes to the same destination.
+        copy_in_order(src.path(), dst.path()).unwrap();
+        assert_eq!(
+            fs_err::read_to_string(dst.path().join("pkg/real/sub/data.txt")).unwrap(),
+            "real"
+        );
     }
 
     #[cfg(all(unix, feature = "rayon"))]
