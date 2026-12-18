@@ -8,6 +8,7 @@ use std::hint::black_box;
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::task::Poll;
 
 use async_zip::base::write::ZipFileWriter;
@@ -22,6 +23,7 @@ use futures::TryStreamExt;
 use futures::executor::block_on;
 use futures::io::AllowStdIo;
 use futures::stream;
+use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
 use tokio::io::AsyncRead;
@@ -30,7 +32,8 @@ use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, Connectivity, RegistryClientBuilder};
 use uv_distribution_filename::{SourceDistExtension, WheelFilename};
 use uv_distribution_types::Requirement;
-use uv_extract::dirhash::UnhashedFile;
+use uv_extract::FileLookup;
+use uv_extract::dirhash::{HashedFile, UnhashedFile};
 use uv_extract::hash::{HashReader, Hasher};
 use uv_install_wheel::{InstallState, InstallerMetadata, Layout, LinkMode};
 use uv_preview::Preview;
@@ -170,6 +173,33 @@ fn create_many_files_wheel() -> tempfile::NamedTempFile {
         write_zip_entry(&mut writer, &path, b"");
         writeln!(record, "{path},,0").expect("Writing to a string cannot fail");
     }
+    fs_err::write(archive.path(), finish_wheel(writer, record))
+        .expect("Failed to write temporary archive");
+    archive
+}
+
+/// Model a package that ships a pair of small translation files for each locale.
+fn create_nested_wheel() -> Vec<u8> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let mut record = String::new();
+    let mut random = Rng::with_seed(0);
+    for locale in 0..256 {
+        for name in ["messages.mo", "messages.po"] {
+            let path = format!("manyfiles/locale/{locale}/LC_MESSAGES/{name}");
+            // Distinct file hashes and a mix of compressible and incompressible bytes.
+            let mut contents = [0; 2048];
+            random.fill(&mut contents[..512]);
+            let entry = ZipEntryBuilder::new(path.as_str().into(), Compression::Deflate);
+            block_on(writer.write_entry_whole(entry, &contents))
+                .expect("Failed to write ZIP entry");
+            writeln!(record, "{path},,{}", contents.len())
+                .expect("Writing to a string cannot fail");
+        }
+    }
+    finish_wheel(writer, record)
+}
+
+fn finish_wheel(mut writer: ZipFileWriter<Vec<u8>>, mut record: String) -> Vec<u8> {
     write_zip_entry(
         &mut writer,
         "manyfiles-0.0.0.dist-info/METADATA",
@@ -188,12 +218,7 @@ fn create_many_files_wheel() -> tempfile::NamedTempFile {
         "manyfiles-0.0.0.dist-info/RECORD",
         record.as_bytes(),
     );
-    fs_err::write(
-        archive.path(),
-        block_on(writer.close()).expect("Failed to finish ZIP archive"),
-    )
-    .expect("Failed to write temporary archive");
-    archive
+    block_on(writer.close()).expect("Failed to finish ZIP archive")
 }
 
 fn create_many_files_sdist() -> tempfile::NamedTempFile {
@@ -328,7 +353,84 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
         &filename,
     );
 
-    c.bench_function("install_wheel_many_files", |b| {
+    bench_install(
+        c,
+        "install_wheel_many_files",
+        extracted_wheel.path(),
+        &filename,
+        LinkMode::default(),
+    );
+}
+
+/// Time streaming and installation separately. Reuse the payload from an earlier
+/// extraction to measure hardlink hits without any network or publication work.
+fn nested_wheel(c: &mut Criterion<WallTime>) {
+    if is_codspeed_simulation() {
+        return;
+    }
+
+    let wheel = create_nested_wheel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("Failed to create Tokio runtime");
+    let extract = |target, lookup| {
+        runtime
+            .block_on(uv_extract::stream::unzip_and_hash(
+                hash_reader_stream(&wheel, 16 * 1024),
+                target,
+                lookup,
+            ))
+            .expect("Failed to extract wheel")
+    };
+    let directory = || tempfile::tempdir().expect("Failed to create wheel extraction directory");
+    let (source, files, _) = extract(directory(), None);
+    let objects: Arc<FxHashMap<_, _>> = Arc::new(
+        files
+            .iter()
+            .filter(|file| file.path().starts_with("manyfiles"))
+            .map(|file| (file.object_digest_hex(), source.path().join(file.path())))
+            .collect(),
+    );
+    for (name, cached) in [
+        ("stream_nested_wheel", false),
+        ("stream_nested_wheel_cached_files", true),
+    ] {
+        c.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let lookup = cached.then(|| {
+                        let objects = Arc::clone(&objects);
+                        Box::new(move |file: &HashedFile| {
+                            objects.get(&file.object_digest_hex()).cloned()
+                        }) as Box<FileLookup<'static>>
+                    });
+                    (directory(), lookup)
+                },
+                |(target, lookup)| black_box(extract(target, lookup)),
+                BatchSize::PerIteration,
+            );
+        });
+    }
+
+    let filename =
+        WheelFilename::from_str(MANY_FILES_WHEEL_FILENAME).expect("Invalid wheel filename");
+    bench_install(
+        c,
+        "install_nested_wheel",
+        source.path(),
+        &filename,
+        LinkMode::Hardlink,
+    );
+}
+
+fn bench_install(
+    c: &mut Criterion<WallTime>,
+    name: &str,
+    wheel: &Path,
+    filename: &WheelFilename,
+    link_mode: LinkMode,
+) {
+    c.bench_function(name, |b| {
         b.iter_batched(
             || {
                 let environment =
@@ -343,14 +445,14 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
                 uv_install_wheel::install_wheel(
                     &layout,
                     false,
-                    extracted_wheel.path(),
-                    &filename,
+                    wheel,
+                    filename,
                     None,
                     None::<&()>,
                     None::<&()>,
                     Some("uv"),
                     InstallerMetadata::Direct,
-                    LinkMode::default(),
+                    link_mode,
                     &state,
                 )
                 .expect("Failed to install wheel");
@@ -466,6 +568,7 @@ criterion_group! {
         unzip_wheel_many_files,
         prepare_wheel_many_files,
         install_wheel_many_files,
+        nested_wheel,
         resolve_warm_jupyter,
         resolve_warm_jupyter_universal,
         resolve_warm_airflow
