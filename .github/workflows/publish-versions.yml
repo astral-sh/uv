@@ -33,71 +33,39 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: "Set branch name"
-        run: echo "BRANCH_NAME=update-versions-$VERSION-$(date +%s)" >> $GITHUB_ENV
-
-      - name: "Get versions token"
-        id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
-        with:
-          exchange-url: ${{ secrets.RELEASES_STS_API_URL }}/exchange
-          audience: ${{ secrets.RELEASES_STS_API_URL }}
-          repository: astral-sh/versions
-          permissions: |
-            contents: write
-            pull_requests: write
-
-      - name: "Checkout versions repo"
+      - name: Check out the versions converter
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/versions
-          ref: main
+          ref: 253cc3b2f03e6994141c95a30fee74340f68f61a
           path: astral-versions
-          token: ${{ steps.token.outputs.token }}
+          sparse-checkout: scripts
           persist-credentials: false
 
       - uses: $/.github/actions/setup-uv-toolchain
 
-      - name: "Update versions"
+      - name: Generate versions metadata
         env:
           PLAN: ${{ inputs.plan }}
-        run: printf '%s' "$PLAN" | uv run astral-versions/scripts/convert-cargo-dist-plan.py | uv run astral-versions/scripts/insert-versions.py --name uv
-
-      - name: "Commit versions"
-        working-directory: astral-versions
         run: |
-          git config user.name "astral-releases-bot[bot]"
-          git config user.email "328004183+astral-releases-bot[bot]@users.noreply.github.com"
+          printf '%s' "$PLAN" | uv run --locked astral-versions/scripts/convert-cargo-dist-plan.py > "$RUNNER_TEMP/versions.ndjson"
 
-          git checkout -b "$BRANCH_NAME"
-          git add -A
-          git commit -m "Update uv to version $VERSION"
+          # The converter skips archives when it cannot fetch their checksums.
+          jq -e --argjson plan "$PLAN" '
+            [$plan.releases[] | select(.app_name == "uv") | .artifacts[]
+              | select(startswith("uv-") and (endswith(".tar.gz") or endswith(".zip")))] as $archives
+            | .version == $plan.announcement_tag
+              and ($archives | length > 0)
+              and ($archives | sort) == ([.artifacts[].url | split("/")[-1]] | sort)
+              and all(.artifacts[]; .sha256 | test("^[0-9a-fA-F]{64}$"))
+              or error("Generated metadata does not match the planned archives and checksums")
+          ' "$RUNNER_TEMP/versions.ndjson" > /dev/null
 
-      - name: "Create Pull Request"
-        working-directory: astral-versions
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          pull_request_title="Add uv $VERSION"
-
-          gh pr list --state open --json title --jq ".[] | select(.title == \"$pull_request_title\") | .number" | \
-            xargs -I {} gh pr close {}
-
-          gh auth setup-git
-          git push origin "$BRANCH_NAME"
-
-          gh pr create --base main --head "$BRANCH_NAME" \
-            --title "$pull_request_title" \
-            --body "Automated versions update for $VERSION" \
-            --label "automation"
-
-      - name: "Merge Pull Request"
-        if: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit }}
-        working-directory: astral-versions
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          # Wait for PR to be created before merging
-          sleep 10
-          # Use admin to bypass required review
-          gh pr merge --squash --admin "$BRANCH_NAME"
+      - name: Publish versions metadata
+        uses: astral-sh/github-actions/publish-release-metadata@15d70b4b99b6e5657c0e5e00356fd2687b0e196b # astral-sh/github-actions#65
+        with:
+          project: uv
+          release: ${{ env.VERSION }}
+          metadata-file: ${{ runner.temp }}/versions.ndjson
+          sts-api-url: ${{ secrets.RELEASES_STS_API_URL }}
+          merge-mode: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit && 'admin-squash' || 'review' }}
