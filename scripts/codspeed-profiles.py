@@ -318,7 +318,8 @@ class MultipartUpload:
 
     def send_completion(self, headers: dict, payload: bytes) -> None:
         _, body = storage_request("POST", self.completion["url"], headers, payload)
-        # S3 can send an error in the body of an HTTP 200 response.
+        # S3 can return an error in an HTTP 200 response, so check the XML root before
+        # treating the multipart upload as complete.
         try:
             result = ET.fromstring(body.strip())
         except ET.ParseError:

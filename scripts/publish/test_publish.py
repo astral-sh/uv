@@ -105,7 +105,7 @@ requires-python = ">=3.12"
 urls = { "github" = "https://github.com/astral-sh/uv" }
 
 [build-system]
-requires = ["uv_build>=0.12,<0.14"]
+requires = ["uv_build>=0.12,<0.15"]
 build-backend = "uv_build"
 """.lstrip()
 

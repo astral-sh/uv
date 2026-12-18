@@ -123,7 +123,7 @@ jobs:
           identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
           service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           codex-home: "${{ env.REVIEW_CONFIG }}/codex"
-          model: gpt-6-astra
+          model: gpt-6.3-astra
           effort: xhigh
           permission-profile: "pull-request-review"
           safety-strategy: drop-sudo

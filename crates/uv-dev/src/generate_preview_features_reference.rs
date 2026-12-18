@@ -232,6 +232,13 @@ mod tests {
         identify the endpoint; authentication uses `GOOGLE_APPLICATION_CREDENTIALS` or Application
         Default Credentials.
 
+        ### `hardlink-binaries` {#hardlink-binaries}
+
+        On macOS and Linux, uv hardlinks executables and native libraries from the cache when
+        cloning a wheel. This can speed up the first import in a new environment on macOS.
+        Editing a hardlinked file in place also changes the cached file. An explicit
+        [`link-mode`](../reference/settings.md#link-mode) takes precedence.
+
         ### `http2-keep-alive` {#http2-keep-alive}
 
         On HTTP/2 connections with active requests, uv sends a `PING` after 15 seconds without

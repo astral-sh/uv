@@ -106,7 +106,7 @@ pub async fn pip_install(
     keyring_provider: KeyringProviderType,
     client_builder: &BaseClientBuilder<'_>,
     reinstall: Reinstall,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     compile_bytecode: CompileBytecodeRequest,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,

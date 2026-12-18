@@ -11,25 +11,29 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir};
+use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
-use crate::Error;
 use crate::wheel::ValidatedWheel;
+use crate::{ArchiveFileMetadata, Error};
 
 pub use uv_fs::link::LinkMode;
+
+/// Top-level names in site-packages mapped to the wheel and source path for each provider.
+type InstalledPaths = FxHashMap<PathBuf, BTreeSet<(WheelFilename, PathBuf)>>;
 
 /// Shared state for concurrent wheel installations.
 #[derive(Debug, Default)]
 pub struct InstallState {
     /// Directory-level locks to prevent concurrent write corruption.
     locks: CopyLocks,
-    /// Top level files and directories in site-packages, stored as relative path, and wheels they
-    /// are from, with the absolute paths in the unpacked wheel.
-    site_packages_paths: Mutex<FxHashMap<PathBuf, BTreeSet<(WheelFilename, PathBuf)>>>,
-    /// Preview settings for feature flags.
-    preview: Preview,
+    /// Track installed paths only when module conflict detection is enabled.
+    site_packages_paths: Option<Mutex<InstalledPaths>>,
+    /// Hardlink binary payloads after cloning a wheel in the default link mode.
+    hardlink_binaries: bool,
+    /// Directory containing optional wheel metadata keyed by archive ID.
+    archive_metadata: Option<PathBuf>,
 }
 
 impl InstallState {
@@ -37,8 +41,33 @@ impl InstallState {
     pub fn new(preview: Preview) -> Self {
         Self {
             locks: CopyLocks::default(),
-            site_packages_paths: Mutex::new(FxHashMap::default()),
-            preview,
+            site_packages_paths: preview
+                .is_enabled(PreviewFeature::DetectModuleConflicts)
+                .then(Mutex::default),
+            hardlink_binaries: preview.is_enabled(PreviewFeature::HardlinkBinaries),
+            archive_metadata: None,
+        }
+    }
+
+    /// Set the directory containing metadata for cached archives.
+    #[must_use]
+    pub fn with_archive_metadata(mut self, directory: PathBuf) -> Self {
+        self.archive_metadata = Some(directory);
+        self
+    }
+
+    /// Look up the wheel's file metadata by archive ID.
+    fn archive_file_metadata(&self, wheel: &Path) -> Option<ArchiveFileMetadata> {
+        let path = self.archive_metadata.as_ref()?.join(wheel.file_name()?);
+        match ArchiveFileMetadata::read_from(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                debug!(
+                    "Ignoring unreadable archive metadata for `{}`: {err}",
+                    wheel.display()
+                );
+                None
+            }
         }
     }
 
@@ -47,28 +76,27 @@ impl InstallState {
         &self.locks
     }
 
-    /// Register which package installs which (top level) path.
-    ///
-    /// This is later used warn when different files at the same path exist in multiple packages.
-    ///
-    /// The first non-self argument is the target path relative to site-packages, the second is the
-    /// source path in the unpacked wheel.
-    fn register_installed_path(&self, relative: &Path, absolute: &Path, wheel: &WheelFilename) {
-        debug_assert!(!relative.is_absolute());
-        debug_assert!(absolute.is_absolute());
-
-        // Only register top level entries, these are the only ones we have reliably as cloning
-        // a directory on macOS traverses outside our code.
-        if relative.components().count() != 1 {
-            return;
+    /// Register top-level paths before linking, as macOS can clone a whole
+    /// directory without visiting its contents.
+    fn register_installed_paths(
+        &self,
+        wheel: &Path,
+        filename: &WheelFilename,
+    ) -> Result<(), Error> {
+        let Some(paths) = &self.site_packages_paths else {
+            return Ok(());
+        };
+        debug_assert!(wheel.is_absolute());
+        for entry in fs::read_dir(wheel)? {
+            let entry = entry?;
+            paths
+                .lock()
+                .unwrap()
+                .entry(PathBuf::from(entry.file_name()))
+                .or_default()
+                .insert((filename.clone(), entry.path()));
         }
-
-        self.site_packages_paths
-            .lock()
-            .unwrap()
-            .entry(relative.to_path_buf())
-            .or_default()
-            .insert((wheel.clone(), absolute.to_path_buf()));
+        Ok(())
     }
 
     /// Warn when the same file with different contents exists in multiple packages.
@@ -87,7 +115,7 @@ impl InstallState {
     ///
     /// # Performance
     ///
-    /// When there are no namespace packages, this method is a Mutex lock and a hash map iteration.
+    /// When there are no namespace packages, this method only iterates over the top-level paths.
     ///
     /// When there are namespace packages, we only traverse into directories shared by at least two
     /// packages. For example, for namespace packages gpu-a, gpu-b, and gpu-c with
@@ -104,15 +132,11 @@ impl InstallState {
     /// length matches. This also excludes the same empty `__init__.py` files being reported as
     /// conflicting.
     pub fn warn_package_conflicts(self) -> Result<(), io::Error> {
-        // This warning is currently in preview.
-        if !self
-            .preview
-            .is_enabled(PreviewFeature::DetectModuleConflicts)
-        {
+        let Some(paths) = self.site_packages_paths else {
             return Ok(());
-        }
-
-        for (relative, wheels) in &*self.site_packages_paths.lock().unwrap() {
+        };
+        let paths = paths.into_inner().unwrap();
+        for (relative, wheels) in &paths {
             // Fast path: Only one package is using this module name, no conflicts.
             let mut wheel_iter = wheels.iter();
             let Some(first_wheel) = wheel_iter.next() else {
@@ -249,7 +273,7 @@ impl InstallState {
 /// Extract a wheel by linking all of its files into site packages.
 #[instrument(skip_all)]
 pub(crate) fn link_wheel_files(
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     site_packages: impl AsRef<Path>,
     wheel: &ValidatedWheel<'_>,
     state: &InstallState,
@@ -257,17 +281,26 @@ pub(crate) fn link_wheel_files(
 ) -> Result<(), Error> {
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
-    register_installed_paths(wheel, state, filename)?;
+    state.register_installed_paths(wheel, filename)?;
 
     // The `RECORD` file is modified during installation, so it needs a real
     // copy rather than a link back to the cache.
-    let options = LinkOptions::new(link_mode)
+    let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
     if used_link_mode == LinkMode::Clone {
+        // On macOS, clonefile can clone a whole directory in one call. Use the paths
+        // recorded at extraction time so we don't have to walk the cloned tree.
+        if state.hardlink_binaries
+            && link_mode.is_none()
+            && let Some(metadata) = state.archive_file_metadata(wheel)
+        {
+            hardlink_binary_files(wheel, site_packages, &metadata);
+        }
+
         // The directory mtime is not updated when cloning and the mtime is
         // used by CPython's import mechanisms to determine if it should look
         // for new packages in a directory. Force an update so packages are
@@ -278,6 +311,24 @@ pub(crate) fn link_wheel_files(
     }
 
     Ok(())
+}
+
+/// Share executable and native-library inodes while leaving ordinary files cloned.
+fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveFileMetadata) {
+    for relative in metadata.binary_paths() {
+        let source = wheel.join(relative);
+        match try_hardlink_atomic(&source, &site_packages.join(relative)) {
+            Ok(true) => {}
+            Ok(false) => debug!(
+                "Could not hardlink `{}`, keeping the clone",
+                source.display()
+            ),
+            Err(err) => debug!(
+                "Could not replace the clone of `{}` with a hardlink: {err}",
+                source.display()
+            ),
+        }
+    }
 }
 
 /// Update the mtime of the site-packages directory to the current time.
@@ -297,19 +348,4 @@ fn update_site_packages_mtime(site_packages: &Path) {
             site_packages.display()
         ),
     }
-}
-
-/// Register top-level wheel paths for conflict detection.
-fn register_installed_paths(
-    wheel: &Path,
-    state: &InstallState,
-    filename: &WheelFilename,
-) -> Result<(), Error> {
-    for entry in fs::read_dir(wheel)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = PathBuf::from(entry.file_name());
-        state.register_installed_path(&relative, &path, filename);
-    }
-    Ok(())
 }

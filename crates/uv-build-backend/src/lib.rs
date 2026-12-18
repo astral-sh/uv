@@ -195,9 +195,9 @@ impl DirectoryWriter for ListWriter<'_> {
     }
 }
 
-/// PEP 517 requires that the metadata directory from the prepare metadata call is identical to the
-/// build wheel call. This method performs a prudence check that `METADATA` and `entry_points.txt`
-/// match.
+/// When the frontend passes the metadata directory from `prepare_metadata_for_build_wheel`
+/// to `build_wheel`, PEP 517 requires the wheel to contain identical metadata. We compare
+/// `METADATA` and `entry_points.txt` to catch differences between the two hooks.
 fn check_metadata_directory(
     source_tree: &Path,
     metadata_directory: Option<&Path>,
@@ -221,7 +221,8 @@ fn check_metadata_directory(
         return Err(Error::InconsistentSteps("METADATA"));
     }
 
-    // `entry_points.txt` is not written if it would be empty.
+    // We omit `entry_points.txt` when there are no entry points, so a leftover file in the
+    // prepared directory also indicates a mismatch.
     let entrypoints_path = metadata_directory.join("entry_points.txt");
     match pyproject_toml.to_entry_points()? {
         None => {
@@ -495,6 +496,7 @@ mod tests {
     use async_zip::base::read::mem::ZipFileReader;
     use flate2::bufread::GzDecoder;
     use fs_err::File;
+    use futures::io::AllowStdIo;
     use futures_lite::future::block_on;
     use indoc::indoc;
     use insta::assert_snapshot;
@@ -506,12 +508,11 @@ mod tests {
     use tar_codec::{Archive as _, TarArchive, extract::ExtractPolicy};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
     use uv_distribution_filename::{SourceDistFilename, WheelFilename};
     use uv_errors::{ErrorWithHints, Hinted};
     use uv_fs::{copy_dir_all, relative_to};
     use uv_preview::PreviewFeature;
-
-    use crate::source_dist::SyncReader;
 
     const MOCK_UV_VERSION: &str = "1.0.0+test";
 
@@ -624,7 +625,7 @@ mod tests {
 
     fn sdist_contents(source_dist_path: &Path) -> Vec<String> {
         let sdist_reader = BufReader::new(File::open(source_dist_path).unwrap());
-        let source_dist = TarArchive::new(SyncReader::new(GzDecoder::new(sdist_reader)));
+        let source_dist = TarArchive::new(AllowStdIo::new(GzDecoder::new(sdist_reader)).compat());
         let mut source_dist_contents = block_on(async {
             let mut members = source_dist.members();
             let mut contents = Vec::new();
@@ -639,7 +640,7 @@ mod tests {
 
     fn unpack_sdist(source_dist_path: &Path, target: &Path) -> Result<(), Error> {
         let sdist_reader = BufReader::new(File::open(source_dist_path)?);
-        let source_dist = TarArchive::new(SyncReader::new(GzDecoder::new(sdist_reader)));
+        let source_dist = TarArchive::new(AllowStdIo::new(GzDecoder::new(sdist_reader)).compat());
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

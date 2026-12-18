@@ -21,7 +21,8 @@ fn remove_path_allocated_blocks() -> Result<(), Error> {
     let cache = Cache::temp()?;
     let path = cache.root().join("cached.bin");
     fs_err::write(&path, [0])?;
-    // Some filesystems store small files inline without allocating a block.
+    // Some filesystems store small files inline without allocating a block. Skip the test
+    // if our one-byte file has no blocks to count.
     if synced_metadata(&path)?.blocks() == 0 {
         return Ok(());
     }
@@ -51,7 +52,8 @@ fn prune_sparse_file() -> Result<(), Error> {
     let sparse = nested.join("sparse.bin");
     File::create(&sparse)?.set_len(1024 * 1024)?;
     let sparse_metadata = synced_metadata(&sparse)?;
-    // Some filesystems, including HFS+, allocate the entire extended file.
+    // Some filesystems, including HFS+, allocate the entire file when it grows. Skip the
+    // test if there is no hole to distinguish allocated bytes from file length.
     if sparse_metadata.blocks() >= sparse_metadata.len() / 512 {
         return Ok(());
     }

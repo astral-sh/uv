@@ -1,8 +1,6 @@
 name: Rebase conflicted pull requests
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       pull_request:
@@ -26,7 +24,6 @@ permissions: {}
 
 concurrency:
   group: pull-request-conflicts-${{ inputs.pull_request || 'main' }}
-  # Let an in-progress rebase finish; newer pushes replace the single pending run.
   cancel-in-progress: false
 
 env:
@@ -35,9 +32,7 @@ env:
 jobs:
   identify:
     name: Identify conflicted pull requests
-    if: >-
-      github.repository == 'astral-sh/uv' ||
-      (github.repository == 'astral-sh/uv-dev' && github.event_name == 'workflow_dispatch')
+    if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:

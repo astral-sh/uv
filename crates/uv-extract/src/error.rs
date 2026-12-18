@@ -52,6 +52,8 @@ pub enum Error {
     DuplicateLocalFileHeader { path: PathBuf },
     #[error("Cached file contents do not match the wheel entry: {}", path.display())]
     CachedFileMismatch { path: PathBuf },
+    #[error("Failed to make a private copy of a cached wheel file")]
+    CachedFileDetach(#[source] std::io::Error),
     #[error("ZIP file contains multiple entries for the same output path: {}", path.display())]
     DuplicateOutputPath { path: PathBuf },
     #[error("ZIP file contains a local file header without a corresponding central-directory record entry for: {} ({offset})", path.display())]
@@ -162,6 +164,14 @@ impl Error {
         )
     }
 
+    /// Whether extraction failed while reusing a local file from the wheel cache.
+    pub fn is_cached_file_error(&self) -> bool {
+        matches!(
+            self,
+            Self::CachedFileDetach(_) | Self::CachedFileMismatch { .. }
+        )
+    }
+
     /// Whether a failed streaming extraction warrants downloading the wheel to disk.
     pub fn is_http_streaming_failed(&self) -> bool {
         if let Self::AsyncZip(async_zip::error::ZipError::UpstreamReadError(_)) = self {
@@ -176,6 +186,12 @@ impl Error {
 /// A truncated ZIP can produce an upstream read error even when the entire
 /// response arrived. Check the underlying cause before attributing it to the transfer.
 pub fn is_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    if error
+        .downcast_ref::<Error>()
+        .is_some_and(Error::is_cached_file_error)
+    {
+        return false;
+    }
     if error.is::<reqwest::Error>() {
         return true;
     }

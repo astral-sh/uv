@@ -34,10 +34,10 @@ impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
             Self::Query(error) => error.hints(),
-            Self::Io(_)
-            | Self::VirtualEnv(_)
-            | Self::MissingEnvironment(_)
-            | Self::InvalidEnvironment(_) => uv_errors::Hints::none(),
+            Self::MissingEnvironment(error) => error.hints(),
+            Self::Io(_) | Self::VirtualEnv(_) | Self::InvalidEnvironment(_) => {
+                uv_errors::Hints::none()
+            }
         }
     }
 }
@@ -82,31 +82,31 @@ impl EnvironmentNotFound {
     }
 }
 
-impl fmt::Display for EnvironmentNotFound {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        #[derive(Debug, Copy, Clone)]
-        enum SearchType {
-            /// Only virtual environments were searched.
-            Virtual,
-            /// Only system installations were searched.
-            System,
-            /// Both virtual and system installations were searched.
-            VirtualOrSystem,
-        }
+#[derive(Debug, Copy, Clone)]
+enum SearchType {
+    /// Only virtual environments were searched.
+    Virtual,
+    /// Only system installations were searched.
+    System,
+    /// Both virtual and system installations were searched.
+    VirtualOrSystem,
+}
 
-        impl fmt::Display for SearchType {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self {
-                    Self::Virtual => write!(f, "virtual environment"),
-                    Self::System => write!(f, "system Python installation"),
-                    Self::VirtualOrSystem => {
-                        write!(f, "virtual environment or system Python installation")
-                    }
-                }
+impl fmt::Display for SearchType {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Virtual => write!(f, "virtual environment"),
+            Self::System => write!(f, "system Python installation"),
+            Self::VirtualOrSystem => {
+                write!(f, "virtual environment or system Python installation")
             }
         }
+    }
+}
 
-        let search_type = match self.preference {
+impl EnvironmentNotFound {
+    fn search_type(&self) -> SearchType {
+        match self.preference {
             EnvironmentPreference::Any => SearchType::VirtualOrSystem,
             EnvironmentPreference::ExplicitSystem => {
                 if self.request.is_explicit_system() {
@@ -117,30 +117,35 @@ impl fmt::Display for EnvironmentNotFound {
             }
             EnvironmentPreference::OnlySystem => SearchType::System,
             EnvironmentPreference::OnlyVirtual => SearchType::Virtual,
-        };
-
-        if matches!(self.request, PythonRequest::Default | PythonRequest::Any) {
-            write!(f, "No {search_type} found")?;
-        } else {
-            write!(f, "No {search_type} found for {}", self.request)?;
         }
+    }
+}
 
-        match search_type {
-            // This error message assumes that the relevant API accepts the `--system` flag. This
-            // is true of the callsites today, since the project APIs never surface this error.
-            SearchType::Virtual => write!(
-                f,
-                "; run `{}` to create an environment, or pass `{}` to install into a non-virtual environment",
+impl fmt::Display for EnvironmentNotFound {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let search_type = self.search_type();
+        if matches!(self.request, PythonRequest::Default | PythonRequest::Any) {
+            write!(f, "No {search_type} found")
+        } else {
+            write!(f, "No {search_type} found for {}", self.request)
+        }
+    }
+}
+
+impl uv_errors::Hinted for EnvironmentNotFound {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        match self.search_type() {
+            SearchType::Virtual => uv_errors::Hints::from(format!(
+                "Run `{}` to create an environment, or pass `{}` to install into a non-virtual environment",
                 "uv venv".green(),
                 "--system".green()
-            )?,
-            SearchType::VirtualOrSystem => {
-                write!(f, "; run `{}` to create an environment", "uv venv".green())?;
-            }
-            SearchType::System => {}
+            )),
+            SearchType::VirtualOrSystem => uv_errors::Hints::from(format!(
+                "Run `{}` to create an environment",
+                "uv venv".green()
+            )),
+            SearchType::System => uv_errors::Hints::none(),
         }
-
-        Ok(())
     }
 }
 

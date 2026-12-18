@@ -6,10 +6,10 @@ use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
-use uv_cache::{ArchiveFileId, Cache, CacheBucket};
+use uv_cache::{ArchiveFiles, Cache};
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
-use uv_install_wheel::validate_and_heal_record;
+use uv_install_wheel::{ArchiveFileMetadata, validate_and_heal_record};
 
 use crate::Error;
 
@@ -22,7 +22,7 @@ pub(crate) struct HashedWheel {
 /// A temporary directory and configuration for extracting a wheel.
 pub(crate) struct WheelExtractor {
     temp_dir: TempDir,
-    objects: Option<PathBuf>,
+    objects: Option<ArchiveFiles>,
 }
 
 /// An extracted wheel that owns its temporary directory until persistence.
@@ -40,9 +40,17 @@ enum ExtractedFiles {
 impl WheelExtractor {
     /// Create a temporary directory under the cache root for extracting a wheel.
     pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
+        Self::new_in(
+            cache.root(),
+            content_addressed.then(|| cache.archive_files()),
+        )
+    }
+
+    /// Create an extractor from cache paths moved into a blocking task.
+    pub(crate) fn new_in(root: &Path, objects: Option<ArchiveFiles>) -> io::Result<Self> {
         Ok(Self {
-            temp_dir: tempfile::tempdir_in(cache.root())?,
-            objects: content_addressed.then(|| cache.bucket(CacheBucket::Files)),
+            temp_dir: tempfile::tempdir_in(root)?,
+            objects,
         })
     }
 
@@ -57,9 +65,14 @@ impl WheelExtractor {
         R: AsyncRead + Unpin,
     {
         if let Some(objects) = self.objects {
+            // The streaming worker owns its lookup until it finishes reading the wheel.
+            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if objects.root().is_dir() {
+                Some(Box::new(move |file| shared_file_path(&objects, file)))
+            } else {
+                None
+            };
             let (temp_dir, files, tree) =
-                uv_extract::stream::unzip_and_hash(reader, self.temp_dir, file_lookup(objects))
-                    .await?;
+                uv_extract::stream::unzip_and_hash(reader, self.temp_dir, lookup).await?;
             Ok(ExtractedWheel {
                 temp_dir,
                 files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
@@ -79,10 +92,12 @@ impl WheelExtractor {
         reader: fs_err::File,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
         let files = if let Some(objects) = self.objects {
+            // Skip per-file lookups when the cache has no file store yet.
+            let lookup = |file: &HashedFile| shared_file_path(&objects, file);
             let (files, tree) = uv_extract::unzip_and_hash(
                 reader,
                 self.temp_dir.path(),
-                file_lookup(objects).as_deref(),
+                objects.root().is_dir().then_some(&lookup),
             )?;
             ExtractedFiles::Hashed(HashedWheel { files, tree })
         } else {
@@ -96,17 +111,23 @@ impl WheelExtractor {
     }
 }
 
-/// Skip per-file lookups when the cache has no file store yet.
-fn file_lookup(objects: PathBuf) -> Option<Box<uv_extract::FileLookup<'static>>> {
-    if !objects.is_dir() {
-        return None;
-    }
-    Some(Box::new(move |file| {
-        shareable(file).then(|| objects.join(ArchiveFileId::from_digest(&file.object_digest_hex())))
-    }))
-}
-
 impl ExtractedWheel {
+    /// Collect paths from the ZIP entries while we still have their executable bits.
+    pub(crate) fn archive_file_metadata(&self) -> ArchiveFileMetadata {
+        let files = match &self.files {
+            ExtractedFiles::Unhashed(files) => {
+                Either::Left(files.iter().map(|file| (file.path(), file.is_executable())))
+            }
+            ExtractedFiles::Hashed(wheel) => Either::Right(
+                wheel
+                    .files
+                    .iter()
+                    .map(|file| (file.path(), file.is_executable())),
+            ),
+        };
+        ArchiveFileMetadata::from_files(files)
+    }
+
     /// Return the temporary directory and optional content hashes for persistence.
     pub(crate) fn into_parts(self) -> (TempDir, Option<HashedWheel>) {
         let hashed_wheel = match self.files {
@@ -153,21 +174,26 @@ impl ExtractedWheel {
     }
 }
 
-/// Whether a wheel file can be linked to or published in the shared file store.
-pub(crate) fn shareable(file: &HashedFile) -> bool {
+/// Return the path in the shared file store for eligible wheel files.
+pub(crate) fn shared_file_path(objects: &ArchiveFiles, file: &HashedFile) -> Option<PathBuf> {
     // Sharing tiny files like empty `__init__.py` files saves little space and can
     // exhaust the filesystem's hardlink limit.
     const MIN_FILE_SIZE: u64 = 1024;
     if file.size() < MIN_FILE_SIZE {
-        return false;
+        return None;
     }
 
     // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
     // Keep the wheel's entire `.dist-info` directory private to the archive.
-    !file
+    if file
         .path()
         .parent()
         .and_then(|parent| parent.iter().next())
         .and_then(|root| Path::new(root).extension())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
+    {
+        return None;
+    }
+
+    Some(objects.file(&file.object_digest_hex()))
 }

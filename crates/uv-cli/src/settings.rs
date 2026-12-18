@@ -4578,7 +4578,7 @@ pub struct PipSettings {
     pub emit_marker_expression: bool,
     pub emit_index_annotation: bool,
     pub annotation_style: AnnotationStyle,
-    pub link_mode: LinkMode,
+    pub link_mode: Option<LinkMode>,
     pub compile_bytecode: CompileBytecodeRequest,
     pub sources: NoSources,
     pub hash_checking: Option<HashCheckingMode>,
@@ -4914,7 +4914,7 @@ impl PipSettings {
                 .emit_index_annotation
                 .combine(emit_index_annotation)
                 .unwrap_or_default(),
-            link_mode: args.link_mode.combine(link_mode).unwrap_or_default(),
+            link_mode: args.link_mode.combine(link_mode),
             hash_checking: HashCheckingMode::from_args(
                 args.require_hashes.combine(require_hashes),
                 args.verify_hashes.combine(verify_hashes),
