@@ -803,6 +803,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            fork_indexes,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -878,6 +879,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            fork_indexes,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -1245,6 +1247,7 @@ impl PubGrubReportFormatter<'_> {
         set: &Range<Version>,
         listed: Option<&BTreeSet<Version>>,
         selector: &CandidateSelector,
+        fork_indexes: &ForkIndexes,
         index_locations: &IndexLocations,
         index_capabilities: &IndexCapabilities,
         available_indexes: &FxHashMap<PackageName, BTreeSet<IndexUrl>>,
@@ -1346,9 +1349,11 @@ impl PubGrubReportFormatter<'_> {
             }
         }
 
-        // Add hints due to the package being available on an index, but not at the correct version,
-        // with subsequent indexes that were _not_ queried.
-        if matches!(selector.index_strategy(), IndexStrategy::FirstIndex) {
+        // Only suggest searching other indexes when changing the index strategy can help.
+        // A source pin restricts the package to one index under every strategy.
+        if matches!(selector.index_strategy(), IndexStrategy::FirstIndex)
+            && fork_indexes.get(name).is_none()
+        {
             // Do not include the hint when the index listed no version at all. This is an
             // unusual but valid case in which a package returns a 200 response, but without any
             // versions or distributions for the package. A package that listed versions and had

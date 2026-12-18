@@ -18061,6 +18061,7 @@ async fn sync_deprecated_zstd_wheel() -> Result<()> {
 
 /// Sync with an index whose only source distribution has a non-PEP 625-compliant
 /// extension (e.g., `.tar.bz2`). The resolver should reject it as incompatible.
+/// The source pin rules out PyPI, so the error should omit the suggestion to search other indexes.
 #[tokio::test]
 async fn sync_non_pep625_sdist() -> Result<()> {
     let context = uv_test::test_context!("3.13");
@@ -18094,8 +18095,6 @@ async fn sync_non_pep625_sdist() -> Result<()> {
     error: No solution found when resolving dependencies
       cause: Because basic-package==0.1.0 has a non-PEP 625-compliant source distribution filename and only basic-package==0.1.0 is available, we can conclude that all versions of basic-package cannot be used.
              And because your project depends on basic-package, we can conclude that your project's requirements are unsatisfiable.
-
-    hint: `basic-package` was found on http://[LOCALHOST]/simple, but not at the requested version (basic-package==0.1.0). A compatible version may be available on a subsequent index (e.g., https://pypi.org/simple). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `--index-strategy unsafe-best-match` to consider all versions from all indexes, regardless of the order in which they were defined.
     ");
 
     Ok(())
