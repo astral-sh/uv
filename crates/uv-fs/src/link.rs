@@ -432,61 +432,59 @@ where
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        if let Some(order) = order
-            && entry.depth() == 1
-        {
-            // A pre-existing symlink under the next package could point
-            // anywhere in the previous one. Finish all its workers first.
-            #[cfg(feature = "rayon")]
-            {
-                state = link_subtrees(subtrees, state, options)?;
-            }
-            split_directory = false;
-            if entry.file_type().is_dir() {
-                match order(entry.file_name()) {
-                    DirectoryOrder::Last => {
-                        last.push((entry.into_path(), target));
-                        entries.skip_current_dir();
-                        continue;
-                    }
-                    #[cfg(feature = "rayon")]
-                    DirectoryOrder::Parallel
-                        if options.on_existing_directory == OnExistingDirectory::Merge
-                            && !options.mode.is_symlink()
-                            && uv_threads::has_rayon_workers()
-                            && fs_err::create_dir(&target).is_ok() =>
-                    {
-                        split_directory = true;
-                        continue;
-                    }
-                    DirectoryOrder::Parallel | DirectoryOrder::Serial => {}
-                }
-            }
-        }
-
-        if entry.file_type().is_dir() {
-            if split_directory && state.can_split() {
-                if fs_err::create_dir(&target).is_ok() {
-                    subtrees.push((entry.into_path(), target));
-                    entries.skip_current_dir();
-                    continue;
-                }
-                // Even in a fresh package, two siblings may name the same
-                // directory (e.g., A/ and a/). They share a queue, so finish
-                // earlier writes before merging and keep this walk serial.
-                for (from, to) in subtrees.drain(..) {
-                    state = link_serial(&from, &to, state, options)?;
-                }
-                split_directory = false;
-            }
-            fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
-                path: target.clone(),
-                err,
-            })?;
+        if !entry.file_type().is_dir() {
+            state = link_file(path, &target, state, options)?;
             continue;
         }
 
-        state = link_file(path, &target, state, options)?;
+        if let Some(order) = order
+            && entry.depth() == 1
+        {
+            split_directory = match order(entry.file_name()) {
+                DirectoryOrder::Last => {
+                    last.push((entry.into_path(), target));
+                    entries.skip_current_dir();
+                    continue;
+                }
+                #[cfg(feature = "rayon")]
+                DirectoryOrder::Parallel => {
+                    options.on_existing_directory == OnExistingDirectory::Merge
+                        && !options.mode.is_symlink()
+                        && uv_threads::has_rayon_workers()
+                }
+                #[cfg(not(feature = "rayon"))]
+                DirectoryOrder::Parallel => false,
+                DirectoryOrder::Serial => false,
+            };
+        }
+
+        // Only fresh directories are independent. Check serial directories too
+        // when there are pending writes: a symlink inside one could alias a job.
+        if split_directory || !subtrees.is_empty() {
+            if fs_err::create_dir(&target).is_ok() {
+                if split_directory && state.can_split() {
+                    subtrees.push((entry.into_path(), target));
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
+            // Even in a fresh package, A/ and a/ can name the same directory.
+            // Finish the queue before merging and keep the existing tree serial.
+            #[cfg(feature = "rayon")]
+            if order.is_some() {
+                state = link_subtrees(subtrees, state, options)?;
+            } else {
+                // Within a worker, avoid nesting scopes on every collision.
+                for (from, to) in subtrees.drain(..) {
+                    state = link_serial(&from, &to, state, options)?;
+                }
+            }
+            split_directory = false;
+        }
+        fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
+            path: target.clone(),
+            err,
+        })?;
     }
 
     #[cfg(feature = "rayon")]
@@ -509,7 +507,7 @@ fn link_serial<F: Fn(&Path) -> bool + Sync>(
     link_entries(src, dst, entries, state, options, Traversal::Serial)
 }
 
-/// Use one scope per package so workers can share siblings at any depth
+/// Use one scope for queued subtrees so workers can share siblings at any depth
 /// without waiting at every level or growing the stack with the tree.
 #[cfg(feature = "rayon")]
 fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
@@ -1313,33 +1311,43 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    #[test]
-    fn new_package_finishes_queued_writes_before_merging_an_alias() {
+    #[test_case("pkg"; "nested")]
+    #[test_case(""; "top level")]
+    fn finish_queued_writes_before_merging_an_alias(parent: &str) {
         let src = test_tempdir();
         let dst = test_tempdir();
+        let source = src.path().join(parent);
+        let target = dst.path().join(parent);
         for name in ["0", "alias", "real"] {
-            let sub = src.path().join("pkg").join(name).join("sub");
+            let sub = source.join(name).join("sub");
             fs_err::create_dir_all(&sub).unwrap();
             fs_err::write(sub.join("data.txt"), name).unwrap();
         }
         // Simulate two names resolving to the same directory even in a new
         // package, as on a case-insensitive destination. Create the alias
         // when the walker reaches 0.py, just after the first subtree.
-        fs_err::write(src.path().join("pkg/0.py"), "").unwrap();
-        fs_err::write(src.path().join("pkg/middle.py"), "").unwrap();
+        fs_err::write(source.join("0.py"), "").unwrap();
+        fs_err::write(source.join("middle.py"), "").unwrap();
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_directory_order(|_| DirectoryOrder::Parallel)
+            .with_directory_order(|name| {
+                // An existing directory must wait even if it is always serial.
+                if name == "real" {
+                    DirectoryOrder::Serial
+                } else {
+                    DirectoryOrder::Parallel
+                }
+            })
             .with_mutable_copy_filter(|path: &Path| {
                 if path.ends_with("0.py") {
                     // Don't defer the first subtree. Probe hardlink support
                     // before any worker can choose its own fallback.
-                    assert!(dst.path().join("pkg/0/sub/data.txt").is_file());
-                    fs_err::os::unix::fs::symlink("alias", dst.path().join("pkg/real")).unwrap();
+                    assert!(target.join("0/sub/data.txt").is_file());
+                    fs_err::os::unix::fs::symlink("alias", target.join("real")).unwrap();
                 } else if path.ends_with("middle.py") {
                     // The first hardlink enabled deferral. We have created
                     // alias, but haven't populated it yet.
-                    let alias = dst.path().join("pkg/alias");
+                    let alias = target.join("alias");
                     assert!(alias.is_dir());
                     assert!(!alias.join("sub").exists());
                 }
@@ -1351,7 +1359,7 @@ mod tests {
         let used = link_in_order(src.path(), dst.path(), &options, 2).unwrap();
         assert_eq!(used, LinkMode::Hardlink);
         assert_eq!(
-            fs_err::read_to_string(dst.path().join("pkg/real/sub/data.txt")).unwrap(),
+            fs_err::read_to_string(target.join("real/sub/data.txt")).unwrap(),
             "real"
         );
     }
