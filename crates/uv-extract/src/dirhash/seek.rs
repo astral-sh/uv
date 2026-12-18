@@ -232,10 +232,26 @@ fn create_directory_once(
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
-    if directories.insert(path.to_path_buf()) {
+    if !directories.contains(path) {
         fs_err::create_dir_all(path).map_err(Error::Io)?;
+        directories.insert(path.to_path_buf());
     }
 
+    Ok(())
+}
+
+#[test]
+fn retry_directory_creation_after_failure() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pkg");
+    let directories = Mutex::new(FxHashSet::default());
+
+    fs_err::write(&path, b"file")?;
+    assert!(create_directory_once(&directories, &path).is_err());
+    fs_err::remove_file(&path)?;
+
+    create_directory_once(&directories, &path)?;
+    assert!(path.is_dir());
     Ok(())
 }
 
