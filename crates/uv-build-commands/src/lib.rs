@@ -572,7 +572,7 @@ async fn build_package(
     list: bool,
     dependency_metadata: &DependencyMetadata,
     variants_target: Option<&SupportedVariantProperties>,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     config_setting: &ConfigSettings,
     config_settings_package: &PackageConfigSettings,
     preview: Preview,

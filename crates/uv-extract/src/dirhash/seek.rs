@@ -18,8 +18,8 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    BufferedEntry, BufferedSize, DirhashTree, HashedFile, UnhashedFile, UnzipOutput,
-    blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
+    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -30,13 +30,6 @@ struct ExtractionJob<'a> {
     lookup: Option<&'a FileLookup<'a>>,
     archive: ZipFileReader<AllowStdIo<CloneableSeekableReader>>,
     buffer: Vec<u8>,
-}
-
-/// A successfully extracted file, or an explicit directory that can affect the digest.
-enum ExtractedEntry {
-    Unhashed(UnhashedFile),
-    Hashed(HashedFile),
-    Directory(SanitizedArchivePath),
 }
 
 /// Unzip a `.zip` archive into the target directory.
@@ -102,7 +95,9 @@ fn unzip_inner(
     if !hash_contents {
         let files = extracted
             .filter_map(|result| match result {
-                Ok(Some(ExtractedEntry::Unhashed(file))) => Some(Ok(file)),
+                Ok(Some(ExtractedEntry::Unhashed(path, size))) => {
+                    Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
+                }
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
                 Ok(Some(ExtractedEntry::Hashed(_))) => Some(Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was unexpectedly hashed",
@@ -122,7 +117,7 @@ fn unzip_inner(
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
-            ExtractedEntry::Unhashed(_) => {
+            ExtractedEntry::Unhashed(..) => {
                 return Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was not hashed",
                 )));
@@ -218,9 +213,8 @@ fn create_directory_once(
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
-    if !directories.contains(path) {
+    if directories.insert(path.to_path_buf()) {
         fs_err::create_dir_all(path).map_err(Error::Io)?;
-        directories.insert(path.to_path_buf());
     }
 
     Ok(())
@@ -314,7 +308,7 @@ fn extract_file_entry(
     Ok(if let Some(digest) = digest {
         ExtractedEntry::Hashed(HashedFile::new(enclosed_name, size, digest, executable))
     } else {
-        ExtractedEntry::Unhashed(UnhashedFile::new(enclosed_name.into_path_buf(), size))
+        ExtractedEntry::Unhashed(enclosed_name, size)
     })
 }
 

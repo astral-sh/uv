@@ -152,7 +152,7 @@ impl ExtractedWheel {
     }
 }
 
-/// The shared file path for both extraction and publication, if eligible.
+/// Return the path in the shared file store for eligible wheel files.
 pub(crate) fn shared_file_path(objects: &ArchiveFiles, file: &HashedFile) -> Option<PathBuf> {
     // Sharing tiny files like empty `__init__.py` files saves little space and can
     // exhaust the filesystem's hardlink limit.

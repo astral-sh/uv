@@ -142,6 +142,14 @@ impl HashedFile {
     }
 }
 
+/// A successfully extracted file, or an explicit directory that can affect the digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExtractedEntry {
+    Unhashed(SanitizedArchivePath, u64),
+    Hashed(HashedFile),
+    Directory(SanitizedArchivePath),
+}
+
 /// Resolve the immutable object for a file's contents and executable status.
 /// Return `None` for private files. The object does not have to exist.
 pub type FileLookup<'a> = dyn Fn(&HashedFile) -> Option<PathBuf> + Send + Sync + 'a;
