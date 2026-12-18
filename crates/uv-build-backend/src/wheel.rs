@@ -1,8 +1,8 @@
-use async_zip::base::write::{EntrySeekableWriter, ZipFileWriter};
+use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as base64};
 use fs_err::File;
-use futures::io::{AllowStdIo, AsyncSeek, AsyncWrite, AsyncWriteExt};
+use futures::io::{AllowStdIo, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_lite::future::block_on;
 use globset::{GlobSet, GlobSetBuilder};
 use itertools::Itertools;
@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{io, mem};
 use tracing::{debug, trace};
@@ -453,29 +453,22 @@ struct RecordEntry {
 }
 
 /// Read the input file and write it both to the hasher and the target file.
-///
-/// We're implementing this tee-ing manually since there is no sync `InspectReader` or std tee
-/// function.
-fn write_hashed(
+async fn write_hashed(
     path: &str,
-    reader: &mut dyn Read,
-    writer: &mut dyn Write,
-) -> Result<RecordEntry, io::Error> {
+    reader: File,
+    mut writer: impl AsyncWrite + Unpin,
+) -> io::Result<RecordEntry> {
+    let mut reader = AllowStdIo::new(reader);
     let mut hasher = Sha256::new();
-    let mut size: u64 = 0;
+    let mut size = 0;
     let mut buffer = vec![0; ZIP_STREAM_BUFFER_SIZE];
     loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
+        let read = reader.read(&mut buffer).await?;
         if read == 0 {
-            // End of file
             break;
         }
         hasher.update(&buffer[..read]);
-        writer.write_all(&buffer[..read])?;
+        writer.write_all(&buffer[..read]).await?;
         size += read as u64;
     }
     Ok(RecordEntry {
@@ -786,59 +779,19 @@ impl<W: Write + Seek + Unpin> ZipDirectoryWriter<W> {
         Ok(())
     }
 
-    /// Add a file with the given name and return a writer for it.
-    fn new_writer<'slf>(
-        &'slf mut self,
-        path: &str,
-        executable_bit: bool,
-    ) -> Result<EntryWriter<'slf, AllowStdIo<W>>, Error> {
-        // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
-        let mode = if executable_bit {
-            Self::EXECUTABLE_FILE_MODE
-        } else {
-            Self::REGULAR_FILE_MODE
-        };
-        let entry = Self::entry(path, self.compression, mode);
-        let writer = block_on(self.writer.write_entry_seekable(entry))?;
-        Ok(EntryWriter::new(writer))
-    }
-}
-
-struct EntryWriter<'writer, W: AsyncWrite + AsyncSeek + Unpin> {
-    writer: Option<EntrySeekableWriter<'writer, W>>,
-}
-
-impl<'writer, W: AsyncWrite + AsyncSeek + Unpin> EntryWriter<'writer, W> {
-    fn new(writer: EntrySeekableWriter<'writer, W>) -> Self {
-        Self {
-            writer: Some(writer),
-        }
-    }
-
-    fn close(mut self) -> Result<(), Error> {
-        let Some(writer) = self.writer.take() else {
-            return Ok(());
-        };
-        block_on(writer.close())?;
+    async fn write_streamed(
+        &mut self,
+        archive_path: &str,
+        source_path: &Path,
+        mode: u16,
+    ) -> Result<(), Error> {
+        let entry = Self::entry(archive_path, self.compression, mode);
+        let reader = File::open(source_path)?;
+        let mut writer = self.writer.write_entry_seekable(entry).await?;
+        let record = write_hashed(archive_path, reader, &mut writer).await?;
+        writer.close().await?;
+        self.record.push(record);
         Ok(())
-    }
-}
-
-impl<W: AsyncWrite + AsyncSeek + Unpin> Write for EntryWriter<'_, W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let Some(writer) = self.writer.as_mut() else {
-            return Err(io::Error::other(
-                "wheel ZIP entry writer was already closed",
-            ));
-        };
-        block_on(writer.write(buffer))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let Some(writer) = self.writer.as_mut() else {
-            return Ok(());
-        };
-        block_on(writer.flush())
     }
 }
 
@@ -864,6 +817,7 @@ impl<W: Write + Seek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
         // Windows has no executable bit
         #[cfg(not(unix))]
         let executable_bit = false;
+        // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
         let mode = if executable_bit {
             Self::EXECUTABLE_FILE_MODE
         } else {
@@ -871,15 +825,10 @@ impl<W: Write + Seek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
         };
 
         if metadata.len() <= WHOLE_FILE_ZIP_ENTRY_LIMIT {
-            self.write_bytes_with_mode(archive_path, &fs_err::read(source_path)?, mode)?;
+            self.write_bytes_with_mode(archive_path, &fs_err::read(source_path)?, mode)
         } else {
-            let mut reader = BufReader::new(File::open(source_path)?);
-            let mut writer = self.new_writer(archive_path, executable_bit)?;
-            let record = write_hashed(archive_path, &mut reader, &mut writer)?;
-            writer.close()?;
-            self.record.push(record);
+            block_on(self.write_streamed(archive_path, source_path, mode))
         }
-        Ok(())
     }
 
     fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
@@ -946,10 +895,9 @@ impl DirectoryWriter for FilesystemWriter {
     }
     fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
         trace!("Adding `{}` from `{}`", path, file.user_display());
-        let mut reader = BufReader::new(File::open(file)?);
-        let mut writer = self.new_writer(path)?;
-        let record = write_hashed(path, &mut reader, &mut writer)?;
-        drop(writer);
+        let reader = File::open(file)?;
+        let writer = AllowStdIo::new(self.new_writer(path)?);
+        let record = block_on(write_hashed(path, reader, writer))?;
         self.record.push(record);
         Ok(())
     }
