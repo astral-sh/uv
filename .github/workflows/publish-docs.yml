@@ -58,7 +58,7 @@ jobs:
         run: uv run --only-group docs mkdocs build --strict -f mkdocs.yml
 
       - name: "Publish documentation"
-        uses: astral-sh/github-actions/publish-docs@61a7f7c2c67db3b060739cb6276e7c5206375935 # astral-sh/github-actions#65
+        uses: astral-sh/github-actions/publish-docs@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19
         with:
           project: uv
           version: ${{ (inputs.plan != '' && fromJson(inputs.plan).announcement_tag) || inputs.ref || 'latest' }}

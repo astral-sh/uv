@@ -36,7 +36,7 @@ jobs:
       - uses: $/.github/actions/setup-uv-toolchain
 
       - name: "Publish versions"
-        uses: astral-sh/github-actions/publish-versions@61a7f7c2c67db3b060739cb6276e7c5206375935 # astral-sh/github-actions#65
+        uses: astral-sh/github-actions/publish-versions@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19
         with:
           project: uv
           release: ${{ env.VERSION }}
