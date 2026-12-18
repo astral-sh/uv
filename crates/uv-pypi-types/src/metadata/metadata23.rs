@@ -229,7 +229,9 @@ impl Metadata23 {
                 let _ = writeln!(writer, "{key}: ");
             }
             for line in lines {
-                // Python implementations vary
+                // Python implementations differ in how they indent continuation lines.
+                // Align ours with the first line's value by counting the colon and space
+                // after the key.
                 // https://github.com/pypa/pyproject-metadata/pull/150/files#diff-7d938dbc255a08c2cfab1b4f1f8d1f6519c9312dd0a39d7793fa778474f1fbd1L135-R141
                 let _ = writeln!(writer, "{}{}", " ".repeat(key.len() + 2), line);
             }

@@ -1,6 +1,6 @@
 [package]
 name = "uv-install-wheel"
-version = "0.0.109"
+version = "0.0.110"
 description = "This is an internal component crate of uv"
 keywords = ["wheel", "python"]
 
@@ -41,6 +41,7 @@ owo-colors = { workspace = true }
 pathdiff = { workspace = true }
 regex = { workspace = true, features = ["perf", "unicode"] }
 regex-automata = { workspace = true }
+rmp-serde = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

@@ -427,22 +427,22 @@ impl WheelFile {
         // {distribution}-{version}.dist-info/WHEEL is metadata about the archive itself in the same email message format:
         let data = parse_email_message_file(&mut wheel_text.as_bytes(), "WHEEL")?;
 
-        // mkl_fft-1.3.6-58-cp310-cp310-manylinux2014_x86_64.whl has multiple Wheel-Version entries, we have to ignore that
-        // like pip
+        // Some wheels, such as `mkl_fft-1.3.6-58-cp310-cp310-manylinux2014_x86_64.whl`,
+        // repeat `Wheel-Version`. Follow `pip` and use the first value.
         let wheel_version = data
             .get("Wheel-Version")
             .and_then(|wheel_versions| wheel_versions.first());
         let wheel_version = wheel_version
             .and_then(|wheel_version| wheel_version.split_once('.'))
             .ok_or_else(|| FormatError::InvalidWheelVersion(wheel_version.cloned()))?;
-        // pip has some test wheels that use that ancient version,
-        // and technically we only need to check that the version is not higher
+        // Some `pip` test wheels use `0.1`, so accept that version with a warning before checking
+        // the major version.
         if wheel_version == ("0", "1") {
             warn!("Ancient wheel version 0.1 (expected is 1.0)");
             return Ok(Self(data));
         }
-        // Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
-        // Wheel-Version: 1.0
+        // We support `Wheel-Version: 1.0`. Reject a different major version, but only warn
+        // if the minor version is newer.
         if wheel_version.0 != "1" {
             return Err(
                 FormatError::UnsupportedWheelMajorVersion(wheel_version.0.to_owned()).into(),

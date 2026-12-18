@@ -45,7 +45,7 @@ pub fn uninstall_wheel(
     let itself = std::env::current_exe().ok();
 
     // Uninstall the files, keeping track of any directories that are left empty.
-    let mut visited = BTreeSet::new();
+    let mut directories = BTreeSet::new();
     for entry in &record {
         let path = site_packages.join(&entry.path);
 
@@ -67,7 +67,7 @@ pub fn uninstall_wheel(
                             trace!("Removed file: {}", path.display());
                             file_count += 1;
                             if let Some(parent) = path.parent() {
-                                visited.insert(normalize_path(parent));
+                                directories.insert(normalize_path(parent));
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -83,7 +83,7 @@ pub fn uninstall_wheel(
                 trace!("Removed file: {}", path.display());
                 file_count += 1;
                 if let Some(parent) = path.parent() {
-                    visited.insert(normalize_path(parent));
+                    directories.insert(normalize_path(parent));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -98,60 +98,42 @@ pub fn uninstall_wheel(
         }
     }
 
-    // If any directories were left empty, remove them. Iterate in reverse order such that we visit
-    // the deepest directories first.
-    for path in visited.iter().rev() {
-        // No need to look at directories outside of `site-packages` (like `bin`).
-        if !path.starts_with(site_packages) {
+    // A parent sorts before its descendants. Popping the last path lets us
+    // check each parent once, after removing any empty children.
+    while let Some(mut path) = directories.pop_last() {
+        if path == site_packages || !path.starts_with(site_packages) {
             continue;
         }
 
-        // Iterate up the directory tree, removing any empty directories. It's insufficient to
-        // rely on `visited` alone here, because we may end up removing a directory whose parent
-        // directory doesn't contain any files, leaving the _parent_ directory empty.
-        let mut path = path.as_path();
-        loop {
-            // If we reach the site-packages directory, we're done.
-            if path == site_packages {
-                break;
+        // Python can create bytecode caches that aren't listed in RECORD.
+        let pycache = path.join("__pycache__");
+        match fs_err::remove_dir_all(&pycache) {
+            Ok(()) => {
+                trace!("Removed directory: {}", pycache.display());
+                dir_count += 1;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
 
-            // If the directory contains a `__pycache__` directory, always remove it. `__pycache__`
-            // may or may not be listed in the RECORD, but installers are expected to be smart
-            // enough to remove it either way.
-            let pycache = path.join("__pycache__");
-            match fs_err::remove_dir_all(&pycache) {
-                Ok(()) => {
-                    trace!("Removed directory: {}", pycache.display());
-                    dir_count += 1;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
+        let mut read_dir = match fs_err::read_dir(&path) {
+            Ok(read_dir) => read_dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
 
-            // Try to read from the directory. If it doesn't exist, assume we deleted it in a
-            // previous iteration.
-            let mut read_dir = match fs_err::read_dir(path) {
-                Ok(read_dir) => read_dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                Err(err) => return Err(err.into()),
-            };
+        if read_dir.next().is_some() {
+            continue;
+        }
 
-            // If the directory is not empty, we're done.
-            if read_dir.next().is_some() {
-                break;
-            }
+        fs_err::remove_dir(&path)?;
 
-            fs_err::remove_dir(path)?;
+        trace!("Removed directory: {}", path.display());
+        dir_count += 1;
 
-            trace!("Removed directory: {}", path.display());
-            dir_count += 1;
-
-            if let Some(parent) = path.parent() {
-                path = parent;
-            } else {
-                break;
-            }
+        // A parent with no files of its own may be absent from RECORD.
+        if path.pop() {
+            directories.insert(path);
         }
     }
 

@@ -14,7 +14,7 @@ use uv_test::{TestContext, capture_uv_snapshot, diff_uv_snapshot, get_bin, uv_sn
 /// environment variables to static values.
 fn add_shared_args(mut command: Command) -> Command {
     command
-        .env(EnvVars::UV_LINK_MODE, "clone")
+        .env_remove(EnvVars::UV_LINK_MODE)
         .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "50")
         .env(EnvVars::UV_CONCURRENT_BUILDS, "16")
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
@@ -358,7 +358,7 @@ fn pip_compile_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
-            link_mode: Clone,
+            link_mode: None,
             compile_bytecode: false,
             sources: None,
             hash_checking: Some(
@@ -595,7 +595,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
 fn pip_install_baseline() {
     let context = uv_test::test_context!("3.12");
 
-    capture_uv_snapshot!(context.filters(), add_shared_args(context.pip_install())
+    let baseline = capture_uv_snapshot!(context.filters(), add_shared_args(context.pip_install())
         .arg("--show-settings")
         .arg("-r")
         .arg("requirements.in"), @r#"
@@ -771,7 +771,7 @@ fn pip_install_baseline() {
             emit_marker_expression: false,
             emit_index_annotation: false,
             annotation_style: Split,
-            link_mode: Clone,
+            link_mode: None,
             compile_bytecode: false,
             sources: None,
             hash_checking: Some(
@@ -785,6 +785,26 @@ fn pip_install_baseline() {
         },
     }
     "#);
+
+    diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.pip_install())
+        .arg("--show-settings")
+        .arg("-r")
+        .arg("requirements.in")
+        .arg("--link-mode")
+        .arg("clone"), @"
+    ...
+             emit_marker_expression: false,
+             emit_index_annotation: false,
+             annotation_style: Split,
+    -        link_mode: None,
+    +        link_mode: Some(
+    +            Clone,
+    +        ),
+             compile_bytecode: false,
+             sources: None,
+             hash_checking: Some(
+    ...
+    ");
 }
 
 #[test]
@@ -892,7 +912,7 @@ fn lock_baseline() {
             },
             index_strategy: FirstIndex,
             keyring_provider: Disabled,
-            link_mode: Clone,
+            link_mode: None,
             build_hash_checking: Verify,
             build_isolation: Isolate,
             extra_build_dependencies: ExtraBuildDependencies(
@@ -1033,7 +1053,7 @@ fn version_baseline() {
                 },
                 index_strategy: FirstIndex,
                 keyring_provider: Disabled,
-                link_mode: Clone,
+                link_mode: None,
                 build_hash_checking: Verify,
                 build_isolation: Isolate,
                 extra_build_dependencies: ExtraBuildDependencies(
@@ -1172,9 +1192,7 @@ fn tool_install_baseline() {
             extra_build_variables: None,
             exclude_newer: None,
             exclude_newer_package: None,
-            link_mode: Some(
-                Clone,
-            ),
+            link_mode: None,
             torch_backend: None,
             compile_bytecode: None,
             no_sources: None,
@@ -1216,7 +1234,7 @@ fn tool_install_baseline() {
                 },
                 index_strategy: FirstIndex,
                 keyring_provider: Disabled,
-                link_mode: Clone,
+                link_mode: None,
                 build_hash_checking: Verify,
                 build_isolation: Isolate,
                 extra_build_dependencies: ExtraBuildDependencies(
@@ -3996,7 +4014,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("--no-verify-hashes")
             .arg("--show-settings"), @"
     ...
-             link_mode: Clone,
+             link_mode: None,
              compile_bytecode: false,
              sources: None,
     -        hash_checking: Some(
@@ -4044,7 +4062,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .env(EnvVars::UV_NO_VERIFY_HASHES, "1")
             .arg("--show-settings"), @"
     ...
-             link_mode: Clone,
+             link_mode: None,
              compile_bytecode: false,
              sources: None,
     -        hash_checking: Some(
@@ -4165,6 +4183,7 @@ fn preview_features() {
     +            PypiAttestations,
     +            LocalDateExcludeNewer,
     +            SystemCertsDefault,
+    +            HardlinkBinaries,
     +        ],
          },
          python_preference: Managed,

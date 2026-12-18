@@ -349,7 +349,9 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
-            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
+            Self::Extract(_, error) => {
+                !error.is_cached_file_error() && !uv_extract::is_transport_error(error)
+            }
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),
@@ -435,6 +437,26 @@ mod tests {
     use uv_distribution_filename::WheelFilename;
     use uv_platform_tags::{Arch, Os, Platform};
     use uv_python_types::PythonVariant;
+
+    #[test]
+    fn cached_file_errors_are_not_download_or_user_failures() {
+        use std::io::ErrorKind;
+
+        for error in [
+            uv_extract::Error::CachedFileMismatch {
+                path: "demo/script".into(),
+            },
+            uv_extract::Error::CachedFileDetach(ErrorKind::PermissionDenied.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::TimedOut.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::InvalidData.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::WriteZero.into()),
+        ] {
+            assert!(!error.is_http_streaming_failed());
+            let failure = Error::Extract("demo-1.0-py3-none-any.whl".into(), error);
+            assert!(!failure.is_user_failure());
+            assert!(uv_client::retryable_on_request_failure(&failure).is_none());
+        }
+    }
 
     #[test]
     fn built_wheel_error_formats_freethreaded_python() {

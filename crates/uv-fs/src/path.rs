@@ -514,7 +514,8 @@ pub fn verbatim_path(path: &Path) -> Cow<'_, Path> {
             result.push(share);
             for component in components {
                 match component {
-                    Component::RootDir => {} // being cautious
+                    // Skip the root separator because each path component adds its own.
+                    Component::RootDir => {}
                     Component::Prefix(_) => {
                         debug_assert!(false, "prefix already consumed");
                     }

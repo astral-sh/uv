@@ -76,11 +76,11 @@ use uv_threads::initialize_rayon_once;
 mod archive;
 mod seek;
 
-pub(crate) use archive::directory_tree_from_extracted;
 #[cfg(unix)]
 pub(crate) use archive::make_executable;
 pub use archive::{ArchiveDigest, FileLookup, HashedFile, UnhashedFile};
-pub(crate) use archive::{BufferedEntry, ExtractedEntry, UnzipOutput};
+pub(crate) use archive::{BufferedEntry, BufferedSize, ExtractedEntry, UnzipOutput};
+pub(crate) use archive::{create_new_file, directory_tree_from_extracted};
 pub(crate) use seek::{unzip, unzip_and_hash};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is
@@ -722,7 +722,9 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            const SHORT_READ_LEN: usize = 251; // any small prime will do
+            // Any small prime greater than two works here. Since 251 doesn't divide 64 KiB,
+            // the last read into each full buffer must be shorter than 251 bytes.
+            const SHORT_READ_LEN: usize = 251;
             let want = cmp::min(self.0.len(), buf.remaining());
             let take = cmp::min(want, SHORT_READ_LEN);
             buf.put_slice(&self.0[..take]);
