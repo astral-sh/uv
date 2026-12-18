@@ -9494,6 +9494,65 @@ fn sync_environment_path_symlink_parent_with_two_venvs() -> Result<()> {
     Ok(())
 }
 
+/// The requested directory only exists at the normalized path, so it parses as a file.
+#[test]
+#[cfg(unix)]
+fn sync_python_request_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        "#,
+    )?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("env").assert().success();
+
+    uv_snapshot!(context.filters(), context.sync().args(["--python", "link/../env"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: env/bin/python
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync().args(["--python", "link/../env"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    Ok(())
+}
+
+/// Both environments link to the same base Python, but the request is still ambiguous.
+#[test]
+#[cfg(unix)]
+fn sync_python_request_symlink_parent_conflict() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/.venv").assert().success();
+
+    uv_snapshot!(context.filters(), context.sync().args(["--python", "link/../.venv/bin/python"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect Python interpreter from provided path at `link/../.venv/bin/python`
+      cause: The filesystem resolves `link/../.venv/bin/python` to `other/.venv/bin/python`, but CPython would use `.venv/bin/python` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../.venv/bin/python` with `[TEMP_DIR]/other/.venv/bin/python` or `[VENV]/bin/python`
+    ");
+    Ok(())
+}
+
 /// Both paths reach the same parent even though one component is a symlink and another
 /// needs to be created.
 #[test]

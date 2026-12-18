@@ -815,15 +815,22 @@ impl Interpreter {
             PythonRequest::Version(version_request) => {
                 self.matches_version_request(version_request)
             }
-            PythonRequest::Directory(directory) => {
-                // `sys.prefix` points to the environment root or `sys.executable` is the same
-                is_same_executable(directory, self.sys_prefix())
-                    || is_same_executable(
-                        virtualenv_python_executable(directory).as_path(),
-                        self.sys_executable(),
-                    )
-            }
-            PythonRequest::File(file) => {
+            PythonRequest::Directory(path) | PythonRequest::File(path) => {
+                // An ambiguous request cannot match an existing environment, even when both
+                // executables point to the same base Python. Discovery will report the conflict.
+                let Ok(path) = PythonEnvironmentPath::new(path) else {
+                    return false;
+                };
+                // A directory that exists only at the normalized path parses as a file request.
+                if path.is_dir() {
+                    return is_same_executable(&path, self.sys_prefix())
+                        || is_same_executable(
+                            &virtualenv_python_executable(&path),
+                            self.sys_executable(),
+                        );
+                }
+
+                let file = path.as_ref();
                 // The interpreter satisfies the request both if it is the venv...
                 if is_same_executable(self.sys_executable(), file) {
                     return true;
