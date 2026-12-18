@@ -411,27 +411,19 @@ where
         #[cfg(feature = "rayon")]
         Traversal::Children(children) => (None, true, children),
     };
-    let mut deferred = None;
+    let mut skipped = false;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
         })?;
-        let path = entry.path();
-        let relative = path.strip_prefix(src).expect("walkdir starts with root");
-        let target = dst.join(relative);
-
-        if !entry.file_type().is_dir() {
-            state = link_file(path, &target, state, options)?;
-            continue;
-        }
-
         if let Some(name) = last_directory
             && entry.depth() == 1
+            && entry.file_type().is_dir()
         {
             if entry.file_name() == name {
-                deferred = Some((entry.into_path(), target));
+                skipped = true;
                 entries.skip_current_dir();
                 continue;
             }
@@ -441,6 +433,14 @@ where
                     && !options.mode.is_symlink()
                     && uv_threads::has_rayon_workers();
             }
+        }
+        let path = entry.path();
+        let relative = path.strip_prefix(src).expect("walkdir starts with root");
+        let target = dst.join(relative);
+
+        if !entry.file_type().is_dir() {
+            state = link_file(path, &target, state, options)?;
+            continue;
         }
 
         // An existing tree could contain a symlink into a queued directory.
@@ -471,12 +471,14 @@ where
         })?;
     }
 
-    #[cfg(feature = "rayon")]
-    if last_directory.is_some() {
-        state = link_subtrees(subtrees, state, options)?;
-    }
-    if let Some((from, to)) = deferred {
-        state = link_serial(&from, &to, state, options)?;
+    if let Some(name) = last_directory {
+        #[cfg(feature = "rayon")]
+        {
+            state = link_subtrees(subtrees, state, options)?;
+        }
+        if skipped {
+            state = link_serial(&src.join(name), &dst.join(name), state, options)?;
+        }
     }
     Ok(state)
 }
@@ -762,18 +764,19 @@ fn clone_dir_merge(
     dst: &Path,
     last_directory: Option<&OsStr>,
 ) -> Result<(), LinkError> {
-    let mut deferred = None;
+    let mut skipped = false;
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
-        let src_path = entry.path();
         let name = entry.file_name();
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && last_directory == Some(name.as_os_str()) {
+            skipped = true;
+            continue;
+        }
+        let src_path = entry.path();
         let dst_path = dst.join(&name);
 
-        if entry.file_type()?.is_dir() {
-            if last_directory == Some(name.as_os_str()) {
-                deferred = Some((src_path, dst_path));
-                continue;
-            }
+        if is_dir {
             try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
         } else {
             // Try to clone the file
@@ -799,8 +802,15 @@ fn clone_dir_merge(
             }
         }
     }
-    if let Some((src_path, dst_path)) = deferred {
-        try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
+    if let Some(name) = last_directory
+        && skipped
+    {
+        try_clone_dir_recursive(
+            &src.join(name),
+            &dst.join(name),
+            OnExistingDirectory::Merge,
+            None,
+        )?;
     }
     Ok(())
 }
