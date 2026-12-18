@@ -2467,6 +2467,26 @@ fn create_venv_clear_symlink_parent() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_symlink_parent_not_directory() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other").create_dir_all()?;
+    context.temp_dir.child("other/file").touch()?;
+    symlink("other/file", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    let marker = context.temp_dir.child("other/env/marker");
+    marker.touch()?;
+
+    context
+        .venv()
+        .args(["--clear", "link/../env"])
+        .assert()
+        .failure();
+    marker.assert(predicate::path::is_file());
+    Ok(())
+}
+
 /// A valid redirect to conflicting environments must report the conflict before clearing either one.
 #[test]
 #[cfg(unix)]

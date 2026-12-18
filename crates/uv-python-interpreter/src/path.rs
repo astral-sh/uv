@@ -57,8 +57,13 @@ impl PythonEnvironmentPath {
         let mut normalized = PathBuf::new();
         for component in std::path::absolute(prefix)?.components() {
             if component == Component::ParentDir {
-                // A directory before `..` may itself need to be created. Only a symlink can
-                // change which directory we reach when we go up a level.
+                // Check the traversal before removing the component. A missing directory can
+                // be created, but `file/..` must fail even when `file` is a symlink.
+                if let Err(err) = fs_err::metadata(resolved.join(".."))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
                 if resolved.is_symlink() {
                     resolved = fs_err::canonicalize(&resolved)?;
                 }
