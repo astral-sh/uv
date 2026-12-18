@@ -1212,22 +1212,37 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    #[test_case(true; "existing package")]
-    #[test_case(false; "new package")]
-    fn aliased_directories_keep_write_order(existing: bool) {
+    #[test]
+    fn existing_package_keeps_write_order_through_symlink() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        fs_err::create_dir_all(src.path().join("pkg/a/sub")).unwrap();
+        fs_err::write(src.path().join("pkg/a/sub/data.txt"), "first").unwrap();
+        fs_err::create_dir(src.path().join("pkg/b")).unwrap();
+        fs_err::write(src.path().join("pkg/b/data.txt"), "last").unwrap();
+        fs_err::create_dir_all(dst.path().join("pkg/a")).unwrap();
+        fs_err::os::unix::fs::symlink("a/sub", dst.path().join("pkg/b")).unwrap();
+
+        // The alias is one level shallower than the directory we might defer.
+        // The second write never encounters an existing depth-three directory.
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        link_in_order(src.path(), dst.path(), &options).unwrap();
+        assert_eq!(
+            fs_err::read_to_string(dst.path().join("pkg/a/sub/data.txt")).unwrap(),
+            "last"
+        );
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    #[test]
+    fn new_package_finishes_queued_writes_before_merging_an_alias() {
         let src = test_tempdir();
         let dst = test_tempdir();
         for name in ["alias", "real"] {
             let sub = src.path().join("pkg").join(name).join("sub");
             fs_err::create_dir_all(&sub).unwrap();
             fs_err::write(sub.join("data.txt"), name).unwrap();
-        }
-        let alias = || {
-            fs_err::create_dir_all(dst.path().join("pkg/real")).unwrap();
-            fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
-        };
-        if existing {
-            alias();
         }
         // Simulate two names resolving to the same directory even in a new
         // package, as on a case-insensitive destination. Create the alias
@@ -1236,8 +1251,9 @@ mod tests {
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
             .with_mutable_copy_filter(|path: &Path| {
-                if !existing && path.ends_with("0.py") {
-                    alias();
+                if path.ends_with("0.py") {
+                    fs_err::create_dir(dst.path().join("pkg/real")).unwrap();
+                    fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
                 }
                 false
             });
