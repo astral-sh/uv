@@ -1,6 +1,6 @@
 #[cfg(feature = "schemars")]
 use std::borrow::Cow;
-use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
+use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ use uv_distribution_types::{
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
-use uv_normalize::{ExtraName, PackageName, PipGroupName};
+use uv_normalize::{ExtraName, InvalidNameError, PackageName, PipGroupName};
 use uv_pep508::Requirement;
 use uv_preview::{MaybePreviewFeature, Preview};
 use uv_pypi_types::{SupportedEnvironments, VerbatimParsedUrl};
@@ -35,7 +35,9 @@ use uv_workspace::pyproject::{
 };
 
 use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
-use crate::{EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore};
+use crate::{
+    Combine, EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore,
+};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -716,6 +718,71 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
+/// Package names for `--no-build-package` or `--no-binary-package`.
+#[derive(Debug, Clone)]
+pub struct BuildPackageList {
+    pub(crate) packages: Vec<PackageName>,
+    reset: bool,
+}
+
+impl From<Vec<PackageName>> for BuildPackageList {
+    fn from(packages: Vec<PackageName>) -> Self {
+        Self {
+            packages,
+            reset: false,
+        }
+    }
+}
+
+impl FromStr for BuildPackageList {
+    type Err = InvalidNameError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let mut list = Self::from(Vec::new());
+        for name in input.split(',') {
+            if name == ":none:" {
+                list.packages.clear();
+                list.reset = true;
+            } else {
+                list.packages.push(name.parse()?);
+            }
+        }
+        Ok(list)
+    }
+}
+
+impl BuildPackageList {
+    /// Process repeated flags in command-line order. A later reset discards earlier names.
+    pub fn from_args(args: Vec<Self>) -> Option<Self> {
+        args.into_iter().reduce(|mut list, next| {
+            if next.reset {
+                return next;
+            }
+            list.packages.extend(next.packages);
+            list
+        })
+    }
+
+    fn into_packages(self) -> Option<Vec<PackageName>> {
+        (!self.reset || !self.packages.is_empty()).then_some(self.packages)
+    }
+}
+
+impl Combine for Option<BuildPackageList> {
+    fn combine(self, other: Self) -> Self {
+        // A `:none:` reset applies to every lower-priority source, including a tool receipt
+        // that may be merged after the environment.
+        match (self, other) {
+            (Some(mut list), Some(other)) if !list.reset => {
+                list.packages.extend(other.packages);
+                list.reset = other.reset;
+                Some(list)
+            }
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 /// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
@@ -744,9 +811,9 @@ pub struct ResolverInstallerOptions {
     pub upgrade: Option<Upgrade>,
     pub reinstall: Option<Reinstall>,
     pub no_build: Option<bool>,
-    pub no_build_package: Option<Vec<PackageName>>,
+    pub no_build_package: Option<BuildPackageList>,
     pub no_binary: Option<bool>,
-    pub no_binary_package: Option<Vec<PackageName>>,
+    pub no_binary_package: Option<BuildPackageList>,
 }
 
 impl ResolverInstallerOptions {
@@ -840,9 +907,9 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             ),
             reinstall: Reinstall::from_args(reinstall, reinstall_package.unwrap_or_default()),
             no_build,
-            no_build_package,
+            no_build_package: no_build_package.map(Into::into),
             no_binary,
-            no_binary_package,
+            no_binary_package: no_binary_package.map(Into::into),
         }
     }
 }
@@ -2529,9 +2596,13 @@ impl ToolOptions {
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: value
+                .no_build_package
+                .and_then(BuildPackageList::into_packages),
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: value
+                .no_binary_package
+                .and_then(BuildPackageList::into_packages),
             torch_backend: value.torch_backend,
         }
     }
@@ -2675,9 +2746,9 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             upgrade: None,
             reinstall: None,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: value.no_build_package.map(Into::into),
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: value.no_binary_package.map(Into::into),
             torch_backend: value.torch_backend,
         }
     }

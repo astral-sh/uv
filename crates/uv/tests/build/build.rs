@@ -2908,7 +2908,7 @@ fn build_fast_path_require_hashes() -> Result<()> {
     Building source distribution...
     error: Failed to build `[WORKSPACE]/test/packages/built-by-uv`
       cause: Failed to resolve requirements from `build-system.requires`
-      cause: No solution found when resolving: `uv-build>=0.8.0, <0.14`
+      cause: No solution found when resolving: `uv-build>=0.8.0, <0.15`
       cause: Hash-checking is required, but no trusted hash was provided for: `uv-build`
     ");
 
@@ -3006,7 +3006,6 @@ fn build_fast_path_verbose() -> Result<()> {
     Ok(())
 }
 
-/// A compatible range may exclude the running uv version without triggering a warning.
 #[test]
 fn build_fast_path_compatible_range() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -3018,7 +3017,7 @@ fn build_fast_path_compatible_range() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["uv_build>=0.11,<0.12"]
+        requires = ["uv_build>=0.14,<0.15"]
         build-backend = "uv_build"
     "#})?;
     project.child("src/project/__init__.py").touch()?;
@@ -3073,9 +3072,45 @@ fn build_fast_path_exact_pin() -> Result<()> {
     Ok(())
 }
 
+/// Script name validation changed in 0.14. Disable index lookups to observe the fallback to
+/// PEP 517 without installing an older backend.
+#[test]
+fn build_fast_path_pre_0_14_backend() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["uv_build>=0.13.17,<0.14"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/project`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `uv-build>=0.13.17, <0.14`
+      cause: Because uv-build was not found in the provided package locations and you require uv-build>=0.13.17,<0.14, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because index lookups were disabled and no additional package locations were provided (try: `--find-links <uri>`)
+    ");
+
+    Ok(())
+}
+
 /// Compatible ranges can use the fast path.
 #[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
-#[test_case("uv_build==0.11.*"; "wildcard")]
+#[test_case("uv_build==0.14.*"; "wildcard")]
 #[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
 fn build_fast_path_compatible_backend_requirement(requirement: &str) -> Result<()> {
     let context = uv_test::test_context!("3.12");

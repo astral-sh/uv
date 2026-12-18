@@ -12,7 +12,9 @@ use uv_configuration::{
 use uv_distribution_types::{ConfigSettings, Index, PackageConfigSettings, Requirement};
 use uv_normalize::PackageName;
 use uv_python_types::SystemPythonRequest;
-use uv_settings::{Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions};
+use uv_settings::{
+    BuildPackageList, Combine, EnvFlag, IndexOptions, PipOptions, ResolverInstallerOptions,
+};
 use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_warnings::owo_colors::OwoColorize;
 use uv_warnings::warn_user_once;
@@ -724,17 +726,9 @@ pub(crate) fn resolver_options(
         link_mode,
         compile_bytecode: None,
         no_build: flag(no_build, build, "build")?,
-        no_build_package: if no_build_package.is_empty() {
-            None
-        } else {
-            Some(no_build_package)
-        },
+        no_build_package: BuildPackageList::from_args(no_build_package),
         no_binary: flag(no_binary, binary, "binary")?,
-        no_binary_package: if no_binary_package.is_empty() {
-            None
-        } else {
-            Some(no_binary_package)
-        },
+        no_binary_package: BuildPackageList::from_args(no_binary_package),
         no_sources: if no_sources { Some(true) } else { None },
         no_sources_package: if no_sources_package.is_empty() {
             None

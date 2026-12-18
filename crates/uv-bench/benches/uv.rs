@@ -32,7 +32,7 @@ use uv_distribution_filename::{SourceDistExtension, WheelFilename};
 use uv_distribution_types::Requirement;
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
-use uv_install_wheel::{InstallState, InstallerMetadata, Layout, LinkMode};
+use uv_install_wheel::{InstallState, InstallerMetadata, Layout};
 use uv_preview::Preview;
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
@@ -350,7 +350,7 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
                     None::<&()>,
                     Some("uv"),
                     InstallerMetadata::Direct,
-                    LinkMode::default(),
+                    None,
                     &state,
                 )
                 .expect("Failed to install wheel");
@@ -541,7 +541,6 @@ mod resolver {
         ConfigSettings, DependencyMetadata, ExtraBuildRequires, ExtraBuildVariables,
         IndexLocations, PackageConfigSettings, RequiresPython,
     };
-    use uv_install_wheel::LinkMode;
     use uv_pep440::Version;
     use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder};
     use uv_platform_tags::{Arch, Os, Platform, Tags, TagsOptions};
@@ -653,7 +652,7 @@ mod resolver {
             build_isolation,
             &extra_build_requires,
             &extra_build_variables,
-            LinkMode::default(),
+            None,
             &build_options,
             &hashes,
             exclude_newer,

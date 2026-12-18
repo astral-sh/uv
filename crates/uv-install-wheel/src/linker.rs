@@ -20,16 +20,16 @@ use crate::wheel::ValidatedWheel;
 
 pub use uv_fs::link::LinkMode;
 
+/// Top-level names in site-packages mapped to the wheel and source path for each provider.
+type InstalledPaths = FxHashMap<PathBuf, BTreeSet<(WheelFilename, PathBuf)>>;
+
 /// Shared state for concurrent wheel installations.
 #[derive(Debug, Default)]
 pub struct InstallState {
     /// Directory-level locks to prevent concurrent write corruption.
     locks: CopyLocks,
-    /// Top level files and directories in site-packages, stored as relative path, and wheels they
-    /// are from, with the absolute paths in the unpacked wheel.
-    site_packages_paths: Mutex<FxHashMap<PathBuf, BTreeSet<(WheelFilename, PathBuf)>>>,
-    /// Preview settings for feature flags.
-    preview: Preview,
+    /// Track installed paths only when module conflict detection is enabled.
+    site_packages_paths: Option<Mutex<InstalledPaths>>,
 }
 
 impl InstallState {
@@ -37,8 +37,9 @@ impl InstallState {
     pub fn new(preview: Preview) -> Self {
         Self {
             locks: CopyLocks::default(),
-            site_packages_paths: Mutex::new(FxHashMap::default()),
-            preview,
+            site_packages_paths: preview
+                .is_enabled(PreviewFeature::DetectModuleConflicts)
+                .then(Mutex::default),
         }
     }
 
@@ -47,28 +48,27 @@ impl InstallState {
         &self.locks
     }
 
-    /// Register which package installs which (top level) path.
-    ///
-    /// This is later used warn when different files at the same path exist in multiple packages.
-    ///
-    /// The first non-self argument is the target path relative to site-packages, the second is the
-    /// source path in the unpacked wheel.
-    fn register_installed_path(&self, relative: &Path, absolute: &Path, wheel: &WheelFilename) {
-        debug_assert!(!relative.is_absolute());
-        debug_assert!(absolute.is_absolute());
-
-        // Only register top level entries, these are the only ones we have reliably as cloning
-        // a directory on macOS traverses outside our code.
-        if relative.components().count() != 1 {
-            return;
+    /// Register top-level paths before linking, as macOS can clone a whole
+    /// directory without visiting its contents.
+    fn register_installed_paths(
+        &self,
+        wheel: &Path,
+        filename: &WheelFilename,
+    ) -> Result<(), Error> {
+        let Some(paths) = &self.site_packages_paths else {
+            return Ok(());
+        };
+        debug_assert!(wheel.is_absolute());
+        for entry in fs::read_dir(wheel)? {
+            let entry = entry?;
+            paths
+                .lock()
+                .unwrap()
+                .entry(PathBuf::from(entry.file_name()))
+                .or_default()
+                .insert((filename.clone(), entry.path()));
         }
-
-        self.site_packages_paths
-            .lock()
-            .unwrap()
-            .entry(relative.to_path_buf())
-            .or_default()
-            .insert((wheel.clone(), absolute.to_path_buf()));
+        Ok(())
     }
 
     /// Warn when the same file with different contents exists in multiple packages.
@@ -87,7 +87,7 @@ impl InstallState {
     ///
     /// # Performance
     ///
-    /// When there are no namespace packages, this method is a Mutex lock and a hash map iteration.
+    /// When there are no namespace packages, this method only iterates over the top-level paths.
     ///
     /// When there are namespace packages, we only traverse into directories shared by at least two
     /// packages. For example, for namespace packages gpu-a, gpu-b, and gpu-c with
@@ -104,15 +104,11 @@ impl InstallState {
     /// length matches. This also excludes the same empty `__init__.py` files being reported as
     /// conflicting.
     pub fn warn_package_conflicts(self) -> Result<(), io::Error> {
-        // This warning is currently in preview.
-        if !self
-            .preview
-            .is_enabled(PreviewFeature::DetectModuleConflicts)
-        {
+        let Some(paths) = self.site_packages_paths else {
             return Ok(());
-        }
-
-        for (relative, wheels) in &*self.site_packages_paths.lock().unwrap() {
+        };
+        let paths = paths.into_inner().unwrap();
+        for (relative, wheels) in &paths {
             // Fast path: Only one package is using this module name, no conflicts.
             let mut wheel_iter = wheels.iter();
             let Some(first_wheel) = wheel_iter.next() else {
@@ -249,7 +245,7 @@ impl InstallState {
 /// Extract a wheel by linking all of its files into site packages.
 #[instrument(skip_all)]
 pub(crate) fn link_wheel_files(
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     site_packages: impl AsRef<Path>,
     wheel: &ValidatedWheel<'_>,
     state: &InstallState,
@@ -257,11 +253,11 @@ pub(crate) fn link_wheel_files(
 ) -> Result<(), Error> {
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
-    register_installed_paths(wheel, state, filename)?;
+    state.register_installed_paths(wheel, filename)?;
 
     // The `RECORD` file is modified during installation, so it needs a real
     // copy rather than a link back to the cache.
-    let options = LinkOptions::new(link_mode)
+    let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
@@ -297,19 +293,4 @@ fn update_site_packages_mtime(site_packages: &Path) {
             site_packages.display()
         ),
     }
-}
-
-/// Register top-level wheel paths for conflict detection.
-fn register_installed_paths(
-    wheel: &Path,
-    state: &InstallState,
-    filename: &WheelFilename,
-) -> Result<(), Error> {
-    for entry in fs::read_dir(wheel)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = PathBuf::from(entry.file_name());
-        state.register_installed_path(&relative, &path, filename);
-    }
-    Ok(())
 }

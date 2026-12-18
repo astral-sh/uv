@@ -4516,10 +4516,10 @@ fn apply_resolver_installer_env_defaults(
         .or(environment.require_build_hashes);
     options.no_binary_package = options
         .no_binary_package
-        .or(environment.no_binary_package.clone());
+        .combine(environment.no_binary_package.clone().map(Into::into));
     options.no_build_package = options
         .no_build_package
-        .or(environment.no_build_package.clone());
+        .combine(environment.no_build_package.clone().map(Into::into));
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());
@@ -4578,7 +4578,7 @@ pub struct PipSettings {
     pub emit_marker_expression: bool,
     pub emit_index_annotation: bool,
     pub annotation_style: AnnotationStyle,
-    pub link_mode: LinkMode,
+    pub link_mode: Option<LinkMode>,
     pub compile_bytecode: CompileBytecodeRequest,
     pub sources: NoSources,
     pub hash_checking: Option<HashCheckingMode>,
@@ -4914,7 +4914,7 @@ impl PipSettings {
                 .emit_index_annotation
                 .combine(emit_index_annotation)
                 .unwrap_or_default(),
-            link_mode: args.link_mode.combine(link_mode).unwrap_or_default(),
+            link_mode: args.link_mode.combine(link_mode),
             hash_checking: HashCheckingMode::from_args(
                 args.require_hashes.combine(require_hashes),
                 args.verify_hashes.combine(verify_hashes),

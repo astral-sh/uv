@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -1003,7 +1002,7 @@ pub fn validate_and_heal_record<'a>(
     dist: impl Display,
 ) -> Result<Option<PathBuf>, Error> {
     // On the filesystem: The unpacked files of the wheel.
-    let mut files: BTreeMap<&Path, u64> = unpacked_wheel.into_iter().collect();
+    let mut files: FxHashMap<&Path, u64> = unpacked_wheel.into_iter().collect();
 
     // In the record: The files we expect in the wheel.
     let dist_info_prefix = find_dist_info(wheel_dir)?;
@@ -1063,6 +1062,7 @@ pub fn validate_and_heal_record<'a>(
                 "Files `{}` are in the wheel archive for `{dist}` but missing from `RECORD`",
                 files
                     .keys()
+                    .sorted_unstable()
                     .map(Simplified::simplified_display)
                     .join("`, `")
             );

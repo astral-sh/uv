@@ -1,4 +1,4 @@
-name: Sync uv-dev
+name: Automations
 
 on:
   push:
@@ -16,7 +16,7 @@ env:
 
 jobs:
   sync:
-    name: Sync uv-dev
+    name: sync uv-dev
     if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:

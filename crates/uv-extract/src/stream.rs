@@ -304,7 +304,15 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         (bytes_read, None)
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    // Distinct paths can alias on disk. Even if the bytes match, the entries
+                    // can disagree on the executable bit, so we can't safely cache both.
+                    if hash_contents {
+                        return Err(Error::DuplicateOutputPath {
+                            path: relpath.into_path_buf(),
+                        });
+                    }
+
                     debug!(
                         "Found duplicate local file header for: {}",
                         relpath.as_path().display()
@@ -330,8 +338,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    let digest = hash_contents.then(|| blake3::hash(&expected_contents));
-                    (bytes_read as u64, digest)
+                    (bytes_read as u64, None)
                 }
                 Err(err) => return Err(Error::Io(err)),
             };

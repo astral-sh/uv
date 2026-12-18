@@ -43,6 +43,7 @@ use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
 use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
 use uv_fs::{CWD, Simplified, normalize_path};
+use uv_lock_operations::LockfileDowngrade;
 #[cfg(feature = "self-update")]
 use uv_pep440::release_specifiers_to_ranges;
 use uv_pep508::VersionOrUrl;
@@ -2306,6 +2307,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let lockfile_downgrade = LockfileDowngrade::from_refresh(&args.refresh);
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2336,6 +2338,7 @@ async fn run_project(
                 args.show_resolution || globals.verbose > 0,
                 args.lock_check,
                 args.frozen,
+                lockfile_downgrade,
                 args.active,
                 args.no_sync,
                 args.isolated,
@@ -2381,7 +2384,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
-            let allow_lockfile_downgrade = matches!(args.refresh, Refresh::All(_));
+            let lockfile_downgrade = LockfileDowngrade::from_refresh(&args.refresh);
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
@@ -2400,7 +2403,7 @@ async fn run_project(
                 args.lock_check,
                 args.frozen,
                 args.dry_run,
-                allow_lockfile_downgrade,
+                lockfile_downgrade,
                 args.active,
                 args.all_packages,
                 args.package,

@@ -1439,6 +1439,16 @@ impl MarkerTree {
         }
     }
 
+    /// Specialize a constraint marker for the base package or one of its extras.
+    ///
+    /// A constraint can apply to dependencies introduced by an extra even when it
+    /// also applies to the base package.
+    #[must_use]
+    pub fn for_constraint_extra(self, extra: Option<&ExtraName>) -> Self {
+        let active_extras = extra.into_iter().map(|extra| (extra.clone(), Self::TRUE));
+        self.resolve_extras(active_extras)
+    }
+
     /// Returns a new `MarkerTree` where all `extra` expressions are removed.
     ///
     /// If the marker only consisted of `extra` expressions, then a marker that

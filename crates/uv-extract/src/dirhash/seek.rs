@@ -18,9 +18,16 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy, directory_tree_from_extracted,
+    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
+    directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
+
+/// The reader and scratch space reused across ZIP entries in one Rayon job.
+struct ExtractionJob {
+    archive: ZipFileReader<AllowStdIo<CloneableSeekableReader>>,
+    buffer: Vec<u8>,
+}
 
 /// A successfully extracted file, or an explicit directory that can affect the digest.
 enum ExtractedEntry {
@@ -83,10 +90,13 @@ fn unzip_inner(
     let extracted = (0..archive.file().entries().len())
         .into_par_iter()
         .map_init(
-            || archive.clone(),
-            |archive, file_number| {
+            || ExtractionJob {
+                archive: archive.clone(),
+                buffer: Vec::new(),
+            },
+            |job, file_number| {
                 extract_entry(
-                    archive,
+                    job,
                     file_number,
                     target,
                     &directories,
@@ -160,18 +170,15 @@ fn validate_unique_output_paths(entries: &[StoredZipEntry]) -> Result<(), Error>
 }
 
 /// Extract a single central-directory entry from a seekable ZIP archive.
-fn extract_entry<R>(
-    archive: &mut ZipFileReader<AllowStdIo<R>>,
+fn extract_entry(
+    job: &mut ExtractionJob,
     file_number: usize,
     target: &Path,
     directories: &Mutex<FxHashSet<PathBuf>>,
     skip_validation: bool,
     hash_contents: bool,
-) -> Result<Option<ExtractedEntry>, Error>
-where
-    R: std::io::BufRead + std::io::Seek + Unpin,
-{
-    let entry = archive.file().entries()[file_number].clone();
+) -> Result<Option<ExtractedEntry>, Error> {
+    let entry = job.archive.file().entries()[file_number].clone();
     let file_name = entry_file_name(&entry, file_number)?;
     let enclosed_name = match SanitizedArchivePath::from_archive_member(file_name) {
         Ok(path) => path,
@@ -197,7 +204,7 @@ where
     }
 
     extract_file_entry(
-        archive,
+        job,
         &entry,
         file_number,
         enclosed_name,
@@ -262,18 +269,15 @@ fn validate_directory_entry(
 }
 
 /// Extract a regular file entry and return its digest metadata.
-fn extract_file_entry<R>(
-    archive: &mut ZipFileReader<AllowStdIo<R>>,
+fn extract_file_entry(
+    job: &mut ExtractionJob,
     entry: &StoredZipEntry,
     file_number: usize,
     enclosed_name: SanitizedArchivePath,
     path: &Path,
     skip_validation: bool,
     hash_contents: bool,
-) -> Result<ExtractedEntry, Error>
-where
-    R: std::io::BufRead + std::io::Seek + Unpin,
-{
+) -> Result<ExtractedEntry, Error> {
     let outfile = if hash_contents {
         fs_err::OpenOptions::new()
             .write(true)
@@ -290,10 +294,10 @@ where
     // moving their large state into `block_on`.
     let (copied, computed_crc32, digest) = if hash_contents {
         let (copied, computed_crc32, digest) =
-            block_on(pin!(copy_and_hash_entry(archive, file_number, writer)))?;
+            block_on(pin!(copy_and_hash_entry(job, file_number, writer)))?;
         (copied, computed_crc32, Some(digest))
     } else {
-        let (copied, computed_crc32) = block_on(pin!(copy_entry(archive, file_number, writer)))?;
+        let (copied, computed_crc32) = block_on(pin!(copy_entry(job, file_number, writer)))?;
         (copied, computed_crc32, None)
     };
     validate_file_entry(
@@ -388,21 +392,19 @@ fn directory_lock_error() -> Error {
 }
 
 /// Copy an entry without computing a content digest.
-async fn copy_entry<R>(
-    archive: &mut ZipFileReader<AllowStdIo<R>>,
+async fn copy_entry(
+    job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
-) -> Result<(u64, u32), Error>
-where
-    R: std::io::BufRead + std::io::Seek + Unpin,
-{
-    let mut file = archive.reader_with_entry(file_number).await?;
+) -> Result<(u64, u32), Error> {
+    let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
 
     let mut copied = 0;
-    let mut buffer = vec![0; 128 * 1024];
+    let buffer = &mut job.buffer;
+    buffer.resize(128 * 1024, 0);
     loop {
-        let read = file.read(&mut buffer).await.map_err(Error::io_or_zip)?;
+        let read = file.read(buffer).await.map_err(Error::io_or_zip)?;
         if read == 0 {
             break;
         }
@@ -414,18 +416,19 @@ where
 }
 
 /// Copy an entry while hashing the same uncompressed bytes written to disk.
-async fn copy_and_hash_entry<R>(
-    archive: &mut ZipFileReader<AllowStdIo<R>>,
+async fn copy_and_hash_entry(
+    job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
-) -> Result<(u64, u32, blake3::Hash), Error>
-where
-    R: std::io::BufRead + std::io::Seek + Unpin,
-{
-    let mut file = archive.reader_with_entry(file_number).await?;
+) -> Result<(u64, u32, blake3::Hash), Error> {
+    let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
-    let (copied, digest) = blake3_copy((&mut file).compat(), (&mut writer).compat_write())
-        .await
-        .map_err(Error::io_or_zip)?;
+    let (copied, digest) = blake3_copy_with_buffer(
+        (&mut file).compat(),
+        (&mut writer).compat_write(),
+        &mut job.buffer,
+    )
+    .await
+    .map_err(Error::io_or_zip)?;
     Ok((copied, file.compute_hash(), digest))
 }

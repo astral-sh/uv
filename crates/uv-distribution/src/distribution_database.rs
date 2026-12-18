@@ -32,7 +32,7 @@ use uv_distribution_types::{
     InstalledDist, Name, ResolutionRecorder, SourceDist, SourceUrl, VariantsJsonContent,
     parse_url_hashes,
 };
-use uv_extract::dirhash::{DirectoryDigest, HashedFile};
+use uv_extract::dirhash::{ArchiveDigest, HashedFile};
 use uv_extract::hash::{HashReader, Hasher};
 use uv_fs::{LockedFile, write_atomic};
 use uv_git::Fetch;
@@ -1619,25 +1619,33 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .map_err(Error::CacheWrite);
         };
 
-        let digest = DirectoryDigest::from(tree.hash());
+        let digest = ArchiveDigest::new(tree.hash(), &files);
         let id = ArchiveId::from_digest(digest.into());
-        let file_cache = cache.clone();
-        let temp_dir = tokio::task::spawn_blocking(move || {
-            persist_archive_files(&file_cache, temp_dir.path(), &files)
-                .map_err(Error::CacheWrite)?;
-            Ok::<_, Error>(temp_dir)
-        })
-        .await??;
+        // A partial cache restore can leave just the directories. We create `RECORD`
+        // if the wheel omits it, so its absence means the cached archive is incomplete.
+        let can_reuse = |archive: &Path| {
+            tree.directories()
+                .map(Path::new)
+                .find(|dir| dir.extension().is_some_and(|ext| ext == "dist-info"))
+                .is_some_and(|dir| archive.join(dir).join("RECORD").is_file())
+        };
+
+        // Avoid relinking a temporary tree we are about to discard. The extraction
+        // remains complete and persist_with_id rechecks before reusing the archive.
+        let temp_dir = if can_reuse(&cache.archive(&id)) {
+            temp_dir
+        } else {
+            let file_cache = cache.clone();
+            tokio::task::spawn_blocking(move || {
+                persist_archive_files(&file_cache, temp_dir.path(), &files)
+                    .map_err(Error::CacheWrite)?;
+                Ok::<_, Error>(temp_dir)
+            })
+            .await??
+        };
 
         cache
-            .persist_with_id(temp_dir, target, id, |archive| {
-                // A partial cache restore can leave just the directories. We create `RECORD`
-                // if the wheel omits it, so its absence means the cached archive is incomplete.
-                tree.directories()
-                    .map(Path::new)
-                    .find(|dir| dir.extension().is_some_and(|ext| ext == "dist-info"))
-                    .is_some_and(|dir| archive.join(dir).join("RECORD").is_file())
-            })
+            .persist_with_id(temp_dir, target, id, can_reuse)
             .await
             .map_err(Error::CacheWrite)
     }
@@ -1712,9 +1720,14 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
+    const MIN_FILE_SIZE: u64 = 1024;
+
     initialize_rayon_once();
     let targets = files
         .par_iter()
+        // Sharing tiny files like empty `__init__.py` files saves little space and can
+        // exhaust the filesystem's hardlink limit.
+        .filter(|file| file.size() >= MIN_FILE_SIZE)
         // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
         // Keep the wheel's entire `.dist-info` directory private to the archive.
         .filter(|file| {

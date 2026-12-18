@@ -42,7 +42,9 @@ use uv_fs::{PythonExt, Simplified, create_symlink};
 use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_lock::{Installable, Lock};
-use uv_lock_operations::{LockError, LockMode, LockOperation, LockTarget, MissingLockfileSource};
+use uv_lock_operations::{
+    LockError, LockMode, LockOperation, LockTarget, LockfileDowngrade, MissingLockfileSource,
+};
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
@@ -96,6 +98,7 @@ pub async fn run(
     show_resolution: bool,
     lock_check: LockCheck,
     frozen: Option<FrozenSource>,
+    lockfile_downgrade: LockfileDowngrade,
     active: ActiveEnvironment,
     no_sync: bool,
     isolated: bool,
@@ -264,6 +267,7 @@ pub async fn run(
                     printer,
                     preview,
                 )
+                .with_lockfile_downgrade(lockfile_downgrade)
                 .execute(target),
             )
             .await
@@ -719,6 +723,7 @@ pub async fn run(
                         printer,
                         preview,
                     )
+                    .with_lockfile_downgrade(lockfile_downgrade)
                     .execute(project.workspace().into()),
                 )
                 .await
