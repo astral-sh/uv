@@ -122,6 +122,7 @@ async fn selected_package_ids(
     let marker_env = resolution_markers(None, None, venv.interpreter());
     let tags = resolution_tags(None, None, venv.interpreter())?;
 
+    // Package IDs depend on the source, name and version, so inspection can skip variant selection.
     let resolution = target
         .to_resolution(
             &marker_env,
@@ -130,6 +131,7 @@ async fn selected_package_ids(
             groups,
             &settings.build_options,
             &InstallOptions::default(),
+            None,
         )
         .await?;
     if resolution.is_empty() {

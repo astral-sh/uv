@@ -7,6 +7,6 @@ pub use lock::{
     Installable, InstallableRootKind, Lock, LockError, LockHashError, LockParseError,
     LockPreviewError, LockSatisfaction, LockSatisfactionError, Metadata, Package, PackageMap,
     PylockToml, PylockTomlError, PylockTomlErrorKind, PythonReport, RequirementsTxtExport,
-    ResolverManifest, SelectedDependency, TreeDisplay, TreeJsonTarget, cyclonedx_json,
-    implicit_constraints_marker,
+    ResolverManifest, SelectedDependency, TreeDisplay, TreeJsonTarget, VariantContext,
+    cyclonedx_json, implicit_constraints_marker,
 };
