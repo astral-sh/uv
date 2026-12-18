@@ -953,26 +953,7 @@ impl Cache {
     #[cfg(windows)]
     #[expect(clippy::unused_self)]
     fn create_link(&self, id: &ArchiveId, dst: impl AsRef<Path>) -> io::Result<()> {
-        // Serialize the link.
-        let link = Link::new(id.clone());
-        let contents = link.to_string();
-
-        // First, attempt to create a file at the location, but fail if it already exists.
-        match fs_err::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst.as_ref())
-        {
-            Ok(mut file) => {
-                // Write the target path to the file.
-                file.write_all(contents.as_bytes())?;
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                uv_fs::write_atomic_sync(dst, contents.as_bytes())
-            }
-            Err(err) => Err(err),
-        }
+        uv_fs::write_new_or_replace(dst, Link::new(id.clone()).to_string())
     }
 
     /// Resolve an archive link, returning the fully-resolved path.

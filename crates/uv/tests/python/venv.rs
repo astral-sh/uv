@@ -1894,6 +1894,8 @@ fn allow_existing_replaces_hardlinked_files() -> Result<()> {
     fs_err::hard_link(&cached, &activate)?;
     fs_err::hard_link(&cached, context.venv.child("pyvenv.cfg"))?;
     fs_err::hard_link(&cached, context.venv.child(".gitignore"))?;
+    #[cfg(windows)]
+    fs_err::hard_link(&cached, context.interpreter())?;
 
     context.venv().arg("--allow-existing").assert().success();
 
@@ -1904,6 +1906,11 @@ fn allow_existing_replaces_hardlinked_files() -> Result<()> {
         .child("pyvenv.cfg")
         .assert(predicates::str::contains("home = "));
     context.venv.child(".gitignore").assert("*");
+    #[cfg(windows)]
+    {
+        assert!(context.interpreter().is_file());
+        context.python_command().arg("--version").assert().success();
+    }
     Ok(())
 }
 

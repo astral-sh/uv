@@ -7,7 +7,6 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use console::Term;
-use fs_err::File;
 use itertools::Itertools;
 use owo_colors::OwoColorize;
 use regex::{Captures, regex};
@@ -61,18 +60,6 @@ fn render_template<'a>(template: &'a str, replacements: &[(&str, &str)]) -> Cow<
 /// See <https://github.com/pypa/virtualenv/issues/3181>
 fn install_distutils_patch(interpreter: &Interpreter) -> bool {
     interpreter.python_tuple() < (3, 10)
-}
-
-/// Wheels can install hardlinks to the cache at paths like `bin/activate`.
-/// Create new files directly, but replace existing entries without writing through them.
-fn write_venv_file(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    match File::create_new(path.as_ref()) {
-        Ok(mut file) => file.write_all(contents.as_ref()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            uv_fs::write_atomic_sync(path, contents)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// Create a [`VirtualEnvironment`] at the given location.
@@ -228,7 +215,7 @@ pub(crate) fn create(
     ensure_cachedir_tag(&location)?;
 
     // Create a `.gitignore` file to ignore all files in the venv.
-    write_venv_file(location.join(".gitignore"), "*")?;
+    uv_fs::write_new_or_replace(location.join(".gitignore"), "*")?;
 
     let minor_version_link = PythonMinorVersionLink::from_interpreter(interpreter, upgrade_policy);
     let using_minor_version_link = minor_version_link.is_some();
@@ -552,7 +539,7 @@ pub(crate) fn create(
                 ("RELATIVE_SITE_PACKAGES", &relative_site_packages),
             ],
         );
-        write_venv_file(scripts.join(name), activator.as_bytes())?;
+        uv_fs::write_new_or_replace(scripts.join(name), activator.as_bytes())?;
     }
 
     let mut pyvenv_cfg_data: Vec<(String, String)> = vec![
@@ -617,7 +604,7 @@ pub(crate) fn create(
     for (key, value) in pyvenv_cfg_data {
         writeln!(pyvenv_cfg, "{key} = {value}")?;
     }
-    write_venv_file(location.join("pyvenv.cfg"), pyvenv_cfg)?;
+    uv_fs::write_new_or_replace(location.join("pyvenv.cfg"), pyvenv_cfg)?;
 
     // Construct the path to the `site-packages` directory.
     let site_packages = location.join(&interpreter.virtualenv().purelib);
@@ -640,8 +627,8 @@ pub(crate) fn create(
     }
 
     if install_distutils_patch(interpreter) {
-        write_venv_file(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
-        write_venv_file(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
+        uv_fs::write_new_or_replace(site_packages.join("_virtualenv.py"), VIRTUALENV_PATCH)?;
+        uv_fs::write_new_or_replace(site_packages.join("_virtualenv.pth"), "import _virtualenv")?;
     }
 
     Ok(VirtualEnvironment {
