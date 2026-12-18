@@ -2,7 +2,7 @@ use async_zip::base::write::{EntrySeekableWriter, ZipFileWriter};
 use async_zip::{Compression, ZipEntryBuilder};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as base64};
 use fs_err::File;
-use futures::io::{AsyncSeek, AsyncWrite, AsyncWriteExt};
+use futures::io::{AllowStdIo, AsyncSeek, AsyncWrite, AsyncWriteExt};
 use futures_lite::future::block_on;
 use globset::{GlobSet, GlobSetBuilder};
 use itertools::Itertools;
@@ -10,10 +10,8 @@ use rustc_hash::FxHashSet;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::{io, mem};
 use tracing::{debug, trace};
 use walkdir::WalkDir;
@@ -750,14 +748,14 @@ impl Display for WheelInfo {
 }
 
 /// ZIP archive (wheel) writer.
-struct ZipDirectoryWriter<W: AsyncWrite + AsyncSeek + Unpin> {
-    writer: ZipFileWriter<W>,
+struct ZipDirectoryWriter<W> {
+    writer: ZipFileWriter<AllowStdIo<W>>,
     compression: Compression,
     /// The entries in the `RECORD` file.
     record: Vec<RecordEntry>,
 }
 
-impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
+impl<W: Write + Seek + Unpin> ZipDirectoryWriter<W> {
     // Include the Unix file type bits because `async_zip` writes this mode
     // directly to the ZIP external attributes. The sync `zip` crate adds
     // those bits internally when starting file and directory entries.
@@ -767,6 +765,14 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
 
     fn entry(path: &str, compression: Compression, mode: u16) -> ZipEntryBuilder {
         ZipEntryBuilder::new(path.to_string().into(), compression).unix_permissions(mode)
+    }
+
+    fn new(file: W, compression: Compression) -> Self {
+        Self {
+            writer: ZipFileWriter::new(AllowStdIo::new(file)),
+            compression,
+            record: Vec::new(),
+        }
     }
 
     fn write_bytes_with_mode(&mut self, path: &str, bytes: &[u8], mode: u16) -> Result<(), Error> {
@@ -785,7 +791,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
         &'slf mut self,
         path: &str,
         executable_bit: bool,
-    ) -> Result<EntryWriter<'slf, W>, Error> {
+    ) -> Result<EntryWriter<'slf, AllowStdIo<W>>, Error> {
         // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
         let mode = if executable_bit {
             Self::EXECUTABLE_FILE_MODE
@@ -795,54 +801,6 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
         let entry = Self::entry(path, self.compression, mode);
         let writer = block_on(self.writer.write_entry_seekable(entry))?;
         Ok(EntryWriter::new(writer))
-    }
-}
-
-struct SyncWriter<W> {
-    writer: W,
-}
-
-impl<W> SyncWriter<W> {
-    fn new(writer: W) -> Self {
-        Self { writer }
-    }
-}
-
-impl<W: Write + Unpin> AsyncWrite for SyncWriter<W> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.get_mut().writer.write(buffer))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.get_mut().writer.flush())
-    }
-
-    fn poll_close(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(context)
-    }
-}
-
-impl<W: Seek + Unpin> AsyncSeek for SyncWriter<W> {
-    fn poll_seek(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        position: SeekFrom,
-    ) -> Poll<io::Result<u64>> {
-        Poll::Ready(self.get_mut().writer.seek(position))
-    }
-}
-
-impl<W: Write + Seek + Unpin> ZipDirectoryWriter<SyncWriter<W>> {
-    fn new(file: W, compression: Compression) -> Self {
-        Self {
-            writer: ZipFileWriter::new(SyncWriter::new(file)),
-            compression,
-            record: Vec::new(),
-        }
     }
 }
 
@@ -884,7 +842,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> Write for EntryWriter<'_, W> {
     }
 }
 
-impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
+impl<W: Write + Seek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
         // Set appropriate permissions for metadata files (644 = rw-r--r--)
