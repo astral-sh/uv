@@ -6795,6 +6795,7 @@ dependencies = [
  "pathdiff",
  "regex",
  "regex-automata",
+ "rmp-serde",
  "rustc-hash",
  "same-file",
  "self-replace",

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use uv_cache::CacheBucket;
 #[cfg(unix)]
 use uv_fs::create_symlink;
+use uv_install_wheel::ArchiveFileMetadata;
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 use uv_test::package_server::PackageServer;
@@ -611,12 +612,38 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
+const BINARY_PATHS: [&str; 8] = [
+    "binary_payload/native.DLL",
+    "binary_payload/native.dylib",
+    "binary_payload/native.pyd",
+    "binary_payload/native.so",
+    "binary_payload/plain.so",
+    "binary_payload/tool",
+    "binary_payload/versioned.so.1",
+    "binary_payload/versioned.so.1.2",
+];
+
+#[test]
+fn binary_payloads_skip_pure_python_wheels() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_PREVIEW_FEATURES, "hardlink-binaries");
+    let (filename, wheel) = WheelBuilder::new(&"pure".parse()?, &"1.0".parse()?)
+        .files(&[("pure/module.py", "")])
+        .build();
+    let path = context.temp_dir.child(filename);
+    path.write_binary(&wheel)?;
+    context.pip_install().arg(path.path()).assert().success();
+    assert!(!context.cache_bucket(CacheBucket::ArchiveMetadata).exists());
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
         .arg(&wheel), @"
     exit_code: 0 (success)
@@ -628,6 +655,7 @@ fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> 
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    assert_archive_metadata(&context)?;
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -652,6 +680,7 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
         .await;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
         .arg(server.file_url(filename)), @"
     exit_code: 0 (success)
@@ -663,6 +692,7 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    assert_archive_metadata(&context)?;
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -847,12 +877,9 @@ fn skip_archive_missing_record() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    assert!(!context.cache_bucket(CacheBucket::ArchiveMetadata).exists());
     context.reset_venv();
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let record = "binary_payload-0.1.0.dist-info/RECORD";
     fs_err::remove_file(archive.join(record))?;
 
@@ -860,7 +887,9 @@ fn skip_archive_missing_record() -> Result<()> {
         .temp_dir
         .child("mirror/binary_payload-0.1.0-py3-none-any.whl");
     mirror.write_binary(&context.read_bytes(&wheel))?;
-    uv_snapshot!(context.filters(), context.pip_install().arg(mirror.path()), @"
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .arg(mirror.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -875,6 +904,10 @@ fn skip_archive_missing_record() -> Result<()> {
             .is_file()
     );
     assert!(!archive.join(record).exists());
+    let replacement = uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?
+        .find(|path| path != &archive)
+        .context("missing replacement archive")?;
+    assert!(archive_metadata_path(&context, &replacement)?.is_file());
     Ok(())
 }
 
@@ -912,6 +945,116 @@ fn archive_cache_distinguishes_executable_bits() -> Result<()> {
     Ok(())
 }
 
+/// Without copy-on-write support, ordinary Python modules should be hardlinked
+/// along with native libraries and executables.
+///
+/// Requires `UV_INTERNAL__TEST_NOCOW_FS` on macOS and Linux.
+#[test]
+fn binary_payloads_default_to_hardlinks() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_PREVIEW_FEATURES, "hardlink-binaries");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let context = {
+        let Some(context) = context.with_cache_on_nocow_fs()? else {
+            return Ok(());
+        };
+        let Some(context) = context.with_working_dir_on_nocow_fs()? else {
+            return Ok(());
+        };
+        context.venv().assert().success();
+        context
+    };
+    let wheel = binary_payload_wheel(&context)?;
+    context.pip_install().arg(&wheel).assert().success();
+
+    let linked = hardlinked_payload_files(&context)?;
+    assert!(linked.contains(&PathBuf::from("binary_payload/module.py")));
+    assert!(linked.contains(&PathBuf::from("binary_payload/plain.so")));
+    assert!(linked.contains(&PathBuf::from("binary_payload/tool")));
+    assert!(!linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/RECORD")));
+    Ok(())
+}
+
+/// On a copy-on-write filesystem, only executables and native libraries outside
+/// `.dist-info` should share inodes with the cached wheel.
+///
+/// Requires `UV_INTERNAL__TEST_COW_FS`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_payloads_preview_on_cow_fs() -> Result<()> {
+    let Some(context) = uv_test::test_context!("3.12").with_cache_on_cow_fs()? else {
+        return Ok(());
+    };
+    let Some(context) = context.with_working_dir_on_cow_fs()? else {
+        return Ok(());
+    };
+    context.venv().assert().success();
+    let wheel = binary_payload_wheel(&context)?;
+    context
+        .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    assert_eq!(
+        hardlinked_payload_files(&context)?,
+        BINARY_PATHS.map(PathBuf::from)
+    );
+
+    // Reusing an archive prepared in preview must not opt the next install into hardlinking.
+    context.reset_venv();
+    context.pip_install().arg(&wheel).assert().success();
+    assert!(hardlinked_payload_files(&context)?.is_empty());
+    Ok(())
+}
+
+/// Explicit clone mode should isolate even binaries from the cache.
+///
+/// Requires `UV_INTERNAL__TEST_COW_FS`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_payloads_explicit_clone() -> Result<()> {
+    let Some(context) = uv_test::test_context!("3.12").with_cache_on_cow_fs()? else {
+        return Ok(());
+    };
+    let Some(context) = context.with_working_dir_on_cow_fs()? else {
+        return Ok(());
+    };
+    context.venv().assert().success();
+    let wheel = binary_payload_wheel(&context)?;
+    context
+        .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .args(["--link-mode", "clone"])
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    assert!(hardlinked_payload_files(&context)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn binary_payloads_explicit_hardlink() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+    context
+        .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .args(["--link-mode", "hardlink"])
+        .arg(&wheel)
+        .assert()
+        .success();
+
+    let linked = hardlinked_payload_files(&context)?;
+    assert!(linked.contains(&PathBuf::from("binary_payload/native.so")));
+    assert!(linked.contains(&PathBuf::from("binary_payload/module.py")));
+    assert!(linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/ignored.so")));
+    assert!(!linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/RECORD")));
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_use_archive_file_store() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -922,6 +1065,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .args(["--link-mode", "copy"])
         .arg(&wheel), @"
     exit_code: 0 (success)
@@ -932,12 +1076,9 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    assert!(hardlinked_payload_files(&context)?.is_empty());
     let objects = context.cache_files(CacheBucket::Files)?;
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let archive_binary = archive.join("binary_payload/native.so");
     let object = objects
         .iter()
@@ -951,6 +1092,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     No unused entries found
     ");
     assert!(object.exists());
+    assert_archive_metadata(&context)?;
 
     // The archive remains complete even if its file-store entry is removed.
     fs_err::remove_file(object)?;
@@ -982,6 +1124,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     Removed [N] files ([SIZE])
     ");
     assert!(!archive.exists());
+    assert!(!archive_metadata_path(&context, &archive)?.exists());
     assert_eq!(
         context.cache_files(CacheBucket::Files)?,
         vec![object.clone()]
@@ -1055,12 +1198,46 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     Ok(())
 }
 
-fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+fn cached_archive(context: &TestContext) -> Result<PathBuf> {
+    uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?
         .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+        .context("missing cached archive")
+}
+
+fn archive_metadata_path(context: &TestContext, archive: &Path) -> Result<PathBuf> {
+    let id = archive.file_name().context("missing archive ID")?;
+    Ok(context.cache_bucket(CacheBucket::ArchiveMetadata).join(id))
+}
+
+fn assert_archive_metadata(context: &TestContext) -> Result<()> {
+    let path = archive_metadata_path(context, &cached_archive(context)?)?;
+    let metadata = ArchiveFileMetadata::read_from(&path)?.context("missing archive metadata")?;
+    let mut paths = metadata.binary_paths().collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, BINARY_PATHS.map(Path::new));
+    Ok(())
+}
+
+fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
+    let archive = cached_archive(context)?;
+    let mut linked = Vec::new();
+    for cached in context.cache_files(CacheBucket::Archive)? {
+        let relative = cached.strip_prefix(&archive)?;
+        let installed = context.site_packages().join(relative);
+        assert!(
+            fs_err::symlink_metadata(&installed)?.is_file(),
+            "expected a regular file at {}",
+            installed.display()
+        );
+        if uv_fs::is_same_file_allow_missing(&cached, &installed) == Some(true) {
+            linked.push(relative.to_path_buf());
+        }
+    }
+    Ok(linked)
+}
+
+fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {
+    let archive = cached_archive(context)?;
     let private_files = context
         .cache_files(CacheBucket::Archive)?
         .into_iter()
