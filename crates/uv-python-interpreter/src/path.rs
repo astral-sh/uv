@@ -43,44 +43,9 @@ impl PythonEnvironmentPath {
         path: PathBuf,
         variable: Option<&'static str>,
     ) -> Result<Self, InterpreterError> {
-        if !cfg!(unix) {
-            return Ok(Self(path));
-        }
-
-        // CPython collapses `..` before looking for `pyvenv.cfg`, while Unix follows symlinks first.
-        // Compare only through the last `..` so the environment need not exist and we never follow
-        // the final `bin/python` symlink to the base interpreter.
-        let Some(prefix) = path.ancestors().find(|prefix| prefix.ends_with("..")) else {
+        let Some((resolved, normalized)) = Self::divergent_paths(&path)? else {
             return Ok(Self(path));
         };
-        let mut resolved = PathBuf::new();
-        let mut normalized = PathBuf::new();
-        for component in std::path::absolute(prefix)?.components() {
-            if component == Component::ParentDir {
-                // Check the traversal before removing the component. A missing directory can
-                // be created, but `file/..` must fail even when `file` is a symlink.
-                if let Err(err) = fs_err::metadata(resolved.join(".."))
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(err.into());
-                }
-                if resolved.is_symlink() {
-                    resolved = fs_err::canonicalize(&resolved)?;
-                }
-                resolved.pop();
-                normalized.pop();
-            } else {
-                resolved.push(component);
-                normalized.push(component);
-            }
-        }
-        if uv_fs::is_same_file_allow_missing(&resolved, &normalized) == Some(true) {
-            return Ok(Self(path));
-        }
-
-        let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
-        let resolved = resolved.join(suffix);
-        let normalized = normalized.join(suffix);
 
         // Compare environment directories, since two distinct environments can link their
         // `bin/python` executables to the same base interpreter.
@@ -96,6 +61,59 @@ impl PythonEnvironmentPath {
             (None, Some(_)) => Ok(Self(normalized)),
             (Some(_), _) | (None, None) => Ok(Self(resolved)),
         }
+    }
+
+    /// Resolve a path within a uv-managed store. A virtual environment outside the store
+    /// must never take precedence over the path used for locking and removal.
+    pub fn from_filesystem(path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
+        let path = path.into();
+        match Self::divergent_paths(&path)? {
+            Some((resolved, _)) => Ok(Self(resolved)),
+            None => Ok(Self(path)),
+        }
+    }
+
+    /// Return the filesystem and CPython paths if they disagree through the last `..`.
+    fn divergent_paths(path: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+
+        // CPython collapses `..` before looking for `pyvenv.cfg`, while Unix follows symlinks first.
+        // Compare only through the last `..` so the environment need not exist and we never follow
+        // the final `bin/python` symlink to the base interpreter.
+        let Some(prefix) = path.ancestors().find(|prefix| prefix.ends_with("..")) else {
+            return Ok(None);
+        };
+        let mut resolved = PathBuf::new();
+        let mut normalized = PathBuf::new();
+        for component in std::path::absolute(prefix)?.components() {
+            if component == Component::ParentDir {
+                // Check the traversal before removing the component. A missing directory can
+                // be created, but `file/..` must fail even when `file` is a symlink.
+                if let Err(err) = fs_err::metadata(resolved.join(".."))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err);
+                }
+                if resolved.is_symlink() {
+                    resolved = fs_err::canonicalize(&resolved)?;
+                }
+                resolved.pop();
+                normalized.pop();
+            } else {
+                resolved.push(component);
+                normalized.push(component);
+            }
+        }
+        if uv_fs::is_same_file_allow_missing(&resolved, &normalized) == Some(true) {
+            return Ok(None);
+        }
+
+        let suffix = path.strip_prefix(prefix).expect("ancestor is a prefix");
+        let resolved = resolved.join(suffix);
+        let normalized = normalized.join(suffix);
+        Ok(Some((resolved, normalized)))
     }
 }
 
