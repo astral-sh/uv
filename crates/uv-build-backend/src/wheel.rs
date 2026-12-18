@@ -769,6 +769,17 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipDirectoryWriter<W> {
         ZipEntryBuilder::new(path.to_string().into(), compression).unix_permissions(mode)
     }
 
+    fn write_bytes_with_mode(&mut self, path: &str, bytes: &[u8], mode: u16) -> Result<(), Error> {
+        let entry = Self::entry(path, self.compression, mode);
+        block_on(self.writer.write_entry_whole(entry, bytes))?;
+        self.record.push(RecordEntry {
+            path: path.to_string(),
+            hash: base64.encode(Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        });
+        Ok(())
+    }
+
     /// Add a file with the given name and return a writer for it.
     fn new_writer<'slf>(
         &'slf mut self,
@@ -877,22 +888,15 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         trace!("Adding `{}`", path);
         // Set appropriate permissions for metadata files (644 = rw-r--r--)
-        let entry = Self::entry(path, self.compression, Self::REGULAR_FILE_MODE);
-        block_on(self.writer.write_entry_whole(entry, bytes))?;
-
-        let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
-        self.record.push(RecordEntry {
-            path: path.to_string(),
-            hash,
-            size: bytes.len() as u64,
-        });
-
-        Ok(())
+        self.write_bytes_with_mode(path, bytes, Self::REGULAR_FILE_MODE)
     }
 
-    fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
-        trace!("Adding `{}` from `{}`", path, file.user_display());
-        let metadata = file.metadata()?;
+    fn write_file(&mut self, archive_path: &str, source_path: &Path) -> Result<(), Error> {
+        trace!(
+            "Adding `{archive_path}` from `{}`",
+            source_path.user_display()
+        );
+        let metadata = source_path.metadata()?;
         // Preserve the executable bit, especially for scripts
         #[cfg(unix)]
         let executable_bit = {
@@ -909,20 +913,11 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
         };
 
         if metadata.len() <= WHOLE_FILE_ZIP_ENTRY_LIMIT {
-            let bytes = fs_err::read(file)?;
-            let entry = Self::entry(path, self.compression, mode);
-            block_on(self.writer.write_entry_whole(entry, &bytes))?;
-
-            let hash = base64.encode(Sha256::new().chain_update(&bytes).finalize());
-            self.record.push(RecordEntry {
-                path: path.to_string(),
-                hash,
-                size: bytes.len() as u64,
-            });
+            self.write_bytes_with_mode(archive_path, &fs_err::read(source_path)?, mode)?;
         } else {
-            let mut reader = BufReader::new(File::open(file)?);
-            let mut writer = self.new_writer(path, executable_bit)?;
-            let record = write_hashed(path, &mut reader, &mut writer)?;
+            let mut reader = BufReader::new(File::open(source_path)?);
+            let mut writer = self.new_writer(archive_path, executable_bit)?;
+            let record = write_hashed(archive_path, &mut reader, &mut writer)?;
             writer.close()?;
             self.record.push(record);
         }
@@ -945,9 +940,8 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> DirectoryWriter for ZipDirectoryWriter<W
     fn close(mut self, dist_info_dir: &str) -> Result<(), Error> {
         let record_path = format!("{dist_info_dir}/RECORD");
         trace!("Adding `{record_path}`");
-        let record = mem::take(&mut self.record);
         let mut record_bytes = Vec::new();
-        write_record(&mut record_bytes, dist_info_dir, record)?;
+        write_record(&mut record_bytes, dist_info_dir, self.record)?;
         let entry = Self::entry(&record_path, self.compression, Self::REGULAR_FILE_MODE);
         block_on(self.writer.write_entry_whole(entry, &record_bytes))?;
 
