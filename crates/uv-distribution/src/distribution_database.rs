@@ -912,7 +912,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     }
                     None => extractor.extract_streaming(&mut hasher).await,
                 }
-                .map_err(|err| Error::Extract(filename.to_string(), err))?;
+                .map_err(|err| Error::wheel_extraction(filename, err))?;
                 // The ZIP reader may leave trailing bytes outside the last entry.
                 hasher.finish().await.map_err(Error::HashExhaustion)?;
                 let actual_size = hasher.bytes_read();
@@ -1405,7 +1405,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let file = file.into_std().await;
         let mut extracted = tokio::task::spawn_blocking(move || extractor.extract_seekable(file))
             .await?
-            .map_err(|err| Error::Extract(filename.to_string(), err))?;
+            .map_err(|err| Error::wheel_extraction(filename, err))?;
         let computed_hashes = Self::validate_hashes(dist, &verifier, hashers)?;
 
         // Before we make the wheel accessible by persisting it, ensure that the RECORD is
@@ -1521,7 +1521,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             let mut extracted = extractor
                 .extract_streaming(&mut hasher)
                 .await
-                .map_err(|err| Error::Extract(filename.to_string(), err))?;
+                .map_err(|err| Error::wheel_extraction(filename, err))?;
 
             // Exhaust the reader to compute the hash.
             hasher.finish().await.map_err(Error::HashExhaustion)?;
@@ -2053,6 +2053,8 @@ mod tests {
             (PAYLOAD, metadata.as_bytes()),
             (METADATA, metadata.as_bytes()),
             ("demo/__init__.py", b"".as_slice()),
+            // Only the compressed bytes fit in the extraction buffer.
+            ("demo/large", &[0; 65536]),
         ] {
             let entry = ZipEntryBuilder::new(name.into(), Compression::Deflate);
             writer.write_entry_whole(entry, bytes).await?;
@@ -2080,7 +2082,7 @@ mod tests {
         for (mode, wheel) in [("streamed", streamed), ("seekable", extract()?)] {
             let (dir, hashed) = wheel.into_parts();
             let files = hashed.unwrap().files;
-            assert_eq!(files.len(), 3);
+            assert_eq!(files.len(), 4);
             for file in files {
                 let hit = file.path() == Path::new(PAYLOAD);
                 assert_eq!(file.is_linked(), hit, "{mode} {}", file.path().display());

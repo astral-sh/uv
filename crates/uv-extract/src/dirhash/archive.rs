@@ -154,10 +154,10 @@ impl HashedFile {
         // bytes from the ZIP and bound the read even if the shared file grew.
         buffer.clear();
         fs_err::File::open(&path)
-            .map_err(Error::Io)?
+            .map_err(Error::CachedFileRead)?
             .take(self.size + 1)
             .read_to_end(buffer)
-            .map_err(Error::Io)?;
+            .map_err(Error::CachedFileRead)?;
         if buffer.len() as u64 != self.size || blake3::hash(buffer) != self.digest {
             return Err(Error::CachedFileMismatch {
                 path: self.path.to_path_buf(),
