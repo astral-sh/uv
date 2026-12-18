@@ -373,8 +373,15 @@ fn is_centralized_environment_path(path: &Path, cache: &Cache) -> bool {
         return true;
     }
 
-    // Resolve existing relative or indirect paths; only the lexical check can handle dangling
-    // paths.
+    // A link written through a symlink followed by `..` uses the filesystem path. Resolve
+    // the bucket independently, since pruning may have removed the target or the bucket.
+    if let Ok(resolved) = PythonEnvironmentPath::from_filesystem(&environments)
+        && is_path_lexically_within(path, &resolved)
+    {
+        return true;
+    }
+
+    // Resolve existing relative or indirect paths.
     fs_err::canonicalize(path).is_ok_and(|path| {
         fs_err::canonicalize(&environments)
             .is_ok_and(|environments| is_path_lexically_within(&path, &environments))

@@ -500,6 +500,33 @@ fn cache_prune_removes_and_recreates_centralized_environment() -> Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
+fn cache_prune_centralized_environment_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]).with_cache_dir("link/../cache");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    write_project(&context, ">=3.12", &[])?;
+
+    context
+        .sync()
+        .args(["--preview-features", "centralized-project-envs"])
+        .assert()
+        .success();
+    let link = context.temp_dir.child(".venv");
+    let target = fs_err::read_link(link.path())?;
+    assert!(target.starts_with(context.temp_dir.join("other/cache")));
+
+    context.prune().assert().success();
+    assert!(!target.exists());
+    assert_link_target(&link, &target);
+
+    context.sync().assert().success();
+    assert!(!link.is_symlink());
+    assert!(uv_fs::is_virtualenv_base(&link));
+    Ok(())
+}
+
+#[test]
 fn sync_recovers_incomplete_centralized_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
     write_project(&context, ">=3.12", &[])?;
