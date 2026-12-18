@@ -52,105 +52,15 @@ jobs:
           cargo --locked dev generate-env-vars-reference
           cargo --locked dev generate-preview-features-reference
 
-      - name: "Set docs version"
-        env:
-          version: ${{ (inputs.plan != '' && fromJson(inputs.plan).announcement_tag) || inputs.ref }}
-        run: |
-          # if version is missing, use 'latest'
-          if [ -z "$version" ]; then
-            echo "Using 'latest' as version"
-            version="latest"
-          fi
-
-          # Use version as display name for now
-          display_name="$version"
-
-          echo "version=$version" >> "$GITHUB_ENV"
-          echo "display_name=$display_name" >> "$GITHUB_ENV"
-
-      - name: "Set branch name"
-        run: |
-          timestamp="$(date +%s)"
-
-          # create branch_display_name from display_name by replacing all
-          # characters disallowed in git branch names with hyphens
-          branch_display_name="$(echo "${display_name}" | tr -c '[:alnum:]._' '-' | tr -s '-')"
-
-          echo "branch_name=update-docs-$branch_display_name-$timestamp" >> "$GITHUB_ENV"
-          echo "timestamp=$timestamp" >> "$GITHUB_ENV"
-
       - uses: $/.github/actions/setup-uv-toolchain
 
       - name: "Build docs"
         run: uv run --only-group docs mkdocs build --strict -f mkdocs.yml
 
-      - name: "Get docs token"
-        id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+      - name: "Publish documentation"
+        uses: astral-sh/github-actions/publish-docs@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19
         with:
-          exchange-url: ${{ secrets.RELEASES_STS_API_URL }}/exchange
-          audience: ${{ secrets.RELEASES_STS_API_URL }}
-          repository: astral-sh/docs
-          permissions: |
-            contents: write
-            pull_requests: write
-
-      - name: "Checkout docs repo"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: astral-sh/docs
-          ref: main
-          path: astral-docs
-          token: ${{ steps.token.outputs.token }}
-          persist-credentials: false
-
-      - name: "Copy docs"
-        run: rm -rf astral-docs/site/uv && mkdir -p astral-docs/site && cp -r site/uv astral-docs/site/
-
-      - name: "Commit docs"
-        working-directory: astral-docs
-        run: |
-          git config user.name "astral-releases-bot[bot]"
-          git config user.email "328004183+astral-releases-bot[bot]@users.noreply.github.com"
-
-          git checkout -b "${branch_name}"
-          git add site/uv
-          git commit -m "Update uv documentation for $version"
-
-      - name: "Create Pull Request"
-        working-directory: astral-docs
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          # set the PR title
-          pull_request_title="Update uv documentation for ${display_name}"
-
-          # Delete any existing pull requests that are open for this version
-          # by checking against pull_request_title because the new PR will
-          # supersede the old one.
-          gh pr list --state open --json title --jq '.[] | select(.title == "$pull_request_title") | .number' | \
-            xargs -I {} gh pr close {}
-
-          # push the branch to GitHub
-          gh auth setup-git
-          git push origin "${branch_name}"
-
-          # create the PR
-          gh pr create \
-            --base=main \
-            --head="${branch_name}" \
-            --title="${pull_request_title}" \
-            --body="Automated documentation update for ${display_name}" \
-            --label="documentation"
-
-      - name: "Merge Pull Request"
-        if: ${{ inputs.plan != '' && !fromJson(inputs.plan).announcement_tag_is_implicit }}
-        working-directory: astral-docs
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          # auto-merge the PR if the build was triggered by a release. Manual builds should be reviewed by a human.
-          # give the PR a few seconds to be created before trying to auto-merge it
-          sleep 10
-          # Use admin to bypass required review
-          gh pr merge --squash --admin "${branch_name}"
+          project: uv
+          version: ${{ (inputs.plan != '' && fromJson(inputs.plan).announcement_tag) || inputs.ref || 'latest' }}
+          sts-api-url: ${{ secrets.RELEASES_STS_API_URL }}
+          merge-mode: ${{ inputs.plan != '' && !fromJson(inputs.plan).announcement_tag_is_implicit && 'admin-squash' || 'review' }}
