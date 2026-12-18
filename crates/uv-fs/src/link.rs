@@ -403,25 +403,32 @@ where
     F: Fn(&Path) -> bool + Sync,
 {
     let state = LinkState::new(mode);
-    let entries = WalkDir::new(src);
-    let traversal = Traversal::Root(options.deferred_directory);
-    link_entries(src, dst, entries, state, options, traversal).map(|state| state.mode)
+    let traversal = Traversal {
+        kind: WalkKind::Root,
+        pending: &mut Subtrees::new(),
+    };
+    link_entries(src, dst, state, options, traversal).map(|state| state.mode)
 }
 
 type Subtrees = Vec<(PathBuf, PathBuf)>;
 
-enum Traversal<'a> {
-    Root(Option<&'a OsStr>),
+#[derive(PartialEq, Eq)]
+enum WalkKind {
+    Root,
+    Worker,
     Serial,
-    #[cfg(feature = "rayon")]
-    Children(&'a mut Subtrees),
+}
+
+struct Traversal<'a> {
+    kind: WalkKind,
+    /// The root drains its own queue. Workers leave new children in the caller's queue.
+    pending: &'a mut Subtrees,
 }
 
 /// Queue independent subtrees for parallel work and leave existing trees in traversal order.
 fn link_entries<F>(
     src: &Path,
     dst: &Path,
-    entries: WalkDir,
     mut state: LinkState,
     options: &LinkOptions<'_, F>,
     traversal: Traversal<'_>,
@@ -429,22 +436,24 @@ fn link_entries<F>(
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    let root = matches!(traversal, Traversal::Root(_));
+    let Traversal { kind, pending } = traversal;
+    let root = kind == WalkKind::Root;
     #[cfg(feature = "rayon")]
-    let parallel = root
+    let split_top_level = root
         && options.parallel
         && options.on_existing_directory == OnExistingDirectory::Merge
         && !options.mode.is_symlink()
         && uv_threads::has_rayon_workers();
 
-    let mut pending = Subtrees::new();
-    let (deferred_directory, mut split_directory, subtrees) = match traversal {
-        Traversal::Root(name) => (name, false, &mut pending),
-        Traversal::Serial => (None, false, &mut pending),
-        #[cfg(feature = "rayon")]
-        Traversal::Children(children) => (None, true, children),
+    // Only follow a symlink at the original root. A worker's destination already exists.
+    let entries = match kind {
+        WalkKind::Root => WalkDir::new(src),
+        WalkKind::Worker => WalkDir::new(src).follow_root_links(false).min_depth(1),
+        WalkKind::Serial => WalkDir::new(src).follow_root_links(false),
     };
-    let mut skipped = false;
+    // Workers start in a fresh directory. The root decides anew for each top-level directory.
+    let mut split_directory = kind == WalkKind::Worker;
+    let mut deferred = None;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -452,14 +461,14 @@ where
             err,
         })?;
         if root && entry.depth() == 1 && entry.file_type().is_dir() {
-            if Some(entry.file_name()) == deferred_directory {
-                skipped = true;
+            if Some(entry.file_name()) == options.deferred_directory {
+                deferred = options.deferred_directory;
                 entries.skip_current_dir();
                 continue;
             }
             #[cfg(feature = "rayon")]
             {
-                split_directory = parallel;
+                split_directory = split_top_level;
             }
         }
         let path = entry.path();
@@ -475,7 +484,7 @@ where
         if split_directory {
             if fs_err::create_dir(&target).is_ok() {
                 if state.can_split() {
-                    subtrees.push((entry.into_path(), target));
+                    pending.push((entry.into_path(), target));
                     entries.skip_current_dir();
                 }
                 continue;
@@ -484,10 +493,10 @@ where
             // Finish the queue before merging and keep the existing tree serial.
             #[cfg(feature = "rayon")]
             if root {
-                state = link_subtrees(subtrees, state, options)?;
+                state = link_subtrees(pending, state, options)?;
             } else {
                 // Within a worker, avoid nesting scopes on every collision.
-                for (from, to) in subtrees.drain(..) {
+                for (from, to) in pending.drain(..) {
                     state = link_serial(&from, &to, state, options)?;
                 }
             }
@@ -501,11 +510,9 @@ where
 
     #[cfg(feature = "rayon")]
     if root {
-        state = link_subtrees(subtrees, state, options)?;
+        state = link_subtrees(pending, state, options)?;
     }
-    if let Some(name) = deferred_directory
-        && skipped
-    {
+    if let Some(name) = deferred {
         state = link_serial(&src.join(name), &dst.join(name), state, options)?;
     }
     Ok(state)
@@ -517,8 +524,11 @@ fn link_serial<F: Fn(&Path) -> bool + Sync>(
     state: LinkState,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkState, LinkError> {
-    let entries = WalkDir::new(src).follow_root_links(false);
-    link_entries(src, dst, entries, state, options, Traversal::Serial)
+    let traversal = Traversal {
+        kind: WalkKind::Serial,
+        pending: &mut Subtrees::new(),
+    };
+    link_entries(src, dst, state, options, traversal)
 }
 
 /// Use one scope for queued subtrees so workers can share siblings at any depth
@@ -568,16 +578,11 @@ impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
             for sibling in jobs.drain(..) {
                 scope.spawn(move |scope| self.populate(scope, &mut vec![sibling], state));
             }
-            // The destination exists. Never follow an interior symlink as the root.
-            let entries = WalkDir::new(&from).follow_root_links(false).min_depth(1);
-            match link_entries(
-                &from,
-                &to,
-                entries,
-                state,
-                self.options,
-                Traversal::Children(jobs),
-            ) {
+            let traversal = Traversal {
+                kind: WalkKind::Worker,
+                pending: jobs,
+            };
+            match link_entries(&from, &to, state, self.options, traversal) {
                 Ok(next) if next.mode != state.mode => {
                     let _ = self.fallback.set(next);
                     state = next;
