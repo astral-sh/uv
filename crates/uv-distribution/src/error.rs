@@ -349,6 +349,7 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
+            Self::Extract(_, uv_extract::Error::CachedFileMismatch { .. }) => false,
             Self::Extract(_, error) => !uv_extract::is_transport_error(error),
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
@@ -435,6 +436,17 @@ mod tests {
     use uv_distribution_filename::WheelFilename;
     use uv_platform_tags::{Arch, Os, Platform};
     use uv_python_types::PythonVariant;
+
+    #[test]
+    fn cached_file_mismatch_is_not_a_user_failure() {
+        let err = Error::Extract(
+            "demo-1.0-py3-none-any.whl".to_string(),
+            uv_extract::Error::CachedFileMismatch {
+                path: "demo/script".into(),
+            },
+        );
+        assert!(!err.is_user_failure());
+    }
 
     #[test]
     fn built_wheel_error_formats_freethreaded_python() {
