@@ -23,6 +23,9 @@ use super::{
 };
 use crate::archive_path::SanitizedArchivePath;
 
+#[cfg(test)]
+mod directory_tests;
+
 /// The reader and scratch space reused across ZIP entries in one Rayon job.
 struct ExtractionJob {
     archive: ZipFileReader<AllowStdIo<CloneableSeekableReader>>,
@@ -237,21 +240,6 @@ fn create_directory_once(
         directories.insert(path.to_path_buf());
     }
 
-    Ok(())
-}
-
-#[test]
-fn retry_directory_creation_after_failure() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("pkg");
-    let directories = Mutex::new(FxHashSet::default());
-
-    fs_err::write(&path, b"file")?;
-    assert!(create_directory_once(&directories, &path).is_err());
-    fs_err::remove_file(&path)?;
-
-    create_directory_once(&directories, &path)?;
-    assert!(path.is_dir());
     Ok(())
 }
 
