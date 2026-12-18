@@ -40,9 +40,14 @@ enum ExtractedFiles {
 impl WheelExtractor {
     /// Create a temporary directory under the cache root for extracting a wheel.
     pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
+        Self::new_in(cache.root(), content_addressed.then(|| cache.archive_files()))
+    }
+
+    /// Create an extractor from cache paths moved into a blocking task.
+    pub(crate) fn new_in(root: &Path, objects: Option<ArchiveFiles>) -> io::Result<Self> {
         Ok(Self {
-            temp_dir: tempfile::tempdir_in(cache.root())?,
-            objects: content_addressed.then(|| cache.archive_files()),
+            temp_dir: tempfile::tempdir_in(root)?,
+            objects,
         })
     }
 
@@ -57,9 +62,14 @@ impl WheelExtractor {
         R: AsyncRead + Unpin,
     {
         if let Some(objects) = self.objects {
+            // The streaming worker owns its lookup until it finishes reading the wheel.
+            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if objects.root().is_dir() {
+                Some(Box::new(move |file| shared_file_path(&objects, file)))
+            } else {
+                None
+            };
             let (temp_dir, files, tree) =
-                uv_extract::stream::unzip_and_hash(reader, self.temp_dir, file_lookup(objects))
-                    .await?;
+                uv_extract::stream::unzip_and_hash(reader, self.temp_dir, lookup).await?;
             Ok(ExtractedWheel {
                 temp_dir,
                 files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
@@ -79,10 +89,12 @@ impl WheelExtractor {
         reader: fs_err::File,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
         let files = if let Some(objects) = self.objects {
+            // Skip per-file lookups when the cache has no file store yet.
+            let lookup = |file: &HashedFile| shared_file_path(&objects, file);
             let (files, tree) = uv_extract::unzip_and_hash(
                 reader,
                 self.temp_dir.path(),
-                file_lookup(objects).as_deref(),
+                objects.root().is_dir().then_some(&lookup),
             )?;
             ExtractedFiles::Hashed(HashedWheel { files, tree })
         } else {
@@ -94,14 +106,6 @@ impl WheelExtractor {
             files,
         })
     }
-}
-
-/// Skip per-file lookups when the cache has no file store yet.
-fn file_lookup(objects: ArchiveFiles) -> Option<Box<uv_extract::FileLookup<'static>>> {
-    if !objects.root().is_dir() {
-        return None;
-    }
-    Some(Box::new(move |file| shared_file_path(&objects, file)))
 }
 
 impl ExtractedWheel {

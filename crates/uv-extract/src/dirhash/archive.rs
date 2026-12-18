@@ -164,7 +164,9 @@ impl HashedFile {
             });
         }
         fs_err::remove_file(&path).map_err(Error::Io)?;
-        write_new(&path, buffer).map_err(Error::Io)?;
+        create_new_file(&path, &self.path)?
+            .write_all(buffer)
+            .map_err(Error::Io)?;
         self.linked = false;
         Ok(())
     }
@@ -315,12 +317,9 @@ impl<'a> BufferedEntry<'a> {
         {
             file.linked = true;
         } else {
-            write_new(destination, self.bytes).map_err(|err| match err.kind() {
-                io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
-                    path: file.path.to_path_buf(),
-                },
-                _ => Error::Io(err),
-            })?;
+            create_new_file(destination, &file.path)?
+                .write_all(self.bytes)
+                .map_err(Error::Io)?;
             #[cfg(unix)]
             if executable {
                 make_executable(destination)?;
@@ -346,12 +345,21 @@ pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
         .map_err(Error::Io)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Distinct archive paths can refer to the same file on disk. Never overwrite it.
+pub(crate) fn create_new_file(
+    path: &Path,
+    relpath: &SanitizedArchivePath,
+) -> Result<fs_err::File, Error> {
     fs_err::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?
-        .write_all(bytes)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
+                path: relpath.to_path_buf(),
+            },
+            _ => Error::Io(err),
+        })
 }
 
 /// Build the shared directory hash tree from extracted file and directory entries.

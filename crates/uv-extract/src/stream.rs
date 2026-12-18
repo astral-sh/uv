@@ -730,20 +730,11 @@ async fn write_entry(
     skip_validation: bool,
     copy_buffer: &mut Vec<u8>,
 ) -> Result<(u64, Option<blake3::Hash>), Error> {
-    let file = match fs_err::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+    let file = match crate::dirhash::create_new_file(path, relpath) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // Distinct paths can alias on disk. Even if the bytes match, the entries
-            // can disagree on the executable bit, so we can't safely cache both.
-            if hash_contents {
-                return Err(Error::DuplicateOutputPath {
-                    path: relpath.to_path_buf(),
-                });
-            }
+        // Only unhashed extraction accepts duplicates. Even when their bytes match,
+        // two entries may disagree on the executable bit.
+        Err(Error::DuplicateOutputPath { .. }) if !hash_contents => {
             debug!(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
@@ -761,7 +752,7 @@ async fn write_entry(
             }
             return Ok((bytes.len() as u64, None));
         }
-        Err(err) => return Err(Error::Io(err)),
+        Err(err) => return Err(err),
     };
 
     let file = AllowStdIo::new(file).compat_write();
