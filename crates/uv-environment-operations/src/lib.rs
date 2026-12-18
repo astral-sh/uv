@@ -57,8 +57,8 @@ use uv_python_discovery::EnvironmentIncompatibilityError;
 use uv_python_discovery::EnvironmentKind;
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::PythonDownloadReporter;
-use uv_python_discovery::ScriptInterpreter;
 use uv_python_discovery::check_environment_compatibility;
+use uv_python_discovery::{ScriptEnvironmentRoot, ScriptInterpreter};
 use uv_resolve_operations::locked_requirements::{LockedRequirements, read_lock_requirements};
 use uv_resolve_operations::loggers::ResolveLogger;
 use uv_settings::{InstallerSettingsRef, ResolverInstallerSettings, ResolverSettings};
@@ -1289,18 +1289,13 @@ impl ScriptEnvironment {
             ScriptInterpreter::Interpreter(requested) => {
                 let upgrade_policy = UpgradePolicy::from_request(requested.request());
                 let interpreter = requested.into_interpreter();
-                let root =
-                    PythonEnvironmentPath::new(ScriptInterpreter::root(script, active, cache))?;
+                let ScriptEnvironmentRoot {
+                    path: root,
+                    is_cache_entry,
+                } = ScriptInterpreter::root(script, active, cache)?;
 
                 // The derived cache entry is owned by uv and can be repaired, but an active
                 // destination may contain user data.
-                let is_cache_entry = match active {
-                    ActiveEnvironment::Ignore | ActiveEnvironment::Warn => true,
-                    ActiveEnvironment::Prefer => {
-                        root.as_ref()
-                            == ScriptInterpreter::root(script, ActiveEnvironment::Ignore, cache)
-                    }
-                };
                 let replace_environment = is_cache_entry || uv_fs::is_virtualenv_base(&root);
                 if !replace_environment {
                     match fs_err::read_dir(root.as_ref()) {

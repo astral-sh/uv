@@ -9870,6 +9870,50 @@ fn sync_active_script_environment_path_symlink_parent() -> Result<()> {
     Ok(())
 }
 
+/// Without an active environment, `--active` still selects the uv-owned script cache.
+#[test]
+#[cfg(unix)]
+fn sync_active_script_cache_repair_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]).with_cache_dir("link/../cache");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.temp_dir.child("script.py").write_str(indoc! { r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        "#
+    })?;
+    context
+        .sync()
+        .args(["--active", "--script", "script.py"])
+        .env_remove(EnvVars::VIRTUAL_ENV)
+        .assert()
+        .success();
+    let config = context
+        .cache_files(CacheBucket::Environments)?
+        .into_iter()
+        .find(|path| path.ends_with("pyvenv.cfg"))
+        .expect("script environment");
+    let root = config.parent().expect("environment directory");
+    fs_err::remove_dir_all(root)?;
+    fs_err::create_dir(root)?;
+    fs_err::write(root.join("stale"), "")?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .args(["--active", "--script", "script.py"])
+        .env_remove(EnvVars::VIRTUAL_ENV), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Replacing script environment at: other/cache/environments-[VERSION]/script-[HASH]
+    Resolved in [TIME]
+    Checked in [TIME]
+    ");
+    assert!(config.is_file());
+    assert_path_missing(root.join("stale"));
+    Ok(())
+}
+
 #[test]
 fn sync_active_script_environment_non_virtualenv() -> Result<()> {
     let context = uv_test::test_context!("3.12");
