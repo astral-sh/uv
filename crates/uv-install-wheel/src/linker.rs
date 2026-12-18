@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -16,6 +16,7 @@ use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
 use crate::Error;
+use crate::archive::{ArchiveMetadata, is_payload_path};
 use crate::wheel::ValidatedWheel;
 
 pub use uv_fs::link::LinkMode;
@@ -30,8 +31,6 @@ pub struct InstallState {
     locks: CopyLocks,
     /// Track installed paths only when module conflict detection is enabled.
     site_packages_paths: Option<Mutex<InstalledPaths>>,
-    /// Cached lists of executable and native library paths, keyed by archive ID.
-    wheel_binaries: Option<PathBuf>,
 }
 
 impl InstallState {
@@ -42,15 +41,7 @@ impl InstallState {
             site_packages_paths: preview
                 .is_enabled(PreviewFeature::DetectModuleConflicts)
                 .then(Mutex::default),
-            wheel_binaries: None,
         }
-    }
-
-    /// Set the directory containing the binary paths for each cached wheel.
-    #[must_use]
-    pub fn with_wheel_binaries(mut self, directory: PathBuf) -> Self {
-        self.wheel_binaries = Some(directory);
-        self
     }
 
     /// Get the underlying copy locks for use with [`uv_fs::link::link_dir`] functions.
@@ -276,11 +267,8 @@ pub(crate) fn link_wheel_files(
     if used_link_mode == LinkMode::Clone {
         // On macOS, clonefile can clone a whole directory in one call. Use the paths
         // recorded at extraction time so we don't have to walk the cloned tree.
-        if link_mode.is_none()
-            && let Some(directory) = &state.wheel_binaries
-            && let Some(id) = wheel.file_name()
-        {
-            hardlink_binary_files(wheel, site_packages, &directory.join(id))?;
+        if link_mode.is_none() {
+            hardlink_binary_files(wheel, site_packages)?;
         }
 
         // The directory mtime is not updated when cloning and the mtime is
@@ -296,24 +284,31 @@ pub(crate) fn link_wheel_files(
 }
 
 /// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(wheel: &Path, site_packages: &Path, manifest: &Path) -> io::Result<()> {
-    // Wheels without binaries and older cache entries have no manifest.
-    let Ok(bytes) = fs::read(manifest) else {
-        return Ok(());
-    };
-    let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) else {
-        debug!(
-            "Ignoring invalid wheel binary paths in `{}`",
-            manifest.display()
-        );
-        return Ok(());
+fn hardlink_binary_files(wheel: &Path, site_packages: &Path) -> io::Result<()> {
+    let metadata = match ArchiveMetadata::read(wheel) {
+        Ok(metadata) => metadata,
+        // Older cache entries and wheels without binaries have no metadata file.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            debug!(
+                "Ignoring unreadable archive metadata for `{}`: {err}",
+                wheel.display()
+            );
+            return Ok(());
+        }
     };
 
-    for relative in paths {
-        if !is_payload_path(&relative) {
+    // Shared libraries can also have the executable bit set.
+    for relative in metadata
+        .executables
+        .iter()
+        .chain(&metadata.shared_libraries)
+        .unique()
+    {
+        if !is_payload_path(relative) {
             continue;
         }
-        let source = wheel.join(&relative);
+        let source = wheel.join(relative);
         if !try_hardlink_atomic(&source, &site_packages.join(relative))? {
             debug!(
                 "Could not hardlink `{}`, keeping the clone",
@@ -322,47 +317,6 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, manifest: &Path) ->
         }
     }
     Ok(())
-}
-
-/// Whether to record this extracted file for hardlinking after a directory clone.
-pub fn is_wheel_binary(path: &Path, executable: bool) -> bool {
-    (executable || is_shared_library(path)) && is_payload_path(path)
-}
-
-/// Only link relative paths within the wheel, keeping installer metadata private.
-fn is_payload_path(path: &Path) -> bool {
-    path.file_name().is_some()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-        && !path.ancestors().skip(1).any(|parent| {
-            parent
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
-        })
-}
-
-/// Recognize native libraries, including versioned Unix shared objects like `libfoo.so.1`.
-fn is_shared_library(mut path: &Path) -> bool {
-    if path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("dylib")
-            || extension.eq_ignore_ascii_case("dll")
-            || extension.eq_ignore_ascii_case("pyd")
-    }) {
-        return true;
-    }
-
-    // Strip only numeric version components so that e.g. `lib.so.txt` stays private.
-    while let (Some(stem), Some(extension)) = (path.file_stem(), path.extension()) {
-        if extension.eq_ignore_ascii_case("so") {
-            return true;
-        }
-        if extension.is_empty() || !extension.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-            break;
-        }
-        path = Path::new(stem);
-    }
-    false
 }
 
 /// Update the mtime of the site-packages directory to the current time.
@@ -386,7 +340,7 @@ fn update_site_packages_mtime(site_packages: &Path) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use anyhow::Result;
     use assert_fs::prelude::*;
@@ -394,17 +348,9 @@ mod tests {
     use uv_fs::is_same_file_allow_missing;
     use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 
-    use super::{hardlink_binary_files, is_wheel_binary};
+    use crate::ArchiveMetadata;
 
-    #[test]
-    fn wheel_binary_paths() {
-        let binary = |path: &str| is_wheel_binary(Path::new(path), false);
-        assert!(binary("pkg/native.so.1.2"));
-        assert!(!binary("pkg/native.so.txt"));
-        assert!(!binary("pkg/nested.DIST-INFO/ignored.so"));
-        assert!(!binary("../escape.so"));
-        assert!(!binary("/escape.so"));
-    }
+    use super::hardlink_binary_files;
 
     /// Only listed payloads should share inodes, even if other files look like binaries.
     #[test]
@@ -413,9 +359,11 @@ mod tests {
         let wheel = temp.child("wheel");
         let installed = temp.child("site-packages");
         let library = "pkg/native.so.1.2";
+        let executable = "pkg/tool";
         let unlisted = "pkg/unlisted.so";
         let metadata = "pkg-1.DIST-INFO/ignored.so";
         wheel.child(library).touch()?;
+        wheel.child(executable).touch()?;
         wheel.child(unlisted).touch()?;
         wheel.child(metadata).touch()?;
 
@@ -427,14 +375,20 @@ mod tests {
         )?;
         let shared =
             |path: &str| is_same_file_allow_missing(&wheel.join(path), &installed.join(path));
-        // Older cache entries have no manifest.
-        let manifest = temp.child("manifest");
-        hardlink_binary_files(wheel.path(), installed.path(), manifest.path())?;
+        hardlink_binary_files(wheel.path(), installed.path())?;
         assert_eq!(shared(library), Some(false));
 
-        manifest.write_binary(&serde_json::to_vec(&[library, metadata])?)?;
-        hardlink_binary_files(wheel.path(), installed.path(), manifest.path())?;
+        let paths = ArchiveMetadata {
+            executables: vec![PathBuf::from(executable), PathBuf::from(library)],
+            shared_libraries: vec![PathBuf::from(library), PathBuf::from(metadata)],
+        };
+        fs_err::write(
+            wheel.with_added_extension("metadata"),
+            rmp_serde::to_vec_named(&paths)?,
+        )?;
+        hardlink_binary_files(wheel.path(), installed.path())?;
         assert_eq!(shared(library), Some(true));
+        assert_eq!(shared(executable), Some(true));
         assert_eq!(shared(unlisted), Some(false));
         assert_eq!(shared(metadata), Some(false));
         Ok(())

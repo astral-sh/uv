@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use uv_cache::CacheBucket;
 #[cfg(unix)]
 use uv_fs::create_symlink;
+use uv_install_wheel::ArchiveMetadata;
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 use uv_test::package_server::PackageServer;
@@ -611,13 +612,12 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
-const BINARY_PATHS: [&str; 8] = [
+const SHARED_LIBRARIES: [&str; 7] = [
     "binary_payload/native.DLL",
     "binary_payload/native.dylib",
     "binary_payload/native.pyd",
     "binary_payload/native.so",
     "binary_payload/plain.so",
-    "binary_payload/tool",
     "binary_payload/versioned.so.1",
     "binary_payload/versioned.so.1.2",
 ];
@@ -631,7 +631,8 @@ fn binary_payloads_skip_pure_python_wheels() -> Result<()> {
     let path = context.temp_dir.child(filename);
     path.write_binary(&wheel)?;
     context.pip_install().arg(path.path()).assert().success();
-    assert!(!context.cache_bucket(CacheBucket::WheelBinaries).exists());
+    let archive = cached_archive(&context)?;
+    assert!(!archive.with_added_extension("metadata").exists());
     Ok(())
 }
 
@@ -652,10 +653,7 @@ fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> 
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
-    assert_eq!(
-        cached_binary_paths(&context)?,
-        BINARY_PATHS.map(PathBuf::from)
-    );
+    assert_archive_metadata(&context)?;
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -691,10 +689,7 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
-    assert_eq!(
-        cached_binary_paths(&context)?,
-        BINARY_PATHS.map(PathBuf::from)
-    );
+    assert_archive_metadata(&context)?;
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -880,11 +875,7 @@ fn skip_archive_missing_record() -> Result<()> {
     ");
 
     context.reset_venv();
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let record = "binary_payload-0.1.0.dist-info/RECORD";
     fs_err::remove_file(archive.join(record))?;
 
@@ -907,7 +898,10 @@ fn skip_archive_missing_record() -> Result<()> {
             .is_file()
     );
     assert!(!archive.join(record).exists());
-    assert_eq!(context.cache_files(CacheBucket::WheelBinaries)?.len(), 2);
+    let replacement = uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?
+        .find(|path| path != &archive)
+        .context("missing replacement archive")?;
+    assert!(replacement.with_added_extension("metadata").is_file());
     Ok(())
 }
 
@@ -977,10 +971,10 @@ fn binary_payloads_default_on_cow_fs() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
     context.pip_install().arg(&wheel).assert().success();
 
-    assert_eq!(
-        hardlinked_payload_files(&context)?,
-        BINARY_PATHS.map(PathBuf::from)
-    );
+    let mut expected = Vec::from(SHARED_LIBRARIES.map(PathBuf::from));
+    expected.push(PathBuf::from("binary_payload/tool"));
+    expected.sort();
+    assert_eq!(hardlinked_payload_files(&context)?, expected);
     Ok(())
 }
 
@@ -1050,11 +1044,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
 
     assert!(hardlinked_payload_files(&context)?.is_empty());
     let objects = context.cache_files(CacheBucket::Files)?;
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let archive_binary = archive.join("binary_payload/native.so");
     let object = objects
         .iter()
@@ -1068,10 +1058,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     No unused entries found
     ");
     assert!(object.exists());
-    assert_eq!(
-        cached_binary_paths(&context)?,
-        BINARY_PATHS.map(PathBuf::from)
-    );
+    assert_archive_metadata(&context)?;
 
     // The archive remains complete even if its file-store entry is removed.
     fs_err::remove_file(object)?;
@@ -1103,7 +1090,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     Removed [N] files ([SIZE])
     ");
     assert!(!archive.exists());
-    assert!(context.cache_files(CacheBucket::WheelBinaries)?.is_empty());
+    assert!(!archive.with_added_extension("metadata").exists());
     assert_eq!(
         context.cache_files(CacheBucket::Files)?,
         vec![object.clone()]
@@ -1177,28 +1164,34 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     Ok(())
 }
 
-fn cached_binary_paths(context: &TestContext) -> Result<Vec<PathBuf>> {
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+fn cached_archive(context: &TestContext) -> Result<PathBuf> {
+    uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?
         .next()
-        .transpose()?
-        .context("missing cached archive")?;
-    let manifest = context
-        .cache_bucket(CacheBucket::WheelBinaries)
-        .join(archive.file_name());
-    let mut paths: Vec<PathBuf> = serde_json::from_slice(&context.read_bytes(manifest))?;
-    paths.sort();
-    Ok(paths)
+        .context("missing cached archive")
+}
+
+fn assert_archive_metadata(context: &TestContext) -> Result<()> {
+    let mut metadata = ArchiveMetadata::read(&cached_archive(context)?)?;
+    metadata.executables.sort();
+    metadata.shared_libraries.sort();
+    assert_eq!(
+        metadata.executables,
+        ["binary_payload/native.so", "binary_payload/tool"].map(PathBuf::from)
+    );
+    assert_eq!(
+        metadata.shared_libraries,
+        SHARED_LIBRARIES.map(PathBuf::from)
+    );
+    Ok(())
 }
 
 fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let mut linked = Vec::new();
     for cached in context.cache_files(CacheBucket::Archive)? {
-        let relative = cached.strip_prefix(&archive)?;
+        let Ok(relative) = cached.strip_prefix(&archive) else {
+            continue;
+        };
         let installed = context.site_packages().join(relative);
         assert!(
             fs_err::symlink_metadata(&installed)?.is_file(),
@@ -1213,14 +1206,11 @@ fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
 }
 
 fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {
-    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
-        .next()
-        .transpose()?
-        .context("missing cached archive")?
-        .path();
+    let archive = cached_archive(&context)?;
     let private_files = context
         .cache_files(CacheBucket::Archive)?
         .into_iter()
+        .filter(|path| path.starts_with(&archive))
         .filter(|path| {
             !objects
                 .iter()

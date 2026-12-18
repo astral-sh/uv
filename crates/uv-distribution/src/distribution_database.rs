@@ -1601,25 +1601,22 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Ok(id)
     }
 
-    /// Persist the wheel and store its binary paths outside the installable tree.
+    /// Persist the wheel and store its metadata beside the extracted directory.
     async fn persist_extracted_wheel(
         &self,
         extracted: ExtractedWheel,
         target: &Path,
     ) -> Result<ArchiveId, Error> {
-        let binaries = extracted.binary_paths();
+        let metadata = extracted.archive_metadata();
         let id = self.persist_wheel_archive(extracted, target).await?;
-        if !binaries.is_empty() {
-            let directory = self
-                .build_context
-                .cache()
-                .bucket(CacheBucket::WheelBinaries);
-            fs_err::create_dir_all(&directory).map_err(Error::CacheWrite)?;
-            let bytes =
-                serde_json::to_vec(&binaries).map_err(|err| Error::CacheWrite(err.into()))?;
-            write_atomic(directory.join(&id), bytes)
-                .await
-                .map_err(Error::CacheWrite)?;
+        if !metadata.is_empty() {
+            let archive = self.build_context.cache().archive(&id);
+            write_atomic(
+                archive.with_added_extension("metadata"),
+                rmp_serde::to_vec_named(&metadata)?,
+            )
+            .await
+            .map_err(Error::CacheWrite)?;
         }
         Ok(id)
     }

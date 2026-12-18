@@ -1,6 +1,6 @@
 use std::fmt::Display;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use either::Either;
 use tempfile::TempDir;
@@ -8,7 +8,7 @@ use tokio::io::AsyncRead;
 
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
-use uv_install_wheel::{is_wheel_binary, validate_and_heal_record};
+use uv_install_wheel::{ArchiveMetadata, validate_and_heal_record};
 
 use crate::Error;
 
@@ -92,7 +92,7 @@ impl WheelExtractor {
 
 impl ExtractedWheel {
     /// Collect paths from the ZIP entries while we still have their executable bits.
-    pub(crate) fn binary_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn archive_metadata(&self) -> ArchiveMetadata {
         let files = match &self.files {
             ExtractedFiles::Unhashed(files) => {
                 Either::Left(files.iter().map(|file| (file.path(), file.is_executable())))
@@ -104,10 +104,7 @@ impl ExtractedWheel {
                     .map(|file| (file.path(), file.is_executable())),
             ),
         };
-        files
-            .filter(|&(path, executable)| is_wheel_binary(path, executable))
-            .map(|(path, _)| path.to_path_buf())
-            .collect()
+        ArchiveMetadata::from_files(files)
     }
 
     /// Return the temporary directory and optional content hashes for persistence.
