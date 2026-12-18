@@ -21,6 +21,7 @@ use crate::prioritized_distribution::{
 use crate::pubgrub::Range;
 use crate::resolution_mode::ResolutionStrategy;
 use crate::version_map::{VersionMap, VersionMapDistHandle};
+use crate::yanks::AllowedYanks;
 use crate::{Exclusions, Manifest, Options, ResolverEnvironment};
 
 #[derive(Debug, Clone)]
@@ -28,6 +29,7 @@ pub(crate) struct CandidateSelector {
     recorder: Option<ResolutionRecorder>,
     resolution_strategy: ResolutionStrategy,
     prerelease_strategy: PrereleaseStrategy,
+    allowed_yanks: AllowedYanks,
     index_strategy: IndexStrategy,
 }
 
@@ -52,6 +54,7 @@ impl CandidateSelector {
                 env,
                 options.dependency_mode,
             ),
+            allowed_yanks: AllowedYanks::from_manifest(manifest, env, options.dependency_mode),
             index_strategy: options.index_strategy,
         }
     }
@@ -241,7 +244,7 @@ impl CandidateSelector {
             }
         };
 
-        Self::get_preferred_from_iter(
+        self.get_preferred_from_iter(
             preferences,
             package_name,
             range,
@@ -249,12 +252,14 @@ impl CandidateSelector {
             installed_packages,
             reinstall,
             prerelease_selection,
+            env,
             tags,
         )
     }
 
     /// Return the first preference that satisfies the current range and is allowed.
     fn get_preferred_from_iter<'a, InstalledPackages: InstalledPackagesProvider>(
+        &'a self,
         preferences: impl Iterator<Item = (&'a Version, PreferenceSource)>,
         package_name: &'a PackageName,
         range: &Range<Version>,
@@ -262,11 +267,25 @@ impl CandidateSelector {
         installed_packages: &'a InstalledPackages,
         reinstall: bool,
         prerelease_selection: PrereleaseSelection,
+        env: &ResolverEnvironment,
         tags: Option<&Tags>,
     ) -> Option<Candidate<'a>> {
         for (version, source) in preferences {
             // Respect the version range for this requirement.
             if !range.contains(version) {
+                continue;
+            }
+
+            // Do not reuse a yanked version from a sibling fork or inactive lockfile entry unless
+            // this fork itself allows that yank.
+            if version_maps
+                .iter()
+                .find_map(|version_map| version_map.get(version))
+                .is_some_and(|dist| dist.incompatible_yank().is_some())
+                && !self
+                    .allowed_yanks
+                    .contains_in_env(package_name, version, env)
+            {
                 continue;
             }
 
@@ -523,7 +542,7 @@ impl CandidateSelector {
 
         if self.index_strategy == IndexStrategy::UnsafeBestMatch {
             if highest {
-                Self::select_candidate(
+                self.select_candidate(
                     version_maps
                         .iter()
                         .enumerate()
@@ -547,9 +566,10 @@ impl CandidateSelector {
                     range,
                     prerelease_candidates,
                     highest,
+                    env,
                 )
             } else {
-                Self::select_candidate(
+                self.select_candidate(
                     version_maps
                         .iter()
                         .enumerate()
@@ -572,27 +592,30 @@ impl CandidateSelector {
                     range,
                     prerelease_candidates,
                     highest,
+                    env,
                 )
             }
         } else {
             if highest {
                 version_maps.iter().find_map(|version_map| {
-                    Self::select_candidate(
+                    self.select_candidate(
                         version_map.iter_included(range).rev(),
                         package_name,
                         range,
                         prerelease_candidates,
                         highest,
+                        env,
                     )
                 })
             } else {
                 version_maps.iter().find_map(|version_map| {
-                    Self::select_candidate(
+                    self.select_candidate(
                         version_map.iter_included(range),
                         package_name,
                         range,
                         prerelease_candidates,
                         highest,
+                        env,
                     )
                 })
             }
@@ -625,11 +648,13 @@ impl CandidateSelector {
     /// `versions` must be ordered from highest to lowest when `highest` is `true`, and from lowest
     /// to highest otherwise.
     fn select_candidate<'a>(
+        &'a self,
         versions: impl Iterator<Item = (&'a Version, VersionMapDistHandle<'a>)>,
         package_name: &'a PackageName,
         range: &Range<Version>,
         prerelease_candidates: PrereleaseCandidates,
         highest: bool,
+        env: &ResolverEnvironment,
     ) -> Option<Candidate<'a>> {
         let segments = range.iter();
         let segments = if highest {
@@ -674,7 +699,23 @@ impl CandidateSelector {
                 trace!(
                     "Found candidate for package {package_name} with range {range} after {steps} steps: {version} version"
                 );
-                Candidate::new(package_name, version, dist, VersionChoiceKind::Compatible)
+                if let Some(incompatible_dist) = dist.incompatible_yank().filter(|_| {
+                    !self
+                        .allowed_yanks
+                        .contains_in_env(package_name, version, env)
+                }) {
+                    Candidate {
+                        name: package_name,
+                        version,
+                        dist: CandidateDist::Incompatible {
+                            incompatible_dist,
+                            prioritized_dist: dist,
+                        },
+                        choice_kind: VersionChoiceKind::Compatible,
+                    }
+                } else {
+                    Candidate::new(package_name, version, dist, VersionChoiceKind::Compatible)
+                }
             };
 
             // If candidate is not compatible due to exclude newer, continue searching.
