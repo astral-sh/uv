@@ -76,7 +76,7 @@ impl RequestedPackages {
 
 pub struct Installer<'a> {
     venv: &'a PythonEnvironment,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     cache: Option<&'a Cache>,
     reporter: Option<Arc<dyn Reporter>>,
     /// The name of the [`Installer`].
@@ -90,7 +90,7 @@ impl<'a> Installer<'a> {
     pub fn new(venv: &'a PythonEnvironment, preview: Preview) -> Self {
         Self {
             venv,
-            link_mode: LinkMode::default(),
+            link_mode: None,
             cache: None,
             reporter: None,
             name: Some("uv".to_string()),
@@ -98,9 +98,9 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Set the [`LinkMode`][`uv_install_wheel::LinkMode`] to use for this installer.
+    /// Set the [`LinkMode`], or let the wheel installer choose if unset.
     #[must_use]
-    pub fn with_link_mode(self, link_mode: LinkMode) -> Self {
+    pub fn with_link_mode(self, link_mode: Option<LinkMode>) -> Self {
         Self { link_mode, ..self }
     }
 
@@ -147,10 +147,10 @@ impl<'a> Installer<'a> {
             preview,
         } = self;
 
-        if cache.is_some_and(Cache::is_temporary) {
-            if link_mode.is_symlink() {
-                return Err(InstallError::SymlinkWithoutCache);
-            }
+        if cache.is_some_and(Cache::is_temporary)
+            && link_mode.as_ref().is_some_and(LinkMode::is_symlink)
+        {
+            return Err(InstallError::SymlinkWithoutCache);
         }
 
         let (tx, rx) = oneshot::channel();
@@ -185,10 +185,10 @@ impl<'a> Installer<'a> {
         wheels: Vec<CachedDist>,
         requested: &RequestedPackages,
     ) -> Result<Vec<CachedDist>, InstallError> {
-        if self.cache.is_some_and(Cache::is_temporary) {
-            if self.link_mode.is_symlink() {
-                return Err(InstallError::SymlinkWithoutCache);
-            }
+        if self.cache.is_some_and(Cache::is_temporary)
+            && self.link_mode.as_ref().is_some_and(LinkMode::is_symlink)
+        {
+            return Err(InstallError::SymlinkWithoutCache);
         }
 
         install(
@@ -211,7 +211,7 @@ fn install(
     requested: &RequestedPackages,
     layout: &Layout,
     installer_name: Option<&str>,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     reporter: Option<&Arc<dyn Reporter>>,
     relocatable: bool,
     preview: Preview,

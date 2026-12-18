@@ -64,7 +64,7 @@ pub async fn pip_sync(
     extras: &ExtrasSpecification,
     groups: &GroupsSpecification,
     reinstall: Reinstall,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     compile_bytecode: CompileBytecodeRequest,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,
