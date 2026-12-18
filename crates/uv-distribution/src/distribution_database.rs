@@ -1569,11 +1569,12 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         target: &Path,
         dist: DistRef<'_>,
     ) -> Result<ArchiveId, Error> {
-        let extractor =
-            WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
-                .map_err(Error::CacheWrite)?;
+        let cache = self.build_context.cache();
+        let root = cache.root().to_owned();
+        let objects = self.content_addressed_cache.then(|| cache.archive_files());
         let path = path.to_owned();
         let mut extracted = tokio::task::spawn_blocking(move || {
+            let extractor = WheelExtractor::new_in(&root, objects).map_err(Error::CacheWrite)?;
             let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
             extractor
                 .extract_seekable(reader)

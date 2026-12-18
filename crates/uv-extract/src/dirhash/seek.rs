@@ -281,14 +281,10 @@ fn extract_file_entry(
     }
 
     let outfile = if job.hash_contents {
-        fs_err::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        super::archive::create_new_file(path, &enclosed_name)?
     } else {
-        fs_err::File::create(path)
-    }
-    .map_err(Error::Io)?;
+        fs_err::File::create(path).map_err(Error::Io)?
+    };
     let writer = buffered_file_writer(outfile, size);
 
     // Keep the hashing state out of ordinary extraction, and pin both futures here to avoid
@@ -458,6 +454,27 @@ mod tests {
                 fs_err::read(source.join(file.path()))?
             );
         }
+        Ok(())
+    }
+
+    /// Pre-create the destination to simulate an alias that passed the path checks.
+    #[test_case::test_case(1024; "buffered")]
+    #[test_case::test_case(crate::dirhash::HASH_BUFFER_SIZE; "direct")]
+    fn reject_existing_output(size: usize) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wheel = dir.path().join("wheel.zip");
+        let mut writer = ZipFileWriter::new(Vec::new());
+        let entry = ZipEntryBuilder::new("module.py".into(), Compression::Stored);
+        block_on(writer.write_entry_whole(entry, &vec![0; size]))?;
+        fs_err::write(&wheel, block_on(writer.close())?)?;
+
+        let existing = dir.path().join("module.py");
+        fs_err::write(&existing, b"original")?;
+        let result = unzip_and_hash(fs_err::File::open(&wheel)?, dir.path(), Some(&|_| None));
+        assert!(
+            matches!(result, Err(Error::DuplicateOutputPath { path }) if path == Path::new("module.py"))
+        );
+        assert_eq!(fs_err::read(existing)?, b"original");
         Ok(())
     }
 
