@@ -399,12 +399,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let wheel = dir.path().join("wheel.zip");
         let mut writer = ZipFileWriter::new(Vec::new());
-        for (name, bytes) in [
-            ("pkg/hit", b"shared".as_slice()),
-            ("pkg/miss", b"private".as_slice()),
-            ("pkg/large", &[0; 65536]),
+        for (name, bytes, mode) in [
+            ("pkg/hit", b"shared".as_slice(), 0o644),
+            ("pkg/miss", b"private".as_slice(), 0o755),
+            ("pkg/large", &[0; 65536], 0o644),
         ] {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+            let entry =
+                ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
             block_on(writer.write_entry_whole(entry, bytes))?;
         }
         fs_err::write(&wheel, block_on(writer.close())?)?;
@@ -439,6 +440,9 @@ mod tests {
                 let src = fs_err::metadata(source.join(file.path()))?;
                 let dst = fs_err::metadata(target.join(file.path()))?;
                 assert_eq!((src.dev(), src.ino()) == (dst.dev(), dst.ino()), hit);
+                let executable = file.path() == Path::new("pkg/miss");
+                assert_eq!(file.is_executable(), executable);
+                assert_eq!(dst.mode() & 0o111, if executable { 0o111 } else { 0 });
             }
             assert_eq!(
                 fs_err::read(target.join(file.path()))?,
