@@ -311,17 +311,6 @@ impl IsBuildBackendError for Error {
 }
 
 impl Error {
-    /// Keep failures reading shared files separate from bad wheels and interrupted downloads.
-    pub(crate) fn wheel_extraction(filename: &WheelFilename, error: uv_extract::Error) -> Self {
-        match error {
-            uv_extract::Error::CachedFileRead(err) => Self::CacheRead(err),
-            uv_extract::Error::CachedFileMismatch { .. } => {
-                Self::CacheRead(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-            }
-            err => Self::Extract(filename.to_string(), err),
-        }
-    }
-
     /// Return whether this is an expected user-facing failure.
     pub fn is_user_failure(&self) -> bool {
         match self {
@@ -360,7 +349,9 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
-            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
+            Self::Extract(_, error) => {
+                !error.is_cached_file_error() && !uv_extract::is_transport_error(error)
+            }
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),
@@ -451,21 +442,18 @@ mod tests {
     fn cached_file_errors_are_not_download_or_user_failures() {
         use std::io::ErrorKind;
 
-        let filename = WheelFilename::from_str("demo-1.0-py3-none-any.whl").unwrap();
-        let mismatch = Error::wheel_extraction(
-            &filename,
+        for error in [
             uv_extract::Error::CachedFileMismatch {
                 path: "demo/script".into(),
             },
-        );
-        assert!(!mismatch.is_user_failure());
-        assert!(matches!(mismatch, Error::CacheRead(err) if err.kind() == ErrorKind::InvalidData));
-        for kind in [ErrorKind::PermissionDenied, ErrorKind::TimedOut] {
-            let read = uv_extract::Error::CachedFileRead(kind.into());
-            assert!(!read.is_http_streaming_failed());
-            let failure = Error::wheel_extraction(&filename, read);
+            uv_extract::Error::CachedFileRead(ErrorKind::PermissionDenied.into()),
+            uv_extract::Error::CachedFileRead(ErrorKind::TimedOut.into()),
+            uv_extract::Error::CachedFileRead(ErrorKind::InvalidData.into()),
+        ] {
+            assert!(!error.is_http_streaming_failed());
+            let failure = Error::Extract("demo-1.0-py3-none-any.whl".into(), error);
             assert!(!failure.is_user_failure());
-            assert!(matches!(failure, Error::CacheRead(err) if err.kind() == kind));
+            assert!(uv_client::retryable_on_request_failure(&failure).is_none());
         }
     }
 

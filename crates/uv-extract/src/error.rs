@@ -164,6 +164,14 @@ impl Error {
         )
     }
 
+    /// Whether extraction failed while reusing a local file from the wheel cache.
+    pub fn is_cached_file_error(&self) -> bool {
+        matches!(
+            self,
+            Self::CachedFileRead(_) | Self::CachedFileMismatch { .. }
+        )
+    }
+
     /// Whether a failed streaming extraction warrants downloading the wheel to disk.
     pub fn is_http_streaming_failed(&self) -> bool {
         if let Self::AsyncZip(async_zip::error::ZipError::UpstreamReadError(_)) = self {
@@ -178,10 +186,10 @@ impl Error {
 /// A truncated ZIP can produce an upstream read error even when the entire
 /// response arrived. Check the underlying cause before attributing it to the transfer.
 pub fn is_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    if matches!(
-        error.downcast_ref::<Error>(),
-        Some(Error::CachedFileRead(_))
-    ) {
+    if error
+        .downcast_ref::<Error>()
+        .is_some_and(Error::is_cached_file_error)
+    {
         return false;
     }
     if error.is::<reqwest::Error>() {
