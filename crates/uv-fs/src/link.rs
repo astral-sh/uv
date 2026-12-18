@@ -801,12 +801,19 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// Atomically replace `dst` with a hardlink to `src`. If the link cannot be created,
 /// leave `dst` intact and return `false` so the caller can choose a fallback.
 pub fn try_hardlink_atomic(src: &Path, dst: &Path) -> io::Result<bool> {
+    // Recovering from the link limit would expose a temporary file to concurrent readers
+    // of the source directory. Keep the existing destination instead.
+    try_hardlink_atomic_with(dst, |path| fs_err::hard_link(src, path))
+}
+
+fn try_hardlink_atomic_with(
+    dst: &Path,
+    hardlink: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
     let parent = dst
         .parent()
         .ok_or_else(|| io::Error::other("Missing link parent"))?;
-    let Ok(temp_file) =
-        tempfile::Builder::new().make_in(parent, |temp_path| try_hardlink_file(src, temp_path))
-    else {
+    let Ok(temp_file) = tempfile::Builder::new().make_in(parent, hardlink) else {
         return Ok(false);
     };
     // `persist` resets Windows file attributes, which are shared with the source.
@@ -820,7 +827,7 @@ fn atomic_hardlink_overwrite(
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
-    if try_hardlink_atomic(src, dst)? {
+    if try_hardlink_atomic_with(dst, |path| try_hardlink_file(src, path))? {
         Ok(state.mode_working())
     } else {
         debug!(

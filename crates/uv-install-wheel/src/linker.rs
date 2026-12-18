@@ -391,6 +391,7 @@ mod tests {
 
         let shared =
             |path: &str| is_same_file_allow_missing(&wheel.join(path), &installed.join(path));
+        assert!(fs_err::symlink_metadata(installed.join(library))?.is_file());
         assert_eq!(shared(library), Some(true));
         assert_eq!(shared(text), Some(false));
         assert_eq!(shared(metadata), Some(false));

@@ -1159,7 +1159,11 @@ fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
     for cached in context.cache_files(CacheBucket::Archive)? {
         let relative = cached.strip_prefix(&archive)?;
         let installed = context.site_packages().join(relative);
-        assert!(installed.is_file(), "missing {}", installed.display());
+        assert!(
+            fs_err::symlink_metadata(&installed)?.is_file(),
+            "expected a regular file at {}",
+            installed.display()
+        );
         if uv_fs::is_same_file_allow_missing(&cached, &installed) == Some(true) {
             linked.push(relative.to_path_buf());
         }
