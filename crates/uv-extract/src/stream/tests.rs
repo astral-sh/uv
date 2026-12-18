@@ -273,3 +273,31 @@ async fn stream_many_directories() -> anyhow::Result<()> {
     assert_eq!(fs_err::metadata(object)?.mode() & 0o111, 0);
     Ok(())
 }
+
+/// Fill the first batch by size and the next by file count. Every entry,
+/// including the one left over at EOF, must retain its own bytes.
+#[tokio::test]
+async fn reuse_batch_buffer() -> anyhow::Result<()> {
+    let size = crate::dirhash::HASH_BUFFER_SIZE - 1;
+    let first_buffered = super::batch::MIN_DIRECTORIES;
+    let overflow = first_buffered + super::batch::MAX_BYTES / size;
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let mut expected = Vec::new();
+    for i in 0..=overflow + super::batch::MAX_FILES {
+        let path = format!("pkg/dir{i}/file");
+        let mut data = i.to_string().into_bytes();
+        if (first_buffered..=overflow).contains(&i) {
+            data.resize(size, b'.');
+        }
+        let entry = ZipEntryBuilder::new(path.clone().into(), Compression::Stored);
+        writer.write_entry_whole(entry, &data).await?;
+        expected.push((path, data));
+    }
+    let bytes = writer.close().await?;
+    let (target, files, _) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    assert_eq!(files.len(), expected.len());
+    for (path, data) in expected {
+        assert_eq!(fs_err::read(target.path().join(&path))?, data, "{path}");
+    }
+    Ok(())
+}

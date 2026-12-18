@@ -15,8 +15,8 @@ use crate::{Error, FileLookup};
 pub(super) const MIN_DIRECTORIES: usize = 64;
 
 /// Bound both the metadata and the payload held by each download.
-const MAX_FILES: usize = 128;
-const MAX_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_FILES: usize = 128;
+pub(super) const MAX_BYTES: usize = 1024 * 1024;
 
 struct PendingFile {
     offset: u64,
