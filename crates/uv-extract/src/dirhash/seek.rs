@@ -18,8 +18,8 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
-    blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
+    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -99,7 +99,9 @@ fn unzip_inner(
                     Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
                 }
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
-                Ok(Some(ExtractedEntry::Hashed(_))) => unreachable!("hashing is disabled"),
+                Ok(Some(ExtractedEntry::Hashed(_))) => Some(Err(Error::Io(std::io::Error::other(
+                    "seekable ZIP entry was unexpectedly hashed",
+                )))),
                 Err(err) => Some(Err(err)),
             })
             .collect::<Result<_, Error>>()?;
@@ -115,7 +117,11 @@ fn unzip_inner(
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
-            ExtractedEntry::Unhashed(..) => unreachable!("hashing is enabled"),
+            ExtractedEntry::Unhashed(..) => {
+                return Err(Error::Io(std::io::Error::other(
+                    "seekable ZIP entry was not hashed",
+                )));
+            }
             ExtractedEntry::Hashed(file) => hashed_files.push(file),
             ExtractedEntry::Directory(path) => {
                 digest_directories.insert(path);
@@ -256,14 +262,16 @@ fn extract_file_entry(
         .unix_permissions()
         .is_some_and(|mode| mode & 0o111 != 0);
     let size = entry.uncompressed_size();
-    if let Some(lookup) = job.lookup.filter(|_| BufferedEntry::fits(size)) {
+    if let Some(lookup) = job.lookup
+        && let Some(size) = BufferedSize::new(size)
+    {
         let buffered = block_on(pin!(read_buffered_entry(
             job,
             file_number,
             &enclosed_name,
-            lookup,
+            size,
         )))?;
-        let file = buffered.extract(enclosed_name, path, executable)?;
+        let file = buffered.extract(enclosed_name, path, executable, Some(lookup))?;
         return Ok(ExtractedEntry::Hashed(file));
     }
 
@@ -328,10 +336,10 @@ async fn read_buffered_entry<'a>(
     job: &'a mut ExtractionJob<'_>,
     file_number: usize,
     relpath: &SanitizedArchivePath,
-    lookup: &'a FileLookup<'a>,
+    size: BufferedSize,
 ) -> Result<BufferedEntry<'a>, Error> {
     let mut reader = job.archive.reader_with_entry(file_number).await?;
-    BufferedEntry::read(&mut reader, relpath, &mut job.buffer, lookup).await
+    BufferedEntry::read(&mut reader, relpath, &mut job.buffer, size).await
 }
 
 /// Copy an entry without computing a content digest.
@@ -381,6 +389,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use async_zip::base::read::seek::ZipFileReader;
     use async_zip::base::write::ZipFileWriter;
     use async_zip::{Compression, ZipEntryBuilder};
     use futures::executor::block_on;
@@ -514,7 +523,10 @@ mod tests {
             let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
             block_on(writer.write_entry_whole(entry, b"payload"))?;
         }
-        fs_err::write(&wheel, block_on(writer.close())?)?;
+        let bytes = block_on(writer.close())?;
+        let archive = block_on(ZipFileReader::new(futures::io::Cursor::new(&bytes)))?;
+        assert!(!super::validate_output_paths(archive.file().entries())?);
+        fs_err::write(&wheel, &bytes)?;
 
         // Some filesystems reject the stream. Either way, no entry may be linked.
         let _ = unzip_and_hash(

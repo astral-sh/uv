@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     BoundedDownload, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -49,7 +49,7 @@ use uv_types::{BuildContext, BuildStack};
 use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
-use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shareable};
+use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shared_file_path};
 use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
@@ -1569,20 +1569,15 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         target: &Path,
         dist: DistRef<'_>,
     ) -> Result<ArchiveId, Error> {
-        let content_addressed_cache = self.content_addressed_cache;
-
-        let mut extracted = tokio::task::spawn_blocking({
-            let path = path.to_owned();
-            let cache = self.build_context.cache().clone();
-            move || -> Result<_, Error> {
-                // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(&cache, content_addressed_cache)
-                    .map_err(Error::CacheWrite)?;
-                let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
-                extractor
-                    .extract_seekable(reader)
-                    .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
-            }
+        let extractor =
+            WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                .map_err(Error::CacheWrite)?;
+        let path = path.to_owned();
+        let mut extracted = tokio::task::spawn_blocking(move || {
+            let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
+            extractor
+                .extract_seekable(reader)
+                .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
         })
         .await??;
 
@@ -1715,12 +1710,13 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
     initialize_rayon_once();
+    let objects = cache.archive_files();
     let targets = files
         .par_iter()
-        .filter(|file| !file.is_linked() && shareable(file))
-        .map(|file| {
-            let id = ArchiveFileId::from_digest(&file.object_digest_hex());
-            (archive.join(file.path()), cache.archive_file(&id))
+        .filter(|file| !file.is_linked())
+        .filter_map(|file| {
+            let target = shared_file_path(&objects, file)?;
+            Some((archive.join(file.path()), target))
         })
         .collect::<Vec<_>>();
 
@@ -2083,7 +2079,7 @@ mod tests {
             let (dir, hashed) = wheel.into_parts();
             let files = hashed.unwrap().files;
             assert_eq!(files.len(), 4);
-            for file in files {
+            for file in &files {
                 let hit = file.path() == Path::new(PAYLOAD);
                 assert_eq!(file.is_linked(), hit, "{mode} {}", file.path().display());
                 assert_eq!(
@@ -2092,6 +2088,14 @@ mod tests {
                 );
             }
             assert_eq!(fs_err::read_to_string(dir.path().join(METADATA))?, metadata);
+
+            // Publishing an already-linked file would recreate its store entry.
+            let objects = cache.archive_files();
+            fs_err::remove_dir_all(objects.root())?;
+            persist_archive_files(&cache, dir.path(), &files)?;
+            let hit = files.iter().find(|file| file.is_linked()).unwrap();
+            assert!(!objects.file(&hit.object_digest_hex()).try_exists()?);
+            assert_eq!(fs_err::read_to_string(dir.path().join(PAYLOAD))?, metadata);
         }
         Ok(())
     }

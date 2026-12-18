@@ -22,8 +22,8 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
-    blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
+    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, FileLookup, insecure_no_validate};
 
@@ -57,6 +57,7 @@ impl Payload<'_> {
         relpath: SanitizedArchivePath,
         path: &Path,
         size: u64,
+        lookup: Option<&FileLookup<'_>>,
     ) -> Result<ExtractedEntry, Error> {
         Ok(match self {
             Self::Directory => ExtractedEntry::Directory(relpath),
@@ -64,7 +65,9 @@ impl Payload<'_> {
             Self::Written(Some(digest)) => {
                 ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
             }
-            Self::Buffered(entry) => ExtractedEntry::Hashed(entry.extract(relpath, path, false)?),
+            Self::Buffered(entry) => {
+                ExtractedEntry::Hashed(entry.extract(relpath, path, false, lookup)?)
+            }
         })
     }
 }
@@ -301,12 +304,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
 
-            let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
+            let (actual_uncompressed_size, actual_crc32, payload) = if lookup.is_some()
                 && !expected_data_descriptor
-                && BufferedEntry::fits(expected_uncompressed_size)
+                && let Some(size) = BufferedSize::new(expected_uncompressed_size)
             {
                 let entry =
-                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, lookup)
+                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
                         .await?;
                 // The buffered reader already finalized and verified the CRC.
                 (entry.size(), expected_crc32, Payload::Buffered(entry))
@@ -436,9 +439,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         match local_headers.entry(file_offset) {
             std::collections::hash_map::Entry::Vacant(header) => {
                 header.insert(LocalHeaderEntry {
-                    entry: computed
-                        .payload
-                        .extract(relpath, &path, computed.uncompressed_size)?,
+                    entry: computed.payload.extract(
+                        relpath,
+                        &path,
+                        computed.uncompressed_size,
+                        lookup,
+                    )?,
                     compression_method,
                     crc32: computed.crc32,
                     compressed_size,
