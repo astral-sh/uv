@@ -249,7 +249,7 @@ impl InstallState {
 /// Extract a wheel by linking all of its files into site packages.
 #[instrument(skip_all)]
 pub(crate) fn link_wheel_files(
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     site_packages: impl AsRef<Path>,
     wheel: &ValidatedWheel<'_>,
     state: &InstallState,
@@ -261,7 +261,7 @@ pub(crate) fn link_wheel_files(
 
     // The `RECORD` file is modified during installation, so it needs a real
     // copy rather than a link back to the cache.
-    let options = LinkOptions::new(link_mode)
+    let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
