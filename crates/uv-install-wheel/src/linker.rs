@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -288,9 +289,7 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
-        // Keep wheel metadata in traversal order. In particular, don't install
-        // METADATA ahead of an earlier file in .dist-info that fails to copy.
-        .with_parallel_subdirectories(|name| !name.as_encoded_bytes().contains(&b'.'))
+        .with_parallel_subdirectories(can_install_in_parallel)
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
@@ -332,6 +331,20 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveF
             ),
         }
     }
+}
+
+/// Keep dotted top-level directories in traversal order. In particular, don't
+/// install METADATA ahead of an earlier file in .dist-info that fails to copy.
+fn can_install_in_parallel(name: &OsStr) -> bool {
+    !name.as_encoded_bytes().contains(&b'.')
+}
+
+#[test]
+fn install_packages_in_parallel_but_keep_metadata_in_order() {
+    assert!(can_install_in_parallel(OsStr::new("demo")));
+    assert!(!can_install_in_parallel(OsStr::new("demo-1.0.dist-info")));
+    assert!(!can_install_in_parallel(OsStr::new("demo-1.dist-info")));
+    assert!(!can_install_in_parallel(OsStr::new("demo-1.data")));
 }
 
 /// Update the mtime of the site-packages directory to the current time.
