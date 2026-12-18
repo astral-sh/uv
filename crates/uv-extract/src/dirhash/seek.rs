@@ -257,13 +257,8 @@ fn extract_file_entry(
         .is_some_and(|mode| mode & 0o111 != 0);
     let size = entry.uncompressed_size();
     if let Some(lookup) = job.lookup.filter(|_| BufferedEntry::fits(size)) {
-        let buffered = block_on(pin!(read_buffered_entry(
-            job,
-            file_number,
-            &enclosed_name,
-            lookup,
-        )))?;
-        let file = buffered.extract(enclosed_name, path, executable)?;
+        let buffered = block_on(pin!(read_buffered_entry(job, file_number, &enclosed_name)))?;
+        let file = buffered.extract(enclosed_name, path, executable, Some(lookup))?;
         // Cached permissions match the object key. Never chmod a shared inode.
         #[cfg(unix)]
         if executable && !file.is_linked() {
@@ -364,11 +359,10 @@ async fn read_buffered_entry<'a>(
     job: &'a mut ExtractionJob<'_>,
     file_number: usize,
     relpath: &SanitizedArchivePath,
-    lookup: &'a FileLookup<'a>,
 ) -> Result<BufferedEntry<'a>, Error> {
     let mut reader = job.archive.reader_with_entry(file_number).await?;
     let size = reader.entry().uncompressed_size();
-    let buffered = BufferedEntry::read((&mut reader).compat(), size, &mut job.buffer, lookup)
+    let buffered = BufferedEntry::read((&mut reader).compat(), size, &mut job.buffer)
         .await
         .map_err(Error::io_or_zip)?;
     validate_file_entry(

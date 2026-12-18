@@ -215,3 +215,45 @@ async fn validate_central_name() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+/// A large entry creates one of the directories that also receives a pending
+/// small entry. The central directory still decides which links to detach.
+#[tokio::test]
+async fn stream_many_directories() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for i in 0..super::batch::MIN_DIRECTORIES {
+        let name = format!("dir{i}/");
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"").await?;
+    }
+    let large = vec![42; crate::dirhash::HASH_BUFFER_SIZE];
+    for (name, bytes, mode) in [
+        ("pkg/a/shared", b"shared".as_slice(), 0o644),
+        ("pkg/a/large", large.as_slice(), 0o644),
+        ("pkg/b/script", b"shared".as_slice(), 0o755),
+    ] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, bytes).await?;
+    }
+    let bytes = writer.close().await?;
+    let (source, _, original) =
+        unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    let object = source.path().join("pkg/a/shared");
+    let (target, files, tree) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let object = object.clone();
+        Some(Box::new(move |_| Some(object.clone())))
+    })
+    .await?;
+    assert_eq!(original.hash(), tree.hash());
+    assert_eq!(files.len(), 3);
+    for file in files {
+        assert_eq!(file.is_linked(), file.path() == Path::new("pkg/a/shared"));
+        assert_eq!(
+            fs_err::read(source.path().join(file.path()))?,
+            fs_err::read(target.path().join(file.path()))?
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(fs_err::metadata(object)?.mode() & 0o111, 0);
+    Ok(())
+}

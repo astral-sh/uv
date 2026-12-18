@@ -116,6 +116,28 @@ impl HashedFile {
         self.linked
     }
 
+    /// Link a shared object or create a new file from the validated bytes we hashed.
+    pub(crate) fn materialize(
+        &mut self,
+        bytes: &[u8],
+        destination: &Path,
+        lookup: Option<&FileLookup<'_>>,
+    ) -> Result<(), crate::Error> {
+        if let Some(source) = lookup.and_then(|lookup| lookup(self))
+            && fs_err::hard_link(source, destination).is_ok()
+        {
+            self.linked = true;
+        } else {
+            write_new(destination, bytes).map_err(|err| match err.kind() {
+                io::ErrorKind::AlreadyExists => crate::Error::DuplicateOutputPath {
+                    path: self.path.to_path_buf(),
+                },
+                _ => crate::Error::Io(err),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Apply the metadata from the central directory before changing any permissions.
     pub(crate) fn finish_streamed(
         mut self,
@@ -214,7 +236,6 @@ pub type FileLookup<'a> = dyn Fn(&HashedFile) -> Option<PathBuf> + Send + Sync +
 /// A small ZIP entry held in the worker's scratch buffer until the reader validates it.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
-    lookup: &'a FileLookup<'a>,
 }
 
 impl<'a> BufferedEntry<'a> {
@@ -227,19 +248,27 @@ impl<'a> BufferedEntry<'a> {
         reader: impl tokio::io::AsyncRead,
         size: u64,
         buffer: &'a mut Vec<u8>,
-        lookup: &'a FileLookup<'a>,
     ) -> io::Result<Self> {
         let limit = usize::try_from(size + 1).expect("small entry fits in memory");
         buffer.resize(super::HASH_BUFFER_SIZE, 0);
         let read = super::read_exact_or_eof(std::pin::pin!(reader), &mut buffer[..limit]).await?;
         Ok(Self {
             bytes: &buffer[..read],
-            lookup,
         })
     }
 
     pub(crate) fn size(&self) -> u64 {
         self.bytes.len() as u64
+    }
+
+    /// Hash the bytes once, whether they will be written immediately or in a batch.
+    pub(crate) fn into_parts(
+        self,
+        relpath: SanitizedArchivePath,
+        executable: bool,
+    ) -> (HashedFile, &'a [u8]) {
+        let file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
+        (file, self.bytes)
     }
 
     /// Materialize the validated entry without ever overwriting an existing file.
@@ -248,20 +277,10 @@ impl<'a> BufferedEntry<'a> {
         relpath: SanitizedArchivePath,
         destination: &Path,
         executable: bool,
+        lookup: Option<&FileLookup<'_>>,
     ) -> Result<HashedFile, crate::Error> {
-        let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
-        if let Some(source) = (self.lookup)(&file)
-            && fs_err::hard_link(source, destination).is_ok()
-        {
-            file.linked = true;
-        } else {
-            write_new(destination, self.bytes).map_err(|err| match err.kind() {
-                io::ErrorKind::AlreadyExists => crate::Error::DuplicateOutputPath {
-                    path: file.path.to_path_buf(),
-                },
-                _ => crate::Error::Io(err),
-            })?;
-        }
+        let (mut file, bytes) = self.into_parts(relpath, executable);
+        file.materialize(bytes, destination, lookup)?;
         Ok(file)
     }
 }
