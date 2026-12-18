@@ -11,12 +11,12 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir};
+use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
-use crate::Error;
 use crate::wheel::ValidatedWheel;
+use crate::{ArchiveFileMetadata, Error};
 
 pub use uv_fs::link::LinkMode;
 
@@ -30,6 +30,10 @@ pub struct InstallState {
     locks: CopyLocks,
     /// Track installed paths only when module conflict detection is enabled.
     site_packages_paths: Option<Mutex<InstalledPaths>>,
+    /// Hardlink binary payloads after cloning a wheel in the default link mode.
+    hardlink_binaries: bool,
+    /// Directory containing optional wheel metadata keyed by archive ID.
+    archive_metadata: Option<PathBuf>,
 }
 
 impl InstallState {
@@ -40,6 +44,30 @@ impl InstallState {
             site_packages_paths: preview
                 .is_enabled(PreviewFeature::DetectModuleConflicts)
                 .then(Mutex::default),
+            hardlink_binaries: preview.is_enabled(PreviewFeature::HardlinkBinaries),
+            archive_metadata: None,
+        }
+    }
+
+    /// Set the directory containing metadata for cached archives.
+    #[must_use]
+    pub fn with_archive_metadata(mut self, directory: PathBuf) -> Self {
+        self.archive_metadata = Some(directory);
+        self
+    }
+
+    /// Look up the wheel's file metadata by archive ID.
+    fn archive_file_metadata(&self, wheel: &Path) -> Option<ArchiveFileMetadata> {
+        let path = self.archive_metadata.as_ref()?.join(wheel.file_name()?);
+        match ArchiveFileMetadata::read_from(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                debug!(
+                    "Ignoring unreadable archive metadata for `{}`: {err}",
+                    wheel.display()
+                );
+                None
+            }
         }
     }
 
@@ -264,6 +292,15 @@ pub(crate) fn link_wheel_files(
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
     if used_link_mode == LinkMode::Clone {
+        // On macOS, clonefile can clone a whole directory in one call. Use the paths
+        // recorded at extraction time so we don't have to walk the cloned tree.
+        if state.hardlink_binaries
+            && link_mode.is_none()
+            && let Some(metadata) = state.archive_file_metadata(wheel)
+        {
+            hardlink_binary_files(wheel, site_packages, &metadata);
+        }
+
         // The directory mtime is not updated when cloning and the mtime is
         // used by CPython's import mechanisms to determine if it should look
         // for new packages in a directory. Force an update so packages are
@@ -274,6 +311,24 @@ pub(crate) fn link_wheel_files(
     }
 
     Ok(())
+}
+
+/// Share executable and native-library inodes while leaving ordinary files cloned.
+fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveFileMetadata) {
+    for relative in metadata.binary_paths() {
+        let source = wheel.join(relative);
+        match try_hardlink_atomic(&source, &site_packages.join(relative)) {
+            Ok(true) => {}
+            Ok(false) => debug!(
+                "Could not hardlink `{}`, keeping the clone",
+                source.display()
+            ),
+            Err(err) => debug!(
+                "Could not replace the clone of `{}` with a hardlink: {err}",
+                source.display()
+            ),
+        }
+    }
 }
 
 /// Update the mtime of the site-packages directory to the current time.
