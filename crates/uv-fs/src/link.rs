@@ -1259,14 +1259,14 @@ mod tests {
     fn new_package_finishes_queued_writes_before_merging_an_alias() {
         let src = test_tempdir();
         let dst = test_tempdir();
-        for name in ["alias", "real"] {
+        for name in ["0", "alias", "real"] {
             let sub = src.path().join("pkg").join(name).join("sub");
             fs_err::create_dir_all(&sub).unwrap();
             fs_err::write(sub.join("data.txt"), name).unwrap();
         }
         // Simulate two names resolving to the same directory even in a new
         // package, as on a case-insensitive destination. Create the alias
-        // when the walker reaches its first file, after it has created pkg.
+        // when the walker reaches 0.py, just after the first subtree.
         fs_err::write(src.path().join("pkg/0.py"), "").unwrap();
         fs_err::write(src.path().join("pkg/middle.py"), "").unwrap();
         let options = LinkOptions::new(LinkMode::Hardlink)
@@ -1274,6 +1274,9 @@ mod tests {
             .with_parallel_subdirectories(|_| true)
             .with_mutable_copy_filter(|path: &Path| {
                 if path.ends_with("0.py") {
+                    // Don't defer the first subtree. Probe hardlink support
+                    // before any worker can choose its own fallback.
+                    assert!(dst.path().join("pkg/0/sub/data.txt").is_file());
                     fs_err::create_dir(dst.path().join("pkg/real")).unwrap();
                     fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
                 } else if path.ends_with("middle.py") {
@@ -1286,7 +1289,7 @@ mod tests {
                 false
             });
 
-        // The sorted walk creates alias/sub first. Deferring its files until
+        // The sorted walk reaches alias/sub before real/sub. Deferring its files until
         // after real/sub would reverse the writes to the same destination.
         let used = link_in_order(src.path(), dst.path(), &options, 2).unwrap();
         assert_eq!(used, LinkMode::Hardlink);
