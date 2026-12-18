@@ -69,8 +69,8 @@ pub enum OnExistingDirectory {
 
 /// Link a directory tree from `src` to `dst` using the mode in `options`.
 ///
-/// With the `rayon` feature enabled, a merge can populate newly created subdirectories
-/// in parallel.
+/// With the `rayon` feature enabled, a merge can use an existing pool to populate
+/// newly created subdirectories in parallel.
 ///
 /// Returns the [`LinkMode`] that was actually used, which may differ from the requested mode if a
 /// fallback was needed, e.g., if hard linking was requested but the source and destination are on
@@ -377,37 +377,16 @@ where
     let state = LinkState::new(mode);
     let entries = WalkDir::new(src);
 
+    // Only use the caller's pool. A standalone filesystem operation should never
+    // initialize the global pool before the installer can configure it.
     #[cfg(feature = "rayon")]
-    if options.on_existing_directory == OnExistingDirectory::Merge
+    let split = options.on_existing_directory == OnExistingDirectory::Merge
         && matches!(mode, LinkMode::Hardlink | LinkMode::Clone | LinkMode::Copy)
-    {
-        use rayon::prelude::*;
+        && uv_threads::has_rayon_workers();
+    #[cfg(not(feature = "rayon"))]
+    let split = false;
 
-        uv_threads::initialize_rayon_once();
-        let mut subtrees = Vec::new();
-        let split = (rayon::current_num_threads() > 1).then_some(&mut subtrees);
-        let state = link_entries(src, dst, entries, state, options, split)?;
-        if subtrees.is_empty() {
-            return Ok(state.mode);
-        }
-
-        // Each worker inherits the strategy from the initial walk. If any worker
-        // falls back to copying, report the fallback for the operation as a whole.
-        return subtrees
-            .par_iter()
-            .map(|(from, to)| {
-                // This directory already exists. Unlike the root of the archive,
-                // a directory inside the archive must never be followed as a symlink.
-                let entries = WalkDir::new(from).follow_root_links(false).min_depth(1);
-                link_entries(from, to, entries, state, options, None).map(|state| state.mode)
-            })
-            .try_reduce(
-                || state.mode,
-                |left, right| Ok(if left == LinkMode::Copy { left } else { right }),
-            );
-    }
-
-    link_entries(src, dst, entries, state, options, None).map(|state| state.mode)
+    link_entries(src, dst, entries, state, options, split).map(|state| state.mode)
 }
 
 /// Link entries in traversal order, optionally setting aside newly created subtrees.
@@ -417,17 +396,26 @@ fn link_entries<F>(
     entries: WalkDir,
     mut state: LinkState,
     options: &LinkOptions<'_, F>,
-    mut subtrees: Option<&mut Vec<(PathBuf, PathBuf)>>,
+    split: bool,
 ) -> Result<LinkState, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
+    let mut subtrees = Vec::new();
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
         })?;
+
+        // Finish this package before installing another top-level entry, which
+        // could be the metadata that marks a wheel as installed.
+        #[cfg(feature = "rayon")]
+        if entry.depth() == 1 && !subtrees.is_empty() {
+            state = link_subtrees(&subtrees, state, options)?;
+            subtrees.clear();
+        }
 
         let path = entry.path();
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
@@ -437,9 +425,9 @@ where
             // A wheel often has one large package. Split below its subpackages
             // (e.g., `django/contrib/admin`) once we've settled on a strategy.
             // Keep merges into existing directories on the original walk.
-            if entry.depth() == 3
+            if split
+                && entry.depth() == 3
                 && state.can_split()
-                && let Some(subtrees) = subtrees.as_mut()
                 && fs_err::create_dir(&target).is_ok()
             {
                 subtrees.push((entry.into_path(), target));
@@ -457,7 +445,44 @@ where
         state = link_file(path, &target, state, options)?;
     }
 
+    #[cfg(feature = "rayon")]
+    if !subtrees.is_empty() {
+        state = link_subtrees(&subtrees, state, options)?;
+    }
     Ok(state)
+}
+
+/// Populate independent directories with the strategy established by the initial walk.
+#[cfg(feature = "rayon")]
+fn link_subtrees<F>(
+    subtrees: &[(PathBuf, PathBuf)],
+    state: LinkState,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkState, LinkError>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    use rayon::prelude::*;
+
+    subtrees
+        .par_iter()
+        .map(|(from, to)| {
+            // We already created this directory. Unlike the archive root, an
+            // interior directory must never be followed as a symlink.
+            let entries = WalkDir::new(from).follow_root_links(false).min_depth(1);
+            link_entries(from, to, entries, state, options, false)
+        })
+        .try_reduce(
+            || state,
+            // If any worker fell back to copying, keep that strategy.
+            |left, right| {
+                Ok(if left.mode == LinkMode::Copy {
+                    left
+                } else {
+                    right
+                })
+            },
+        )
 }
 
 fn warn_copy_fallback(link: &str) {
@@ -1102,7 +1127,8 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        pool.install(|| link_dir(src.path(), dst.path(), &options))
+        let used = pool
+            .install(|| link_dir(src.path(), dst.path(), &options))
             .unwrap();
 
         assert_eq!(
@@ -1112,13 +1138,55 @@ mod tests {
         for name in ["a", "b", "c", "existing"] {
             let branch = Path::new("pkg/modules").join(name);
             verify_test_tree(&dst.path().join(&branch));
+            let file = branch.join("file1.txt");
+            assert_eq!(
+                same_file::is_same_file(src.path().join(&file), dst.path().join(&file)).unwrap(),
+                used == LinkMode::Hardlink
+            );
             let record = branch.join("RECORD");
+            assert_eq!(
+                fs_err::read_to_string(dst.path().join(&record)).unwrap(),
+                "original"
+            );
             fs_err::write(dst.path().join(&record), "modified").unwrap();
             assert_eq!(
                 fs_err::read_to_string(src.path().join(&record)).unwrap(),
                 "original"
             );
         }
+    }
+
+    #[cfg(all(unix, feature = "rayon"))]
+    #[test]
+    fn failed_subtree_stops_before_next_top_level_entry() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        let branch = src.path().join("demo/modules/branch");
+        fs_err::create_dir_all(&branch).unwrap();
+        // Copying this file fails even when running as root.
+        fs_err::os::unix::fs::symlink("missing", branch.join("broken.py")).unwrap();
+        let info = "demo-1.0.dist-info";
+        fs_err::create_dir(src.path().join(info)).unwrap();
+        fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let result = pool.install(|| {
+            link_entries(
+                src.path(),
+                dst.path(),
+                WalkDir::new(src.path()).sort_by_file_name(),
+                LinkState::new(LinkMode::Copy),
+                &options,
+                true,
+            )
+        });
+        assert!(result.is_err());
+        assert!(dst.path().join("demo/modules/branch").is_dir());
+        assert!(!dst.path().join(info).exists());
     }
 
     #[test]
