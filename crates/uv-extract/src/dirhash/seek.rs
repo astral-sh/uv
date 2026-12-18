@@ -270,7 +270,7 @@ fn extract_file_entry(
             &enclosed_name,
             size,
         )))?;
-        let file = buffered.extract(enclosed_name, path, executable, Some(lookup))?;
+        let file = buffered.extract(enclosed_name, path, executable, lookup)?;
         return Ok(ExtractedEntry::Hashed(file));
     }
 
@@ -459,12 +459,28 @@ mod tests {
         let wheel = dir.path().join("wheel.zip");
         let mut writer = ZipFileWriter::new(Vec::new());
         let entry = ZipEntryBuilder::new("module.py".into(), Compression::Stored);
-        block_on(writer.write_entry_whole(entry, &vec![0; size]))?;
+        let payload = vec![0; size];
+        block_on(writer.write_entry_whole(entry, &payload))?;
         fs_err::write(&wheel, block_on(writer.close())?)?;
+        let cached = dir.path().join("cached");
+        fs_err::write(&cached, &payload)?;
 
         let existing = dir.path().join("module.py");
         fs_err::write(&existing, b"original")?;
-        let result = unzip_and_hash(fs_err::File::open(&wheel)?, dir.path(), Some(&|_| None));
+        let looked_up = AtomicBool::new(false);
+        let result = unzip_and_hash(
+            fs_err::File::open(&wheel)?,
+            dir.path(),
+            Some(&|_| {
+                looked_up.store(true, Ordering::Relaxed);
+                Some(cached.clone())
+            }),
+        );
+        assert_eq!(
+            looked_up.load(Ordering::Relaxed),
+            size < crate::dirhash::HASH_BUFFER_SIZE
+        );
+        assert_eq!(fs_err::read(cached)?, payload);
         assert!(
             matches!(result, Err(Error::DuplicateOutputPath { path }) if path == Path::new("module.py"))
         );

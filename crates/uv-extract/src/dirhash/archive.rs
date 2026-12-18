@@ -241,10 +241,10 @@ impl<'a> BufferedEntry<'a> {
         relpath: SanitizedArchivePath,
         destination: &Path,
         executable: bool,
-        lookup: Option<&FileLookup<'_>>,
+        lookup: &FileLookup<'_>,
     ) -> Result<HashedFile, Error> {
         let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
-        if let Some(source) = lookup.and_then(|lookup| lookup(&file))
+        if let Some(source) = lookup(&file)
             && fs_err::hard_link(source, destination).is_ok()
         {
             file.linked = true;
