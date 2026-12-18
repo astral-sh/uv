@@ -43,14 +43,40 @@ impl PythonEnvironmentPath {
         path: PathBuf,
         variable: Option<&'static str>,
     ) -> Result<Self, InterpreterError> {
+        Self::select(path, variable, |path| {
+            Ok(virtualenv_root(path).map(Path::to_path_buf))
+        })
+    }
+
+    /// Compare project environments through their redirects, retaining the selected path
+    /// so the caller can distinguish a cache reference from its target.
+    pub fn for_project(
+        path: PathBuf,
+        variable: Option<&'static str>,
+    ) -> Result<Self, InterpreterError> {
+        Self::select(path, variable, |path| {
+            if path.is_file() {
+                let target = Self::new(uv_fs::read_venv_redirect(path)?)?;
+                Ok(uv_fs::is_virtualenv_base(&target).then_some(target.0))
+            } else {
+                Ok(uv_fs::is_virtualenv_base(path).then(|| path.to_path_buf()))
+            }
+        })
+    }
+
+    fn select(
+        path: PathBuf,
+        variable: Option<&'static str>,
+        root: impl Fn(&Path) -> Result<Option<PathBuf>, InterpreterError>,
+    ) -> Result<Self, InterpreterError> {
         let Some((resolved, normalized)) = Self::divergent_paths(&path)? else {
             return Ok(Self(path));
         };
 
         // Compare environment directories, since two distinct environments can link their
         // `bin/python` executables to the same base interpreter.
-        match (virtualenv_root(&resolved), virtualenv_root(&normalized)) {
-            (Some(left), Some(right)) if !is_same_file(left, right)? => {
+        match (root(&resolved)?, root(&normalized)?) {
+            (Some(left), Some(right)) if !is_same_file(&left, &right)? => {
                 Err(InterpreterError::ConflictingEnvironments {
                     path,
                     resolved,

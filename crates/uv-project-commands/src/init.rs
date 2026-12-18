@@ -52,7 +52,7 @@ use crate::ProjectError;
 
 /// Find an existing environment in the directory being initialized, including a `.venv` redirect.
 fn find_existing_environment(path: &Path, cache: &Cache) -> Option<PythonEnvironment> {
-    let path = PythonEnvironmentPath::new(path.join(".venv")).ok()?;
+    let path = PythonEnvironmentPath::for_project(path.join(".venv"), None).ok()?;
     let root = resolve_project_env(path, cache).ok()?;
     PythonEnvironment::from_root(root.discovery_path()?, cache).ok()
 }

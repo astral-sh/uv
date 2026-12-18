@@ -807,6 +807,28 @@ fn sync_symlinked_venv_redirect_file() -> Result<()> {
     Ok(())
 }
 
+/// A redirect at the normalized path can be the only existing project environment.
+#[test]
+#[cfg(unix)]
+fn sync_symlink_parent_to_redirect() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    write_project(&context, ">=3.12", &[])?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("external").assert().success();
+    context.temp_dir.child("redirect").write_str("external\n")?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../redirect"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+    assert_path_missing(context.temp_dir.child("other/redirect"));
+    Ok(())
+}
+
 #[test]
 fn sync_venv_redirect_file_override() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);

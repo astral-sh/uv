@@ -212,16 +212,13 @@ pub(crate) async fn venv(
         None
     };
 
-    let path = PythonEnvironmentPath::with_env_var(
-        path,
-        project_environment
-            .as_ref()
-            .and_then(|(_, selection)| selection.env_var()),
-    )?;
-
     let root = if centralized_workspace.is_some() {
-        ProjectEnvironmentRoot::Directory(path)
+        ProjectEnvironmentRoot::Directory(PythonEnvironmentPath::new(path)?)
     } else if project_environment.is_some() || path.ends_with(".venv") {
+        let variable = project_environment
+            .as_ref()
+            .and_then(|(_, selection)| selection.env_var());
+        let path = PythonEnvironmentPath::for_project(path, variable)?;
         match resolve_project_env(path.clone(), cache) {
             Ok(root) => root,
             // Let virtual environment creation report an invalid redirect as an existing file.
@@ -232,7 +229,7 @@ pub(crate) async fn venv(
         }
     } else {
         // `uv venv --clear <file>` must not clear a directory named in an unrelated file.
-        ProjectEnvironmentRoot::from_path(path, cache)?
+        ProjectEnvironmentRoot::from_path(PythonEnvironmentPath::new(path)?, cache)?
     };
     let (path, cache_reference) = match root {
         ProjectEnvironmentRoot::Directory(path) => (path, false),

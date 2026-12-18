@@ -398,11 +398,16 @@ impl ProjectEnvironmentRoot {
         install_path: &Path,
         cache: &Cache,
     ) -> Result<Self, EnvironmentError> {
-        let path =
-            PythonEnvironmentPath::with_env_var(selection.path(install_path), selection.env_var())?;
+        let path = selection.path(install_path);
         match selection {
-            ProjectEnvironmentSelection::Project { .. } => resolve_project_env(path, cache),
-            ProjectEnvironmentSelection::Active(_) => Self::from_path(path, cache),
+            ProjectEnvironmentSelection::Project { .. } => resolve_project_env(
+                PythonEnvironmentPath::for_project(path, selection.env_var())?,
+                cache,
+            ),
+            ProjectEnvironmentSelection::Active(_) => Self::from_path(
+                PythonEnvironmentPath::with_env_var(path, selection.env_var())?,
+                cache,
+            ),
         }
     }
 

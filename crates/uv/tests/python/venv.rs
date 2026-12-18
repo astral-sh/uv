@@ -2547,6 +2547,33 @@ fn create_venv_clear_symlink_parent_not_directory() -> Result<()> {
     Ok(())
 }
 
+/// The symlink is in the path to the redirect, not in its contents.
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_symlink_parent_to_redirect() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.temp_dir.child("other/.venv").write_str("env\n")?;
+    let redirected = context.temp_dir.child("other/env/marker");
+    redirected.touch()?;
+    let local = context.venv.child("marker");
+    local.touch()?;
+
+    uv_snapshot!(context.filters(), context.venv().args(["--clear", "link/../.venv"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../.venv` to `other/.venv`, but CPython would use `.venv` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../.venv` with `[TEMP_DIR]/other/.venv` or `[VENV]/`
+    ");
+    redirected.assert(predicate::path::is_file());
+    local.assert(predicate::path::is_file());
+    Ok(())
+}
+
 /// A valid redirect to conflicting environments must report the conflict before clearing either one.
 #[test]
 #[cfg(unix)]
