@@ -3,7 +3,11 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use async_zip::base::read::{WithEntry, ZipEntryReader};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
 use super::{DirhashError, DirhashTree};
+use crate::Error;
 use crate::archive_path::SanitizedArchivePath;
 
 const ARCHIVE_DIGEST_LENGTH: usize = 24;
@@ -142,7 +146,34 @@ impl HashedFile {
 /// Return `None` for private files. The object does not have to exist.
 pub type FileLookup<'a> = dyn Fn(&HashedFile) -> Option<PathBuf> + Send + Sync + 'a;
 
-/// A small ZIP entry held in the worker's scratch buffer until the reader validates it.
+/// Validate the copied size and CRC for a file entry.
+pub(super) fn validate_file_entry(
+    path: &Path,
+    copied: u64,
+    expected_size: u64,
+    computed_crc32: u32,
+    expected_crc32: u32,
+) -> Result<(), Error> {
+    if copied != expected_size {
+        return Err(Error::BadUncompressedSize {
+            path: path.to_path_buf(),
+            computed: copied,
+            expected: expected_size,
+        });
+    }
+
+    if computed_crc32 != expected_crc32 {
+        return Err(Error::BadCrc32 {
+            path: path.to_path_buf(),
+            computed: computed_crc32,
+            expected: expected_crc32,
+        });
+    }
+
+    Ok(())
+}
+
+/// A small ZIP entry whose uncompressed size and CRC have been verified.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
     lookup: &'a FileLookup<'a>,
@@ -154,15 +185,36 @@ impl<'a> BufferedEntry<'a> {
         size < super::HASH_BUFFER_SIZE as u64
     }
 
-    pub(crate) async fn read(
-        reader: impl tokio::io::AsyncRead,
-        size: u64,
+    pub(crate) async fn read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
         buffer: &'a mut Vec<u8>,
         lookup: &'a FileLookup<'a>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
+        let size = reader.entry().uncompressed_size();
+        debug_assert!(Self::fits(size));
         let limit = usize::try_from(size + 1).expect("small entry fits in memory");
         buffer.resize(super::HASH_BUFFER_SIZE, 0);
-        let read = super::read_exact_or_eof(std::pin::pin!(reader), &mut buffer[..limit]).await?;
+        let read = super::read_exact_or_eof(
+            std::pin::pin!((&mut *reader).compat()),
+            &mut buffer[..limit],
+        )
+        .await
+        .map_err(Error::io_or_zip)?;
+        // We stopped one byte past the declared size without measuring the full entry.
+        if read == limit {
+            return Err(Error::UncompressedSizeExceeded {
+                path: path.to_path_buf(),
+                expected: size,
+            });
+        }
+        validate_file_entry(
+            path.as_path(),
+            read as u64,
+            size,
+            reader.compute_hash(),
+            reader.entry().crc32(),
+        )?;
         Ok(Self {
             bytes: &buffer[..read],
             lookup,
@@ -179,7 +231,7 @@ impl<'a> BufferedEntry<'a> {
         relpath: SanitizedArchivePath,
         destination: &Path,
         executable: bool,
-    ) -> Result<HashedFile, crate::Error> {
+    ) -> Result<HashedFile, Error> {
         let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
         if let Some(source) = (self.lookup)(&file)
             && fs_err::hard_link(source, destination).is_ok()
@@ -187,14 +239,34 @@ impl<'a> BufferedEntry<'a> {
             file.linked = true;
         } else {
             write_new(destination, self.bytes).map_err(|err| match err.kind() {
-                io::ErrorKind::AlreadyExists => crate::Error::DuplicateOutputPath {
+                io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
                     path: file.path.to_path_buf(),
                 },
-                _ => crate::Error::Io(err),
+                _ => Error::Io(err),
             })?;
+            #[cfg(unix)]
+            if executable {
+                make_executable(destination)?;
+            }
         }
         Ok(file)
     }
+}
+
+/// Set all executable bits on a private file, as pip does for wheel entries.
+/// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
+#[cfg(unix)]
+pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
+    if permissions.mode() & 0o111 == 0o111 {
+        return Ok(());
+    }
+
+    fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
+        .map_err(Error::Io)
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
