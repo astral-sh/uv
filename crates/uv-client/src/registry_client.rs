@@ -792,7 +792,8 @@ impl RegistryClient {
         if body_size < 512 * 1024 {
             return parse();
         }
-        // Oversized permit requests are invalid on 32-bit platforms.
+        // On 32-bit targets the semaphore limit is below `u32::MAX`, so parse inline if the
+        // body would require too many permits.
         if body_size > Semaphore::MAX_PERMITS {
             return parse();
         }

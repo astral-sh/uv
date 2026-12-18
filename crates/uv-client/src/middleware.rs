@@ -27,7 +27,8 @@ impl Middleware for StatusCodeMiddleware {
         let response = next.run(request, extensions).await?;
         let status = response.status().as_u16();
         if status >= 600 {
-            // Redirect targets can contain credentials in the path or query string.
+            // Redirect targets can contain credentials in the path or query, so report only the
+            // final URL's origin.
             return Err(reqwest_middleware::Error::Middleware(anyhow!(
                 "Invalid HTTP status code {status} from `{}`",
                 response.url().origin().ascii_serialization()

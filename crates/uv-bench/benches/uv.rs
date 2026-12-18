@@ -358,7 +358,7 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
         "install_wheel_many_files",
         extracted_wheel.path(),
         &filename,
-        LinkMode::default(),
+        None,
         None,
     );
 }
@@ -425,7 +425,7 @@ fn nested_wheel(c: &mut Criterion<WallTime>) {
         "install_nested_wheel",
         source.path(),
         &filename,
-        LinkMode::Hardlink,
+        Some(LinkMode::Hardlink),
         Some(&pool),
     );
 }
@@ -435,7 +435,7 @@ fn bench_install(
     name: &str,
     wheel: &Path,
     filename: &WheelFilename,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     pool: Option<&rayon::ThreadPool>,
 ) {
     c.bench_function(name, |b| {
@@ -659,7 +659,6 @@ mod resolver {
         ConfigSettings, DependencyMetadata, ExtraBuildRequires, ExtraBuildVariables,
         IndexLocations, PackageConfigSettings, RequiresPython,
     };
-    use uv_install_wheel::LinkMode;
     use uv_pep440::Version;
     use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder};
     use uv_platform_tags::{Arch, Os, Platform, Tags, TagsOptions};
@@ -771,7 +770,7 @@ mod resolver {
             build_isolation,
             &extra_build_requires,
             &extra_build_variables,
-            LinkMode::default(),
+            None,
             &build_options,
             &hashes,
             exclude_newer,

@@ -980,7 +980,8 @@ impl<'a> PublishSession<'a> {
             return Ok(false);
         };
 
-        // Avoid using the PyPI 10min default cache.
+        // PyPI lets us cache the package listing for 10 minutes. Refresh it now so a cached
+        // response from before the upload can't hide a newly uploaded file.
         let cache_refresh = (*cache)
             .clone()
             .with_refresh(Refresh::from_args(None, vec![filename.name().clone()]));

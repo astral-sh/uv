@@ -124,7 +124,7 @@ pub async fn pip_compile(
     exclude_newer: ExcludeNewer,
     sources: NoSources,
     annotation_style: AnnotationStyle,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     mut python: Option<String>,
     system: SystemPythonRequest,
     python_preference: PythonPreference,

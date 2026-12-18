@@ -29,7 +29,8 @@ if [[ "$(uname)" == "Darwin" && -n "${UV_TEST_CODESIGN_IDENTITY:-}" ]]; then
     targets+=("$bin")
   done < <(find target/debug/deps -type f -perm +111 ! -name "*.d" ! -name "*.dylib" -print0 2>/dev/null)
 
-  # Cargo 1.100 places test executables in build/<package>/<hash>/out.
+  # Cargo 1.100 puts test binaries in `build/<package>/<hash>/out`. Match the unit hash
+  # in the filename to avoid signing unrelated executables.
   while IFS= read -r -d '' bin; do
     unit_dir="${bin%/out/*}"
     if [[ "$bin" == *-"${unit_dir##*/}" ]]; then

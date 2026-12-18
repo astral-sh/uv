@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     BoundedDownload, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -49,7 +49,7 @@ use uv_types::{BuildContext, BuildStack};
 use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
-use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shareable};
+use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shared_file_path};
 use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
@@ -1569,20 +1569,16 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         target: &Path,
         dist: DistRef<'_>,
     ) -> Result<ArchiveId, Error> {
-        let content_addressed_cache = self.content_addressed_cache;
-
-        let mut extracted = tokio::task::spawn_blocking({
-            let path = path.to_owned();
-            let cache = self.build_context.cache().clone();
-            move || -> Result<_, Error> {
-                // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(&cache, content_addressed_cache)
-                    .map_err(Error::CacheWrite)?;
-                let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
-                extractor
-                    .extract_seekable(reader)
-                    .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
-            }
+        let cache = self.build_context.cache();
+        let root = cache.root().to_owned();
+        let objects = self.content_addressed_cache.then(|| cache.archive_files());
+        let path = path.to_owned();
+        let mut extracted = tokio::task::spawn_blocking(move || {
+            let extractor = WheelExtractor::new_in(&root, objects).map_err(Error::CacheWrite)?;
+            let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
+            extractor
+                .extract_seekable(reader)
+                .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
         })
         .await??;
 
@@ -1715,12 +1711,13 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
     initialize_rayon_once();
+    let objects = cache.archive_files();
     let targets = files
         .par_iter()
-        .filter(|file| !file.is_linked() && shareable(file))
-        .map(|file| {
-            let id = ArchiveFileId::from_digest(&file.object_digest_hex());
-            (archive.join(file.path()), cache.archive_file(&id))
+        .filter(|file| !file.is_linked())
+        .filter_map(|file| {
+            let target = shared_file_path(&objects, file)?;
+            Some((archive.join(file.path()), target))
         })
         .collect::<Vec<_>>();
 
@@ -2027,5 +2024,80 @@ impl PathArchivePointer {
     /// Return the [`BuildInfo`] from the pointer.
     pub fn to_build_info(&self) -> Option<BuildInfo> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_zip::base::write::ZipFileWriter;
+    use async_zip::{Compression, ZipEntryBuilder};
+
+    use super::*;
+
+    /// Persistence can link files even if extraction missed them. Check the
+    /// second extraction before persistence, with a cache hit for the exact
+    /// bytes of both a package file and private wheel metadata.
+    #[tokio::test]
+    async fn link_cached_payloads_during_extraction() -> anyhow::Result<()> {
+        const PAYLOAD: &str = "demo/metadata.txt";
+        const METADATA: &str = "demo-1.0.dist-info/METADATA";
+        let metadata = format!(
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n\n{}",
+            "x".repeat(1024)
+        );
+        let mut writer = ZipFileWriter::new(Vec::new());
+        for (name, bytes) in [
+            (PAYLOAD, metadata.as_bytes()),
+            (METADATA, metadata.as_bytes()),
+            ("demo/__init__.py", b"".as_slice()),
+            // Only the compressed bytes fit in the extraction buffer.
+            ("demo/large", &[0; 65536]),
+        ] {
+            let entry = ZipEntryBuilder::new(name.into(), Compression::Deflate);
+            writer.write_entry_whole(entry, bytes).await?;
+        }
+        let bytes = writer.close().await?;
+        let cache = Cache::temp()?;
+        let path = cache.root().join("demo-1.0-py3-none-any.whl");
+        fs_err::write(&path, &bytes)?;
+        let extract = || -> anyhow::Result<ExtractedWheel> {
+            let extractor = WheelExtractor::new(&cache, true)?;
+            Ok(extractor.extract_seekable(fs_err::File::open(&path)?)?)
+        };
+
+        let (first, hashed) = extract()?.into_parts();
+        persist_archive_files(&cache, first.path(), &hashed.unwrap().files)?;
+        let shared = first.path().join(PAYLOAD);
+        assert_eq!(
+            uv_fs::is_same_file_allow_missing(&shared, &first.path().join(METADATA)),
+            Some(false)
+        );
+
+        let streamed = WheelExtractor::new(&cache, true)?
+            .extract_streaming(bytes.as_slice())
+            .await?;
+        for (mode, wheel) in [("streamed", streamed), ("seekable", extract()?)] {
+            let (dir, hashed) = wheel.into_parts();
+            let files = hashed.unwrap().files;
+            assert_eq!(files.len(), 4);
+            for file in &files {
+                let hit = file.path() == Path::new(PAYLOAD);
+                assert_eq!(file.is_linked(), hit, "{mode} {}", file.path().display());
+                assert_eq!(
+                    uv_fs::is_same_file_allow_missing(&shared, &dir.path().join(file.path())),
+                    Some(hit)
+                );
+            }
+            assert_eq!(fs_err::read_to_string(dir.path().join(METADATA))?, metadata);
+
+            // Publishing an already-linked file would recreate its store entry.
+            let objects = cache.archive_files();
+            fs_err::remove_dir_all(objects.root())?;
+            persist_archive_files(&cache, dir.path(), &files)?;
+            let hit = files.iter().find(|file| file.is_linked()).unwrap();
+            assert!(!objects.file(&hit.object_digest_hex()).try_exists()?);
+            assert_eq!(fs_err::read_to_string(dir.path().join(PAYLOAD))?, metadata);
+        }
+        Ok(())
     }
 }

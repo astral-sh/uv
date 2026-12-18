@@ -238,10 +238,19 @@ fn retryable_on_request_failure_inner(
     }
 
     let mut has_known_error = false;
-    // IO Errors or reqwest errors may be nested through custom IO errors or stream processing
-    // crates
+    // Custom I/O errors and stream wrappers can hide a retryable `reqwest` or I/O error.
+    // Walk the source chain to find it.
     let mut current_source = Some(err);
     while let Some(source) = current_source {
+        // Detaching a cached file can fail while we stream a wheel.
+        // Replaying the HTTP request cannot repair the local cache.
+        if source
+            .downcast_ref::<uv_extract::Error>()
+            .is_some_and(uv_extract::Error::is_cached_file_error)
+        {
+            return None;
+        }
+
         // Handle different kinds of reqwest error nesting not accessible by downcast.
         let reqwest_err = if let Some(reqwest_err) = source.downcast_ref::<reqwest::Error>() {
             Some(reqwest_err)
@@ -264,7 +273,8 @@ fn retryable_on_request_failure_inner(
                 trace!("Fatal nested reqwest TLS certificate error");
                 return Some(Retryable::Fatal);
             }
-            // Ignore the default retry strategy returning fatal.
+            // Only act on `Transient` here. Even if the default strategy returns `Fatal`,
+            // the HTTP status or an error further down the chain may warrant a retry.
             if default_on_request_error(reqwest_err) == Some(Retryable::Transient) {
                 trace!("Transient nested reqwest error");
                 return Some(Retryable::Transient);

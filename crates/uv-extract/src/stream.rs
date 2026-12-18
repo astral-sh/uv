@@ -22,8 +22,8 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
-    blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
+    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, FileLookup, insecure_no_validate};
 
@@ -48,7 +48,7 @@ struct LocalHeaderEntry {
 enum Payload<'a> {
     Directory,
     Written(Option<blake3::Hash>),
-    Buffered(BufferedEntry<'a>),
+    Buffered(BufferedEntry<'a>, &'a FileLookup<'a>),
 }
 
 impl Payload<'_> {
@@ -64,7 +64,9 @@ impl Payload<'_> {
             Self::Written(Some(digest)) => {
                 ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
             }
-            Self::Buffered(entry) => ExtractedEntry::Hashed(entry.extract(relpath, path, false)?),
+            Self::Buffered(entry, lookup) => {
+                ExtractedEntry::Hashed(entry.extract(relpath, path, false, lookup)?)
+            }
         })
     }
 }
@@ -303,13 +305,17 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
                 && !expected_data_descriptor
-                && BufferedEntry::fits(expected_uncompressed_size)
+                && let Some(size) = BufferedSize::new(expected_uncompressed_size)
             {
                 let entry =
-                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, lookup)
+                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
                         .await?;
                 // The buffered reader already finalized and verified the CRC.
-                (entry.size(), expected_crc32, Payload::Buffered(entry))
+                (
+                    entry.size(),
+                    expected_crc32,
+                    Payload::Buffered(entry, lookup),
+                )
             } else {
                 let (size, digest) = write_entry(
                     entry.reader_mut(),
@@ -724,20 +730,11 @@ async fn write_entry(
     skip_validation: bool,
     copy_buffer: &mut Vec<u8>,
 ) -> Result<(u64, Option<blake3::Hash>), Error> {
-    let file = match fs_err::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+    let file = match crate::dirhash::create_new_file(path, relpath) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // Distinct paths can alias on disk. Even if the bytes match, the entries
-            // can disagree on the executable bit, so we can't safely cache both.
-            if hash_contents {
-                return Err(Error::DuplicateOutputPath {
-                    path: relpath.to_path_buf(),
-                });
-            }
+        // Only unhashed extraction accepts duplicates. Even when their bytes match,
+        // two entries may disagree on the executable bit.
+        Err(Error::DuplicateOutputPath { .. }) if !hash_contents => {
             debug!(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
@@ -755,7 +752,7 @@ async fn write_entry(
             }
             return Ok((bytes.len() as u64, None));
         }
-        Err(err) => return Err(Error::Io(err)),
+        Err(err) => return Err(err),
     };
 
     let file = AllowStdIo::new(file).compat_write();
