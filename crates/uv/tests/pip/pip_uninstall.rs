@@ -355,6 +355,7 @@ fn uninstall_egg_info() -> Result<()> {
 
 /// Shared parents need cleanup even if RECORD only lists files in their children.
 #[test]
+#[cfg(feature = "test-python")]
 fn uninstall_nested_directories() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let site_packages = ChildPath::new(context.site_packages());
