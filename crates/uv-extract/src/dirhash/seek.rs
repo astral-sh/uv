@@ -109,9 +109,16 @@ fn unzip_inner(
     if !hash_contents {
         let files = extracted
             .filter_map(|result| match result {
-                Ok(Some(ExtractedEntry::File { path, size, .. })) => {
-                    Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
-                }
+                Ok(Some(ExtractedEntry::File {
+                    path,
+                    size,
+                    executable,
+                    ..
+                })) => Some(Ok(UnhashedFile::new(
+                    path.into_path_buf(),
+                    size,
+                    executable,
+                ))),
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
                 Err(err) => Some(Err(err)),
             })

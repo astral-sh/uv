@@ -642,7 +642,8 @@ impl CacheCleanup {
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Self::prune_archive_files`].
+    /// After removing all requested packages, call [`Self::prune_archive_metadata`] and
+    /// [`Self::prune_archive_files`] to clean up unreferenced entries.
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -671,6 +672,25 @@ impl CacheCleanup {
             }
         }
 
+        Ok(summary)
+    }
+
+    /// Remove metadata for archives that no longer exist.
+    pub fn prune_archive_metadata(&self) -> Result<Removal, io::Error> {
+        let metadata = self.bucket(CacheBucket::ArchiveMetadata);
+        if metadata.is_symlink() {
+            return Ok(self.removal());
+        }
+
+        let mut summary = self.removal();
+        let archives = self.bucket(CacheBucket::Archive);
+        for path in uv_fs::files(metadata)? {
+            if let Some(id) = path.file_name()
+                && !archives.join(id).try_exists()?
+            {
+                summary += self.remove_path(path)?;
+            }
+        }
         Ok(summary)
     }
 
@@ -875,6 +895,7 @@ impl CacheCleanup {
             Err(err) => return Err(err),
         }
 
+        summary += self.prune_archive_metadata()?;
         summary += self.prune_archive_files()?;
 
         Ok(summary)
@@ -1311,6 +1332,8 @@ pub enum CacheBucket {
     /// that cache entries can be atomically replaced and removed, as storing directories in the
     /// other buckets directly would make atomic operations impossible.
     Archive,
+    /// Optional metadata for extracted wheels, keyed by archive ID.
+    ArchiveMetadata,
     /// Content-addressed files that are hardlinked into cached archives.
     Files,
     /// Ephemeral virtual environments used to execute PEP 517 builds and other operations.
@@ -1340,6 +1363,7 @@ impl CacheBucket {
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.
             Self::Archive => "archive-v0",
+            Self::ArchiveMetadata => "archive-metadata-v0",
             Self::Files => "files-v0",
             Self::Builds => "builds-v0",
             Self::Environments => "environments-v2",
@@ -1468,6 +1492,7 @@ impl CacheBucket {
             Self::Git
             | Self::Interpreter
             | Self::Archive
+            | Self::ArchiveMetadata
             | Self::Files
             | Self::Builds
             | Self::Environments
@@ -1490,6 +1515,7 @@ impl CacheBucket {
             Self::Interpreter,
             Self::Simple,
             Self::Archive,
+            Self::ArchiveMetadata,
             Self::Files,
             Self::Builds,
             Self::Environments,
