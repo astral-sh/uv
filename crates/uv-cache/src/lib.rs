@@ -642,7 +642,8 @@ impl CacheCleanup {
 
     /// Remove a package from the cache.
     ///
-    /// [`Self::prune_archive_files`] removes unreferenced file objects and archive metadata.
+    /// After removing all requested packages, call [`Self::prune_archive_metadata`] and
+    /// [`Self::prune_archive_files`] to clean up unreferenced entries.
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -674,30 +675,37 @@ impl CacheCleanup {
         Ok(summary)
     }
 
-    /// Remove orphaned archive metadata and file objects with no hardlinks outside the files bucket.
+    /// Remove metadata for archives that no longer exist.
+    pub fn prune_archive_metadata(&self) -> Result<Removal, io::Error> {
+        let metadata = self.bucket(CacheBucket::ArchiveMetadata);
+        if metadata.is_symlink() {
+            return Ok(self.removal());
+        }
+
+        let mut summary = self.removal();
+        let archives = self.bucket(CacheBucket::Archive);
+        for path in uv_fs::files(metadata)? {
+            if let Some(id) = path.file_name()
+                && !archives.join(id).try_exists()?
+            {
+                summary += self.remove_path(path)?;
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Remove file objects with no hardlinks outside the files bucket.
     ///
-    /// Archives refer to file objects via hardlinks, independently of the installation link mode.
+    /// Archives refer to these objects via hardlinks, independently of the installation link mode.
     /// Installed copies and reflinks remain valid when the cached file is removed, so they do not
     /// need to keep the file object alive.
     pub fn prune_archive_files(&self) -> Result<Removal, io::Error> {
-        let mut summary = self.removal();
-        let metadata = self.bucket(CacheBucket::ArchiveMetadata);
-        if !metadata.is_symlink() {
-            let archives = self.bucket(CacheBucket::Archive);
-            for path in uv_fs::files(metadata)? {
-                if let Some(id) = path.file_name()
-                    && !archives.join(id).try_exists()?
-                {
-                    summary += self.remove_path(path)?;
-                }
-            }
-        }
-
         let root = self.bucket(CacheBucket::Files);
         if !root.exists() {
-            return Ok(summary);
+            return Ok(self.removal());
         }
 
+        let mut summary = self.removal();
         let mut directories = Vec::new();
         let mut entries = walkdir::WalkDir::new(&root).min_depth(1).into_iter();
         while let Some(entry) = entries.next() {
@@ -887,6 +895,7 @@ impl CacheCleanup {
             Err(err) => return Err(err),
         }
 
+        summary += self.prune_archive_metadata()?;
         summary += self.prune_archive_files()?;
 
         Ok(summary)
@@ -1648,22 +1657,29 @@ mod tests {
         let cache = Cache::temp()?;
         let id = ArchiveId::new();
         let archive = cache.archive(&id);
-        let metadata = cache.bucket(CacheBucket::ArchiveMetadata);
-        fs_err::create_dir_all(&metadata)?;
-        let orphan = metadata.join("orphan");
         let wheels = cache.bucket(CacheBucket::Wheels);
         fs_err::create_dir_all(&wheels)?;
         fs_err::create_dir_all(&archive)?;
         cache.create_link(&id, wheels.join("wheel"))?;
+
+        let unused = ArchiveId::new();
+        let unused_archive = cache.archive(&unused);
+        fs_err::create_dir_all(&unused_archive)?;
+
+        let metadata = cache.bucket(CacheBucket::ArchiveMetadata);
+        fs_err::create_dir_all(&metadata)?;
         fs_err::write(metadata.join(&id), b"")?;
-        fs_err::write(&orphan, b"")?;
+        fs_err::write(metadata.join(&unused), b"")?;
+        fs_err::write(metadata.join("orphan"), b"")?;
 
         let cache = cache.into_cleanup(false)?;
         cache.prune(false)?;
 
         assert!(archive.is_dir());
         assert!(metadata.join(&id).is_file());
-        assert!(!orphan.exists());
+        assert!(!unused_archive.exists());
+        assert!(!metadata.join(&unused).exists());
+        assert!(!metadata.join("orphan").exists());
         Ok(())
     }
 
