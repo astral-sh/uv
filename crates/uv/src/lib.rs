@@ -2341,6 +2341,7 @@ async fn run_project(
                 lockfile_downgrade,
                 args.active,
                 args.no_sync,
+                args.no_sync_cli,
                 args.isolated,
                 args.all_packages,
                 args.package,
