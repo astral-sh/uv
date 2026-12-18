@@ -2978,6 +2978,24 @@ fn reinstall_build_system() -> Result<()> {
     Ok(())
 }
 
+/// The gap for `!=1.0.*` has two `.dev0` bounds, but the requirement requests no pre-releases.
+#[test]
+fn excluded_wildcard_does_not_request_prereleases() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("excluded/excluded-only-version.toml");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--prerelease=disallow")
+        .arg("a!=1.0.*"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because only a==1.0.0 is available and you require a!=1.0.*, we can conclude that your requirements are unsatisfiable.
+    ");
+}
+
 /// Install a package without using the remote index
 #[test]
 fn install_no_index() {
