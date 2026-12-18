@@ -359,6 +359,7 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
         extracted_wheel.path(),
         &filename,
         LinkMode::default(),
+        None,
     );
 }
 
@@ -414,12 +415,18 @@ fn nested_wheel(c: &mut Criterion<WallTime>) {
 
     let filename =
         WheelFilename::from_str(MANY_FILES_WHEEL_FILENAME).expect("Invalid wheel filename");
+    // The installer calls the wheel linker from a Rayon worker.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("Failed to create install workers");
     bench_install(
         c,
         "install_nested_wheel",
         source.path(),
         &filename,
         LinkMode::Hardlink,
+        Some(&pool),
     );
 }
 
@@ -429,6 +436,7 @@ fn bench_install(
     wheel: &Path,
     filename: &WheelFilename,
     link_mode: LinkMode,
+    pool: Option<&rayon::ThreadPool>,
 ) {
     c.bench_function(name, |b| {
         b.iter_batched(
@@ -442,19 +450,26 @@ fn bench_install(
             },
             |(environment, layout)| {
                 let state = InstallState::new(Preview::default());
-                uv_install_wheel::install_wheel(
-                    &layout,
-                    false,
-                    wheel,
-                    filename,
-                    None,
-                    None::<&()>,
-                    None::<&()>,
-                    Some("uv"),
-                    InstallerMetadata::Direct,
-                    link_mode,
-                    &state,
-                )
+                let install = || {
+                    uv_install_wheel::install_wheel(
+                        &layout,
+                        false,
+                        wheel,
+                        filename,
+                        None,
+                        None::<&()>,
+                        None::<&()>,
+                        Some("uv"),
+                        InstallerMetadata::Direct,
+                        link_mode,
+                        &state,
+                    )
+                };
+                if let Some(pool) = pool {
+                    pool.install(install)
+                } else {
+                    install()
+                }
                 .expect("Failed to install wheel");
                 state
                     .warn_package_conflicts()
