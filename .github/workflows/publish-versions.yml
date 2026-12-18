@@ -33,39 +33,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out the versions converter
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: astral-sh/versions
-          ref: 253cc3b2f03e6994141c95a30fee74340f68f61a
-          path: astral-versions
-          sparse-checkout: scripts
-          persist-credentials: false
-
       - uses: $/.github/actions/setup-uv-toolchain
 
-      - name: Generate versions metadata
-        env:
-          PLAN: ${{ inputs.plan }}
-        run: |
-          printf '%s' "$PLAN" | uv run --locked astral-versions/scripts/convert-cargo-dist-plan.py > "$RUNNER_TEMP/versions.ndjson"
-
-          # The converter skips archives when it cannot fetch their checksums.
-          jq -e --argjson plan "$PLAN" '
-            [$plan.releases[] | select(.app_name == "uv") | .artifacts[]
-              | select(startswith("uv-") and (endswith(".tar.gz") or endswith(".zip")))] as $archives
-            | .version == $plan.announcement_tag
-              and ($archives | length > 0)
-              and ($archives | sort) == ([.artifacts[].url | split("/")[-1]] | sort)
-              and all(.artifacts[]; .sha256 | test("^[0-9a-fA-F]{64}$"))
-              or error("Generated metadata does not match the planned archives and checksums")
-          ' "$RUNNER_TEMP/versions.ndjson" > /dev/null
-
-      - name: Publish versions
-        uses: astral-sh/github-actions/publish-versions@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
+      - name: "Publish versions"
+        uses: astral-sh/github-actions/publish-versions@61a7f7c2c67db3b060739cb6276e7c5206375935 # astral-sh/github-actions#65
         with:
           project: uv
           release: ${{ env.VERSION }}
-          metadata-file: ${{ runner.temp }}/versions.ndjson
+          plan: ${{ inputs.plan }}
           sts-api-url: ${{ secrets.RELEASES_STS_API_URL }}
           merge-mode: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit && 'admin-squash' || 'review' }}

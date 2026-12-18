@@ -33,8 +33,6 @@ jobs:
       contents: read
       id-token: write # for the credential broker
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    env:
-      DOCS_VERSION: ${{ (inputs.plan != '' && fromJson(inputs.plan).announcement_tag) || inputs.ref || 'latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,27 +57,10 @@ jobs:
       - name: "Build docs"
         run: uv run --only-group docs mkdocs build --strict -f mkdocs.yml
 
-      - name: "Get docs token"
-        id: token
-        uses: astral-sh/github-actions/simple-token-service@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
+      - name: "Publish documentation"
+        uses: astral-sh/github-actions/publish-docs@61a7f7c2c67db3b060739cb6276e7c5206375935 # astral-sh/github-actions#65
         with:
-          exchange-url: ${{ secrets.RELEASES_STS_API_URL }}/exchange
-          audience: ${{ secrets.RELEASES_STS_API_URL }}
-          repository: astral-sh/docs
-          permissions: |
-            contents: write
-            pull_requests: write
-
-      - name: Publish documentation
-        uses: astral-sh/github-actions/publish-docs@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
-        with:
-          source-directory: site/uv
-          destination: site/uv
-          publication-key: >-
-            ${{ inputs.plan == '' && format('preview-{0}', inputs.ref || github.ref)
-                || fromJson(inputs.plan).announcement_tag_is_implicit && format('implicit-{0}', github.sha)
-                || format('release-{0}', env.DOCS_VERSION) }}
-          title: Update uv documentation for ${{ env.DOCS_VERSION }}
-          body: Automated documentation update for ${{ env.DOCS_VERSION }}
-          token: ${{ steps.token.outputs.token }}
+          project: uv
+          version: ${{ (inputs.plan != '' && fromJson(inputs.plan).announcement_tag) || inputs.ref || 'latest' }}
+          sts-api-url: ${{ secrets.RELEASES_STS_API_URL }}
           merge-mode: ${{ inputs.plan != '' && !fromJson(inputs.plan).announcement_tag_is_implicit && 'admin-squash' || 'review' }}
