@@ -61,8 +61,8 @@ jobs:
               or error("Generated metadata does not match the planned archives and checksums")
           ' "$RUNNER_TEMP/versions.ndjson" > /dev/null
 
-      - name: Publish versions metadata
-        uses: astral-sh/github-actions/publish-release-metadata@15d70b4b99b6e5657c0e5e00356fd2687b0e196b # astral-sh/github-actions#65
+      - name: Publish versions
+        uses: astral-sh/github-actions/publish-versions@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
         with:
           project: uv
           release: ${{ env.VERSION }}

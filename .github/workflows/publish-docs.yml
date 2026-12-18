@@ -61,7 +61,7 @@ jobs:
 
       - name: "Get docs token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@15d70b4b99b6e5657c0e5e00356fd2687b0e196b # astral-sh/github-actions#65
+        uses: astral-sh/github-actions/simple-token-service@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
         with:
           exchange-url: ${{ secrets.RELEASES_STS_API_URL }}/exchange
           audience: ${{ secrets.RELEASES_STS_API_URL }}
@@ -71,7 +71,7 @@ jobs:
             pull_requests: write
 
       - name: Publish documentation
-        uses: astral-sh/github-actions/publish-docs@15d70b4b99b6e5657c0e5e00356fd2687b0e196b # astral-sh/github-actions#65
+        uses: astral-sh/github-actions/publish-docs@c03ad1975e4d8e06cc4ee66a1eed4ccc71f7dc64 # astral-sh/github-actions#65
         with:
           source-directory: site/uv
           destination: site/uv
