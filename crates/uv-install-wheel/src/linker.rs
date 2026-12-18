@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -280,6 +279,7 @@ pub(crate) fn link_wheel_files(
     state: &InstallState,
     filename: &WheelFilename,
 ) -> Result<(), Error> {
+    let dist_info_name = wheel.dist_info_name().as_path();
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
     state.register_installed_paths(wheel, filename)?;
@@ -289,7 +289,8 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
-        .with_parallel_traversal(defer_dist_info)
+        // A retry can treat the wheel as installed as soon as it sees METADATA.
+        .with_parallel_traversal(dist_info_name.as_os_str())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
@@ -331,21 +332,6 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveF
             ),
         }
     }
-}
-
-/// A retry can treat a wheel as installed as soon as it sees `METADATA`.
-/// Finish linking the rest of the wheel before starting `.dist-info`.
-fn defer_dist_info(name: &OsStr) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext == "dist-info")
-}
-
-#[test]
-fn only_defer_dist_info() {
-    assert!(defer_dist_info("demo-1.dist-info".as_ref()));
-    assert!(!defer_dist_info("demo-1.data".as_ref()));
-    assert!(!defer_dist_info("demo.libs".as_ref()));
 }
 
 /// Update the mtime of the site-packages directory to the current time.

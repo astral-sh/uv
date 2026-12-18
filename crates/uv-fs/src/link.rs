@@ -86,7 +86,12 @@ where
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     if options.mode == LinkMode::Clone {
-        match try_clone_dir_recursive(src, dst, options.on_existing_directory, options.defer) {
+        match try_clone_dir_recursive(
+            src,
+            dst,
+            options.on_existing_directory,
+            options.last_directory,
+        ) {
             Ok(()) => return Ok(LinkMode::Clone),
             Err(e) => {
                 debug!(
@@ -157,8 +162,8 @@ pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
-    /// Opt into parallel traversal, deferring selected top-level directories.
-    defer: Option<fn(&OsStr) -> bool>,
+    /// Opt into parallel traversal, linking this top-level directory last.
+    last_directory: Option<&'a OsStr>,
 }
 
 impl LinkOptions<'static> {
@@ -169,7 +174,7 @@ impl LinkOptions<'static> {
             needs_mutable_copy: |_| false,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
-            defer: None,
+            last_directory: None,
         }
     }
 }
@@ -194,7 +199,7 @@ impl<'a, F> LinkOptions<'a, F> {
             needs_mutable_copy: f,
             copy_locks: self.copy_locks,
             on_existing_directory: self.on_existing_directory,
-            defer: self.defer,
+            last_directory: self.last_directory,
         }
     }
 
@@ -220,12 +225,12 @@ impl<'a, F> LinkOptions<'a, F> {
     }
 
     /// Share fresh subdirectories when merging with an existing Rayon pool.
-    /// Top-level directories selected by `defer` are always linked serially
-    /// after the rest of the tree succeeds, even without a pool.
+    /// If present, the named top-level directory is linked serially after
+    /// the rest of the tree succeeds, even without a pool.
     #[must_use]
-    pub fn with_parallel_traversal(self, defer: fn(&OsStr) -> bool) -> Self {
+    pub fn with_parallel_traversal(self, last_directory: &'a OsStr) -> Self {
         Self {
-            defer: Some(defer),
+            last_directory: Some(last_directory),
             ..self
         }
     }
@@ -373,8 +378,7 @@ where
     let state = LinkState::new(options.mode);
 
     let traversal = options
-        .defer
-        .as_ref()
+        .last_directory
         .map_or(Traversal::Serial, Traversal::Root);
     link_entries(src, dst, entries, state, options, traversal).map(|state| state.mode)
 }
@@ -382,7 +386,7 @@ where
 type Subtrees = Vec<(PathBuf, PathBuf)>;
 
 enum Traversal<'a> {
-    Root(&'a fn(&OsStr) -> bool),
+    Root(&'a OsStr),
     Serial,
     #[cfg(feature = "rayon")]
     Children(&'a mut Subtrees),
@@ -401,13 +405,13 @@ where
     F: Fn(&Path) -> bool + Sync,
 {
     let mut pending = Subtrees::new();
-    let (defer, mut split_directory, subtrees) = match traversal {
-        Traversal::Root(defer) => (Some(defer), false, &mut pending),
+    let (last_directory, mut split_directory, subtrees) = match traversal {
+        Traversal::Root(name) => (Some(name), false, &mut pending),
         Traversal::Serial => (None, false, &mut pending),
         #[cfg(feature = "rayon")]
         Traversal::Children(children) => (None, true, children),
     };
-    let mut last = Vec::new();
+    let mut deferred = None;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -423,11 +427,11 @@ where
             continue;
         }
 
-        if let Some(defer) = defer
+        if let Some(name) = last_directory
             && entry.depth() == 1
         {
-            if defer(entry.file_name()) {
-                last.push((entry.into_path(), target));
+            if entry.file_name() == name {
+                deferred = Some((entry.into_path(), target));
                 entries.skip_current_dir();
                 continue;
             }
@@ -451,7 +455,7 @@ where
             // Even in a fresh package, A/ and a/ can name the same directory.
             // Finish the queue before merging and keep the existing tree serial.
             #[cfg(feature = "rayon")]
-            if defer.is_some() {
+            if last_directory.is_some() {
                 state = link_subtrees(subtrees, state, options)?;
             } else {
                 // Within a worker, avoid nesting scopes on every collision.
@@ -468,10 +472,10 @@ where
     }
 
     #[cfg(feature = "rayon")]
-    if defer.is_some() {
+    if last_directory.is_some() {
         state = link_subtrees(subtrees, state, options)?;
     }
-    for (from, to) in last {
+    if let Some((from, to)) = deferred {
         state = link_serial(&from, &to, state, options)?;
     }
     Ok(state)
@@ -725,7 +729,7 @@ fn try_clone_dir_recursive(
     src: &Path,
     dst: &Path,
     on_existing_directory: OnExistingDirectory,
-    defer: Option<fn(&OsStr) -> bool>,
+    last_directory: Option<&OsStr>,
 ) -> Result<(), LinkError> {
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
@@ -741,7 +745,7 @@ fn try_clone_dir_recursive(
                 && on_existing_directory == OnExistingDirectory::Merge =>
         {
             // Directory exists, need to merge recursively
-            clone_dir_merge(src, dst, defer)
+            clone_dir_merge(src, dst, last_directory)
         }
         Err(err) => Err(LinkError::Reflink {
             from: src.to_path_buf(),
@@ -756,9 +760,9 @@ fn try_clone_dir_recursive(
 fn clone_dir_merge(
     src: &Path,
     dst: &Path,
-    defer: Option<fn(&OsStr) -> bool>,
+    last_directory: Option<&OsStr>,
 ) -> Result<(), LinkError> {
-    let mut deferred = Vec::new();
+    let mut deferred = None;
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
@@ -766,8 +770,8 @@ fn clone_dir_merge(
         let dst_path = dst.join(&name);
 
         if entry.file_type()?.is_dir() {
-            if defer.is_some_and(|defer| defer(&name)) {
-                deferred.push((src_path, dst_path));
+            if last_directory == Some(name.as_os_str()) {
+                deferred = Some((src_path, dst_path));
                 continue;
             }
             try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
@@ -795,7 +799,7 @@ fn clone_dir_merge(
             }
         }
     }
-    for (src_path, dst_path) in deferred {
+    if let Some((src_path, dst_path)) = deferred {
         try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
     }
     Ok(())
@@ -1192,7 +1196,7 @@ mod tests {
 
         let options = LinkOptions::new(mode)
             .with_mutable_copy_filter(|path: &Path| path.ends_with("RECORD"))
-            .with_parallel_traversal(|_| false)
+            .with_parallel_traversal(OsStr::new("demo-1.0.dist-info"))
             .with_on_existing_directory(OnExistingDirectory::Merge);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1263,7 +1267,7 @@ mod tests {
         // The second write reaches the same directory at a different depth.
         let options = LinkOptions::new(LinkMode::Copy)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_traversal(|_| false);
+            .with_parallel_traversal(OsStr::new("demo-1.0.dist-info"));
         link_in_order(src.path(), dst.path(), &options, 2).unwrap();
         assert_eq!(
             fs_err::read_to_string(dst.path().join("pkg/a/sub/data.txt")).unwrap(),
@@ -1291,7 +1295,7 @@ mod tests {
         fs_err::write(source.join("middle.py"), "").unwrap();
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_traversal(|_| false)
+            .with_parallel_traversal(OsStr::new("demo-1.0.dist-info"))
             .with_mutable_copy_filter(|path: &Path| {
                 if path.ends_with("0.py") {
                     // Don't defer the first subtree. Probe hardlink support
@@ -1342,7 +1346,7 @@ mod tests {
         let mut options =
             LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
         if parallel {
-            options = options.with_parallel_traversal(|name| name == "a-1.0.dist-info");
+            options = options.with_parallel_traversal(OsStr::new(info));
         }
         let result = link_in_order(src.path(), dst.path(), &options, workers);
         assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.path().join(broken));
@@ -1367,7 +1371,7 @@ mod tests {
         }
         let options = LinkOptions::new(LinkMode::Copy)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_traversal(|name| name == "demo-1.0.dist-info");
+            .with_parallel_traversal(OsStr::new("demo-1.0.dist-info"));
         let result = link_in_order(src.path(), dst.path(), &options, 2).unwrap_err();
         assert_matches!(result, LinkError::Copy { .. });
         // Whichever license fails first, the walk never reaches the second vendor.
