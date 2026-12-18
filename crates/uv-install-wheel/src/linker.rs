@@ -12,7 +12,7 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
+use uv_fs::link::{CopyLocks, DirectoryOrder, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
@@ -289,8 +289,7 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
-        .with_parallel_subdirectories(can_install_in_parallel)
-        .with_serial_last(is_dist_info)
+        .with_directory_order(directory_order)
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
@@ -334,27 +333,33 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveF
     }
 }
 
-/// Keep traversal within dotted top-level directories (including `.data`) serial.
-fn can_install_in_parallel(name: &OsStr) -> bool {
-    !name.as_encoded_bytes().contains(&b'.')
-}
-
-/// A retry can treat the wheel as installed as soon as it sees `METADATA`.
-/// Link the entire `.dist-info` directory after the package files succeed.
-fn is_dist_info(name: &OsStr) -> bool {
-    Path::new(name)
+/// A retry can treat a wheel as installed as soon as it sees `METADATA`.
+/// Finish the package files first and keep other dotted directories (including
+/// `.data`) in traversal order.
+fn directory_order(name: &OsStr) -> DirectoryOrder {
+    if Path::new(name)
         .extension()
         .is_some_and(|ext| ext == "dist-info")
+    {
+        DirectoryOrder::Last
+    } else if name.as_encoded_bytes().contains(&b'.') {
+        DirectoryOrder::Serial
+    } else {
+        DirectoryOrder::Parallel
+    }
 }
 
 #[test]
 fn install_packages_in_parallel_but_keep_metadata_in_order() {
-    assert!(is_dist_info(OsStr::new("demo-1.0.dist-info")));
-    assert!(!is_dist_info(OsStr::new("demo-1.data")));
-    assert!(can_install_in_parallel(OsStr::new("demo")));
-    assert!(!can_install_in_parallel(OsStr::new("demo-1.0.dist-info")));
-    assert!(!can_install_in_parallel(OsStr::new("demo-1.dist-info")));
-    assert!(!can_install_in_parallel(OsStr::new("demo-1.data")));
+    assert_eq!(directory_order("demo".as_ref()), DirectoryOrder::Parallel);
+    assert_eq!(
+        directory_order("demo-1.data".as_ref()),
+        DirectoryOrder::Serial
+    );
+    assert_eq!(
+        directory_order("demo-1.dist-info".as_ref()),
+        DirectoryOrder::Last
+    );
 }
 
 /// Update the mtime of the site-packages directory to the current time.

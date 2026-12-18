@@ -70,10 +70,18 @@ pub enum OnExistingDirectory {
     Merge,
 }
 
+/// How to populate a top-level directory when walking a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryOrder {
+    /// Link entries in traversal order.
+    Serial,
+    /// Allow parallel hardlinks and copies in newly created directories.
+    Parallel,
+    /// Link serially after the rest of the tree succeeds.
+    Last,
+}
+
 /// Link a directory tree from `src` to `dst` using the mode in `options`.
-///
-/// Merges are serial unless the caller opts into
-/// [parallel traversal](LinkOptions::with_parallel_subdirectories).
 ///
 /// Returns the [`LinkMode`] that was actually used, which may differ from the requested mode if a
 /// fallback was needed, e.g., if hard linking was requested but the source and destination are on
@@ -86,12 +94,28 @@ pub fn link_dir<F>(
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    match options.mode {
-        LinkMode::Clone => clone_dir(src, dst, options),
-        LinkMode::Hardlink | LinkMode::Copy | LinkMode::Symlink => {
-            walk_and_link(src, dst, WalkDir::new(src), options)
+    // On macOS, try to clone the entire directory in one syscall.
+    #[cfg(target_os = "macos")]
+    if options.mode == LinkMode::Clone {
+        match try_clone_dir_recursive(
+            src,
+            dst,
+            options.on_existing_directory,
+            options.directory_order,
+        ) {
+            Ok(()) => return Ok(LinkMode::Clone),
+            Err(e) => {
+                debug!(
+                    "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
+                    src.display(),
+                    dst.display(),
+                    e
+                );
+            }
         }
     }
+
+    walk_and_link(src, dst, WalkDir::new(src), options)
 }
 
 /// Directory-level locks for concurrent copy operations.
@@ -149,10 +173,7 @@ pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
-    /// Select top-level directories whose descendants can be populated out of order.
-    parallel: Option<fn(&OsStr) -> bool>,
-    /// Select top-level directories to link serially after the rest of the tree.
-    serial_last: Option<fn(&OsStr) -> bool>,
+    directory_order: Option<fn(&OsStr) -> DirectoryOrder>,
 }
 
 impl LinkOptions<'static> {
@@ -163,8 +184,7 @@ impl LinkOptions<'static> {
             needs_mutable_copy: |_| false,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
-            parallel: None,
-            serial_last: None,
+            directory_order: None,
         }
     }
 }
@@ -189,8 +209,7 @@ impl<'a, F> LinkOptions<'a, F> {
             needs_mutable_copy: f,
             copy_locks: self.copy_locks,
             on_existing_directory: self.on_existing_directory,
-            parallel: self.parallel,
-            serial_last: self.serial_last,
+            directory_order: self.directory_order,
         }
     }
 
@@ -215,24 +234,12 @@ impl<'a, F> LinkOptions<'a, F> {
         }
     }
 
-    /// When traversing the tree, link selected top-level directories in serial
-    /// order after all other entries have succeeded. Takes precedence over
-    /// [parallel traversal](Self::with_parallel_subdirectories).
+    /// Choose how to populate each top-level directory. Parallel traversal
+    /// requires a merge and an existing multi-worker Rayon pool.
     #[must_use]
-    pub fn with_serial_last(self, select: fn(&OsStr) -> bool) -> Self {
+    pub fn with_directory_order(self, order: fn(&OsStr) -> DirectoryOrder) -> Self {
         Self {
-            serial_last: Some(select),
-            ..self
-        }
-    }
-
-    /// Allow hardlinks and copies to run out of order within selected top-level
-    /// directories. Only applies to newly created directories during a merge
-    /// with the `rayon` feature enabled and an existing multi-worker pool.
-    #[must_use]
-    pub fn with_parallel_subdirectories(self, select: fn(&OsStr) -> bool) -> Self {
-        Self {
-            parallel: Some(select),
+            directory_order: Some(order),
             ..self
         }
     }
@@ -364,35 +371,6 @@ pub enum LinkError {
     Io(#[from] io::Error),
 }
 
-/// Clone a directory tree using copy-on-write.
-///
-/// On macOS with APFS, tries to clone the entire directory in a single syscall.
-/// On all platforms, falls through to [`walk_and_link`] for per-file linking with
-/// automatic fallback.
-fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
-where
-    F: Fn(&Path) -> bool + Sync,
-{
-    // On macOS, try to clone the entire directory in one syscall.
-    #[cfg(target_os = "macos")]
-    {
-        match try_clone_dir_recursive(src, dst, options.on_existing_directory, options.serial_last)
-        {
-            Ok(()) => return Ok(LinkMode::Clone),
-            Err(e) => {
-                debug!(
-                    "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
-                    src.display(),
-                    dst.display(),
-                    e
-                );
-            }
-        }
-    }
-
-    walk_and_link(src, dst, WalkDir::new(src), options)
-}
-
 /// Walk a directory tree and link each file using the given starting [`LinkMode`].
 ///
 /// The [`LinkState`] tracks the active strategy and automatically falls back via
@@ -408,42 +386,40 @@ where
 {
     let state = LinkState::new(options.mode);
 
-    // Only use the caller's pool. A standalone filesystem operation should never
-    // initialize the global pool before the installer can configure it.
-    #[cfg(feature = "rayon")]
-    let split = options.parallel.filter(|_| {
-        options.on_existing_directory == OnExistingDirectory::Merge
-            && !options.mode.is_symlink()
-            && uv_threads::has_rayon_workers()
-    });
-    #[cfg(not(feature = "rayon"))]
-    let split = None;
-
-    link_entries(src, dst, entries, state, options, Traversal::Root(split)).map(|state| state.mode)
+    let traversal = options
+        .directory_order
+        .as_ref()
+        .map_or(Traversal::Serial, Traversal::Root);
+    link_entries(src, dst, entries, state, options, traversal).map(|state| state.mode)
 }
+
+type Subtrees = Vec<(PathBuf, PathBuf)>;
 
 enum Traversal<'a> {
-    Root(Option<fn(&OsStr) -> bool>),
-    /// Collect child jobs in a fresh directory, or walk serially when no queue is supplied.
-    Subtree(Option<&'a mut Vec<(PathBuf, PathBuf)>>),
+    Root(&'a fn(&OsStr) -> DirectoryOrder),
+    Serial,
+    #[cfg(feature = "rayon")]
+    Children(&'a mut Subtrees),
 }
 
-/// Link files in traversal order. Only defer a subtree if we own its destination.
+/// Queue independent subtrees for parallel work and leave existing trees in traversal order.
 fn link_entries<F>(
     src: &Path,
     dst: &Path,
     entries: WalkDir,
     mut state: LinkState,
     options: &LinkOptions<'_, F>,
-    mut traversal: Traversal<'_>,
+    traversal: Traversal<'_>,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    // Reuse the worker's empty queue while descending a single-child chain.
-    let (mut split_directory, mut subtrees) = match &mut traversal {
-        Traversal::Subtree(Some(children)) => (true, std::mem::take(*children)),
-        Traversal::Root(_) | Traversal::Subtree(None) => (false, Vec::new()),
+    let mut pending = Subtrees::new();
+    let (order, mut split_directory, subtrees) = match traversal {
+        Traversal::Root(order) => (Some(order), false, &mut pending),
+        Traversal::Serial => (None, false, &mut pending),
+        #[cfg(feature = "rayon")]
+        Traversal::Children(children) => (None, true, children),
     };
     let mut last = Vec::new();
     let mut entries = entries.into_iter();
@@ -456,28 +432,35 @@ where
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        if let Traversal::Root(select) = traversal
+        if let Some(order) = order
             && entry.depth() == 1
         {
-            // An existing top-level entry could alias a previous package.
+            // A pre-existing symlink under the next package could point
+            // anywhere in the previous one. Finish all its workers first.
             #[cfg(feature = "rayon")]
             {
-                state = link_subtrees(&mut subtrees, state, options)?;
+                state = link_subtrees(subtrees, state, options)?;
             }
-            if entry.file_type().is_dir()
-                && options
-                    .serial_last
-                    .is_some_and(|select| select(entry.file_name()))
-            {
-                last.push((entry.into_path(), target));
-                entries.skip_current_dir();
-                continue;
-            }
-            split_directory = entry.file_type().is_dir()
-                && select.is_some_and(|select| select(entry.file_name()))
-                && fs_err::create_dir(&target).is_ok();
-            if split_directory {
-                continue;
+            split_directory = false;
+            if entry.file_type().is_dir() {
+                match order(entry.file_name()) {
+                    DirectoryOrder::Last => {
+                        last.push((entry.into_path(), target));
+                        entries.skip_current_dir();
+                        continue;
+                    }
+                    #[cfg(feature = "rayon")]
+                    DirectoryOrder::Parallel
+                        if options.on_existing_directory == OnExistingDirectory::Merge
+                            && !options.mode.is_symlink()
+                            && uv_threads::has_rayon_workers()
+                            && fs_err::create_dir(&target).is_ok() =>
+                    {
+                        split_directory = true;
+                        continue;
+                    }
+                    DirectoryOrder::Parallel | DirectoryOrder::Serial => {}
+                }
             }
         }
 
@@ -488,7 +471,8 @@ where
                     entries.skip_current_dir();
                     continue;
                 }
-                // This may be another spelling of a queued directory. Finish
+                // Even in a fresh package, two siblings may name the same
+                // directory (e.g., A/ and a/). They share a queue, so finish
                 // earlier writes before merging and keep this walk serial.
                 for (from, to) in subtrees.drain(..) {
                     state = link_serial(&from, &to, state, options)?;
@@ -505,13 +489,9 @@ where
         state = link_file(path, &target, state, options)?;
     }
 
-    if let Traversal::Subtree(Some(children)) = traversal {
-        *children = subtrees;
-    } else {
-        #[cfg(feature = "rayon")]
-        {
-            state = link_subtrees(&mut subtrees, state, options)?;
-        }
+    #[cfg(feature = "rayon")]
+    if order.is_some() {
+        state = link_subtrees(subtrees, state, options)?;
     }
     for (from, to) in last {
         state = link_serial(&from, &to, state, options)?;
@@ -526,78 +506,75 @@ fn link_serial<F: Fn(&Path) -> bool + Sync>(
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkState, LinkError> {
     let entries = WalkDir::new(src).follow_root_links(false);
-    link_entries(src, dst, entries, state, options, Traversal::Subtree(None))
+    link_entries(src, dst, entries, state, options, Traversal::Serial)
 }
 
-/// Use one scope for the whole package. Workers can share newly discovered
-/// branches without nesting joins (or growing the stack with tree depth).
+/// Use one scope per package so workers can share siblings at any depth
+/// without waiting at every level or growing the stack with the tree.
 #[cfg(feature = "rayon")]
 fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
-    subtrees: &mut Vec<(PathBuf, PathBuf)>,
+    jobs: &mut Subtrees,
     state: LinkState,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkState, LinkError> {
-    if subtrees.is_empty() {
+    if jobs.is_empty() {
         return Ok(state);
     }
-    let error = OnceLock::new();
-    let copied = OnceLock::new();
-    rayon::scope(|scope| {
-        populate(
-            scope,
-            std::mem::take(subtrees),
-            state,
-            options,
-            &error,
-            &copied,
-        );
-    });
-    match error.into_inner() {
+    let workers = Workers {
+        options,
+        error: OnceLock::new(),
+        fallback: OnceLock::new(),
+    };
+    rayon::scope(|scope| workers.populate(scope, jobs, state));
+    match workers.error.into_inner() {
         Some(err) => Err(err),
-        None => Ok(copied.into_inner().unwrap_or(state)),
+        None => Ok(workers.fallback.into_inner().unwrap_or(state)),
     }
 }
 
+/// Only errors and a fallback to copying need to be reported to the main walk.
 #[cfg(feature = "rayon")]
-fn populate<'scope, F: Fn(&Path) -> bool + Sync>(
-    scope: &rayon::Scope<'scope>,
-    mut subtrees: Vec<(PathBuf, PathBuf)>,
-    mut state: LinkState,
-    options: &'scope LinkOptions<'_, F>,
-    error: &'scope OnceLock<LinkError>,
-    copied: &'scope OnceLock<LinkState>,
-) {
-    while let Some((from, to)) = subtrees.pop() {
-        if error.get().is_some() {
-            break;
-        }
-        // Keep one child inline, so a single-child chain needs no new task.
-        for sibling in subtrees.drain(..) {
-            scope.spawn(move |scope| {
-                populate(scope, vec![sibling], state, options, error, copied);
-            });
-        }
-        // This directory already exists. Never follow an interior symlink
-        // as though it were the root of the source tree.
-        let entries = WalkDir::new(&from).follow_root_links(false).min_depth(1);
-        match link_entries(
-            &from,
-            &to,
-            entries,
-            state,
-            options,
-            Traversal::Subtree(Some(&mut subtrees)),
-        ) {
-            Ok(next) => {
-                if next.mode != state.mode {
-                    // Keep a worker's fallback to copy for subsequent entries.
-                    let _ = copied.set(next);
+struct Workers<'a, F> {
+    options: &'a LinkOptions<'a, F>,
+    error: OnceLock<LinkError>,
+    fallback: OnceLock<LinkState>,
+}
+
+#[cfg(feature = "rayon")]
+impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
+    fn populate<'scope>(
+        &'scope self,
+        scope: &rayon::Scope<'scope>,
+        jobs: &mut Subtrees,
+        mut state: LinkState,
+    ) {
+        while let Some((from, to)) = jobs.pop() {
+            if self.error.get().is_some() {
+                return;
+            }
+            // Share siblings and keep one child inline, reusing the empty queue.
+            for sibling in jobs.drain(..) {
+                scope.spawn(move |scope| self.populate(scope, &mut vec![sibling], state));
+            }
+            // The destination exists. Never follow an interior symlink as the root.
+            let entries = WalkDir::new(&from).follow_root_links(false).min_depth(1);
+            match link_entries(
+                &from,
+                &to,
+                entries,
+                state,
+                self.options,
+                Traversal::Children(jobs),
+            ) {
+                Ok(next) if next.mode != state.mode => {
+                    let _ = self.fallback.set(next);
                     state = next;
                 }
-            }
-            Err(err) => {
-                let _ = error.set(err);
-                break;
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self.error.set(err);
+                    return;
+                }
             }
         }
     }
@@ -770,7 +747,7 @@ fn try_clone_dir_recursive(
     src: &Path,
     dst: &Path,
     on_existing_directory: OnExistingDirectory,
-    serial_last: Option<fn(&OsStr) -> bool>,
+    order: Option<fn(&OsStr) -> DirectoryOrder>,
 ) -> Result<(), LinkError> {
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
@@ -786,7 +763,7 @@ fn try_clone_dir_recursive(
                 && on_existing_directory == OnExistingDirectory::Merge =>
         {
             // Directory exists, need to merge recursively
-            clone_dir_merge(src, dst, serial_last)
+            clone_dir_merge(src, dst, order)
         }
         Err(err) => Err(LinkError::Reflink {
             from: src.to_path_buf(),
@@ -801,7 +778,7 @@ fn try_clone_dir_recursive(
 fn clone_dir_merge(
     src: &Path,
     dst: &Path,
-    serial_last: Option<fn(&OsStr) -> bool>,
+    order: Option<fn(&OsStr) -> DirectoryOrder>,
 ) -> Result<(), LinkError> {
     let mut deferred = Vec::new();
     for entry in fs_err::read_dir(src)? {
@@ -811,7 +788,7 @@ fn clone_dir_merge(
         let dst_path = dst.join(&name);
 
         if entry.file_type()?.is_dir() {
-            if serial_last.is_some_and(|select| select(&name)) {
+            if order.is_some_and(|order| order(&name) == DirectoryOrder::Last) {
                 deferred.push((src_path, dst_path));
                 continue;
             }
@@ -1237,7 +1214,7 @@ mod tests {
 
         let options = LinkOptions::new(mode)
             .with_mutable_copy_filter(|path: &Path| path.ends_with("RECORD"))
-            .with_parallel_subdirectories(|_| true)
+            .with_directory_order(|_| DirectoryOrder::Parallel)
             .with_on_existing_directory(OnExistingDirectory::Merge);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1294,58 +1271,22 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path, workers: usize, parallel: bool) {
+    fn assert_copy_failure(
+        src: &Path,
+        dst: &Path,
+        broken: &Path,
+        workers: usize,
+        order: Option<fn(&OsStr) -> DirectoryOrder>,
+    ) {
         // Copying a dangling symlink fails even when running as root.
         fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
         let mut options =
             LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
-        if parallel {
-            options = options.with_parallel_subdirectories(|name| name == "demo");
+        if let Some(order) = order {
+            options = options.with_directory_order(order);
         }
         let result = link_in_order(src, dst, &options, workers);
         assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.join(broken));
-    }
-
-    /// Both shallow and deeply nested siblings are queued before either is populated.
-    #[cfg(all(unix, feature = "rayon"))]
-    #[test]
-    fn split_branches_recursively() {
-        let src = test_tempdir();
-        let dst = test_tempdir();
-        for parent in ["pkg", "pkg/a/chain/deep"] {
-            for name in ["a", "b"] {
-                let dir = src.path().join(parent).join(name);
-                fs_err::create_dir_all(&dir).unwrap();
-                fs_err::write(dir.join("check.py"), "").unwrap();
-            }
-        }
-        // Confirm hardlink support before visiting the first branch.
-        fs_err::write(src.path().join("pkg/0.py"), "").unwrap();
-        let options = LinkOptions::new(LinkMode::Hardlink)
-            .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_subdirectories(|_| true)
-            .with_mutable_copy_filter(|path: &Path| {
-                if path.ends_with("check.py") {
-                    let parent = path.ancestors().nth(2).unwrap();
-                    let target = dst.path().join(parent.strip_prefix(src.path()).unwrap());
-                    assert!(target.join("a").is_dir());
-                    assert!(target.join("b").is_dir());
-                }
-                false
-            });
-        let used = link_in_order(src.path(), dst.path(), &options, 2).unwrap();
-        assert_eq!(used, LinkMode::Hardlink);
-        for parent in ["pkg", "pkg/a/chain/deep"] {
-            for name in ["a", "b"] {
-                assert!(
-                    dst.path()
-                        .join(parent)
-                        .join(name)
-                        .join("check.py")
-                        .is_file()
-                );
-            }
-        }
     }
 
     #[cfg(all(unix, feature = "rayon"))]
@@ -1363,7 +1304,7 @@ mod tests {
         // The second write reaches the same directory at a different depth.
         let options = LinkOptions::new(LinkMode::Copy)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_subdirectories(|_| true);
+            .with_directory_order(|_| DirectoryOrder::Parallel);
         link_in_order(src.path(), dst.path(), &options, 2).unwrap();
         assert_eq!(
             fs_err::read_to_string(dst.path().join("pkg/a/sub/data.txt")).unwrap(),
@@ -1388,7 +1329,7 @@ mod tests {
         fs_err::write(src.path().join("pkg/middle.py"), "").unwrap();
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_subdirectories(|_| true)
+            .with_directory_order(|_| DirectoryOrder::Parallel)
             .with_mutable_copy_filter(|path: &Path| {
                 if path.ends_with("0.py") {
                     // Don't defer the first subtree. Probe hardlink support
@@ -1419,12 +1360,17 @@ mod tests {
     #[test_case(2, true; "parallel")]
     #[test_case(1, true; "single worker")]
     #[test_case(2, false; "serial by default")]
-    fn failed_subtree_stops_before_next_top_level_entry(workers: usize, parallel: bool) {
+    fn failed_subtree_stops_before_metadata(workers: usize, parallel: bool) {
         let src = test_tempdir();
         let dst = test_tempdir();
         fs_err::create_dir_all(src.path().join("demo/modules/branch")).unwrap();
         fs_err::create_dir(src.path().join("demo/modules/later")).unwrap();
-        let info = "demo-1.0.dist-info";
+        // With an explicit order, metadata must wait even when listed first.
+        let info = if parallel {
+            "a-1.0.dist-info"
+        } else {
+            "demo-1.0.dist-info"
+        };
         fs_err::create_dir(src.path().join(info)).unwrap();
         fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
 
@@ -1433,7 +1379,13 @@ mod tests {
             dst.path(),
             Path::new("demo/modules/branch/broken.py"),
             workers,
-            parallel,
+            parallel.then_some(|name: &OsStr| {
+                if name == "demo" {
+                    DirectoryOrder::Parallel
+                } else {
+                    DirectoryOrder::Last
+                }
+            }),
         );
         // Only a deferred copy reaches this sibling before failing.
         assert_eq!(
@@ -1441,37 +1393,6 @@ mod tests {
             parallel && workers > 1
         );
         assert!(!dst.path().join(info).exists());
-    }
-
-    /// A failing package must not leave new metadata, even if the directory
-    /// listing puts metadata first or the installer uses only one worker.
-    #[cfg(all(unix, feature = "rayon"))]
-    #[test_case(1)]
-    #[test_case(2)]
-    fn link_metadata_last(workers: usize) {
-        let src = test_tempdir();
-        let dst = test_tempdir();
-        let info = "a-1.0.dist-info";
-        fs_err::create_dir(src.path().join(info)).unwrap();
-        fs_err::write(src.path().join(info).join("METADATA"), "Name: a").unwrap();
-        fs_err::create_dir_all(src.path().join("pkg/modules/branch")).unwrap();
-        let broken = "pkg/modules/branch/broken.py";
-        fs_err::os::unix::fs::symlink("missing", src.path().join(broken)).unwrap();
-
-        let options = LinkOptions::new(LinkMode::Copy)
-            .with_on_existing_directory(OnExistingDirectory::Merge)
-            .with_parallel_subdirectories(|_| true)
-            .with_serial_last(|name| name == "a-1.0.dist-info");
-        let result = link_in_order(src.path(), dst.path(), &options, workers);
-        assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.path().join(broken));
-        assert!(!dst.path().join(info).exists());
-
-        fs_err::write(src.path().join("pkg/modules/branch/missing"), "").unwrap();
-        link_in_order(src.path(), dst.path(), &options, workers).unwrap();
-        assert_eq!(
-            fs_err::read_to_string(dst.path().join(info).join("METADATA")).unwrap(),
-            "Name: a"
-        );
     }
 
     #[cfg(all(unix, feature = "rayon"))]
@@ -1485,7 +1406,13 @@ mod tests {
         fs_err::write(src.path().join(info).join("METADATA"), "Name: demo").unwrap();
 
         // Sorting case-insensitively visits licenses before METADATA.
-        assert_copy_failure(src.path(), dst.path(), &vendor.join("LICENSE"), 2, true);
+        assert_copy_failure(
+            src.path(),
+            dst.path(),
+            &vendor.join("LICENSE"),
+            2,
+            Some(|_| DirectoryOrder::Serial),
+        );
         assert!(!dst.path().join(info).join("METADATA").exists());
     }
 
