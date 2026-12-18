@@ -242,8 +242,8 @@ fn retryable_on_request_failure_inner(
     // crates
     let mut current_source = Some(err);
     while let Some(source) = current_source {
-        // A local cache read can time out while we stream a wheel. Replaying
-        // the HTTP request cannot repair a missing or corrupt cached file.
+        // Detaching a cached file can fail while we stream a wheel.
+        // Replaying the HTTP request cannot repair the local cache.
         if source
             .downcast_ref::<uv_extract::Error>()
             .is_some_and(uv_extract::Error::is_cached_file_error)

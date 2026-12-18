@@ -111,7 +111,8 @@ async fn validate_crc_before_linking() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A late alternate stream must not write through even an earlier cache hit.
+/// A stream name can alias a different path on disk. Detach all earlier
+/// cache hits, including files whose names don't match the apparent base.
 #[tokio::test]
 async fn late_stream_detaches_links() -> anyhow::Result<()> {
     // Some filesystems reject colons. Check before extraction so an error
@@ -128,7 +129,7 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     }
 
     let mut writer = ZipFileWriter::new(Vec::new());
-    for name in ["pkg/file", "pkg/file:side", "pkg/last"] {
+    for name in ["pkg/file", "pkg/other", "pkg/file:side", "pkg/last"] {
         let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
         writer.write_entry_whole(entry, b"payload").await?;
     }
@@ -141,20 +142,22 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
         let links = Arc::clone(&links);
         let object = object.clone();
         Some(Box::new(move |file| {
-            assert_eq!(file.path(), Path::new("pkg/file"));
-
-            links.fetch_add(1, Ordering::Relaxed);
+            let index = links.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(file.path(), Path::new(["pkg/file", "pkg/other"][index]));
             Some(object.clone())
         }))
     })
     .await;
-    assert_eq!(links.load(Ordering::Relaxed), 1);
+    assert_eq!(links.load(Ordering::Relaxed), 2);
     assert!(fs_err::File::open(cache.path().join("object:side")).is_err());
     let (dir, files, _) = result?;
-    assert_eq!(fs_err::read(dir.path().join("pkg/file"))?, b"payload");
     assert!(files.iter().all(|file| !file.is_linked()));
-    fs_err::write(dir.path().join("pkg/file"), b"private")?;
-    assert_eq!(fs_err::read(object)?, b"payload");
+    for name in ["pkg/file", "pkg/other"] {
+        let path = dir.path().join(name);
+        assert_eq!(fs_err::read(&path)?, b"payload");
+        fs_err::write(path, b"private")?;
+        assert_eq!(fs_err::read(&object)?, b"payload");
+    }
     Ok(())
 }
 

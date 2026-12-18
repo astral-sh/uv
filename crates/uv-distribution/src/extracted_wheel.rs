@@ -40,7 +40,10 @@ enum ExtractedFiles {
 impl WheelExtractor {
     /// Create a temporary directory under the cache root for extracting a wheel.
     pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
-        Self::new_in(cache.root(), content_addressed.then(|| cache.archive_files()))
+        Self::new_in(
+            cache.root(),
+            content_addressed.then(|| cache.archive_files()),
+        )
     }
 
     /// Create an extractor from cache paths moved into a blocking task.

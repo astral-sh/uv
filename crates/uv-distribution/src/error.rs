@@ -446,9 +446,10 @@ mod tests {
             uv_extract::Error::CachedFileMismatch {
                 path: "demo/script".into(),
             },
-            uv_extract::Error::CachedFileRead(ErrorKind::PermissionDenied.into()),
-            uv_extract::Error::CachedFileRead(ErrorKind::TimedOut.into()),
-            uv_extract::Error::CachedFileRead(ErrorKind::InvalidData.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::PermissionDenied.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::TimedOut.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::InvalidData.into()),
+            uv_extract::Error::CachedFileDetach(ErrorKind::WriteZero.into()),
         ] {
             assert!(!error.is_http_streaming_failed());
             let failure = Error::Extract("demo-1.0-py3-none-any.whl".into(), error);

@@ -52,8 +52,8 @@ pub enum Error {
     DuplicateLocalFileHeader { path: PathBuf },
     #[error("Cached file contents do not match the wheel entry: {}", path.display())]
     CachedFileMismatch { path: PathBuf },
-    #[error("Failed to read a cached wheel file")]
-    CachedFileRead(#[source] std::io::Error),
+    #[error("Failed to make a private copy of a cached wheel file")]
+    CachedFileDetach(#[source] std::io::Error),
     #[error("ZIP file contains multiple entries for the same output path: {}", path.display())]
     DuplicateOutputPath { path: PathBuf },
     #[error("ZIP file contains a local file header without a corresponding central-directory record entry for: {} ({offset})", path.display())]
@@ -168,7 +168,7 @@ impl Error {
     pub fn is_cached_file_error(&self) -> bool {
         matches!(
             self,
-            Self::CachedFileRead(_) | Self::CachedFileMismatch { .. }
+            Self::CachedFileDetach(_) | Self::CachedFileMismatch { .. }
         )
     }
 
