@@ -40,6 +40,8 @@ pub enum Error {
         computed: u64,
         expected: u64,
     },
+    #[error("ZIP entry exceeds its declared uncompressed size of {expected} bytes: {}", path.display())]
+    UncompressedSizeExceeded { path: PathBuf, expected: u64 },
     #[error("Bad compressed size (got {computed:08x}, expected {expected:08x}) for file: {}", path.display())]
     BadCompressedSize {
         path: PathBuf,
@@ -48,6 +50,8 @@ pub enum Error {
     },
     #[error("ZIP file contains multiple entries with different contents for: {}", path.display())]
     DuplicateLocalFileHeader { path: PathBuf },
+    #[error("Cached file contents do not match the wheel entry: {}", path.display())]
+    CachedFileMismatch { path: PathBuf },
     #[error("ZIP file contains multiple entries for the same output path: {}", path.display())]
     DuplicateOutputPath { path: PathBuf },
     #[error("ZIP file contains a local file header without a corresponding central-directory record entry for: {} ({offset})", path.display())]

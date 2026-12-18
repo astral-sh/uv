@@ -264,11 +264,6 @@ fn extract_file_entry(
             lookup,
         )))?;
         let file = buffered.extract(enclosed_name, path, executable)?;
-        // Cached permissions match the object key. Never chmod a shared inode.
-        #[cfg(unix)]
-        if executable && !file.is_linked() {
-            super::make_executable(path)?;
-        }
         return Ok(ExtractedEntry::Hashed(file));
     }
 
@@ -293,14 +288,15 @@ fn extract_file_entry(
         let (copied, computed_crc32) = block_on(pin!(copy_entry(job, file_number, writer)))?;
         (copied, computed_crc32, None)
     };
-    validate_file_entry(
-        enclosed_name.as_path(),
-        copied,
-        size,
-        computed_crc32,
-        entry.crc32(),
-        job.skip_validation,
-    )?;
+    if !job.skip_validation {
+        super::archive::validate_file_entry(
+            enclosed_name.as_path(),
+            copied,
+            size,
+            computed_crc32,
+            entry.crc32(),
+        )?;
+    }
     #[cfg(unix)]
     if executable {
         super::make_executable(path)?;
@@ -322,38 +318,6 @@ fn buffered_file_writer(file: fs_err::File, size: u64) -> std::io::BufWriter<fs_
     }
 }
 
-/// Validate the copied size and CRC for a file entry.
-fn validate_file_entry(
-    path: &Path,
-    copied: u64,
-    expected_size: u64,
-    computed_crc32: u32,
-    expected_crc32: u32,
-    skip_validation: bool,
-) -> Result<(), Error> {
-    if skip_validation {
-        return Ok(());
-    }
-
-    if copied != expected_size {
-        return Err(Error::BadUncompressedSize {
-            path: path.to_path_buf(),
-            computed: copied,
-            expected: expected_size,
-        });
-    }
-
-    if computed_crc32 != expected_crc32 {
-        return Err(Error::BadCrc32 {
-            path: path.to_path_buf(),
-            computed: computed_crc32,
-            expected: expected_crc32,
-        });
-    }
-
-    Ok(())
-}
-
 /// Return an error for a poisoned directory memoization lock.
 fn directory_lock_error() -> Error {
     Error::Io(std::io::Error::other("directory set lock poisoned"))
@@ -367,19 +331,7 @@ async fn read_buffered_entry<'a>(
     lookup: &'a FileLookup<'a>,
 ) -> Result<BufferedEntry<'a>, Error> {
     let mut reader = job.archive.reader_with_entry(file_number).await?;
-    let size = reader.entry().uncompressed_size();
-    let buffered = BufferedEntry::read((&mut reader).compat(), size, &mut job.buffer, lookup)
-        .await
-        .map_err(Error::io_or_zip)?;
-    validate_file_entry(
-        relpath.as_path(),
-        buffered.size(),
-        size,
-        reader.compute_hash(),
-        reader.entry().crc32(),
-        false,
-    )?;
-    Ok(buffered)
+    BufferedEntry::read(&mut reader, relpath, &mut job.buffer, lookup).await
 }
 
 /// Copy an entry without computing a content digest.
@@ -435,7 +387,7 @@ mod tests {
 
     use crate::{Error, unzip_and_hash};
 
-    /// Reusing a payload must preserve the directory hash. A declined link still writes
+    /// Reusing a payload must preserve the directory hash. A failed link still writes
     /// a private file, and large entries bypass the callback.
     #[test]
     fn link_small_entries() -> anyhow::Result<()> {
@@ -464,18 +416,56 @@ mod tests {
             &target,
             Some(&|file| {
                 assert_ne!(file.path(), Path::new("pkg/large"));
-                (file.object_digest_hex() == shared.object_digest_hex())
-                    .then(|| source.join(shared.path()))
+                Some(if file.object_digest_hex() == shared.object_digest_hex() {
+                    source.join(shared.path())
+                } else {
+                    source.join("missing")
+                })
             }),
         )?;
         assert_eq!(tree.hash(), original.hash());
         for file in files {
-            assert_eq!(file.is_linked(), file.path() == Path::new("pkg/hit"));
+            let hit = file.path() == Path::new("pkg/hit");
+            assert_eq!(file.is_linked(), hit);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+
+                let src = fs_err::metadata(source.join(file.path()))?;
+                let dst = fs_err::metadata(target.join(file.path()))?;
+                assert_eq!((src.dev(), src.ino()) == (dst.dev(), dst.ino()), hit);
+            }
             assert_eq!(
                 fs_err::read(target.join(file.path()))?,
                 fs_err::read(source.join(file.path()))?
             );
         }
+        Ok(())
+    }
+
+    /// A bounded read can detect an overflow without knowing the exact size.
+    #[test]
+    fn reject_understated_size_before_linking() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wheel = dir.path().join("wheel.zip");
+        let mut writer = ZipFileWriter::new(Vec::new());
+        let entry = ZipEntryBuilder::new("pkg/file".into(), Compression::Deflate);
+        block_on(writer.write_entry_whole(entry, b"payload"))?;
+        let mut bytes = block_on(writer.close())?;
+        // Understate the size in both headers, leaving the compressed bytes intact.
+        let central = bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("missing central header");
+        bytes[22..26].copy_from_slice(&2u32.to_le_bytes());
+        bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
+        fs_err::write(&wheel, bytes)?;
+
+        let result = unzip_and_hash(fs_err::File::open(&wheel)?, dir.path(), Some(&|_| None));
+        assert!(
+            matches!(result, Err(Error::UncompressedSizeExceeded { path, expected: 2 }) if path == Path::new("pkg/file"))
+        );
+        assert!(!dir.path().join("pkg/file").exists());
         Ok(())
     }
 
