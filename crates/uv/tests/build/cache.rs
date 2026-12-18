@@ -625,7 +625,8 @@ const BINARY_PATHS: [&str; 8] = [
 
 #[test]
 fn binary_payloads_skip_pure_python_wheels() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_PREVIEW_FEATURES, "hardlink-binaries");
     let (filename, wheel) = WheelBuilder::new(&"pure".parse()?, &"1.0".parse()?)
         .files(&[("pure/module.py", "")])
         .build();
@@ -642,6 +643,7 @@ fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> 
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
         .arg(&wheel), @"
     exit_code: 0 (success)
@@ -678,6 +680,7 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
         .await;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .env(EnvVars::UV_INSECURE_NO_ZIP_VALIDATION, "1")
         .arg(server.file_url(filename)), @"
     exit_code: 0 (success)
@@ -874,6 +877,7 @@ fn skip_archive_missing_record() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    assert!(!context.cache_bucket(CacheBucket::ArchiveMetadata).exists());
     context.reset_venv();
     let archive = cached_archive(&context)?;
     let record = "binary_payload-0.1.0.dist-info/RECORD";
@@ -883,7 +887,9 @@ fn skip_archive_missing_record() -> Result<()> {
         .temp_dir
         .child("mirror/binary_payload-0.1.0-py3-none-any.whl");
     mirror.write_binary(&context.read_bytes(&wheel))?;
-    uv_snapshot!(context.filters(), context.pip_install().arg(mirror.path()), @"
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .arg(mirror.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -945,7 +951,8 @@ fn archive_cache_distinguishes_executable_bits() -> Result<()> {
 /// Requires `UV_INTERNAL__TEST_NOCOW_FS` on macOS and Linux.
 #[test]
 fn binary_payloads_default_to_hardlinks() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_PREVIEW_FEATURES, "hardlink-binaries");
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let context = {
         let Some(context) = context.with_cache_on_nocow_fs()? else {
@@ -974,7 +981,7 @@ fn binary_payloads_default_to_hardlinks() -> Result<()> {
 /// Requires `UV_INTERNAL__TEST_COW_FS`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn binary_payloads_default_on_cow_fs() -> Result<()> {
+fn binary_payloads_preview_on_cow_fs() -> Result<()> {
     let Some(context) = uv_test::test_context!("3.12").with_cache_on_cow_fs()? else {
         return Ok(());
     };
@@ -983,12 +990,22 @@ fn binary_payloads_default_on_cow_fs() -> Result<()> {
     };
     context.venv().assert().success();
     let wheel = binary_payload_wheel(&context)?;
-    context.pip_install().arg(&wheel).assert().success();
+    context
+        .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
+        .arg(&wheel)
+        .assert()
+        .success();
 
     assert_eq!(
         hardlinked_payload_files(&context)?,
         BINARY_PATHS.map(PathBuf::from)
     );
+
+    // Reusing an archive prepared in preview must not opt the next install into hardlinking.
+    context.reset_venv();
+    context.pip_install().arg(&wheel).assert().success();
+    assert!(hardlinked_payload_files(&context)?.is_empty());
     Ok(())
 }
 
@@ -1008,6 +1025,7 @@ fn binary_payloads_explicit_clone() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
     context
         .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .args(["--link-mode", "clone"])
         .arg(&wheel)
         .assert()
@@ -1023,6 +1041,7 @@ fn binary_payloads_explicit_hardlink() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
     context
         .pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .args(["--link-mode", "hardlink"])
         .arg(&wheel)
         .assert()
@@ -1046,6 +1065,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
 
     uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--preview-features", "hardlink-binaries"])
         .args(["--link-mode", "copy"])
         .arg(&wheel), @"
     exit_code: 0 (success)

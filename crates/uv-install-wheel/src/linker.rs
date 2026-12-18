@@ -30,6 +30,8 @@ pub struct InstallState {
     locks: CopyLocks,
     /// Track installed paths only when module conflict detection is enabled.
     site_packages_paths: Option<Mutex<InstalledPaths>>,
+    /// Hardlink binary payloads after cloning a wheel in the default link mode.
+    hardlink_binaries: bool,
     /// Directory containing optional wheel metadata keyed by archive ID.
     archive_metadata: Option<PathBuf>,
 }
@@ -42,6 +44,7 @@ impl InstallState {
             site_packages_paths: preview
                 .is_enabled(PreviewFeature::DetectModuleConflicts)
                 .then(Mutex::default),
+            hardlink_binaries: preview.is_enabled(PreviewFeature::HardlinkBinaries),
             archive_metadata: None,
         }
     }
@@ -291,7 +294,8 @@ pub(crate) fn link_wheel_files(
     if used_link_mode == LinkMode::Clone {
         // On macOS, clonefile can clone a whole directory in one call. Use the paths
         // recorded at extraction time so we don't have to walk the cloned tree.
-        if link_mode.is_none()
+        if state.hardlink_binaries
+            && link_mode.is_none()
             && let Some(metadata) = state.archive_file_metadata(wheel)
         {
             hardlink_binary_files(wheel, site_packages, &metadata);
