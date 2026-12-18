@@ -569,6 +569,82 @@ fn compile_constraint_extra() -> Result<()> {
     Ok(())
 }
 
+/// Warn about `extra` in constraints and global overrides even when the affected packages
+/// aren't part of the resolution.
+#[test]
+fn compile_unused_constraints_and_overrides_with_extra_markers() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("requirements.in").write_str("ok")?;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(r#"build-constraint-dependencies = ["setuptools<70 ; extra == 'fast'"]"#)?;
+    context
+        .temp_dir
+        .child("overrides.txt")
+        .write_str("setuptools==68 ; extra == 'fast'")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--upgrade-package").arg("wheel<1 ; extra == 'fast'")
+        .arg("--overrides").arg("overrides.txt")
+        .arg("--no-index")
+        .arg("--find-links").arg(context.workspace_root.join("test/links"))
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ok==2.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `setuptools` entry uses the marker `extra == 'fast'`
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `wheel` entry uses the marker `extra == 'fast'`
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `setuptools` entry uses the marker `extra == 'fast'`
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Skip the deprecation warning when all `extra` comparisons in a constraint simplify away.
+#[test]
+fn compile_constraint_extra_simplified_away() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("requirements.in").write_str("ok")?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str(indoc! {"
+        ok<2 ; extra == 'fast' or extra != 'fast'
+        ok>=2 ; extra == ''
+        ok>=2 ; extra != ''
+    "})?;
+
+    // The first marker simplifies to true and both comparisons with the invalid empty extra name
+    // simplify to false. Only `ok<2` applies, and no `extra` comparisons remain to warn about.
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--constraint").arg("constraints.txt")
+        .arg("--no-index")
+        .arg("--find-links").arg(context.workspace_root.join("test/links"))
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ok==1.0.0
+        # via
+        #   -c constraints.txt
+        #   -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// This is a regression test for a case where `uv pip compile --universal`
 /// would include dependencies with marker expressions that always evaluate
 /// to false (for example, `python_version < '0'`).
@@ -4288,6 +4364,47 @@ fn scoped_override_dependency_from_pyproject() -> Result<()> {
     Ok(())
 }
 
+/// Apply `extra` markers in package-scoped overrides without warning.
+#[test]
+fn scoped_override_with_extra_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("extras/extra-incompatible-with-root.toml");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        dependencies = ["a[extra]"]
+
+        [tool.uv]
+        override-dependencies = [
+            { package = { name = "a" }, dependencies = ["b==2 ; extra == 'extra'"] },
+        ]
+    "#})?;
+
+    // `a[extra]` normally requires `b==1`. Because the override is scoped to `a`, its marker
+    // matches the extra requested on `a` and selects `b==2`.
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("pyproject.toml")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    a==1.0.0
+        # via project (pyproject.toml)
+    b==2.0.0
+        # via a
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Check that package-scoped exclusions in PEP 723 metadata are respected.
 #[test]
 fn scoped_exclude_dependency_from_script() -> Result<()> {
@@ -6217,6 +6334,8 @@ fn lookahead_applies_constraints_per_extra() -> Result<()> {
     probe==1
 
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `probe` entry uses the marker `extra == 'slow'`
     Resolved 2 packages in [TIME]
     ");
     Ok(())
@@ -6271,6 +6390,10 @@ fn lookahead_applies_mixed_constraint_markers_per_extra() -> Result<()> {
     probe==1
 
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `probe` entry uses the marker `sys_platform == 'win32' or extra == 'slow'`
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `probe` entry uses the marker `extra != 'fast' or extra == 'slow'`
     Resolved 2 packages in [TIME]
     ");
     Ok(())

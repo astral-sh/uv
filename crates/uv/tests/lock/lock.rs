@@ -5188,6 +5188,8 @@ fn lock_constraint_with_negative_extra_marker() -> Result<()> {
         .arg(context.workspace_root.join("test/links")), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `ok` entry uses the marker `extra != 'unused'`
     Resolved 2 packages in [TIME]
     ");
 
@@ -22122,6 +22124,8 @@ fn check_locked_version_violates_constraint_for_active_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `iniconfig` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -22140,6 +22144,8 @@ fn check_locked_version_violates_constraint_for_active_extra() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `iniconfig` entry uses the marker `extra == 'feature'`
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
       cause: Locked `iniconfig==2.0.0` does not satisfy `<2`.
 
@@ -22174,6 +22180,8 @@ fn check_locked_version_violates_direct_constraint_with_recursive_extra() -> Res
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `idna` entry uses the marker `extra != 'feature'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -22190,6 +22198,8 @@ fn check_locked_version_violates_direct_constraint_with_recursive_extra() -> Res
     uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `idna` entry uses the marker `extra != 'feature'`
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
       cause: Locked `idna==3.6` does not satisfy `<3`.
 
@@ -22225,12 +22235,16 @@ fn check_locked_version_valid_recursive_extra_constraint() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock(), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `iniconfig` entry uses the marker `sys_platform != 'win32' and extra != 'feature'`
     Resolved 2 packages in [TIME]
     ");
 
     uv_snapshot!(context.filters(), context.lock().arg("--check"), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `iniconfig` entry uses the marker `sys_platform != 'win32' and extra != 'feature'`
     Resolved 2 packages in [TIME]
     ");
 
@@ -22265,12 +22279,20 @@ fn check_locked_version_valid_transitive_extra_override() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().arg("--index-url").arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'extra-b'`
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'all'`
     Resolved 4 packages in [TIME]
     ");
 
     uv_snapshot!(context.filters(), context.lock().arg("--check").arg("--index-url").arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'extra-b'`
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'all'`
     Resolved 4 packages in [TIME]
     ");
 
@@ -22328,6 +22350,10 @@ fn check_locked_version_valid_scoped_self_override_without_metadata() -> Result<
     uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `demo-child` entry uses the marker `extra == 'socks'`
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `demo-child` entry uses the marker `extra == 'other'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -22336,6 +22362,10 @@ fn check_locked_version_valid_scoped_self_override_without_metadata() -> Result<
     uv_snapshot!(context.filters(), context.lock().args(["--check", "--offline"]), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `demo-child` entry uses the marker `extra == 'socks'`
+    warning: Using `extra` in global overrides is deprecated. Its meaning may change in a future release.
+      hint: The `demo-child` entry uses the marker `extra == 'other'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49250,6 +49280,8 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra != 'inactive'`
     Resolved 3 packages in [TIME]
     Updated b v1.0.0 -> v2.0.0
     ");
@@ -49264,6 +49296,8 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra != 'inactive'`
     Resolved 3 packages in [TIME]
     ");
     assert_eq!(context.read("uv.lock"), retained_lock);
@@ -49289,6 +49323,8 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'inactive'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49302,6 +49338,8 @@ fn lock_resolution_inputs_version_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'inactive'`
     Resolved 3 packages in [TIME]
     ");
     assert_eq!(context.read("uv.lock"), retained_lock);
@@ -49569,6 +49607,8 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49580,6 +49620,8 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49602,6 +49644,8 @@ fn lock_resolution_inputs_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
       cause: Constraints differ; added: b>=2 ; extra == 'feature'
@@ -49675,6 +49719,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'sub'`
     Resolved 3 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
       cause: Constraints differ; added: b<2 ; extra == 'sub'
@@ -49687,6 +49733,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'sub'`
     Resolved 3 packages in [TIME]
     Updated b v2.0.0 -> v1.0.0
     ");
@@ -49700,6 +49748,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'sub'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49723,6 +49773,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
 
@@ -49780,6 +49832,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
     assert_eq!(context.read("uv.lock"), retained_lock);
@@ -49793,6 +49847,8 @@ fn lock_resolution_inputs_recursive_extra_constraints() -> Result<()> {
         .arg(server.index_url()), @"
     exit_code: 0 (success)
     ----- stderr -----
+    warning: Using `extra` in constraints is deprecated. Its meaning may change in a future release.
+      hint: The `b` entry uses the marker `extra == 'feature'`
     Resolved 3 packages in [TIME]
     ");
     assert_eq!(context.read("uv.lock"), retained_lock);

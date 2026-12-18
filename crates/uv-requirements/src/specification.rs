@@ -38,7 +38,7 @@ use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
     DependencyGroups, ExcludeDependency, NoBinary, NoBuild, Override, PackageOverride,
-    RequirementsInput,
+    RequirementsInput, warn_on_extra_in_constraint, warn_on_extra_in_override,
 };
 use uv_distribution_types::{Index, Requirement};
 use uv_distribution_types::{
@@ -696,6 +696,26 @@ impl RequirementsSpecification {
                 }
             }
             spec.excludes.extend(source.excludes);
+        }
+
+        for constraint in &spec.constraints {
+            let requirement = &constraint.requirement;
+            warn_on_extra_in_constraint(&requirement.name, requirement.marker);
+        }
+        for entry in &spec.overrides {
+            match &entry.requirement {
+                UnresolvedRequirement::Named(requirement) => {
+                    warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
+                }
+                UnresolvedRequirement::Unnamed(requirement) => {
+                    warn_on_extra_in_override(None, requirement.marker);
+                }
+            }
+        }
+        for entry in &spec.override_dependencies {
+            if let Override::Requirement(requirement) = entry {
+                warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
+            }
         }
 
         Ok(spec)

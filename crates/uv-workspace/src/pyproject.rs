@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use tracing::instrument;
 use uv_build_backend::BuildBackendSettings;
-use uv_configuration::{ExcludeDependency, GitLfsSetting, Override};
+use uv_configuration::{ExcludeDependency, GitLfsSetting, Override, warn_on_extra_in_constraint};
 use uv_distribution_types::{
     Index, IndexName, MinimumLibcVersion, NameRequirementSpecification, ProxyIndex,
     RequirementSource,
@@ -356,13 +356,15 @@ pub enum BuildConstraintDependency {
 impl BuildConstraintDependency {
     /// Return the requirement and any hashes attached to it.
     pub fn into_parts(self) -> (uv_pep508::Requirement<VerbatimParsedUrl>, Vec<String>) {
-        match self {
+        let (requirement, hashes) = match self {
             Self::Requirement(requirement) => (requirement, Vec::new()),
             Self::WithHashes {
                 requirement,
                 hashes,
             } => (requirement, hashes),
-        }
+        };
+        warn_on_extra_in_constraint(&requirement.name, requirement.marker);
+        (requirement, hashes)
     }
 }
 

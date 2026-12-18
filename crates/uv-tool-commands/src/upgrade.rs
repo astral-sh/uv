@@ -12,6 +12,7 @@ use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
     Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, Override, TargetTriple,
+    warn_on_extra_in_constraint, warn_on_extra_in_override,
 };
 use uv_dispatch::PlatformState;
 use uv_distribution_types::{ExtraBuildRequires, Index, Requirement, RequirementSource};
@@ -362,6 +363,16 @@ async fn upgrade_tool(
         .collect::<Vec<_>>();
     let manifest_overrides = existing_tool_receipt.overrides().to_vec();
     let manifest_excludes = existing_tool_receipt.excludes().to_vec();
+    for requirement in &manifest_constraints {
+        warn_on_extra_in_constraint(&requirement.name, requirement.marker);
+    }
+    for requirement in &manifest_overrides {
+        warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
+    }
+    for constraint in &build_constraints {
+        let requirement = &constraint.requirement;
+        warn_on_extra_in_constraint(&requirement.name, requirement.marker);
+    }
     let lock_manifest = ToolLock::manifest(
         existing_tool_receipt.requirements(),
         &manifest_constraints,
