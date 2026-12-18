@@ -133,6 +133,29 @@ impl HashedFile {
         self.linked
     }
 
+    /// Link a shared object or create a new file from the validated bytes we hashed.
+    pub(crate) fn materialize(
+        &mut self,
+        bytes: &[u8],
+        destination: &Path,
+        lookup: Option<&FileLookup<'_>>,
+    ) -> Result<(), Error> {
+        if let Some(source) = lookup.and_then(|lookup| lookup(self))
+            && fs_err::hard_link(source, destination).is_ok()
+        {
+            self.linked = true;
+        } else {
+            create_new_file(destination, &self.path)?
+                .write_all(bytes)
+                .map_err(Error::Io)?;
+            #[cfg(unix)]
+            if self.executable {
+                make_executable(destination)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply the metadata from the central directory before changing any permissions.
     pub(crate) fn finish_streamed(
         mut self,
@@ -321,6 +344,16 @@ impl<'a> BufferedEntry<'a> {
         self.bytes.len() as u64
     }
 
+    /// Hash the bytes once, whether they will be written immediately or in a batch.
+    pub(crate) fn into_parts(
+        self,
+        relpath: SanitizedArchivePath,
+        executable: bool,
+    ) -> (HashedFile, &'a [u8]) {
+        let file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
+        (file, self.bytes)
+    }
+
     /// Materialize the validated entry without ever overwriting an existing file.
     pub(crate) fn extract(
         self,
@@ -329,20 +362,8 @@ impl<'a> BufferedEntry<'a> {
         executable: bool,
         lookup: &FileLookup<'_>,
     ) -> Result<HashedFile, Error> {
-        let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
-        if let Some(source) = lookup(&file)
-            && fs_err::hard_link(source, destination).is_ok()
-        {
-            file.linked = true;
-        } else {
-            create_new_file(destination, &file.path)?
-                .write_all(self.bytes)
-                .map_err(Error::Io)?;
-            #[cfg(unix)]
-            if executable {
-                make_executable(destination)?;
-            }
-        }
+        let (mut file, bytes) = self.into_parts(relpath, executable);
+        file.materialize(bytes, destination, Some(lookup))?;
         Ok(file)
     }
 }

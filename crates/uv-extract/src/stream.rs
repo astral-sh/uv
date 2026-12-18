@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use async_zip::base::read::cd::Entry;
 use async_zip::error::ZipError;
@@ -27,15 +28,14 @@ use crate::dirhash::{
 };
 use crate::{Error, FileLookup, insecure_no_validate};
 
+mod batch;
 #[cfg(test)]
 mod tests;
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LocalHeaderEntry {
-    entry: ExtractedEntry,
+struct LocalHeader {
     /// The compression method from the local file header.
     compression_method: u16,
     /// The computed CRC32 checksum of the entry.
@@ -47,30 +47,9 @@ struct LocalHeaderEntry {
 /// The payload is either already on disk or awaiting local header and descriptor validation.
 enum Payload<'a> {
     Directory,
+    Deferred(BufferedEntry<'a>),
     Written(Option<blake3::Hash>),
     Buffered(BufferedEntry<'a>, &'a FileLookup<'a>),
-}
-
-impl Payload<'_> {
-    fn extract(
-        self,
-        relpath: SanitizedArchivePath,
-        path: &Path,
-        size: u64,
-    ) -> Result<ExtractedEntry, Error> {
-        Ok(match self {
-            Self::Directory => ExtractedEntry::Directory(relpath),
-            Self::Written(None) => {
-                ExtractedEntry::Unhashed(UnhashedFile::new(relpath.into_path_buf(), size, false))
-            }
-            Self::Written(Some(digest)) => {
-                ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
-            }
-            Self::Buffered(entry, lookup) => {
-                ExtractedEntry::Hashed(entry.extract(relpath, path, false, lookup)?)
-            }
-        })
-    }
 }
 
 struct ComputedEntry<'a> {
@@ -200,7 +179,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
     let mut directories = FxHashSet::default();
-    let mut local_headers: FxHashMap<_, LocalHeaderEntry> = FxHashMap::default();
+    let mut local_headers = FxHashMap::default();
+    let mut batch = batch::FileBatch::default();
+    let mut parallel = hash_contents
+        && !skip_validation
+        && uv_threads::RAYON_PARALLELISM.load(Ordering::Relaxed) != 1;
     let mut output_paths = FxHashSet::default();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
@@ -246,9 +229,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // An alternate stream or resource fork can write through an existing
         // hardlink. The stream gives us no advance notice, so detach earlier
         // hits before touching this path and keep the rest of the wheel private.
-        if lookup.is_some() && crate::archive_path::may_name_stream(path) {
-            for header in local_headers.values_mut() {
-                if let ExtractedEntry::Hashed(file) = &mut header.entry {
+        if (lookup.is_some() || parallel) && crate::archive_path::may_name_stream(path) {
+            // Finish pending writes privately before the stream can refer to them.
+            batch.flush(None, &mut directories, &mut local_headers)?;
+            parallel = false;
+            for (_, entry) in local_headers.values_mut() {
+                if let ExtractedEntry::Hashed(file) = entry {
                     file.make_private(target, &mut copy_buffer)?;
                 }
             }
@@ -265,6 +251,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Either create the directory or write the file to disk.
         let path = target.join(relpath.as_path());
         let is_dir = zip_entry.dir()?;
+        let size = BufferedSize::new(expected_uncompressed_size)
+            .filter(|_| !is_dir && !expected_data_descriptor);
+        let defer = size.is_some() && parallel && directories.len() >= batch::MIN_DIRECTORIES;
         let computed = if is_dir {
             if directories.insert(path.clone()) {
                 fs_err::create_dir_all(&path).map_err(Error::Io)?;
@@ -299,26 +288,27 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 payload: Payload::Directory,
             }
         } else {
-            if let Some(parent) = path.parent()
+            if !defer
+                && let Some(parent) = path.parent()
                 && !directories.contains(parent)
             {
                 fs_err::create_dir_all(parent).map_err(Error::Io)?;
                 directories.insert(parent.to_path_buf());
             }
 
-            let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
-                && !expected_data_descriptor
-                && let Some(size) = BufferedSize::new(expected_uncompressed_size)
+            let (actual_uncompressed_size, actual_crc32, payload) = if let Some(size) = size
+                && (defer || lookup.is_some())
             {
                 let entry =
                     BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
                         .await?;
                 // The buffered reader already finalized and verified the CRC.
-                (
-                    entry.size(),
-                    expected_crc32,
-                    Payload::Buffered(entry, lookup),
-                )
+                let size = entry.size();
+                let payload = match lookup {
+                    Some(lookup) if !defer => Payload::Buffered(entry, lookup),
+                    _ => Payload::Deferred(entry),
+                };
+                (size, expected_crc32, payload)
             } else {
                 let (size, digest) = write_entry(
                     entry.reader_mut(),
@@ -442,33 +432,51 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         };
 
         // Only a validated local entry may link a shared object into the wheel.
-        match local_headers.entry(file_offset) {
-            std::collections::hash_map::Entry::Vacant(header) => {
-                header.insert(LocalHeaderEntry {
-                    entry: computed
-                        .payload
-                        .extract(relpath, &path, computed.uncompressed_size)?,
-                    compression_method,
-                    crc32: computed.crc32,
-                    compressed_size,
-                });
-            }
-            std::collections::hash_map::Entry::Occupied(..) => {
-                if !skip_validation {
-                    return Err(Error::DuplicateLocalFileHeader {
-                        path: relpath.to_path_buf(),
-                    });
-                }
-            }
-        }
-
-        // Advance the reader to the next entry.
+        let header = LocalHeader {
+            compression_method,
+            crc32: computed.crc32,
+            compressed_size,
+        };
         zip = next;
-
-        // Store the current offset.
         offset = zip.offset();
+        let std::collections::hash_map::Entry::Vacant(slot) = local_headers.entry(file_offset)
+        else {
+            if skip_validation {
+                continue;
+            }
+            return Err(Error::DuplicateLocalFileHeader {
+                path: relpath.into_path_buf(),
+            });
+        };
+        let extracted = match computed.payload {
+            Payload::Deferred(entry) => {
+                if !batch.fits(entry.size()) {
+                    batch.flush(lookup, &mut directories, &mut local_headers)?;
+                }
+                batch.push(file_offset, header, entry, relpath, path);
+                continue;
+            }
+            Payload::Directory => ExtractedEntry::Directory(relpath),
+            Payload::Written(None) => ExtractedEntry::Unhashed(UnhashedFile::new(
+                relpath.into_path_buf(),
+                computed.uncompressed_size,
+                false,
+            )),
+            Payload::Written(Some(digest)) => ExtractedEntry::Hashed(HashedFile::new(
+                relpath,
+                computed.uncompressed_size,
+                digest,
+                false,
+            )),
+            Payload::Buffered(entry, lookup) => {
+                ExtractedEntry::Hashed(entry.extract(relpath, &path, false, lookup)?)
+            }
+        };
+        slot.insert((header, extracted));
     }
 
+    batch.flush(lookup, &mut directories, &mut local_headers)?;
+    drop(batch);
     drop(output_paths);
     drop(directories);
     if hash_contents {
@@ -529,17 +537,17 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // Validate that various fields are consistent between the local file header and the
                 // central directory entry.
                 match local_headers.remove(&entry.file_offset()) {
-                    Some(local_header) => {
-                        if local_header.entry.path() != relpath.as_path() {
+                    Some((local_header, extracted)) => {
+                        if extracted.path() != relpath.as_path() {
                             if !skip_validation {
                                 return Err(Error::ConflictingPaths {
                                     offset: entry.file_offset(),
-                                    local_path: local_header.entry.path().to_path_buf(),
+                                    local_path: extracted.path().to_path_buf(),
                                     central_directory_path: relpath.to_path_buf(),
                                 });
                             }
                         }
-                        if matches!(local_header.entry, ExtractedEntry::Directory(_)) != is_dir {
+                        if matches!(extracted, ExtractedEntry::Directory(_)) != is_dir {
                             if !skip_validation {
                                 return Err(Error::ConflictingEntryTypes {
                                     path: relpath.to_path_buf(),
@@ -567,12 +575,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 });
                             }
                         }
-                        if local_header.entry.size() != entry.uncompressed_size() {
+                        if extracted.size() != entry.uncompressed_size() {
                             if !skip_validation {
                                 return Err(Error::ConflictingUncompressedSizes {
                                     path: relpath.to_path_buf(),
                                     offset: entry.file_offset(),
-                                    local_uncompressed_size: local_header.entry.size(),
+                                    local_uncompressed_size: extracted.size(),
                                     central_directory_uncompressed_size: entry.uncompressed_size(),
                                 });
                             }
@@ -591,7 +599,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                             if hash_contents {
                                 digest_directories.insert(relpath.clone());
                             }
-                        } else if let ExtractedEntry::Hashed(file) = local_header.entry {
+                        } else if let ExtractedEntry::Hashed(file) = extracted {
                             let file = file.finish_streamed(
                                 target,
                                 &relpath,
@@ -602,7 +610,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         } else {
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
-                                local_header.entry.size(),
+                                extracted.size(),
                                 executable,
                             ));
                         }
@@ -686,10 +694,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     // If we didn't see the file in the central directory, it means it was not present in the
     // archive.
     if !skip_validation {
-        if let Some((key, value)) = local_headers.iter().next() {
+        if let Some((key, (_, extracted))) = local_headers.iter().next() {
             return Err(Error::MissingCentralDirectoryEntry {
                 offset: *key,
-                path: value.entry.path().to_path_buf(),
+                path: extracted.path().to_path_buf(),
             });
         }
     }

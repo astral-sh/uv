@@ -129,7 +129,20 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     }
 
     let mut writer = ZipFileWriter::new(Vec::new());
-    for name in ["pkg/file", "pkg/other", "pkg/file:side", "pkg/last"] {
+    for name in ["pkg/file", "pkg/other"] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"payload").await?;
+    }
+    for i in 0..super::batch::MIN_DIRECTORIES {
+        let entry = ZipEntryBuilder::new(format!("dir{i}/").into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"").await?;
+    }
+    for name in [
+        "pkg/pending",
+        "pkg/pending:side",
+        "pkg/file:side",
+        "pkg/last",
+    ] {
         let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
         writer.write_entry_whole(entry, b"payload").await?;
     }
@@ -142,8 +155,11 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
         let links = Arc::clone(&links);
         let object = object.clone();
         Some(Box::new(move |file| {
-            let index = links.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(file.path(), Path::new(["pkg/file", "pkg/other"][index]));
+            // A single worker also writes the pending entry immediately.
+            if file.path() != Path::new("pkg/pending") {
+                let index = links.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(file.path(), Path::new(["pkg/file", "pkg/other"][index]));
+            }
             Some(object.clone())
         }))
     })
@@ -152,7 +168,7 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     assert!(fs_err::File::open(cache.path().join("object:side")).is_err());
     let (dir, files, _) = result?;
     assert!(files.iter().all(|file| !file.is_linked()));
-    for name in ["pkg/file", "pkg/other"] {
+    for name in ["pkg/file", "pkg/other", "pkg/pending"] {
         let path = dir.path().join(name);
         assert_eq!(fs_err::read(&path)?, b"payload");
         fs_err::write(path, b"private")?;
@@ -291,6 +307,76 @@ async fn validate_central_name() -> anyhow::Result<()> {
         result,
         Err(Error::MissingCentralDirectoryEntry { .. })
     ));
+    Ok(())
+}
+
+/// A large entry creates one of the directories that also receives a pending
+/// small entry. The central directory still decides which links to detach.
+#[tokio::test]
+async fn stream_many_directories() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for i in 0..super::batch::MIN_DIRECTORIES {
+        let name = format!("dir{i}/");
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"").await?;
+    }
+    let large = vec![42; crate::dirhash::HASH_BUFFER_SIZE];
+    for (name, bytes, mode) in [
+        ("pkg/a/shared", b"shared".as_slice(), 0o644),
+        ("pkg/a/large", large.as_slice(), 0o644),
+        ("pkg/b/script", b"shared".as_slice(), 0o755),
+    ] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, bytes).await?;
+    }
+    let bytes = writer.close().await?;
+    let (source, _, original) =
+        unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    let object = source.path().join("pkg/a/shared");
+    let (target, files, tree) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let object = object.clone();
+        Some(Box::new(move |_| Some(object.clone())))
+    })
+    .await?;
+    assert_eq!(original.hash(), tree.hash());
+    assert_eq!(files.len(), 3);
+    for file in files {
+        assert_eq!(file.is_linked(), file.path() == Path::new("pkg/a/shared"));
+        assert_eq!(
+            fs_err::read(source.path().join(file.path()))?,
+            fs_err::read(target.path().join(file.path()))?
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(fs_err::metadata(object)?.mode() & 0o111, 0);
+    Ok(())
+}
+
+/// Fill the first batch by size and the next by file count. Every entry,
+/// including the one left over at EOF, must retain its own bytes.
+#[tokio::test]
+async fn reuse_batch_buffer() -> anyhow::Result<()> {
+    let size = crate::dirhash::HASH_BUFFER_SIZE - 1;
+    let first_buffered = super::batch::MIN_DIRECTORIES;
+    let overflow = first_buffered + super::batch::MAX_BYTES / size;
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let mut expected = Vec::new();
+    for i in 0..=overflow + super::batch::MAX_FILES {
+        let path = format!("pkg/dir{i}/file");
+        let mut data = i.to_string().into_bytes();
+        if (first_buffered..=overflow).contains(&i) {
+            data.resize(size, b'.');
+        }
+        let entry = ZipEntryBuilder::new(path.clone().into(), Compression::Stored);
+        writer.write_entry_whole(entry, &data).await?;
+        expected.push((path, data));
+    }
+    let bytes = writer.close().await?;
+    let (target, files, _) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, None).await?;
+    assert_eq!(files.len(), expected.len());
+    for (path, data) in expected {
+        assert_eq!(fs_err::read(target.path().join(&path))?, data, "{path}");
+    }
     Ok(())
 }
 
