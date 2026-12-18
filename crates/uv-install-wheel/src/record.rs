@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use uv_fs::Simplified;
 
 use crate::Error;
+use crate::wheel::DistInfoName;
 
 /// Line in a RECORD file
 /// <https://www.python.org/dev/peps/pep-0376/#record>
@@ -67,12 +68,12 @@ pub fn read_record(record: impl Read) -> Result<Vec<RecordEntry>, Error> {
 
 pub(crate) fn write_record(
     site_packages: &Path,
-    dist_info_prefix: &str,
+    dist_info_name: &DistInfoName,
     record: Vec<RecordEntry>,
 ) -> Result<(), Error> {
     // A file relocated from `.data` can link the installed RECORD back to the wheel cache.
     // Write a new file in the same directory so we can replace the link atomically.
-    let dist_info = site_packages.join(format!("{dist_info_prefix}.dist-info"));
+    let dist_info = site_packages.join(dist_info_name.as_path());
     let mut temp_file = uv_fs::tempfile_in(&dist_info)?;
     write_record_entries(&mut temp_file, record)?;
     uv_fs::persist_with_retry_sync(temp_file, dist_info.join("RECORD"))?;
