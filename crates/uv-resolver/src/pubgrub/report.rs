@@ -2768,11 +2768,11 @@ impl std::fmt::Display for PackageRange<'_> {
                 PackageRangeKind::Available => write!(f, "are available:")?,
             }
         }
-        for (lower, upper) in &segments {
+        for (lower_bound, upper_bound) in &segments {
             if segments.len() > 1 {
                 write!(f, "\n    ")?;
             }
-            match (lower, upper) {
+            match (lower_bound, upper_bound) {
                 (Bound::Unbounded, Bound::Unbounded) => match self.kind {
                     PackageRangeKind::Dependency => write!(f, "{package}")?,
                     PackageRangeKind::Compatibility => write!(f, "all versions of {package}")?,
@@ -2788,15 +2788,15 @@ impl std::fmt::Display for PackageRange<'_> {
                         write!(f, "{package}>={v},<={b}")?;
                     }
                 }
-                (Bound::Included(v), Bound::Excluded(b)) => {
-                    if let Some(prefix) = PrefixMatch::from_range(*lower, *upper) {
+                (Bound::Included(lower), Bound::Excluded(upper)) => {
+                    if let Some(prefix) = PrefixMatch::from_range(*lower_bound, *upper_bound) {
                         write!(f, "{package}{prefix}")?;
                     } else if self.kind == PackageRangeKind::Dependency
-                        && let Some(specifier) = compatible_release_from_range(*lower, *upper)
+                        && let Some(specifier) = compatible_release_from_range(lower, upper)
                     {
                         write!(f, "{package}{specifier}")?;
                     } else {
-                        write!(f, "{package}>={v},<{b}")?;
+                        write!(f, "{package}>={lower},<{upper}")?;
                     }
                 }
                 (Bound::Excluded(v), Bound::Unbounded) => write!(f, "{package}>{v}")?,
@@ -2812,20 +2812,17 @@ impl std::fmt::Display for PackageRange<'_> {
 }
 
 /// Represent a dependency interval with `~=` only when its exact bounds round-trip.
-fn compatible_release_from_range(
-    lower: Bound<&Version>,
-    upper: Bound<&Version>,
-) -> Option<VersionSpecifier> {
-    let (Bound::Included(lower), Bound::Excluded(upper)) = (lower, upper) else {
+fn compatible_release_from_range(lower: &Version, upper: &Version) -> Option<VersionSpecifier> {
+    if !is_compatible_release_upper_bound(upper) {
         return None;
-    };
+    }
+
     // Internal min/max sentinels are not printed, so compare the actual PEP 440 spelling.
     let specifier = format!("~={lower}").parse::<VersionSpecifier>().ok()?;
-    let expected = Ranges::from_range_bounds((
-        Bound::Included(lower.clone()),
-        Bound::Excluded(upper.clone()),
-    ));
-    (Ranges::from(specifier.clone()) == expected).then_some(specifier)
+    Ranges::from(specifier.clone())
+        .iter()
+        .eq([(Bound::Included(lower), Bound::Excluded(upper))])
+        .then_some(specifier)
 }
 
 impl PackageRange<'_> {
@@ -3143,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn compatible_release_intervals_round_trip() {
+    fn compatible_release_intervals_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         for text in [
             "~=1.4",
             "~=1.4.0",
@@ -3159,19 +3156,19 @@ mod tests {
             "~=18446744073709551614.0",
             "~=1.18446744073709551614.0",
         ] {
-            let specifier = text
-                .parse::<VersionSpecifier>()
-                .expect("valid compatible-release specifier");
+            let specifier = text.parse::<VersionSpecifier>()?;
             let encoded = Ranges::from(specifier.clone());
-            let mut segments = encoded.iter();
-            let (lower, upper) = segments.next().expect("compatible-release interval");
-            assert!(segments.next().is_none());
+            let Ok((Bound::Included(lower), Bound::Excluded(upper))) = encoded.iter().exactly_one()
+            else {
+                return Err(format!("expected a single half-open interval for {text}").into());
+            };
             assert_eq!(
                 compatible_release_from_range(lower, upper),
                 Some(specifier),
                 "{text}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -3188,39 +3185,17 @@ mod tests {
             ("1.4.5.0", "1.5.dev0"),
         ] {
             assert!(
-                compatible_release_from_range(
-                    Bound::Included(&version(lower)),
-                    Bound::Excluded(&version(upper)),
-                )
-                .is_none(),
+                compatible_release_from_range(&version(lower), &version(upper)).is_none(),
                 "{lower}, {upper}"
             );
         }
-        let lower = version("1.4");
         let upper = version("2.dev0");
-        for (lower, upper) in [
-            (Bound::Excluded(&lower), Bound::Excluded(&upper)),
-            (Bound::Included(&lower), Bound::Included(&upper)),
-            (Bound::Unbounded, Bound::Excluded(&upper)),
-            (Bound::Included(&lower), Bound::Unbounded),
-        ] {
-            assert!(compatible_release_from_range(lower, upper).is_none());
-        }
-        assert!(
-            compatible_release_from_range(
-                Bound::Included(&Version::new([1, u64::MAX, 0])),
-                Bound::Excluded(&upper),
-            )
-            .is_none()
-        );
+        assert!(compatible_release_from_range(&Version::new([1, u64::MAX, 0]), &upper).is_none());
         for lower in [
             version("1.4").with_min(Some(0)),
             version("1.4").with_max(Some(0)),
         ] {
-            assert!(
-                compatible_release_from_range(Bound::Included(&lower), Bound::Excluded(&upper))
-                    .is_none()
-            );
+            assert!(compatible_release_from_range(&lower, &upper).is_none());
         }
     }
 
