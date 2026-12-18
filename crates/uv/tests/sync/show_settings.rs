@@ -4183,6 +4183,7 @@ fn preview_features() {
     +            PypiAttestations,
     +            LocalDateExcludeNewer,
     +            SystemCertsDefault,
+    +            HardlinkBinaries,
     +        ],
          },
          python_preference: Managed,

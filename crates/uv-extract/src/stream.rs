@@ -60,7 +60,9 @@ impl Payload<'_> {
     ) -> Result<ExtractedEntry, Error> {
         Ok(match self {
             Self::Directory => ExtractedEntry::Directory(relpath),
-            Self::Written(None) => ExtractedEntry::Unhashed(relpath, size),
+            Self::Written(None) => {
+                ExtractedEntry::Unhashed(UnhashedFile::new(relpath.into_path_buf(), size, false))
+            }
             Self::Written(Some(digest)) => {
                 ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
             }
@@ -516,7 +518,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // central directory entry.
                 match local_headers.remove(&entry.file_offset()) {
                     Some(local_header) => {
-                        if local_header.entry.path() != &relpath {
+                        if local_header.entry.path() != relpath.as_path() {
                             if !skip_validation {
                                 return Err(Error::ConflictingPaths {
                                     offset: entry.file_offset(),
@@ -589,6 +591,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
                                 local_header.entry.size(),
+                                executable,
                             ));
                         }
                     }
@@ -852,8 +855,18 @@ impl<A: Archive> Archive for RecordingArchive<'_, A> {
         if let Some(Member::SymbolicLink { metadata, .. }) = &member {
             warn!("Skipping symlink in tar archive: {}", metadata.path);
         }
-        if let Some(Member::File { metadata, size, .. }) = &member {
-            files.push(UnhashedFile::new(PathBuf::from(&metadata.path), *size));
+        if let Some(Member::File {
+            metadata,
+            size,
+            executable,
+            ..
+        }) = &member
+        {
+            files.push(UnhashedFile::new(
+                PathBuf::from(&metadata.path),
+                *size,
+                *executable,
+            ));
         }
         Ok(member)
     }

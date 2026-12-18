@@ -564,6 +564,10 @@ fn clean_does_not_follow_symlinks() -> Result<()> {
     // Preserve external targets while still removing unreferenced entries in the archive bucket.
     fs_err::os::unix::fs::symlink(&victim_dir, package_entry.join("escape"))?;
     fs_err::os::unix::fs::symlink(&archive_entry, package_entry.join("archive"))?;
+    fs_err::os::unix::fs::symlink(
+        &victim_dir,
+        context.cache_bucket(CacheBucket::ArchiveMetadata),
+    )?;
 
     let files = context.cache_bucket(CacheBucket::Files);
     let shard = files.child("shard");
