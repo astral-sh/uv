@@ -484,6 +484,11 @@ pub enum PreviewFeature {
     LocalDateExcludeNewer,
     /// Enables [system certificates](../concepts/authentication/certificates.md) by default on Linux.
     SystemCertsDefault,
+    /// On macOS and Linux, uv hardlinks executables and native libraries from the cache when
+    /// cloning a wheel. This can speed up the first import in a new environment on macOS.
+    /// Editing a hardlinked file in place also changes the cached file. An explicit
+    /// [`link-mode`](../reference/settings.md#link-mode) takes precedence.
+    HardlinkBinaries,
 }
 
 impl Display for PreviewFeature {

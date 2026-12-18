@@ -1,14 +1,15 @@
 use std::fmt::Display;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
+use uv_cache::ArchiveFiles;
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
-use uv_install_wheel::validate_and_heal_record;
+use uv_install_wheel::{ArchiveFileMetadata, validate_and_heal_record};
 
 use crate::Error;
 
@@ -91,6 +92,22 @@ impl WheelExtractor {
 }
 
 impl ExtractedWheel {
+    /// Collect paths from the ZIP entries while we still have their executable bits.
+    pub(crate) fn archive_file_metadata(&self) -> ArchiveFileMetadata {
+        let files = match &self.files {
+            ExtractedFiles::Unhashed(files) => {
+                Either::Left(files.iter().map(|file| (file.path(), file.is_executable())))
+            }
+            ExtractedFiles::Hashed(wheel) => Either::Right(
+                wheel
+                    .files
+                    .iter()
+                    .map(|file| (file.path(), file.is_executable())),
+            ),
+        };
+        ArchiveFileMetadata::from_files(files)
+    }
+
     /// Return the temporary directory and optional content hashes for persistence.
     pub(crate) fn into_parts(self) -> (TempDir, Option<HashedWheel>) {
         let hashed_wheel = match self.files {
@@ -135,4 +152,28 @@ impl ExtractedWheel {
             .update_file(&record_path, hash)
             .map_err(|err| Error::Extract(record_path, uv_extract::Error::from(err)))
     }
+}
+
+/// Return the path in the shared file store for eligible wheel files.
+pub(crate) fn shared_file_path(objects: &ArchiveFiles, file: &HashedFile) -> Option<PathBuf> {
+    // Sharing tiny files like empty `__init__.py` files saves little space and can
+    // exhaust the filesystem's hardlink limit.
+    const MIN_FILE_SIZE: u64 = 1024;
+    if file.size() < MIN_FILE_SIZE {
+        return None;
+    }
+
+    // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
+    // Keep the wheel's entire `.dist-info` directory private to the archive.
+    if file
+        .path()
+        .parent()
+        .and_then(|parent| parent.iter().next())
+        .and_then(|root| Path::new(root).extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
+    {
+        return None;
+    }
+
+    Some(objects.file(&file.object_digest_hex()))
 }

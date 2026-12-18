@@ -93,9 +93,7 @@ fn unzip_inner(
     if !hash_contents {
         let files = extracted
             .filter_map(|result| match result {
-                Ok(Some(ExtractedEntry::Unhashed(path, size))) => {
-                    Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
-                }
+                Ok(Some(ExtractedEntry::Unhashed(file))) => Some(Ok(file)),
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
                 Ok(Some(ExtractedEntry::Hashed(_))) => Some(Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was unexpectedly hashed",
@@ -115,7 +113,7 @@ fn unzip_inner(
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
-            ExtractedEntry::Unhashed(..) => {
+            ExtractedEntry::Unhashed(_) => {
                 return Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was not hashed",
                 )));
@@ -174,8 +172,8 @@ fn extract_entry(
     let path = target.join(enclosed_name.as_path());
     if entry.dir()? {
         create_directory_once(directories, &path)?;
-        if job.hash_contents {
-            validate_directory_entry(&entry, enclosed_name.as_path(), job.skip_validation)?;
+        if job.hash_contents && !job.skip_validation {
+            validate_directory_entry(&entry, enclosed_name.as_path())?;
         }
         return Ok(Some(ExtractedEntry::Directory(enclosed_name)));
     }
@@ -212,15 +210,7 @@ fn create_directory_once(
 }
 
 /// Validate the metadata for a directory entry.
-fn validate_directory_entry(
-    entry: &StoredZipEntry,
-    path: &Path,
-    skip_validation: bool,
-) -> Result<(), Error> {
-    if skip_validation {
-        return Ok(());
-    }
-
+fn validate_directory_entry(entry: &StoredZipEntry, path: &Path) -> Result<(), Error> {
     if entry.crc32() != 0 {
         return Err(Error::BadCrc32 {
             path: path.to_path_buf(),
@@ -290,7 +280,11 @@ fn extract_file_entry(
     Ok(if let Some(digest) = digest {
         ExtractedEntry::Hashed(HashedFile::new(enclosed_name, size, digest, executable))
     } else {
-        ExtractedEntry::Unhashed(enclosed_name, size)
+        ExtractedEntry::Unhashed(UnhashedFile::new(
+            enclosed_name.into_path_buf(),
+            size,
+            executable,
+        ))
     })
 }
 

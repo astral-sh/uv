@@ -41,6 +41,7 @@ owo-colors = { workspace = true }
 pathdiff = { workspace = true }
 regex = { workspace = true, features = ["perf", "unicode"] }
 regex-automata = { workspace = true }
+rmp-serde = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
