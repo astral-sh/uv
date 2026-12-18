@@ -12,7 +12,7 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{CopyLocks, DirectoryOrder, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
+use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
@@ -289,7 +289,7 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
-        .with_directory_order(directory_order)
+        .with_parallel_traversal(defer_dist_info)
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
@@ -334,32 +334,18 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveF
 }
 
 /// A retry can treat a wheel as installed as soon as it sees `METADATA`.
-/// Finish the package files first and keep other dotted directories (including
-/// `.data`) in traversal order.
-fn directory_order(name: &OsStr) -> DirectoryOrder {
-    if Path::new(name)
+/// Finish linking the rest of the wheel before starting `.dist-info`.
+fn defer_dist_info(name: &OsStr) -> bool {
+    Path::new(name)
         .extension()
         .is_some_and(|ext| ext == "dist-info")
-    {
-        DirectoryOrder::Last
-    } else if name.as_encoded_bytes().contains(&b'.') {
-        DirectoryOrder::Serial
-    } else {
-        DirectoryOrder::Parallel
-    }
 }
 
 #[test]
-fn install_packages_in_parallel_but_keep_metadata_in_order() {
-    assert_eq!(directory_order("demo".as_ref()), DirectoryOrder::Parallel);
-    assert_eq!(
-        directory_order("demo-1.data".as_ref()),
-        DirectoryOrder::Serial
-    );
-    assert_eq!(
-        directory_order("demo-1.dist-info".as_ref()),
-        DirectoryOrder::Last
-    );
+fn only_defer_dist_info() {
+    assert!(defer_dist_info("demo-1.dist-info".as_ref()));
+    assert!(!defer_dist_info("demo-1.data".as_ref()));
+    assert!(!defer_dist_info("demo.libs".as_ref()));
 }
 
 /// Update the mtime of the site-packages directory to the current time.
