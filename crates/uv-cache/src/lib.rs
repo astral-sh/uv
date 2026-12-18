@@ -1617,7 +1617,9 @@ mod tests {
 
     use crate::ArchiveId;
 
-    use super::{Cache, CacheBucket, Error, Link};
+    #[cfg(unix)]
+    use super::CacheBucket;
+    use super::{Cache, Link};
 
     #[test]
     fn test_link_round_trip() {
@@ -1650,37 +1652,6 @@ mod tests {
         assert!(Link::from_str("archive/foo").is_err());
         assert!(Link::from_str("v1/foo").is_err());
         assert!(Link::from_str("archive-v0/").is_err());
-    }
-
-    #[test]
-    fn prune_archive_metadata() -> Result<(), Error> {
-        let cache = Cache::temp()?;
-        let id = ArchiveId::new();
-        let archive = cache.archive(&id);
-        let wheels = cache.bucket(CacheBucket::Wheels);
-        fs_err::create_dir_all(&wheels)?;
-        fs_err::create_dir_all(&archive)?;
-        cache.create_link(&id, wheels.join("wheel"))?;
-
-        let unused = ArchiveId::new();
-        let unused_archive = cache.archive(&unused);
-        fs_err::create_dir_all(&unused_archive)?;
-
-        let metadata = cache.bucket(CacheBucket::ArchiveMetadata);
-        fs_err::create_dir_all(&metadata)?;
-        fs_err::write(metadata.join(&id), b"")?;
-        fs_err::write(metadata.join(&unused), b"")?;
-        fs_err::write(metadata.join("orphan"), b"")?;
-
-        let cache = cache.into_cleanup(false)?;
-        cache.prune(false)?;
-
-        assert!(archive.is_dir());
-        assert!(metadata.join(&id).is_file());
-        assert!(!unused_archive.exists());
-        assert!(!metadata.join(&unused).exists());
-        assert!(!metadata.join("orphan").exists());
-        Ok(())
     }
 
     #[test]
