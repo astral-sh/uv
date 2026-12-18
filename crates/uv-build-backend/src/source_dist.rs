@@ -313,8 +313,8 @@ fn write_source_dist(
         files_visited += 1;
         if files_visited > 10000 {
             warn_user_once!(
-                "Visited more than 10,000 files for source distribution build. \
-                Consider using more constrained includes or more excludes."
+                "Visited more than 10,000 files for source distribution build";
+                hint: "Consider narrowing the includes or adding more excludes"
             );
         }
         // TODO(konsti): This should be prettier.
