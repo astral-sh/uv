@@ -89,6 +89,17 @@ mod tests {
 
     use super::SanitizedArchivePath;
 
+    #[test]
+    fn archive_member_path_borrows_normalized_name() -> Result<(), Error> {
+        let path =
+            SanitizedArchivePath::from_archive_member("package/data.txt")?.expect("valid path");
+        std::assert_matches!(
+            path.to_slash_lossy(),
+            std::borrow::Cow::Borrowed("package/data.txt")
+        );
+        Ok(())
+    }
+
     #[test_case("module.py", "module.py"; "file")]
     #[test_case("package/module.py", "package/module.py"; "nested_file")]
     #[test_case("package/../module.py", "module.py"; "parent_directory")]
