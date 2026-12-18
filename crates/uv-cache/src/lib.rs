@@ -22,7 +22,7 @@ use crate::removal::Remover;
 pub use crate::removal::{PhysicalBytes, Removal, RemovalAccounting};
 pub use crate::wheel::WheelCache;
 use crate::wheel::WheelCacheKind;
-pub use archive::{ArchiveFileId, ArchiveId};
+pub use archive::ArchiveId;
 
 mod archive;
 #[cfg(feature = "clap")]
@@ -164,6 +164,27 @@ impl Deref for CacheShard {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// Shared wheel files, grouped by a prefix of the file digest.
+#[derive(Debug, Clone)]
+pub struct ArchiveFiles {
+    root: PathBuf,
+}
+
+impl ArchiveFiles {
+    /// Return the root of the shared file store.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Return the path for a hex digest of a file's contents and executable status.
+    pub fn file(&self, digest: &str) -> PathBuf {
+        let shard = digest.get(..2).unwrap_or(digest);
+        let mut path = self.root.join(shard);
+        path.push(digest);
+        path
     }
 }
 
@@ -339,9 +360,11 @@ impl Cache {
         self.bucket(CacheBucket::Archive).join(id)
     }
 
-    /// Return the path to an archive file in the cache.
-    pub fn archive_file(&self, id: &ArchiveFileId) -> PathBuf {
-        self.bucket(CacheBucket::Files).join(id)
+    /// Return the shared file store for wheel archives.
+    pub fn archive_files(&self) -> ArchiveFiles {
+        ArchiveFiles {
+            root: self.bucket(CacheBucket::Files),
+        }
     }
 
     /// Create a temporary directory to be used as a Python virtual environment.
@@ -1594,6 +1617,15 @@ mod tests {
     #[cfg(unix)]
     use super::CacheBucket;
     use super::{Cache, Link};
+
+    /// Existing persistent caches place the full digest under its first two hex digits.
+    #[test]
+    fn persistent_archive_file_layout() {
+        let cache = Cache::from_path("cache");
+        let files = cache.archive_files();
+        assert_eq!(files.root(), cache.root().join("files-v0"));
+        assert_eq!(files.file("abcdef"), files.root().join("ab").join("abcdef"));
+    }
 
     #[test]
     fn test_link_round_trip() {
