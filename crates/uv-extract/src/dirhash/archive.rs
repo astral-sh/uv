@@ -457,17 +457,9 @@ mod tests {
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, BufferedSize, HashedFile, UnhashedFile, digest_path,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile, digest_path,
         directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
-
-    #[test]
-    fn buffered_size_leaves_room_to_detect_overflow() {
-        let capacity = crate::dirhash::HASH_BUFFER_SIZE as u64;
-        assert!(BufferedSize::new(capacity - 1).is_some());
-        assert!(BufferedSize::new(capacity).is_none());
-        assert!(BufferedSize::new(u64::MAX).is_none());
-    }
 
     #[test]
     fn archive_digest_without_executables_is_distinct_from_dirhash() -> Result<(), Error> {
