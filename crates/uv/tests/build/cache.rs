@@ -631,8 +631,7 @@ fn binary_payloads_skip_pure_python_wheels() -> Result<()> {
     let path = context.temp_dir.child(filename);
     path.write_binary(&wheel)?;
     context.pip_install().arg(path.path()).assert().success();
-    let archive = cached_archive(&context)?;
-    assert!(!archive.with_added_extension("metadata").exists());
+    assert!(!context.cache_bucket(CacheBucket::ArchiveMetadata).exists());
     Ok(())
 }
 
@@ -901,7 +900,7 @@ fn skip_archive_missing_record() -> Result<()> {
     let replacement = uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?
         .find(|path| path != &archive)
         .context("missing replacement archive")?;
-    assert!(replacement.with_added_extension("metadata").is_file());
+    assert!(archive_metadata_path(&context, &replacement)?.is_file());
     Ok(())
 }
 
@@ -1090,7 +1089,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     Removed [N] files ([SIZE])
     ");
     assert!(!archive.exists());
-    assert!(!archive.with_added_extension("metadata").exists());
+    assert!(!archive_metadata_path(&context, &archive)?.exists());
     assert_eq!(
         context.cache_files(CacheBucket::Files)?,
         vec![object.clone()]
@@ -1170,8 +1169,14 @@ fn cached_archive(context: &TestContext) -> Result<PathBuf> {
         .context("missing cached archive")
 }
 
+fn archive_metadata_path(context: &TestContext, archive: &Path) -> Result<PathBuf> {
+    let id = archive.file_name().context("missing archive ID")?;
+    Ok(context.cache_bucket(CacheBucket::ArchiveMetadata).join(id))
+}
+
 fn assert_archive_metadata(context: &TestContext) -> Result<()> {
-    let mut metadata = ArchiveMetadata::read(&cached_archive(context)?)?;
+    let path = archive_metadata_path(context, &cached_archive(context)?)?;
+    let mut metadata = ArchiveMetadata::read(&path)?;
     metadata.executables.sort();
     metadata.shared_libraries.sort();
     assert_eq!(
@@ -1186,12 +1191,10 @@ fn assert_archive_metadata(context: &TestContext) -> Result<()> {
 }
 
 fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
-    let archive = cached_archive(&context)?;
+    let archive = cached_archive(context)?;
     let mut linked = Vec::new();
     for cached in context.cache_files(CacheBucket::Archive)? {
-        let Ok(relative) = cached.strip_prefix(&archive) else {
-            continue;
-        };
+        let relative = cached.strip_prefix(&archive)?;
         let installed = context.site_packages().join(relative);
         assert!(
             fs_err::symlink_metadata(&installed)?.is_file(),
@@ -1206,11 +1209,10 @@ fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
 }
 
 fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {
-    let archive = cached_archive(&context)?;
+    let archive = cached_archive(context)?;
     let private_files = context
         .cache_files(CacheBucket::Archive)?
         .into_iter()
-        .filter(|path| path.starts_with(&archive))
         .filter(|path| {
             !objects
                 .iter()

@@ -1601,7 +1601,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Ok(id)
     }
 
-    /// Persist the wheel and store its metadata beside the extracted directory.
+    /// Persist the wheel and store its metadata under the resulting archive ID.
     async fn persist_extracted_wheel(
         &self,
         extracted: ExtractedWheel,
@@ -1610,13 +1610,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let metadata = extracted.archive_metadata();
         let id = self.persist_wheel_archive(extracted, target).await?;
         if !metadata.is_empty() {
-            let archive = self.build_context.cache().archive(&id);
-            write_atomic(
-                archive.with_added_extension("metadata"),
-                rmp_serde::to_vec_named(&metadata)?,
-            )
-            .await
-            .map_err(Error::CacheWrite)?;
+            let entry = self
+                .build_context
+                .cache()
+                .entry(CacheBucket::ArchiveMetadata, "", &id);
+            fs_err::create_dir_all(entry.dir()).map_err(Error::CacheWrite)?;
+            write_atomic(entry.path(), rmp_serde::to_vec_named(&metadata)?)
+                .await
+                .map_err(Error::CacheWrite)?;
         }
         Ok(id)
     }

@@ -40,9 +40,9 @@ impl ArchiveMetadata {
         self.executables.is_empty() && self.shared_libraries.is_empty()
     }
 
-    /// Read the metadata stored alongside an extracted wheel.
-    pub fn read(archive: &Path) -> io::Result<Self> {
-        let bytes = fs_err::read(archive.with_added_extension("metadata"))?;
+    /// Read the metadata for an extracted wheel.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let bytes = fs_err::read(path)?;
         rmp_serde::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }

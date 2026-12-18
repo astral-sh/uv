@@ -31,6 +31,8 @@ pub struct InstallState {
     locks: CopyLocks,
     /// Track installed paths only when module conflict detection is enabled.
     site_packages_paths: Option<Mutex<InstalledPaths>>,
+    /// Directory containing optional wheel metadata keyed by archive ID.
+    archive_metadata: Option<PathBuf>,
 }
 
 impl InstallState {
@@ -41,7 +43,15 @@ impl InstallState {
             site_packages_paths: preview
                 .is_enabled(PreviewFeature::DetectModuleConflicts)
                 .then(Mutex::default),
+            archive_metadata: None,
         }
+    }
+
+    /// Set the directory containing metadata for cached archives.
+    #[must_use]
+    pub fn with_archive_metadata(mut self, directory: PathBuf) -> Self {
+        self.archive_metadata = Some(directory);
+        self
     }
 
     /// Get the underlying copy locks for use with [`uv_fs::link::link_dir`] functions.
@@ -267,8 +277,11 @@ pub(crate) fn link_wheel_files(
     if used_link_mode == LinkMode::Clone {
         // On macOS, clonefile can clone a whole directory in one call. Use the paths
         // recorded at extraction time so we don't have to walk the cloned tree.
-        if link_mode.is_none() {
-            hardlink_binary_files(wheel, site_packages)?;
+        if link_mode.is_none()
+            && let Some(directory) = &state.archive_metadata
+            && let Some(id) = wheel.file_name()
+        {
+            hardlink_binary_files(wheel, site_packages, &directory.join(id))?;
         }
 
         // The directory mtime is not updated when cloning and the mtime is
@@ -284,8 +297,12 @@ pub(crate) fn link_wheel_files(
 }
 
 /// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(wheel: &Path, site_packages: &Path) -> io::Result<()> {
-    let metadata = match ArchiveMetadata::read(wheel) {
+fn hardlink_binary_files(
+    wheel: &Path,
+    site_packages: &Path,
+    metadata_path: &Path,
+) -> io::Result<()> {
+    let metadata = match ArchiveMetadata::read(metadata_path) {
         Ok(metadata) => metadata,
         // Older cache entries and wheels without binaries have no metadata file.
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -375,18 +392,16 @@ mod tests {
         )?;
         let shared =
             |path: &str| is_same_file_allow_missing(&wheel.join(path), &installed.join(path));
-        hardlink_binary_files(wheel.path(), installed.path())?;
+        let metadata_path = temp.child("metadata");
+        hardlink_binary_files(wheel.path(), installed.path(), metadata_path.path())?;
         assert_eq!(shared(library), Some(false));
 
         let paths = ArchiveMetadata {
             executables: vec![PathBuf::from(executable), PathBuf::from(library)],
             shared_libraries: vec![PathBuf::from(library), PathBuf::from(metadata)],
         };
-        fs_err::write(
-            wheel.with_added_extension("metadata"),
-            rmp_serde::to_vec_named(&paths)?,
-        )?;
-        hardlink_binary_files(wheel.path(), installed.path())?;
+        metadata_path.write_binary(&rmp_serde::to_vec_named(&paths)?)?;
+        hardlink_binary_files(wheel.path(), installed.path(), metadata_path.path())?;
         assert_eq!(shared(library), Some(true));
         assert_eq!(shared(executable), Some(true));
         assert_eq!(shared(unlisted), Some(false));
