@@ -2307,6 +2307,7 @@
             "reject-dynamic-version-exact",
             "index-by-name",
             "artifact-hash-filtering",
+            "git-partial-fetches",
             "missing-exclude-newer-package-lock",
             "resolution-inputs",
             "batch-export",
