@@ -290,6 +290,7 @@ pub(crate) fn link_wheel_files(
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
         .with_parallel_subdirectories(can_install_in_parallel)
+        .with_serial_last(is_dist_info)
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
@@ -333,14 +334,23 @@ fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveF
     }
 }
 
-/// Keep dotted top-level directories in traversal order. In particular, don't
-/// install METADATA ahead of an earlier file in .dist-info that fails to copy.
+/// Keep traversal within dotted top-level directories (including `.data`) serial.
 fn can_install_in_parallel(name: &OsStr) -> bool {
     !name.as_encoded_bytes().contains(&b'.')
 }
 
+/// A retry can treat the wheel as installed as soon as it sees `METADATA`.
+/// Link the entire `.dist-info` directory after the package files succeed.
+fn is_dist_info(name: &OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext == "dist-info")
+}
+
 #[test]
 fn install_packages_in_parallel_but_keep_metadata_in_order() {
+    assert!(is_dist_info(OsStr::new("demo-1.0.dist-info")));
+    assert!(!is_dist_info(OsStr::new("demo-1.data")));
     assert!(can_install_in_parallel(OsStr::new("demo")));
     assert!(!can_install_in_parallel(OsStr::new("demo-1.0.dist-info")));
     assert!(!can_install_in_parallel(OsStr::new("demo-1.dist-info")));
