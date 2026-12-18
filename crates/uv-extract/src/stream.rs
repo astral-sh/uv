@@ -255,8 +255,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             parallel = false;
             for (_, entry) in local_headers.values_mut() {
                 if let ExtractedEntry::Hashed(file) = entry {
-                    file.make_private(target, &mut copy_buffer)
-                        .map_err(Error::Io)?;
+                    file.make_private(target, &mut copy_buffer)?;
                 }
             }
             lookup = None;
@@ -264,6 +263,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         let file_offset = zip_entry.file_offset();
         let compression_method = u16::from(zip_entry.compression());
+        let expected_crc32 = zip_entry.crc32();
         let expected_compressed_size = zip_entry.compressed_size();
         let expected_uncompressed_size = zip_entry.uncompressed_size();
         let expected_data_descriptor = zip_entry.data_descriptor();
@@ -316,28 +316,29 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 directories.insert(parent.to_path_buf());
             }
 
-            let (actual_uncompressed_size, payload) = if small_file && (defer || lookup.is_some()) {
-                let entry = BufferedEntry::read(
-                    entry.reader_mut().compat(),
-                    expected_uncompressed_size,
-                    &mut copy_buffer,
-                )
-                .await
-                .map_err(Error::io_or_zip)?;
-                (entry.size(), Payload::Buffered(entry))
-            } else {
-                let (size, digest) = write_entry(
-                    entry.reader_mut(),
-                    &path,
-                    &relpath,
-                    expected_uncompressed_size,
-                    hash_contents,
-                    skip_validation,
-                    &mut copy_buffer,
-                )
-                .await?;
-                (size, Payload::Written(digest))
-            };
+            let (actual_uncompressed_size, actual_crc32, payload) =
+                if small_file && (defer || lookup.is_some()) {
+                    let entry =
+                        BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer).await?;
+                    // The buffered reader already finalized and verified the CRC.
+                    (entry.size(), expected_crc32, Payload::Buffered(entry))
+                } else {
+                    let (size, digest) = write_entry(
+                        entry.reader_mut(),
+                        &path,
+                        &relpath,
+                        expected_uncompressed_size,
+                        hash_contents,
+                        skip_validation,
+                        &mut copy_buffer,
+                    )
+                    .await?;
+                    (
+                        size,
+                        entry.reader_mut().compute_hash(),
+                        Payload::Written(digest),
+                    )
+                };
 
             // Validate the uncompressed size.
             if actual_uncompressed_size != expected_uncompressed_size {
@@ -367,10 +368,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
 
-            // Validate the CRC of any file we unpack
-            // (It would be nice if async_zip made it harder to Not do this...)
-            let actual_crc32 = reader.compute_hash();
-            let expected_crc32 = reader.entry().crc32();
+            // A data descriptor can supply the CRC after the entry.
             if actual_crc32 != expected_crc32 {
                 if !(expected_crc32 == 0 && expected_data_descriptor) {
                     if !skip_validation {
@@ -534,6 +532,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     continue;
                 };
                 let is_dir = entry.dir()?;
+                let mode = entry.unix_permissions();
+                let executable = mode.is_some_and(|mode| mode & 0o111 != 0);
 
                 // Validate that various fields are consistent between the local file header and the
                 // central directory entry.
@@ -601,12 +601,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 digest_directories.insert(relpath.clone());
                             }
                         } else if let ExtractedEntry::Hashed(file) = extracted {
-                            let executable = entry
-                                .unix_permissions()
-                                .is_some_and(|mode| mode & 0o111 != 0);
-                            let file = file
-                                .finish_streamed(target, &relpath, executable, &mut copy_buffer)
-                                .map_err(Error::Io)?;
+                            let file = file.finish_streamed(
+                                target,
+                                &relpath,
+                                executable,
+                                &mut copy_buffer,
+                            )?;
                             hashed_files.push(file);
                         } else {
                             files.push(UnhashedFile::new(relpath.to_path_buf(), extracted.size()));
@@ -631,7 +631,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         continue;
                     }
 
-                    let Some(mode) = entry.unix_permissions() else {
+                    let Some(mode) = mode else {
                         continue;
                     };
 
@@ -644,7 +644,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         });
                     }
 
-                    if mode & 0o111 != 0 {
+                    if executable {
                         crate::dirhash::make_executable(&target.join(relpath.as_path()))?;
                     }
                 }

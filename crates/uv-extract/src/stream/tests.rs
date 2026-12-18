@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
+use futures::AsyncWriteExt;
 
 use super::unzip_and_hash;
 use crate::Error;
@@ -58,6 +59,31 @@ async fn detach_executable_before_chmod() -> anyhow::Result<()> {
         assert_eq!(metadata.mode() & 0o111, if executable { 0o111 } else { 0 });
         assert_eq!(fs_err::read(path)?, b"shared");
     }
+    Ok(())
+}
+
+/// A data descriptor supplies the size after the compressed payload.
+#[tokio::test]
+async fn data_descriptor_bypasses_lookup() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let entry = ZipEntryBuilder::new("pkg/file".into(), Compression::Deflate);
+    let mut file = writer.write_entry_stream(entry).await?;
+    file.write_all(b"payload").await?;
+    file.close().await?;
+    let bytes = writer.close().await?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (target, files, _) = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+        let calls = Arc::clone(&calls);
+        Some(Box::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }))
+    })
+    .await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(files.len(), 1);
+    assert!(!files[0].is_linked());
+    assert_eq!(fs_err::read(target.path().join("pkg/file"))?, b"payload");
     Ok(())
 }
 
@@ -176,9 +202,9 @@ async fn reject_alias_of_linked_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A changed shared object must never be republished under the executable key.
+/// Bytes that disagree with the ZIP must never be republished under the executable key.
 #[tokio::test]
-async fn reject_changed_object_before_detaching() -> anyhow::Result<()> {
+async fn reject_mismatched_object_before_detaching() -> anyhow::Result<()> {
     let mut writer = ZipFileWriter::new(Vec::new());
     let entry =
         ZipEntryBuilder::new("pkg/script".into(), Compression::Stored).unix_permissions(0o755);
@@ -195,7 +221,9 @@ async fn reject_changed_object_before_detaching() -> anyhow::Result<()> {
         Some(Box::new(move |_| Some(source.clone()))),
     )
     .await;
-    assert!(matches!(result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        matches!(result, Err(Error::CachedFileMismatch { path }) if path == Path::new("pkg/script"))
+    );
     assert_eq!(fs_err::read(&object)?, b"modified");
     #[cfg(unix)]
     assert_eq!(fs_err::metadata(&object)?.mode() & 0o111, 0);
@@ -299,5 +327,23 @@ async fn reuse_batch_buffer() -> anyhow::Result<()> {
     for (path, data) in expected {
         assert_eq!(fs_err::read(target.path().join(&path))?, data, "{path}");
     }
+    Ok(())
+}
+
+/// Without hashing, identical duplicate entries still have to agree on permissions.
+#[cfg(unix)]
+#[tokio::test]
+async fn reject_conflicting_modes_without_hashing() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for mode in [0o644, 0o755] {
+        let entry =
+            ZipEntryBuilder::new("pkg/file".into(), Compression::Stored).unix_permissions(mode);
+        writer.write_entry_whole(entry, b"payload").await?;
+    }
+    let bytes = writer.close().await?;
+    let result = super::unzip(bytes.as_slice(), tempfile::tempdir()?).await;
+    assert!(
+        matches!(result, Err(Error::DuplicateExecutableFileHeader { path }) if path == Path::new("pkg/file"))
+    );
     Ok(())
 }
