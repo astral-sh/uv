@@ -173,27 +173,30 @@ pub(super) fn validate_file_entry(
     Ok(())
 }
 
+/// An entry size that leaves room in the buffer for an extra byte.
+pub(crate) struct BufferedSize(usize);
+
+impl BufferedSize {
+    pub(crate) fn new(size: u64) -> Option<Self> {
+        let size = usize::try_from(size).ok()?;
+        (size < super::HASH_BUFFER_SIZE).then_some(Self(size))
+    }
+}
+
 /// A small ZIP entry whose uncompressed size and CRC have been verified.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
-    lookup: &'a FileLookup<'a>,
 }
 
 impl<'a> BufferedEntry<'a> {
-    /// Leave room for an extra byte to detect a header that understates the size.
-    pub(crate) fn fits(size: u64) -> bool {
-        size < super::HASH_BUFFER_SIZE as u64
-    }
-
     pub(crate) async fn read<R: futures::AsyncBufRead + Unpin>(
         reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
         path: &SanitizedArchivePath,
         buffer: &'a mut Vec<u8>,
-        lookup: &'a FileLookup<'a>,
+        size: BufferedSize,
     ) -> Result<Self, Error> {
+        let limit = size.0 + 1;
         let size = reader.entry().uncompressed_size();
-        debug_assert!(Self::fits(size));
-        let limit = usize::try_from(size + 1).expect("small entry fits in memory");
         buffer.resize(super::HASH_BUFFER_SIZE, 0);
         let read = super::read_exact_or_eof(
             std::pin::pin!((&mut *reader).compat()),
@@ -217,7 +220,6 @@ impl<'a> BufferedEntry<'a> {
         )?;
         Ok(Self {
             bytes: &buffer[..read],
-            lookup,
         })
     }
 
@@ -231,9 +233,10 @@ impl<'a> BufferedEntry<'a> {
         relpath: SanitizedArchivePath,
         destination: &Path,
         executable: bool,
+        lookup: Option<&FileLookup<'_>>,
     ) -> Result<HashedFile, Error> {
         let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
-        if let Some(source) = (self.lookup)(&file)
+        if let Some(source) = lookup.and_then(|lookup| lookup(&file))
             && fs_err::hard_link(source, destination).is_ok()
         {
             file.linked = true;
@@ -354,9 +357,17 @@ mod tests {
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, digest_path,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, BufferedSize, HashedFile, digest_path,
         directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
+
+    #[test]
+    fn buffered_size_leaves_room_to_detect_overflow() {
+        let capacity = crate::dirhash::HASH_BUFFER_SIZE as u64;
+        assert!(BufferedSize::new(capacity - 1).is_some());
+        assert!(BufferedSize::new(capacity).is_none());
+        assert!(BufferedSize::new(u64::MAX).is_none());
+    }
 
     #[test]
     fn archive_digest_without_executables_is_distinct_from_dirhash() -> Result<(), Error> {

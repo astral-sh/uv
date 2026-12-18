@@ -6,7 +6,7 @@ use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
-use uv_cache::{ArchiveFileId, Cache, CacheBucket};
+use uv_cache::{ArchiveFiles, Cache};
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
 use uv_install_wheel::validate_and_heal_record;
@@ -22,7 +22,7 @@ pub(crate) struct HashedWheel {
 /// A temporary directory and configuration for extracting a wheel.
 pub(crate) struct WheelExtractor {
     temp_dir: TempDir,
-    objects: Option<PathBuf>,
+    objects: Option<ArchiveFiles>,
 }
 
 /// An extracted wheel that owns its temporary directory until persistence.
@@ -42,7 +42,7 @@ impl WheelExtractor {
     pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
         Ok(Self {
             temp_dir: tempfile::tempdir_in(cache.root())?,
-            objects: content_addressed.then(|| cache.bucket(CacheBucket::Files)),
+            objects: content_addressed.then(|| cache.archive_files()),
         })
     }
 
@@ -96,13 +96,11 @@ impl WheelExtractor {
 }
 
 /// Skip per-file lookups when the cache has no file store yet.
-fn file_lookup(objects: PathBuf) -> Option<Box<uv_extract::FileLookup<'static>>> {
-    if !objects.is_dir() {
+fn file_lookup(objects: ArchiveFiles) -> Option<Box<uv_extract::FileLookup<'static>>> {
+    if !objects.root().is_dir() {
         return None;
     }
-    Some(Box::new(move |file| {
-        shareable(file).then(|| objects.join(ArchiveFileId::from_digest(&file.object_digest_hex())))
-    }))
+    Some(Box::new(move |file| shared_file_path(&objects, file)))
 }
 
 impl ExtractedWheel {
@@ -152,21 +150,26 @@ impl ExtractedWheel {
     }
 }
 
-/// Whether a wheel file can be linked to or published in the shared file store.
-pub(crate) fn shareable(file: &HashedFile) -> bool {
+/// The shared file path for both extraction and publication, if eligible.
+pub(crate) fn shared_file_path(objects: &ArchiveFiles, file: &HashedFile) -> Option<PathBuf> {
     // Sharing tiny files like empty `__init__.py` files saves little space and can
     // exhaust the filesystem's hardlink limit.
     const MIN_FILE_SIZE: u64 = 1024;
     if file.size() < MIN_FILE_SIZE {
-        return false;
+        return None;
     }
 
     // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
     // Keep the wheel's entire `.dist-info` directory private to the archive.
-    !file
+    if file
         .path()
         .parent()
         .and_then(|parent| parent.iter().next())
         .and_then(|root| Path::new(root).extension())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
+    {
+        return None;
+    }
+
+    Some(objects.file(&file.object_digest_hex()))
 }
