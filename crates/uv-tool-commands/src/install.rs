@@ -739,12 +739,14 @@ pub async fn install(
                 }
             };
             let (resolution, tool_lock) = if let Some(tool_lock) = satisfied_tool_lock {
-                let resolution = tool_lock.to_resolution(
-                    Some(package_name),
-                    environment.interpreter(),
-                    python_platform.as_ref(),
-                    &settings.resolver.build_options,
-                )?;
+                let resolution = tool_lock
+                    .to_resolution(
+                        Some(package_name),
+                        environment.interpreter(),
+                        python_platform.as_ref(),
+                        &settings.resolver.build_options,
+                    )
+                    .await?;
                 (resolution, tool_lock)
             } else {
                 let resolution = match resolve_environment(
@@ -781,12 +783,14 @@ pub async fn install(
                     &lock_manifest,
                     &settings.resolver.index_locations,
                 )?;
-                let resolution = tool_lock.to_resolution(
-                    Some(package_name),
-                    environment.interpreter(),
-                    python_platform.as_ref(),
-                    &settings.resolver.build_options,
-                )?;
+                let resolution = tool_lock
+                    .to_resolution(
+                        Some(package_name),
+                        environment.interpreter(),
+                        python_platform.as_ref(),
+                        &settings.resolver.build_options,
+                    )
+                    .await?;
                 (resolution, tool_lock)
             };
 
@@ -893,12 +897,14 @@ pub async fn install(
             }
         };
         let (resolution, interpreter, tool_lock) = if let Some(tool_lock) = satisfied_tool_lock {
-            let resolution = tool_lock.to_resolution(
-                Some(package_name),
-                &interpreter,
-                python_platform.as_ref(),
-                &settings.resolver.build_options,
-            )?;
+            let resolution = tool_lock
+                .to_resolution(
+                    Some(package_name),
+                    &interpreter,
+                    python_platform.as_ref(),
+                    &settings.resolver.build_options,
+                )
+                .await?;
             (resolution, interpreter, Some(tool_lock))
         } else {
             let spec = if tool_locks {
@@ -1004,12 +1010,14 @@ pub async fn install(
                     &lock_manifest,
                     &settings.resolver.index_locations,
                 )?;
-                let resolution = tool_lock.to_resolution(
-                    Some(package_name),
-                    &interpreter,
-                    python_platform.as_ref(),
-                    &settings.resolver.build_options,
-                )?;
+                let resolution = tool_lock
+                    .to_resolution(
+                        Some(package_name),
+                        &interpreter,
+                        python_platform.as_ref(),
+                        &settings.resolver.build_options,
+                    )
+                    .await?;
                 (resolution, interpreter, Some(tool_lock))
             } else {
                 (resolution.into(), interpreter, None)

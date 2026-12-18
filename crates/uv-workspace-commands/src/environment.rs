@@ -54,7 +54,7 @@ pub(super) async fn collect_environment(
     sync: Option<Modifications>,
 ) -> Result<CollectedEnvironment> {
     let (extras, groups) = target_selection(target);
-    let package_ids = selected_package_ids(target, venv, &extras, &groups, settings)?;
+    let package_ids = selected_package_ids(target, venv, &extras, &groups, settings).await?;
 
     if let Some(modifications) = sync
         && match modifications {
@@ -112,7 +112,7 @@ pub(super) async fn collect_environment(
 }
 
 /// Select the package IDs that can own modules in the target resolution.
-fn selected_package_ids(
+async fn selected_package_ids(
     target: InstallTarget<'_>,
     venv: &PythonEnvironment,
     extras: &ExtrasSpecificationWithDefaults,
@@ -122,14 +122,16 @@ fn selected_package_ids(
     let marker_env = resolution_markers(None, None, venv.interpreter());
     let tags = resolution_tags(None, None, venv.interpreter())?;
 
-    let resolution = target.to_resolution(
-        &marker_env,
-        &tags,
-        extras,
-        groups,
-        &settings.build_options,
-        &InstallOptions::default(),
-    )?;
+    let resolution = target
+        .to_resolution(
+            &marker_env,
+            &tags,
+            extras,
+            groups,
+            &settings.build_options,
+            &InstallOptions::default(),
+        )
+        .await?;
     if resolution.is_empty() {
         return Ok(None);
     }
