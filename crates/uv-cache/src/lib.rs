@@ -642,7 +642,7 @@ impl CacheCleanup {
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Self::prune_archive_files`].
+    /// Unreferenced file objects and binary manifests are removed by [`Self::prune_archive_files`].
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -674,18 +674,30 @@ impl CacheCleanup {
         Ok(summary)
     }
 
-    /// Remove file objects with no hardlinks outside the files bucket.
+    /// Remove orphaned wheel binary manifests and file objects with no external hardlinks.
     ///
-    /// Archives refer to these objects via hardlinks, independently of the installation link mode.
+    /// Archives refer to file objects via hardlinks, independently of the installation link mode.
     /// Installed copies and reflinks remain valid when the cached file is removed, so they do not
     /// need to keep the file object alive.
     pub fn prune_archive_files(&self) -> Result<Removal, io::Error> {
-        let root = self.bucket(CacheBucket::Files);
-        if !root.exists() {
-            return Ok(self.removal());
+        let mut summary = self.removal();
+        let manifests = self.bucket(CacheBucket::WheelBinaries);
+        if !manifests.is_symlink() {
+            let archives = self.bucket(CacheBucket::Archive);
+            for manifest in uv_fs::files(manifests)? {
+                if let Some(id) = manifest.file_name()
+                    && !archives.join(id).try_exists()?
+                {
+                    summary += self.remove_path(manifest)?;
+                }
+            }
         }
 
-        let mut summary = self.removal();
+        let root = self.bucket(CacheBucket::Files);
+        if !root.exists() {
+            return Ok(summary);
+        }
+
         let mut directories = Vec::new();
         let mut entries = walkdir::WalkDir::new(&root).min_depth(1).into_iter();
         while let Some(entry) = entries.next() {
@@ -1311,6 +1323,8 @@ pub enum CacheBucket {
     /// that cache entries can be atomically replaced and removed, as storing directories in the
     /// other buckets directly would make atomic operations impossible.
     Archive,
+    /// Paths to executables and native libraries in a wheel, keyed by archive ID.
+    WheelBinaries,
     /// Content-addressed files that are hardlinked into cached archives.
     Files,
     /// Ephemeral virtual environments used to execute PEP 517 builds and other operations.
@@ -1340,6 +1354,7 @@ impl CacheBucket {
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.
             Self::Archive => "archive-v0",
+            Self::WheelBinaries => "wheel-binaries-v0",
             Self::Files => "files-v0",
             Self::Builds => "builds-v0",
             Self::Environments => "environments-v2",
@@ -1468,6 +1483,7 @@ impl CacheBucket {
             Self::Git
             | Self::Interpreter
             | Self::Archive
+            | Self::WheelBinaries
             | Self::Files
             | Self::Builds
             | Self::Environments
@@ -1490,6 +1506,7 @@ impl CacheBucket {
             Self::Interpreter,
             Self::Simple,
             Self::Archive,
+            Self::WheelBinaries,
             Self::Files,
             Self::Builds,
             Self::Environments,
@@ -1591,9 +1608,7 @@ mod tests {
 
     use crate::ArchiveId;
 
-    #[cfg(unix)]
-    use super::CacheBucket;
-    use super::{Cache, Link};
+    use super::{Cache, CacheBucket, Error, Link};
 
     #[test]
     fn test_link_round_trip() {
@@ -1626,6 +1641,24 @@ mod tests {
         assert!(Link::from_str("archive/foo").is_err());
         assert!(Link::from_str("v1/foo").is_err());
         assert!(Link::from_str("archive-v0/").is_err());
+    }
+
+    #[test]
+    fn prune_orphaned_wheel_binaries() -> Result<(), Error> {
+        let cache = Cache::temp()?;
+        let manifests = cache.bucket(CacheBucket::WheelBinaries);
+        fs_err::create_dir_all(&manifests)?;
+        fs_err::create_dir_all(cache.bucket(CacheBucket::Archive).join("kept"))?;
+        fs_err::write(manifests.join("kept"), "module.so")?;
+        fs_err::write(manifests.join("orphan"), "module.so")?;
+
+        let cache = cache.into_cleanup(false)?;
+        let summary = cache.prune_archive_files()?;
+
+        assert_eq!(summary.num_files, 1);
+        assert!(manifests.join("kept").is_file());
+        assert!(!manifests.join("orphan").exists());
+        Ok(())
     }
 
     #[test]

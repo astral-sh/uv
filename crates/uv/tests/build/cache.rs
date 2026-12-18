@@ -611,6 +611,30 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
+const BINARY_PATHS: [&str; 8] = [
+    "binary_payload/native.DLL",
+    "binary_payload/native.dylib",
+    "binary_payload/native.pyd",
+    "binary_payload/native.so",
+    "binary_payload/plain.so",
+    "binary_payload/tool",
+    "binary_payload/versioned.so.1",
+    "binary_payload/versioned.so.1.2",
+];
+
+#[test]
+fn binary_payloads_skip_pure_python_wheels() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"pure".parse()?, &"1.0".parse()?)
+        .files(&[("pure/module.py", "")])
+        .build();
+    let path = context.temp_dir.child(filename);
+    path.write_binary(&wheel)?;
+    context.pip_install().arg(path.path()).assert().success();
+    assert!(!context.cache_bucket(CacheBucket::WheelBinaries).exists());
+    Ok(())
+}
+
 #[test]
 fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -628,6 +652,10 @@ fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> 
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    assert_eq!(
+        cached_binary_paths(&context)?,
+        BINARY_PATHS.map(PathBuf::from)
+    );
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -663,6 +691,10 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
     ");
 
     assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    assert_eq!(
+        cached_binary_paths(&context)?,
+        BINARY_PATHS.map(PathBuf::from)
+    );
     let archive_files = context.cache_files(CacheBucket::Archive)?;
     let archive_binary = archive_files
         .iter()
@@ -875,6 +907,7 @@ fn skip_archive_missing_record() -> Result<()> {
             .is_file()
     );
     assert!(!archive.join(record).exists());
+    assert_eq!(context.cache_files(CacheBucket::WheelBinaries)?.len(), 2);
     Ok(())
 }
 
@@ -946,17 +979,7 @@ fn binary_payloads_default_on_cow_fs() -> Result<()> {
 
     assert_eq!(
         hardlinked_payload_files(&context)?,
-        [
-            "binary_payload/native.DLL",
-            "binary_payload/native.dylib",
-            "binary_payload/native.pyd",
-            "binary_payload/native.so",
-            "binary_payload/plain.so",
-            "binary_payload/tool",
-            "binary_payload/versioned.so.1",
-            "binary_payload/versioned.so.1.2",
-        ]
-        .map(PathBuf::from)
+        BINARY_PATHS.map(PathBuf::from)
     );
     Ok(())
 }
@@ -1045,6 +1068,10 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     No unused entries found
     ");
     assert!(object.exists());
+    assert_eq!(
+        cached_binary_paths(&context)?,
+        BINARY_PATHS.map(PathBuf::from)
+    );
 
     // The archive remains complete even if its file-store entry is removed.
     fs_err::remove_file(object)?;
@@ -1076,6 +1103,7 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     Removed [N] files ([SIZE])
     ");
     assert!(!archive.exists());
+    assert!(context.cache_files(CacheBucket::WheelBinaries)?.is_empty());
     assert_eq!(
         context.cache_files(CacheBucket::Files)?,
         vec![object.clone()]
@@ -1147,6 +1175,19 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
     );
 
     Ok(())
+}
+
+fn cached_binary_paths(context: &TestContext) -> Result<Vec<PathBuf>> {
+    let archive = fs_err::read_dir(context.cache_bucket(CacheBucket::Archive).path())?
+        .next()
+        .transpose()?
+        .context("missing cached archive")?;
+    let manifest = context
+        .cache_bucket(CacheBucket::WheelBinaries)
+        .join(archive.file_name());
+    let mut paths: Vec<PathBuf> = serde_json::from_slice(&context.read_bytes(manifest))?;
+    paths.sort();
+    Ok(paths)
 }
 
 fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {

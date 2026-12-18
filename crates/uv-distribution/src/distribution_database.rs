@@ -1601,11 +1601,32 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Ok(id)
     }
 
-    /// Persist an extracted wheel into the archive store.
-    ///
-    /// A hash tree makes identical extracted trees converge on one archive entry. Without one,
-    /// persistence retains the existing behavior of assigning a unique archive ID.
+    /// Persist the wheel and store its binary paths outside the installable tree.
     async fn persist_extracted_wheel(
+        &self,
+        extracted: ExtractedWheel,
+        target: &Path,
+    ) -> Result<ArchiveId, Error> {
+        let binaries = extracted.binary_paths();
+        let id = self.persist_wheel_archive(extracted, target).await?;
+        if !binaries.is_empty() {
+            let directory = self
+                .build_context
+                .cache()
+                .bucket(CacheBucket::WheelBinaries);
+            fs_err::create_dir_all(&directory).map_err(Error::CacheWrite)?;
+            let bytes =
+                serde_json::to_vec(&binaries).map_err(|err| Error::CacheWrite(err.into()))?;
+            write_atomic(directory.join(&id), bytes)
+                .await
+                .map_err(Error::CacheWrite)?;
+        }
+        Ok(id)
+    }
+
+    /// A hash tree makes identical extracted trees converge on one archive entry. Without one,
+    /// assign a unique archive ID.
+    async fn persist_wheel_archive(
         &self,
         extracted: ExtractedWheel,
         target: &Path,

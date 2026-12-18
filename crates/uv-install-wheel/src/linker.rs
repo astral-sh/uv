@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -8,14 +8,10 @@ use fs_err as fs;
 use itertools::Itertools;
 use rustc_hash::FxHashMap;
 use tracing::{debug, instrument};
-use walkdir::WalkDir;
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{
-    CopyLocks, LinkError, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic,
-};
-use uv_fs::which::is_executable;
+use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
@@ -34,6 +30,8 @@ pub struct InstallState {
     locks: CopyLocks,
     /// Track installed paths only when module conflict detection is enabled.
     site_packages_paths: Option<Mutex<InstalledPaths>>,
+    /// Cached lists of executable and native library paths, keyed by archive ID.
+    wheel_binaries: Option<PathBuf>,
 }
 
 impl InstallState {
@@ -44,7 +42,15 @@ impl InstallState {
             site_packages_paths: preview
                 .is_enabled(PreviewFeature::DetectModuleConflicts)
                 .then(Mutex::default),
+            wheel_binaries: None,
         }
+    }
+
+    /// Set the directory containing the binary paths for each cached wheel.
+    #[must_use]
+    pub fn with_wheel_binaries(mut self, directory: PathBuf) -> Self {
+        self.wheel_binaries = Some(directory);
+        self
     }
 
     /// Get the underlying copy locks for use with [`uv_fs::link::link_dir`] functions.
@@ -268,11 +274,13 @@ pub(crate) fn link_wheel_files(
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
     if used_link_mode == LinkMode::Clone {
-        // On macOS a single clonefile call can copy an entire directory, bypassing
-        // per-file linking. Replace binaries afterwards so repeated imports can reuse
-        // the file identities that macOS has already scanned.
-        if link_mode.is_none() {
-            hardlink_binary_files(wheel, site_packages)?;
+        // On macOS, clonefile can clone a whole directory in one call. Use the paths
+        // recorded at extraction time so we don't have to walk the cloned tree.
+        if link_mode.is_none()
+            && let Some(directory) = &state.wheel_binaries
+            && let Some(id) = wheel.file_name()
+        {
+            hardlink_binary_files(wheel, site_packages, &directory.join(id))?;
         }
 
         // The directory mtime is not updated when cloning and the mtime is
@@ -288,32 +296,50 @@ pub(crate) fn link_wheel_files(
 }
 
 /// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(wheel: &Path, site_packages: &Path) -> Result<(), Error> {
-    // Keep installer metadata private, including RECORD, which is rewritten during installation.
-    for entry in WalkDir::new(wheel).into_iter().filter_entry(|entry| {
-        !entry.file_type().is_dir()
-            || entry
-                .path()
-                .extension()
-                .is_none_or(|extension| !extension.eq_ignore_ascii_case("dist-info"))
-    }) {
-        let entry = entry.map_err(|err| LinkError::WalkDir {
-            path: wheel.to_path_buf(),
-            err,
-        })?;
-        let source = entry.path();
-        if entry.file_type().is_file() && (is_shared_library(source) || is_executable(source)) {
-            let relative = source.strip_prefix(wheel).map_err(io::Error::other)?;
-            if !try_hardlink_atomic(source, &site_packages.join(relative))? {
-                debug!(
-                    "Could not hardlink `{}`, keeping the clone",
-                    source.display()
-                );
-            }
+fn hardlink_binary_files(wheel: &Path, site_packages: &Path, manifest: &Path) -> io::Result<()> {
+    // Wheels without binaries and older cache entries have no manifest.
+    let Ok(bytes) = fs::read(manifest) else {
+        return Ok(());
+    };
+    let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) else {
+        debug!(
+            "Ignoring invalid wheel binary paths in `{}`",
+            manifest.display()
+        );
+        return Ok(());
+    };
+
+    for relative in paths {
+        if !is_payload_path(&relative) {
+            continue;
+        }
+        let source = wheel.join(&relative);
+        if !try_hardlink_atomic(&source, &site_packages.join(relative))? {
+            debug!(
+                "Could not hardlink `{}`, keeping the clone",
+                source.display()
+            );
         }
     }
-
     Ok(())
+}
+
+/// Whether to record this extracted file for hardlinking after a directory clone.
+pub fn is_wheel_binary(path: &Path, executable: bool) -> bool {
+    (executable || is_shared_library(path)) && is_payload_path(path)
+}
+
+/// Only link relative paths within the wheel, keeping installer metadata private.
+fn is_payload_path(path: &Path) -> bool {
+    path.file_name().is_some()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        && !path.ancestors().skip(1).any(|parent| {
+            parent
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
+        })
 }
 
 /// Recognize native libraries, including versioned Unix shared objects like `libfoo.so.1`.
@@ -360,25 +386,37 @@ fn update_site_packages_mtime(site_packages: &Path) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::path::Path;
+
     use anyhow::Result;
     use assert_fs::prelude::*;
 
     use uv_fs::is_same_file_allow_missing;
     use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 
-    use super::hardlink_binary_files;
+    use super::{hardlink_binary_files, is_wheel_binary};
 
-    /// The second pass must also skip aliases of `.dist-info` on case-insensitive filesystems.
+    #[test]
+    fn wheel_binary_paths() {
+        let binary = |path: &str| is_wheel_binary(Path::new(path), false);
+        assert!(binary("pkg/native.so.1.2"));
+        assert!(!binary("pkg/native.so.txt"));
+        assert!(!binary("pkg/nested.DIST-INFO/ignored.so"));
+        assert!(!binary("../escape.so"));
+        assert!(!binary("/escape.so"));
+    }
+
+    /// Only listed payloads should share inodes, even if other files look like binaries.
     #[test]
     fn hardlink_binaries_after_directory_clone() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let wheel = temp.child("wheel");
         let installed = temp.child("site-packages");
         let library = "pkg/native.so.1.2";
-        let text = "pkg/native.so.txt";
+        let unlisted = "pkg/unlisted.so";
         let metadata = "pkg-1.DIST-INFO/ignored.so";
         wheel.child(library).touch()?;
-        wheel.child(text).touch()?;
+        wheel.child(unlisted).touch()?;
         wheel.child(metadata).touch()?;
 
         // A copy gives each file a distinct inode even on filesystems without reflinks.
@@ -387,13 +425,17 @@ mod tests {
             installed.path(),
             &LinkOptions::new(LinkMode::Copy),
         )?;
-        hardlink_binary_files(wheel.path(), installed.path())?;
-
         let shared =
             |path: &str| is_same_file_allow_missing(&wheel.join(path), &installed.join(path));
-        assert!(fs_err::symlink_metadata(installed.join(library))?.is_file());
+        // Older cache entries have no manifest.
+        let manifest = temp.child("manifest");
+        hardlink_binary_files(wheel.path(), installed.path(), manifest.path())?;
+        assert_eq!(shared(library), Some(false));
+
+        manifest.write_binary(&serde_json::to_vec(&[library, metadata])?)?;
+        hardlink_binary_files(wheel.path(), installed.path(), manifest.path())?;
         assert_eq!(shared(library), Some(true));
-        assert_eq!(shared(text), Some(false));
+        assert_eq!(shared(unlisted), Some(false));
         assert_eq!(shared(metadata), Some(false));
         Ok(())
     }

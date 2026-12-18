@@ -584,6 +584,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 central_directory_compressed_size: entry.compressed_size(),
                             });
                         }
+                        let executable = entry
+                            .unix_permissions()
+                            .is_some_and(|mode| mode & 0o111 != 0);
                         if is_dir {
                             if hash_contents {
                                 digest_directories.insert(relpath.clone());
@@ -593,14 +596,13 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 relpath.clone(),
                                 local_header.uncompressed_size,
                                 digest,
-                                entry
-                                    .unix_permissions()
-                                    .is_some_and(|mode| mode & 0o111 != 0),
+                                executable,
                             ));
                         } else {
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
                                 local_header.uncompressed_size,
+                                executable,
                             ));
                         }
                     }
@@ -813,8 +815,18 @@ impl<A: Archive> Archive for RecordingArchive<'_, A> {
         if let Some(Member::SymbolicLink { metadata, .. }) = &member {
             warn!("Skipping symlink in tar archive: {}", metadata.path);
         }
-        if let Some(Member::File { metadata, size, .. }) = &member {
-            files.push(UnhashedFile::new(PathBuf::from(&metadata.path), *size));
+        if let Some(Member::File {
+            metadata,
+            size,
+            executable,
+            ..
+        }) = &member
+        {
+            files.push(UnhashedFile::new(
+                PathBuf::from(&metadata.path),
+                *size,
+                *executable,
+            ));
         }
         Ok(member)
     }

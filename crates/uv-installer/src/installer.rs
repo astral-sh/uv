@@ -5,9 +5,9 @@ use rustc_hash::FxHashSet;
 use tokio::sync::oneshot;
 use tracing::{instrument, warn};
 
-use uv_cache::Cache;
+use uv_cache::{Cache, CacheBucket};
 use uv_distribution_types::{CachedDist, Name, Resolution};
-use uv_install_wheel::{InstallerMetadata, Layout, LinkMode};
+use uv_install_wheel::{InstallState, InstallerMetadata, Layout, LinkMode};
 use uv_normalize::PackageName;
 use uv_preview::Preview;
 use uv_python_interpreter::PythonEnvironment;
@@ -131,6 +131,15 @@ impl<'a> Installer<'a> {
         }
     }
 
+    fn install_state(&self) -> InstallState {
+        let state = InstallState::new(self.preview);
+        if let Some(cache) = self.cache {
+            state.with_wheel_binaries(cache.bucket(CacheBucket::WheelBinaries))
+        } else {
+            state
+        }
+    }
+
     /// Install a set of wheels into a Python virtual environment.
     #[instrument(skip_all, fields(num_wheels = %wheels.len()))]
     pub async fn install(
@@ -138,13 +147,14 @@ impl<'a> Installer<'a> {
         wheels: Vec<CachedDist>,
         requested: RequestedPackages,
     ) -> Result<Vec<CachedDist>, InstallError> {
+        let state = self.install_state();
         let Self {
             venv,
             cache,
             link_mode,
             reporter,
             name: installer_name,
-            preview,
+            ..
         } = self;
 
         if cache.is_some_and(Cache::is_temporary)
@@ -168,7 +178,7 @@ impl<'a> Installer<'a> {
                 link_mode,
                 reporter.as_ref(),
                 relocatable,
-                preview,
+                state,
             );
 
             // This may fail if the main task was cancelled.
@@ -199,7 +209,7 @@ impl<'a> Installer<'a> {
             self.link_mode,
             self.reporter.as_ref(),
             self.venv.relocatable(),
-            self.preview,
+            self.install_state(),
         )
     }
 }
@@ -214,11 +224,10 @@ fn install(
     link_mode: Option<LinkMode>,
     reporter: Option<&Arc<dyn Reporter>>,
     relocatable: bool,
-    preview: Preview,
+    state: InstallState,
 ) -> Result<Vec<CachedDist>, InstallError> {
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
-    let state = uv_install_wheel::InstallState::new(preview);
     wheels.par_iter().try_for_each(|wheel| {
         uv_install_wheel::install_wheel(
             layout,

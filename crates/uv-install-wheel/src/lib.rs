@@ -15,7 +15,7 @@ use uv_pep440::Version;
 use uv_pypi_types::{MetadataError, Scheme};
 
 pub use install::{InstallerMetadata, install_wheel, installed_dist_info_path};
-pub use linker::{InstallState, LinkMode};
+pub use linker::{InstallState, LinkMode, is_wheel_binary};
 pub use record::{RecordEntry, read_record, read_record_into_iter};
 pub use requested::{PreparedRequestedUpdate, needs_requested_update};
 pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninstall_wheel};
