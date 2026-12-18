@@ -27,7 +27,7 @@ jobs:
     steps:
       - name: Get uv-security token
         id: token
-        uses: astral-sh/github-actions/simple-token-service@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/simple-token-service@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -38,7 +38,7 @@ jobs:
             workflows: write
 
       - name: Sync main
-        uses: astral-sh/github-actions/fast-forward-main@1006221fdd743a3cf49c2ff7b70173b9d1f2d8ad # astral-sh/github-actions#63
+        uses: astral-sh/github-actions/fast-forward-main@1f38da9f7d2104435e18d27ab58c8f32450168cb # 2026.12.18
         with:
           destination-repository: ${{ steps.token.outputs.repository }}
           token: ${{ steps.token.outputs.token }}
