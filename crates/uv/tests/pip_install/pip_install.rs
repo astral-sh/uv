@@ -6055,6 +6055,26 @@ fn prerelease_package_if_necessary_or_explicit_is_deprecated_alias() {
     context.assert_installed("a", "1.0.0a1");
 }
 
+/// Expanding `~=1.0.0a1` introduces a synthetic `<1.1.dev0` bound that the hint should omit.
+#[test]
+fn prerelease_hint_compatible_release() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(".")
+        .arg("--prerelease=disallow")
+        .arg("a~=1.0.0a1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a was not found in the provided package locations and you require a~=1.0.0a1, we can conclude that your requirements are unsatisfiable.
+
+    hint: `a` was requested with a pre-release marker (e.g., a~=1.0.0a1), but pre-releases weren't enabled (try: `--prerelease=allow`)
+    ");
+}
+
 /// `--prerelease=disallow` should continue to reject explicitly requested transitive
 /// pre-releases.
 #[test]

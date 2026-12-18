@@ -2031,20 +2031,20 @@ impl std::fmt::Display for PubGrubHint {
                     f,
                     "`{}` was requested with a pre-release marker (e.g., {}), but pre-releases weren't enabled (try: `{}`)",
                     name.cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
+                    PackageRange::dependency(&PubGrubPackage::base(name.clone()), range, None)
                         .cyan(),
                     argument.green(),
                 )
             }
             Self::BuildPrereleaseRequested { name, range } => {
+                let package = PubGrubPackage::base(name.clone());
+                let requirement = PackageRange::dependency(&package, range, None);
                 write!(
                     f,
                     "`{}` was requested with a pre-release marker (e.g., {}), but build environments can't opt into pre-releases automatically.  Add `{}` to `build-system.requires`, `[tool.uv.extra-build-dependencies]`, or supply it via `uv build --build-constraint`.",
                     name.cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
-                        .cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
-                        .cyan(),
+                    requirement.cyan(),
+                    requirement.cyan(),
                 )
             }
             Self::NoIndex => {
