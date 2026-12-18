@@ -83,28 +83,10 @@ pub fn link_dir<F>(
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    // On macOS, try to clone the entire directory in one syscall.
-    #[cfg(target_os = "macos")]
-    if options.mode == LinkMode::Clone {
-        match try_clone_dir_recursive(
-            src,
-            dst,
-            options.on_existing_directory,
-            options.deferred_directory,
-        ) {
-            Ok(()) => return Ok(LinkMode::Clone),
-            Err(e) => {
-                debug!(
-                    "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
-                    src.display(),
-                    dst.display(),
-                    e
-                );
-            }
-        }
+    match options.mode {
+        LinkMode::Clone => clone_dir(src, dst, options),
+        mode => walk_and_link(src, dst, mode, options),
     }
-
-    walk_and_link(src, dst, WalkDir::new(src), options)
 }
 
 /// Directory-level locks for concurrent copy operations.
@@ -374,6 +356,39 @@ pub enum LinkError {
     Io(#[from] io::Error),
 }
 
+/// Clone a directory tree using copy-on-write.
+///
+/// On macOS with APFS, tries to clone the entire directory in a single syscall.
+/// On all platforms, falls through to [`walk_and_link`] for per-file linking with
+/// automatic fallback.
+fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    // On macOS, try to clone the entire directory in one syscall.
+    #[cfg(target_os = "macos")]
+    {
+        match try_clone_dir_recursive(
+            src,
+            dst,
+            options.on_existing_directory,
+            options.deferred_directory,
+        ) {
+            Ok(()) => return Ok(LinkMode::Clone),
+            Err(e) => {
+                debug!(
+                    "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
+                    src.display(),
+                    dst.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    walk_and_link(src, dst, LinkMode::Clone, options)
+}
+
 /// Walk a directory tree and link each file using the given starting [`LinkMode`].
 ///
 /// The [`LinkState`] tracks the active strategy and automatically falls back via
@@ -381,14 +396,14 @@ pub enum LinkError {
 fn walk_and_link<F>(
     src: &Path,
     dst: &Path,
-    entries: WalkDir,
+    mode: LinkMode,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    let state = LinkState::new(options.mode);
-
+    let state = LinkState::new(mode);
+    let entries = WalkDir::new(src);
     let traversal = Traversal::Root(options.deferred_directory);
     link_entries(src, dst, entries, state, options, traversal).map(|state| state.mode)
 }
