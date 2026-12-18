@@ -2029,3 +2029,41 @@ impl PathArchivePointer {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Persistence can link a file even if we missed it during extraction.
+    /// Check for shared payloads before persisting the second wheel.
+    #[tokio::test]
+    async fn link_cached_payloads_during_extraction() -> anyhow::Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/links/maturin-1.4.0-py3-none-any.whl");
+        let cache = Cache::temp()?;
+        let extract = || -> anyhow::Result<ExtractedWheel> {
+            let extractor = WheelExtractor::new(&cache, true)?;
+            Ok(extractor.extract_seekable(fs_err::File::open(&path)?)?)
+        };
+
+        let (dir, hashed) = extract()?.into_parts();
+        persist_archive_files(&cache, dir.path(), &hashed.unwrap().files)?;
+
+        let bytes = fs_err::read(&path)?;
+        let streamed = WheelExtractor::new(&cache, true)?
+            .extract_streaming(bytes.as_slice())
+            .await?;
+        for (mode, wheel) in [("seekable", extract()?), ("streamed", streamed)] {
+            let (_, hashed) = wheel.into_parts();
+            let files = hashed.unwrap().files;
+            assert_eq!(files.len(), 6);
+            for file in files {
+                // __main__.py is below 1 KiB. METADATA is large enough, but private.
+                let shared = file.path() == Path::new("maturin/__init__.py")
+                    || file.path() == Path::new("maturin/import_hook.py");
+                assert_eq!(file.is_linked(), shared, "{mode} {}", file.path().display());
+            }
+        }
+        Ok(())
+    }
+}

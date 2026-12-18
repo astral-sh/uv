@@ -151,6 +151,7 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     assert_eq!(links.load(Ordering::Relaxed), 1);
     assert!(fs_err::File::open(cache.path().join("object:side")).is_err());
     let (dir, files, _) = result?;
+    assert_eq!(fs_err::read(dir.path().join("pkg/file"))?, b"payload");
     assert!(files.iter().all(|file| !file.is_linked()));
     fs_err::write(dir.path().join("pkg/file"), b"private")?;
     assert_eq!(fs_err::read(object)?, b"payload");
