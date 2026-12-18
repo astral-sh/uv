@@ -48,7 +48,7 @@ struct LocalHeaderEntry {
 enum Payload<'a> {
     Directory,
     Written(Option<blake3::Hash>),
-    Buffered(BufferedEntry<'a>),
+    Buffered(BufferedEntry<'a>, &'a FileLookup<'a>),
 }
 
 impl Payload<'_> {
@@ -57,7 +57,6 @@ impl Payload<'_> {
         relpath: SanitizedArchivePath,
         path: &Path,
         size: u64,
-        lookup: Option<&FileLookup<'_>>,
     ) -> Result<ExtractedEntry, Error> {
         Ok(match self {
             Self::Directory => ExtractedEntry::Directory(relpath),
@@ -65,7 +64,7 @@ impl Payload<'_> {
             Self::Written(Some(digest)) => {
                 ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
             }
-            Self::Buffered(entry) => {
+            Self::Buffered(entry, lookup) => {
                 ExtractedEntry::Hashed(entry.extract(relpath, path, false, lookup)?)
             }
         })
@@ -304,7 +303,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
 
-            let (actual_uncompressed_size, actual_crc32, payload) = if lookup.is_some()
+            let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
                 && !expected_data_descriptor
                 && let Some(size) = BufferedSize::new(expected_uncompressed_size)
             {
@@ -312,7 +311,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
                         .await?;
                 // The buffered reader already finalized and verified the CRC.
-                (entry.size(), expected_crc32, Payload::Buffered(entry))
+                (
+                    entry.size(),
+                    expected_crc32,
+                    Payload::Buffered(entry, lookup),
+                )
             } else {
                 let (size, digest) = write_entry(
                     entry.reader_mut(),
@@ -439,12 +442,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         match local_headers.entry(file_offset) {
             std::collections::hash_map::Entry::Vacant(header) => {
                 header.insert(LocalHeaderEntry {
-                    entry: computed.payload.extract(
-                        relpath,
-                        &path,
-                        computed.uncompressed_size,
-                        lookup,
-                    )?,
+                    entry: computed
+                        .payload
+                        .extract(relpath, &path, computed.uncompressed_size)?,
                     compression_method,
                     crc32: computed.crc32,
                     compressed_size,

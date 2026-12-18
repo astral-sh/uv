@@ -161,29 +161,40 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// On a case-insensitive filesystem both entries refer to the same file.
-/// The second header must not make a cached object executable.
+/// A descriptor forces a direct write. Even when the bytes match, the
+/// executable alias must not be allowed to change the cached file's mode.
 #[tokio::test]
 async fn reject_alias_of_linked_file() -> anyhow::Result<()> {
     let cache = tempfile::tempdir()?;
     let object = cache.path().join("object");
     fs_err::write(&object, b"payload")?;
-    if !cache.path().join("OBJECT").exists() {
-        return Ok(());
+    let target = tempfile::tempdir()?;
+    if !cache.path().join("OBJECT").try_exists()? {
+        // Simulate the alias on a case-sensitive filesystem.
+        fs_err::create_dir(target.path().join("pkg"))?;
+        fs_err::hard_link(&object, target.path().join("pkg/NAME"))?;
     }
 
     let mut writer = ZipFileWriter::new(Vec::new());
-    for (name, mode) in [("pkg/name", 0o644), ("pkg/NAME", 0o755)] {
-        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
-        writer.write_entry_whole(entry, b"payload").await?;
-    }
+    let entry = ZipEntryBuilder::new("pkg/name".into(), Compression::Stored);
+    writer.write_entry_whole(entry, b"payload").await?;
+    let entry =
+        ZipEntryBuilder::new("pkg/NAME".into(), Compression::Deflate).unix_permissions(0o755);
+    let mut alias = writer.write_entry_stream(entry).await?;
+    alias.write_all(b"payload").await?;
+    alias.close().await?;
     let bytes = writer.close().await?;
-    let result = unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?, {
+    let result = unzip_and_hash(bytes.as_slice(), target, {
         let object = object.clone();
-        Some(Box::new(move |_| Some(object.clone())))
+        Some(Box::new(move |file| {
+            assert_eq!(file.path(), Path::new("pkg/name"));
+            Some(object.clone())
+        }))
     })
     .await;
-    assert!(matches!(result, Err(Error::DuplicateOutputPath { .. })));
+    assert!(
+        matches!(result, Err(Error::DuplicateOutputPath { path }) if path == Path::new("pkg/NAME"))
+    );
     #[cfg(unix)]
     assert_eq!(fs_err::metadata(&object)?.mode() & 0o111, 0);
     assert_eq!(fs_err::read(object)?, b"payload");
@@ -215,6 +226,41 @@ async fn reject_mismatched_object_before_detaching() -> anyhow::Result<()> {
     assert_eq!(fs_err::read(&object)?, b"modified");
     #[cfg(unix)]
     assert_eq!(fs_err::metadata(&object)?.mode() & 0o111, 0);
+    Ok(())
+}
+
+/// Remove the tentative link before the central directory marks it executable.
+/// The failed read while detaching must still be identifiable as a cache error.
+#[tokio::test]
+async fn missing_tentative_link_is_a_cache_error() -> anyhow::Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let entry =
+        ZipEntryBuilder::new("pkg/script".into(), Compression::Stored).unix_permissions(0o755);
+    writer.write_entry_whole(entry, b"payload").await?;
+    let entry = ZipEntryBuilder::new("pkg/next".into(), Compression::Stored);
+    writer.write_entry_whole(entry, b"next").await?;
+    let bytes = writer.close().await?;
+
+    let cache = tempfile::tempdir()?;
+    let object = cache.path().join("object");
+    fs_err::write(&object, b"payload")?;
+    let target = tempfile::tempdir()?;
+    let link = target.path().join("pkg/script");
+    let result = unzip_and_hash(bytes.as_slice(), target, {
+        let object = object.clone();
+        Some(Box::new(move |file| {
+            if file.path() == Path::new("pkg/script") {
+                return Some(object.clone());
+            }
+            fs_err::remove_file(&link).expect("remove tentative link");
+            None
+        }))
+    })
+    .await;
+    assert!(
+        matches!(result, Err(Error::CachedFileDetach(err)) if err.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(fs_err::read(object)?, b"payload");
     Ok(())
 }
 
