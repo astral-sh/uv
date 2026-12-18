@@ -550,6 +550,72 @@ fn python_upgrade_force_install() -> Result<()> {
     Ok(())
 }
 
+/// Upgrading a managed Python installation when `UV_PYTHON_INSTALL_DIR` and `UV_PYTHON_BIN_DIR`
+/// traverse a symlink (e.g., `/home -> /var/home`) should recognize the existing bin link as
+/// managed by uv rather than warning that it is unmanaged.
+#[test]
+fn python_upgrade_symlink_install_dir() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_exe_suffix()
+        .with_filtered_latest_python_versions();
+
+    let real_root = context.temp_dir.child("real");
+    let link_root = context.temp_dir.child("link");
+    fs_err::create_dir_all(real_root.path())?;
+    uv_fs::create_symlink(real_root.path(), link_root.path())?;
+
+    let install_dir = link_root.child("managed");
+    let bin_dir = link_root.child("bin");
+    fs_err::create_dir_all(bin_dir.path())?;
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir.path().to_path_buf()).chain(
+            std::env::var_os(EnvVars::PATH)
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )?;
+
+    // Install an earlier patch version through the symlinked root.
+    uv_snapshot!(
+        context.filters(),
+        context
+            .python_install()
+            .env(EnvVars::UV_PYTHON_INSTALL_DIR, install_dir.path())
+            .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path())
+            .env(EnvVars::UV_PYTHON_DOWNLOADS, "automatic")
+            .env(EnvVars::PATH, &path)
+            .arg("3.10.17"),
+        @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.10.17 in [TIME]
+     + cpython-3.10.17-[PLATFORM] (python3.10)
+    "
+    );
+
+    // Upgrade through the symlinked root; the existing bin link must be recognized as uv-managed
+    // without warning that it is not managed by uv.
+    uv_snapshot!(
+        context.filters(),
+        context
+            .python_upgrade()
+            .env(EnvVars::UV_PYTHON_INSTALL_DIR, install_dir.path())
+            .env(EnvVars::UV_PYTHON_BIN_DIR, bin_dir.path())
+            .env(EnvVars::UV_PYTHON_DOWNLOADS, "automatic")
+            .env(EnvVars::PATH, &path)
+            .arg("3.10"),
+        @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.10.[LATEST] in [TIME]
+     + cpython-3.10.[LATEST]-[PLATFORM] (python3.10)
+    "
+    );
+
+    Ok(())
+}
+
 #[test]
 fn python_upgrade_implementation() {
     let context = uv_test::test_context_with_versions!(&[])
