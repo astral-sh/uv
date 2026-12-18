@@ -6413,7 +6413,6 @@ dependencies = [
  "anyhow",
  "astral-reqwest-middleware",
  "astral-version-ranges",
- "astral_async_zip",
  "either",
  "fs-err",
  "futures",
