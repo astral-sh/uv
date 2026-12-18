@@ -8,7 +8,7 @@ use tokio::io::AsyncRead;
 
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
-use uv_install_wheel::{ArchiveMetadata, validate_and_heal_record};
+use uv_install_wheel::{ArchiveFileMetadata, validate_and_heal_record};
 
 use crate::Error;
 
@@ -92,7 +92,7 @@ impl WheelExtractor {
 
 impl ExtractedWheel {
     /// Collect paths from the ZIP entries while we still have their executable bits.
-    pub(crate) fn archive_metadata(&self) -> ArchiveMetadata {
+    pub(crate) fn archive_file_metadata(&self) -> ArchiveFileMetadata {
         let files = match &self.files {
             ExtractedFiles::Unhashed(files) => {
                 Either::Left(files.iter().map(|file| (file.path(), file.is_executable())))
@@ -104,7 +104,7 @@ impl ExtractedWheel {
                     .map(|file| (file.path(), file.is_executable())),
             ),
         };
-        ArchiveMetadata::from_files(files)
+        ArchiveFileMetadata::from_files(files)
     }
 
     /// Return the temporary directory and optional content hashes for persistence.

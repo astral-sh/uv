@@ -15,9 +15,8 @@ use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_har
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
-use crate::Error;
-use crate::archive::{ArchiveMetadata, is_payload_path};
 use crate::wheel::ValidatedWheel;
+use crate::{ArchiveFileMetadata, Error};
 
 pub use uv_fs::link::LinkMode;
 
@@ -52,6 +51,21 @@ impl InstallState {
     pub fn with_archive_metadata(mut self, directory: PathBuf) -> Self {
         self.archive_metadata = Some(directory);
         self
+    }
+
+    /// Look up the wheel's file metadata by archive ID.
+    fn archive_file_metadata(&self, wheel: &Path) -> Option<ArchiveFileMetadata> {
+        let path = self.archive_metadata.as_ref()?.join(wheel.file_name()?);
+        match ArchiveFileMetadata::read_from(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                debug!(
+                    "Ignoring unreadable archive metadata for `{}`: {err}",
+                    wheel.display()
+                );
+                None
+            }
+        }
     }
 
     /// Get the underlying copy locks for use with [`uv_fs::link::link_dir`] functions.
@@ -278,10 +292,9 @@ pub(crate) fn link_wheel_files(
         // On macOS, clonefile can clone a whole directory in one call. Use the paths
         // recorded at extraction time so we don't have to walk the cloned tree.
         if link_mode.is_none()
-            && let Some(directory) = &state.archive_metadata
-            && let Some(id) = wheel.file_name()
+            && let Some(metadata) = state.archive_file_metadata(wheel)
         {
-            hardlink_binary_files(wheel, site_packages, &directory.join(id))?;
+            hardlink_binary_files(wheel, site_packages, &metadata);
         }
 
         // The directory mtime is not updated when cloning and the mtime is
@@ -297,43 +310,21 @@ pub(crate) fn link_wheel_files(
 }
 
 /// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(
-    wheel: &Path,
-    site_packages: &Path,
-    metadata_path: &Path,
-) -> io::Result<()> {
-    let metadata = match ArchiveMetadata::read(metadata_path) {
-        Ok(metadata) => metadata,
-        // Older cache entries and wheels without binaries have no metadata file.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            debug!(
-                "Ignoring unreadable archive metadata for `{}`: {err}",
-                wheel.display()
-            );
-            return Ok(());
-        }
-    };
-
-    // Shared libraries can also have the executable bit set.
-    for relative in metadata
-        .executables
-        .iter()
-        .chain(&metadata.shared_libraries)
-        .unique()
-    {
-        if !is_payload_path(relative) {
-            continue;
-        }
+fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveFileMetadata) {
+    for relative in metadata.binary_paths() {
         let source = wheel.join(relative);
-        if !try_hardlink_atomic(&source, &site_packages.join(relative))? {
-            debug!(
+        match try_hardlink_atomic(&source, &site_packages.join(relative)) {
+            Ok(true) => {}
+            Ok(false) => debug!(
                 "Could not hardlink `{}`, keeping the clone",
                 source.display()
-            );
+            ),
+            Err(err) => debug!(
+                "Could not replace the clone of `{}` with a hardlink: {err}",
+                source.display()
+            ),
         }
     }
-    Ok(())
 }
 
 /// Update the mtime of the site-packages directory to the current time.
@@ -357,7 +348,7 @@ fn update_site_packages_mtime(site_packages: &Path) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::Path;
 
     use anyhow::Result;
     use assert_fs::prelude::*;
@@ -365,9 +356,9 @@ mod tests {
     use uv_fs::is_same_file_allow_missing;
     use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 
-    use crate::ArchiveMetadata;
+    use crate::ArchiveFileMetadata;
 
-    use super::hardlink_binary_files;
+    use super::{InstallState, hardlink_binary_files};
 
     /// Only listed payloads should share inodes, even if other files look like binaries.
     #[test]
@@ -392,16 +383,22 @@ mod tests {
         )?;
         let shared =
             |path: &str| is_same_file_allow_missing(&wheel.join(path), &installed.join(path));
-        let metadata_path = temp.child("metadata");
-        hardlink_binary_files(wheel.path(), installed.path(), metadata_path.path())?;
+        let state = InstallState::default().with_archive_metadata(temp.join("metadata"));
+        assert!(state.archive_file_metadata(wheel.path()).is_none());
         assert_eq!(shared(library), Some(false));
 
-        let paths = ArchiveMetadata {
-            executables: vec![PathBuf::from(executable), PathBuf::from(library)],
-            shared_libraries: vec![PathBuf::from(library), PathBuf::from(metadata)],
-        };
-        metadata_path.write_binary(&rmp_serde::to_vec_named(&paths)?)?;
-        hardlink_binary_files(wheel.path(), installed.path(), metadata_path.path())?;
+        // A directory at the destination allows the temporary hardlink but prevents its rename.
+        let blocked = "pkg/blocked";
+        wheel.child(blocked).touch()?;
+        installed.child(blocked).create_dir_all()?;
+        let paths = ArchiveFileMetadata::from_files([
+            (Path::new(blocked), true),
+            (Path::new(executable), true),
+            (Path::new(library), true),
+            (Path::new(metadata), false),
+        ]);
+        hardlink_binary_files(wheel.path(), installed.path(), &paths);
+        assert!(installed.join(blocked).is_dir());
         assert_eq!(shared(library), Some(true));
         assert_eq!(shared(executable), Some(true));
         assert_eq!(shared(unlisted), Some(false));

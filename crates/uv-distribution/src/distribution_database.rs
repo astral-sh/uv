@@ -1607,7 +1607,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         extracted: ExtractedWheel,
         target: &Path,
     ) -> Result<ArchiveId, Error> {
-        let metadata = extracted.archive_metadata();
+        let metadata = extracted.archive_file_metadata();
         let id = self.persist_wheel_archive(extracted, target).await?;
         if !metadata.is_empty() {
             let entry = self
@@ -1615,7 +1615,8 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .cache()
                 .entry(CacheBucket::ArchiveMetadata, "", &id);
             fs_err::create_dir_all(entry.dir()).map_err(Error::CacheWrite)?;
-            write_atomic(entry.path(), rmp_serde::to_vec_named(&metadata)?)
+            metadata
+                .write_to(entry.path())
                 .await
                 .map_err(Error::CacheWrite)?;
         }

@@ -14,7 +14,7 @@ use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_pypi_types::{MetadataError, Scheme};
 
-pub use archive::ArchiveMetadata;
+pub use archive::ArchiveFileMetadata;
 pub use install::{InstallerMetadata, install_wheel, installed_dist_info_path};
 pub use linker::{InstallState, LinkMode};
 pub use record::{RecordEntry, read_record, read_record_into_iter};

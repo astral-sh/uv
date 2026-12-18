@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use uv_cache::CacheBucket;
 #[cfg(unix)]
 use uv_fs::create_symlink;
-use uv_install_wheel::ArchiveMetadata;
+use uv_install_wheel::ArchiveFileMetadata;
 use uv_static::EnvVars;
 use uv_test::archive::generate_source_archive;
 use uv_test::package_server::PackageServer;
@@ -612,12 +612,13 @@ fn cached_index_wheel_hash() -> Result<()> {
     Ok(())
 }
 
-const SHARED_LIBRARIES: [&str; 7] = [
+const BINARY_PATHS: [&str; 8] = [
     "binary_payload/native.DLL",
     "binary_payload/native.dylib",
     "binary_payload/native.pyd",
     "binary_payload/native.so",
     "binary_payload/plain.so",
+    "binary_payload/tool",
     "binary_payload/versioned.so.1",
     "binary_payload/versioned.so.1.2",
 ];
@@ -938,15 +939,29 @@ fn archive_cache_distinguishes_executable_bits() -> Result<()> {
     Ok(())
 }
 
-/// Reusing a native library or executable from the cache should preserve its inode
-/// even when the filesystem can't clone files.
+/// Without copy-on-write support, ordinary Python modules should be hardlinked
+/// along with native libraries and executables.
+///
+/// Requires `UV_INTERNAL__TEST_NOCOW_FS` on macOS and Linux.
 #[test]
 fn binary_payloads_default_to_hardlinks() -> Result<()> {
     let context = uv_test::test_context!("3.12");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let context = {
+        let Some(context) = context.with_cache_on_nocow_fs()? else {
+            return Ok(());
+        };
+        let Some(context) = context.with_working_dir_on_nocow_fs()? else {
+            return Ok(());
+        };
+        context.venv().assert().success();
+        context
+    };
     let wheel = binary_payload_wheel(&context)?;
     context.pip_install().arg(&wheel).assert().success();
 
     let linked = hardlinked_payload_files(&context)?;
+    assert!(linked.contains(&PathBuf::from("binary_payload/module.py")));
     assert!(linked.contains(&PathBuf::from("binary_payload/plain.so")));
     assert!(linked.contains(&PathBuf::from("binary_payload/tool")));
     assert!(!linked.contains(&PathBuf::from("binary_payload-0.1.0.dist-info/RECORD")));
@@ -970,10 +985,10 @@ fn binary_payloads_default_on_cow_fs() -> Result<()> {
     let wheel = binary_payload_wheel(&context)?;
     context.pip_install().arg(&wheel).assert().success();
 
-    let mut expected = Vec::from(SHARED_LIBRARIES.map(PathBuf::from));
-    expected.push(PathBuf::from("binary_payload/tool"));
-    expected.sort();
-    assert_eq!(hardlinked_payload_files(&context)?, expected);
+    assert_eq!(
+        hardlinked_payload_files(&context)?,
+        BINARY_PATHS.map(PathBuf::from)
+    );
     Ok(())
 }
 
@@ -1176,17 +1191,10 @@ fn archive_metadata_path(context: &TestContext, archive: &Path) -> Result<PathBu
 
 fn assert_archive_metadata(context: &TestContext) -> Result<()> {
     let path = archive_metadata_path(context, &cached_archive(context)?)?;
-    let mut metadata = ArchiveMetadata::read(&path)?;
-    metadata.executables.sort();
-    metadata.shared_libraries.sort();
-    assert_eq!(
-        metadata.executables,
-        ["binary_payload/native.so", "binary_payload/tool"].map(PathBuf::from)
-    );
-    assert_eq!(
-        metadata.shared_libraries,
-        SHARED_LIBRARIES.map(PathBuf::from)
-    );
+    let metadata = ArchiveFileMetadata::read_from(&path)?.context("missing archive metadata")?;
+    let mut paths = metadata.binary_paths().collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, BINARY_PATHS.map(Path::new));
     Ok(())
 }
 
