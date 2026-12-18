@@ -685,6 +685,15 @@ impl PubGrubReportFormatter<'_> {
         external2: &External<PubGrubPackage, Range<Version>, UnavailableReason>,
     ) -> String {
         match (external1, external2) {
+            // The root and its sole project both display as "your project". Omit the
+            // root-to-project dependency before combining it with a group or extra.
+            (other, External::FromDependencyOf(package, _, dependency, _))
+            | (External::FromDependencyOf(package, _, dependency, _), other)
+                if Self::is_root(package)
+                    && self.is_single_project_workspace_member(dependency) =>
+            {
+                self.format_external(other)
+            }
             (
                 External::FromDependencyOf(package1, package_set1, dependency1, dependency_set1),
                 External::FromDependencyOf(package2, package_set2, dependency2, dependency_set2),
@@ -706,18 +715,6 @@ impl PubGrubReportFormatter<'_> {
                         .depends_on(dependency1.package, dependency_set1)
                         .and(dependency2.package, dependency_set2),
                 )
-            }
-            (.., External::FromDependencyOf(package, _, dependency, _))
-                if Self::is_root(package)
-                    && self.is_single_project_workspace_member(dependency) =>
-            {
-                self.format_external(external1)
-            }
-            (External::FromDependencyOf(package, _, dependency, _), ..)
-                if Self::is_root(package)
-                    && self.is_single_project_workspace_member(dependency) =>
-            {
-                self.format_external(external2)
             }
             _ => {
                 let external1 = self.format_external(external1);

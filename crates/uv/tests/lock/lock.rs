@@ -6152,7 +6152,7 @@ fn lock_conflicting_project_basic1() -> Result<()> {
     ----- stderr -----
     error: No solution found when resolving dependencies
       cause: Because your project depends on sortedcontainers==2.3.0 and project:foo depends on sortedcontainers==2.4.0, we can conclude that your project and project:foo are incompatible.
-             And because your project requires your project and project:foo, we can conclude that your project's requirements are unsatisfiable.
+             And because your project requires project:foo, we can conclude that your project's requirements are unsatisfiable.
     ");
 
     // And now with the same group configuration, we tell uv about the
