@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveFileId, ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     BoundedDownload, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -50,7 +50,7 @@ use uv_types::{BuildContext, BuildStack};
 use crate::archive::Archive;
 use crate::download::{check_wheel_variant_compatibility, read_extracted_wheel_variant};
 use crate::error::PythonVersion;
-use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor};
+use crate::extracted_wheel::{ExtractedWheel, HashedWheel, WheelExtractor, shared_file_path};
 use crate::hash::{ArtifactHashPolicy, HTTP_DEFAULT_HASH_ALGORITHMS, verify_hashes};
 use crate::metadata::{ArchiveMetadata, Metadata};
 use crate::source::SourceDistributionBuilder;
@@ -1745,27 +1745,13 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 
 /// Share wheel payloads while keeping the unpublished archive complete.
 fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
-    const MIN_FILE_SIZE: u64 = 1024;
-
     initialize_rayon_once();
+    let objects = cache.archive_files();
     let targets = files
         .par_iter()
-        // Sharing tiny files like empty `__init__.py` files saves little space and can
-        // exhaust the filesystem's hardlink limit.
-        .filter(|file| file.size() >= MIN_FILE_SIZE)
-        // Healing `RECORD` can change the bytes of an alias like `record` after hashing.
-        // Keep the wheel's entire `.dist-info` directory private to the archive.
-        .filter(|file| {
-            !file
-                .path()
-                .parent()
-                .and_then(|parent| parent.iter().next())
-                .and_then(|root| Path::new(root).extension())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dist-info"))
-        })
-        .map(|file| {
-            let id = ArchiveFileId::from_digest(&file.object_digest_hex());
-            (archive.join(file.path()), cache.archive_file(&id))
+        .filter_map(|file| {
+            let target = shared_file_path(&objects, file)?;
+            Some((archive.join(file.path()), target))
         })
         .collect::<Vec<_>>();
 
