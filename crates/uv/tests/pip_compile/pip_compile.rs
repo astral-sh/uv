@@ -6173,6 +6173,142 @@ fn universal_excluded_unnamed_source() -> Result<()> {
     Ok(())
 }
 
+/// Only `fast` depends on `probe`, so lookahead must ignore the constraint for `slow`.
+#[test]
+fn lookahead_applies_constraints_per_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("parent/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "parent"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        fast = ["probe"]
+        slow = []
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"probe".parse()?, &"1".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("./parent[fast,slow]")?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str("probe @ ./missing.tar.gz ; extra == 'slow'")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--constraint").arg("constraints.txt")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-annotate")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./parent
+    probe==1
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// Both constraints match `slow`, but only `fast` depends on `probe`.
+/// On Linux neither constraint applies to `fast`.
+#[test]
+fn lookahead_applies_mixed_constraint_markers_per_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("parent/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "parent"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        fast = ["probe"]
+        slow = []
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"probe".parse()?, &"1".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("./parent[fast,slow]")?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str(indoc! {"
+            probe @ ./windows.tar.gz ; extra == 'slow' or sys_platform == 'win32'
+            probe @ ./other.tar.gz ; extra != 'fast' or extra == 'slow'
+        "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--constraint").arg("constraints.txt")
+        .arg("--python-platform").arg("linux")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-annotate")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./parent
+    probe==1
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// The resolver rejects this URL even if lookahead has already run the build backend.
+#[tokio::test]
+async fn lookahead_skips_url_excluded_by_requested_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "probe".parse()?;
+    let server = PackageServer::new(&name).await;
+    let sentinel = context.temp_dir.child("backend-executed");
+    let source = generate_source_archive(&name, &"1.0.0".parse()?, "", Some(sentinel.path()))?;
+    server.serve("probe-1.0.0.tar.gz", &source, None).await;
+    let url = server.file_url("probe-1.0.0.tar.gz");
+
+    let (filename, wheel) = WheelBuilder::new(&"parent".parse()?, &"1.0.0".parse()?)
+        .requires(&[format!("probe @ {url} ; extra != 'portable'").parse()?])
+        .extras(&BTreeMap::from([("portable".parse()?, Vec::new())]))
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!("parent[portable] @ ./{filename}"))?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to resolve dependencies for package `parent==1.0.0`
+      cause: Package `probe` was included as a URL dependency. URL dependencies must be expressed as direct requirements or constraints. Consider adding `probe @ http://[LOCALHOST]/probe-1.0.0.tar.gz` to your dependencies or constraints file.
+    ");
+    assert!(!sentinel.exists(), "the build backend was executed");
+    Ok(())
+}
+
 /// Given an unnamed URL, include hashes for the URL and its dependencies.
 #[test]
 fn generate_hashes_unnamed_url() -> Result<()> {
