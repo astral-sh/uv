@@ -85,7 +85,8 @@ async fn validate_crc_before_linking() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A late alternate stream must not write through even an earlier cache hit.
+/// An alternate stream can refer to an earlier cache hit or to a file still
+/// waiting to be written. Both must be private before we open either stream.
 #[tokio::test]
 async fn late_stream_detaches_links() -> anyhow::Result<()> {
     // Some filesystems reject colons. Check before extraction so an error
@@ -102,7 +103,18 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     }
 
     let mut writer = ZipFileWriter::new(Vec::new());
-    for name in ["pkg/file", "pkg/file:side", "pkg/last"] {
+    let first = ZipEntryBuilder::new("pkg/file".into(), Compression::Stored);
+    writer.write_entry_whole(first, b"payload").await?;
+    for i in 0..super::batch::MIN_DIRECTORIES {
+        let entry = ZipEntryBuilder::new(format!("dir{i}/").into(), Compression::Stored);
+        writer.write_entry_whole(entry, b"").await?;
+    }
+    for name in [
+        "pkg/pending",
+        "pkg/pending:side",
+        "pkg/file:side",
+        "pkg/last",
+    ] {
         let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
         writer.write_entry_whole(entry, b"payload").await?;
     }
@@ -115,9 +127,12 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
         let links = Arc::clone(&links);
         let object = object.clone();
         Some(Box::new(move |file| {
-            assert_eq!(file.path(), Path::new("pkg/file"));
-
-            links.fetch_add(1, Ordering::Relaxed);
+            if file.path() == Path::new("pkg/file") {
+                links.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // A single install worker writes this entry immediately.
+                assert_eq!(file.path(), Path::new("pkg/pending"));
+            }
             Some(object.clone())
         }))
     })
@@ -126,6 +141,7 @@ async fn late_stream_detaches_links() -> anyhow::Result<()> {
     assert!(fs_err::File::open(cache.path().join("object:side")).is_err());
     let (dir, files, _) = result?;
     assert!(files.iter().all(|file| !file.is_linked()));
+    assert_eq!(fs_err::read(dir.path().join("pkg/pending"))?, b"payload");
     fs_err::write(dir.path().join("pkg/file"), b"private")?;
     assert_eq!(fs_err::read(object)?, b"payload");
     Ok(())
