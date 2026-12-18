@@ -15665,6 +15665,57 @@ fn no_binary_only_binary() -> Result<()> {
     Ok(())
 }
 
+/// Avoid enumerating missing versions when all matching dependency versions lack usable wheels.
+#[test]
+fn only_binary_unavailable_dependency_versions() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("recommenders>0.7")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .stdin(fs::File::open(requirements_in)?)
+        .arg("--python-version")
+        .arg("3.12")
+        .arg("--python-platform")
+        .arg("x86_64-manylinux_2_17")
+        .arg("--only-binary")
+        .arg(":all:")
+        .arg("-")
+        .arg("--exclude-newer")
+        .arg("2024-06-27")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because recommenders==1.0.0 has invalid metadata and only the following versions of recommenders are available:
+                 recommenders<=1.0.0
+                 recommenders>=1.1.0
+             we can conclude that recommenders>=1.0.0,<1.1.0 cannot be used. (1)
+
+             Because cornac>=1.1.2,<=1.18.0 has no usable wheels and recommenders>=1.1.0,<=1.1.1 depends on cornac>=1.1.2,<2, we can conclude that recommenders>=1.1.0,<=1.1.1 cannot be used.
+             And because we know from (1) that recommenders>=1.0.0,<1.1.0 cannot be used, we can conclude that recommenders>=1.0.0,<=1.1.1 cannot be used.
+             And because only the following versions of recommenders are available:
+                 recommenders<=1.1.1
+                 recommenders>=1.2.0
+             we can conclude that recommenders>=1.0.0,<1.2.0 cannot be used. (2)
+
+             Because cornac>=1.15.2,<=1.18.0 has no usable wheels and recommenders>=1.2.0 depends on cornac>=1.15.2,<2, we can conclude that recommenders>=1.2.0 cannot be used.
+             And because we know from (2) that recommenders>=1.0.0,<1.2.0 cannot be used, we can conclude that recommenders>=1.0.0 cannot be used.
+             And because only the following versions of recommenders are available:
+                 recommenders<=0.7
+                 recommenders>=1.0.0
+             and you require recommenders>0.7, we can conclude that your requirements are unsatisfiable.
+
+    hint: Metadata for `recommenders` (v1.0.0) could not be parsed:
+      after parsing `2.3.3`, found `<3`, which is not part of a valid version
+      pydocumentdb (>=2.3.3<3)
+                    ^^^^^^^^^
+    hint: Wheels are required for `cornac` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    Ok(())
+}
+
 /// `gunicorn` only depends on `eventlet` via an extra, so the resolution should succeed despite
 /// the nonsensical extra.
 #[test]

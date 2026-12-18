@@ -2789,6 +2789,13 @@ impl std::fmt::Display for PackageRange<'_> {
         }
 
         let segments: Vec<_> = self.range.iter().collect();
+        if segments.len() == 2
+            && self.kind == PackageRangeKind::Dependency
+            && let Some(version) = self.range.complement().as_singleton()
+        {
+            return write!(f, "{package}!={version}");
+        }
+
         if segments.len() > 1 {
             match self.kind {
                 PackageRangeKind::Dependency => write!(f, "one of:")?,
