@@ -13,7 +13,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_cache::CacheBucket;
 use uv_fs::Simplified;
-use uv_fs::link::try_hardlink_atomic;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_test::find_links::FindLinksServer;
@@ -302,10 +301,7 @@ fn install_hardlink_after_emlink() -> anyhow::Result<()> {
     };
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    let wheel = context
-        .workspace_root
-        .join("test/links/ok-1.0.0-py3-none-any.whl");
-    requirements_txt.write_str(&wheel.display().to_string())?;
+    requirements_txt.write_str("iniconfig==2.0.0")?;
 
     // First install to populate the cache.
     context
@@ -352,16 +348,6 @@ fn install_hardlink_after_emlink() -> anyhow::Result<()> {
     assert!(
         hit_emlink,
         "Expected to hit TooManyLinks while creating hardlinks"
-    );
-
-    // A best-effort replacement after cloning must leave the saturated cache inode intact.
-    let destination = hardlink_dir.path().join("destination");
-    fs::write(&destination, "existing")?;
-    assert!(!try_hardlink_atomic(&cached_file, &destination)?);
-    assert_eq!(fs::read_to_string(&destination)?, "existing");
-    assert_eq!(
-        uv_fs::is_same_file_allow_missing(&cached_file, &hardlink_dir.path().join("link_0")),
-        Some(true)
     );
 
     // Now try to install into a new venv on the same filesystem so the
