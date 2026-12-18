@@ -85,7 +85,9 @@ where
 {
     match options.mode {
         LinkMode::Clone => clone_dir(src, dst, options),
-        mode => walk_and_link(src, dst, mode, options),
+        LinkMode::Hardlink | LinkMode::Copy | LinkMode::Symlink => {
+            walk_and_link(src, dst, WalkDir::new(src), options)
+        }
     }
 }
 
@@ -358,7 +360,7 @@ where
         }
     }
 
-    walk_and_link(src, dst, LinkMode::Clone, options)
+    walk_and_link(src, dst, WalkDir::new(src), options)
 }
 
 /// Walk a directory tree and link each file using the given starting [`LinkMode`].
@@ -368,20 +370,19 @@ where
 fn walk_and_link<F>(
     src: &Path,
     dst: &Path,
-    mode: LinkMode,
+    entries: WalkDir,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    let state = LinkState::new(mode);
-    let entries = WalkDir::new(src);
+    let state = LinkState::new(options.mode);
 
     // Only use the caller's pool. A standalone filesystem operation should never
     // initialize the global pool before the installer can configure it.
     #[cfg(feature = "rayon")]
     let split = options.on_existing_directory == OnExistingDirectory::Merge
-        && matches!(mode, LinkMode::Hardlink | LinkMode::Clone | LinkMode::Copy)
+        && !options.mode.is_symlink()
         && uv_threads::has_rayon_workers();
     #[cfg(not(feature = "rayon"))]
     let split = false;
@@ -417,9 +418,8 @@ where
         // could be the metadata that marks a wheel as installed.
         if split && entry.depth() == 1 {
             #[cfg(feature = "rayon")]
-            if !subtrees.is_empty() {
-                state = link_subtrees(&subtrees, state, options)?;
-                subtrees.clear();
+            {
+                state = link_subtrees(&mut subtrees, state, options)?;
             }
             // Only split packages we create. In an existing package, symlinks
             // can make two subdirectories refer to the same destination, so
@@ -437,14 +437,18 @@ where
             // A wheel often has one large package. Split below its subpackages
             // (e.g., `django/contrib/admin`) once we've settled on a strategy.
             // Keep merges into existing directories on the original walk.
-            if split_package
-                && entry.depth() == 3
-                && state.can_split()
-                && fs_err::create_dir(&target).is_ok()
-            {
-                subtrees.push((entry.into_path(), target));
-                entries.skip_current_dir();
-                continue;
+            if split_package && entry.depth() == 3 && state.can_split() {
+                if fs_err::create_dir(&target).is_ok() {
+                    subtrees.push((entry.into_path(), target));
+                    entries.skip_current_dir();
+                    continue;
+                }
+                // On a case-insensitive destination this could be a second
+                // spelling of a queued directory. Finish earlier writes first.
+                #[cfg(feature = "rayon")]
+                {
+                    state = link_subtrees(&mut subtrees, state, options)?;
+                }
             }
 
             fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
@@ -458,8 +462,8 @@ where
     }
 
     #[cfg(feature = "rayon")]
-    if !subtrees.is_empty() {
-        state = link_subtrees(&subtrees, state, options)?;
+    {
+        state = link_subtrees(&mut subtrees, state, options)?;
     }
     Ok(state)
 }
@@ -467,7 +471,7 @@ where
 /// Populate independent directories with the strategy established by the initial walk.
 #[cfg(feature = "rayon")]
 fn link_subtrees<F>(
-    subtrees: &[(PathBuf, PathBuf)],
+    subtrees: &mut Vec<(PathBuf, PathBuf)>,
     state: LinkState,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkState, LinkError>
@@ -476,13 +480,16 @@ where
 {
     use rayon::prelude::*;
 
+    if subtrees.is_empty() {
+        return Ok(state);
+    }
     subtrees
-        .par_iter()
+        .par_drain(..)
         .map(|(from, to)| {
             // We already created this directory. Unlike the archive root, an
             // interior directory must never be followed as a symlink.
-            let entries = WalkDir::new(from).follow_root_links(false).min_depth(1);
-            link_entries(from, to, entries, state, options, false)
+            let entries = WalkDir::new(&from).follow_root_links(false).min_depth(1);
+            link_entries(&from, &to, entries, state, options, false)
         })
         .try_reduce(
             || state,
@@ -1175,21 +1182,21 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    fn copy_in_order(src: &Path, dst: &Path) -> Result<LinkState, LinkError> {
-        let options =
-            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+    fn link_in_order<F: Fn(&Path) -> bool + Sync>(
+        src: &Path,
+        dst: &Path,
+        options: &LinkOptions<'_, F>,
+    ) -> Result<LinkMode, LinkError> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
         pool.install(|| {
-            link_entries(
+            walk_and_link(
                 src,
                 dst,
                 WalkDir::new(src).sort_by_key(|entry| entry.file_name().to_ascii_lowercase()),
-                LinkState::new(LinkMode::Copy),
-                &options,
-                true,
+                options,
             )
         })
     }
@@ -1198,13 +1205,16 @@ mod tests {
     fn assert_copy_failure(src: &Path, dst: &Path, broken: &Path) {
         // Copying a dangling symlink fails even when running as root.
         fs_err::os::unix::fs::symlink("missing", src.join(broken)).unwrap();
-        let result = copy_in_order(src, dst);
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        let result = link_in_order(src, dst, &options);
         assert_matches!(result, Err(LinkError::Copy { to, .. }) if to == dst.join(broken));
     }
 
     #[cfg(all(unix, feature = "rayon"))]
-    #[test]
-    fn existing_package_keeps_write_order_through_symlink() {
+    #[test_case(true; "existing package")]
+    #[test_case(false; "new package")]
+    fn aliased_directories_keep_write_order(existing: bool) {
         let src = test_tempdir();
         let dst = test_tempdir();
         for name in ["alias", "real"] {
@@ -1212,12 +1222,29 @@ mod tests {
             fs_err::create_dir_all(&sub).unwrap();
             fs_err::write(sub.join("data.txt"), name).unwrap();
         }
-        fs_err::create_dir_all(dst.path().join("pkg/real")).unwrap();
-        fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
+        let alias = || {
+            fs_err::create_dir_all(dst.path().join("pkg/real")).unwrap();
+            fs_err::os::unix::fs::symlink("real", dst.path().join("pkg/alias")).unwrap();
+        };
+        if existing {
+            alias();
+        }
+        // Simulate two names resolving to the same directory even in a new
+        // package, as on a case-insensitive destination. Create the alias
+        // when the walker reaches its first file, after it has created pkg.
+        fs_err::write(src.path().join("pkg/0.py"), "").unwrap();
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_mutable_copy_filter(|path: &Path| {
+                if !existing && path.ends_with("0.py") {
+                    alias();
+                }
+                false
+            });
 
         // The sorted walk creates alias/sub first. Deferring its files until
         // after real/sub would reverse the writes to the same destination.
-        copy_in_order(src.path(), dst.path()).unwrap();
+        link_in_order(src.path(), dst.path(), &options).unwrap();
         assert_eq!(
             fs_err::read_to_string(dst.path().join("pkg/real/sub/data.txt")).unwrap(),
             "real"
