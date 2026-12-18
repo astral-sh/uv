@@ -676,6 +676,40 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
     Ok(())
 }
 
+/// Hardlinks into the environment retain the wheel's shared files after the temporary
+/// cache is deleted. The matching bytes under `.dist-info` must stay private.
+#[test]
+fn no_cache_shares_payloads_within_a_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = binary_payload_wheel(&context)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--no-cache", "--link-mode", "hardlink"])
+        .arg(&wheel), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
+    ");
+
+    let site_packages = context.site_packages();
+    let plain = site_packages.join("binary_payload/plain.so");
+    let versioned = site_packages.join("binary_payload/versioned.so.1");
+    let metadata = site_packages.join("binary_payload-0.1.0.dist-info/ignored.so");
+    assert_eq!(context.read_bytes(&plain), BINARY_PAYLOAD_CONTENTS);
+    assert_eq!(
+        uv_fs::is_same_file_allow_missing(&plain, &versioned),
+        Some(true)
+    );
+    assert_eq!(
+        uv_fs::is_same_file_allow_missing(&plain, &metadata),
+        Some(false)
+    );
+    Ok(())
+}
+
 #[test]
 fn only_payload_files_use_archive_file_store_local_serial() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");

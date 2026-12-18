@@ -171,6 +171,7 @@ impl Deref for CacheShard {
 #[derive(Debug, Clone)]
 pub struct ArchiveFiles {
     root: PathBuf,
+    prefix_len: usize,
 }
 
 impl ArchiveFiles {
@@ -181,7 +182,7 @@ impl ArchiveFiles {
 
     /// Return the path for a hex digest of a file's contents and executable status.
     pub fn file(&self, digest: &str) -> PathBuf {
-        let shard = digest.get(..2).unwrap_or(digest);
+        let shard = digest.get(..self.prefix_len).unwrap_or(digest);
         let mut path = self.root.join(shard);
         path.push(digest);
         path
@@ -364,6 +365,9 @@ impl Cache {
     pub fn archive_files(&self) -> ArchiveFiles {
         ArchiveFiles {
             root: self.bucket(CacheBucket::Files),
+            // A temporary cache only lasts for one command. Use 16 shards to
+            // avoid creating and deleting up to 256 directories for one wheel.
+            prefix_len: if self.is_temporary() { 1 } else { 2 },
         }
     }
 
@@ -1635,6 +1639,19 @@ mod tests {
         let parsed = Link::from_str(&s).unwrap();
         assert_eq!(link.id, parsed.id);
         assert_eq!(link.version, parsed.version);
+    }
+
+    #[test]
+    fn archive_file_shards() {
+        let temporary = Cache::temp().unwrap();
+        let persistent = Cache::from_path(temporary.root().to_path_buf());
+
+        let files = temporary.archive_files();
+        assert!(files.file("abcdef").ends_with("a/abcdef"));
+        assert!(files.file("a1cdef").ends_with("a/a1cdef"));
+
+        let files = persistent.archive_files();
+        assert!(files.file("abcdef").ends_with("ab/abcdef"));
     }
 
     #[test]
