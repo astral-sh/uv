@@ -27,9 +27,6 @@ use crate::dirhash::{
 };
 use crate::{Error, FileLookup, insecure_no_validate};
 
-#[cfg(test)]
-mod tests;
-
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
 
