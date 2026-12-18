@@ -1728,7 +1728,7 @@ impl<'a> PrefixMatch<'a> {
         if upper.dev() != Some(0) {
             return None;
         }
-        if lower.release().len() != upper.release().len() {
+        if lower.epoch() != upper.epoch() || lower.release().len() != upper.release().len() {
             return None;
         }
 
@@ -1757,7 +1757,11 @@ impl<'a> PrefixMatch<'a> {
 
 impl std::fmt::Display for PrefixMatch<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "=={}.*", self.version.only_release())
+        let version = self
+            .version
+            .only_release_at_precision(self.version.release().len())
+            .expect("a version has at least one release segment");
+        write!(f, "=={version}.*")
     }
 }
 
@@ -2025,6 +2029,21 @@ mod tests {
             panic!("expected a custom incompatibility");
         };
         versions
+    }
+
+    #[test]
+    fn prefix_match_preserves_epoch() {
+        let lower = version("2!1.4.dev0");
+        let upper = version("2!1.5.dev0");
+        let prefix = PrefixMatch::from_range(Bound::Included(&lower), Bound::Excluded(&upper))
+            .expect("wildcard interval");
+        assert_eq!(prefix.to_string(), "==2!1.4.*");
+
+        let next_epoch = version("3!1.5.dev0");
+        assert!(
+            PrefixMatch::from_range(Bound::Included(&lower), Bound::Excluded(&next_epoch))
+                .is_none()
+        );
     }
 
     /// A widened unavailable set is narrowed back onto the known versions.
