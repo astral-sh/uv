@@ -9963,7 +9963,8 @@ fn add_shadowed_name() -> Result<()> {
     ----- stderr -----
     error: Failed to add dependencies
       cause: No solution found when resolving dependencies
-      cause: Because dagster-webserver>=1.6.13 depends on your project and your project depends on dagster-webserver==1.6.13, we can conclude that your project's requirements are unsatisfiable.
+      cause: Because dagster-webserver>=1.6.13 depends on dagster==1.6.13 and your project depends on dagster-webserver==1.6.13, we can conclude that dagster==0.1.0 cannot be used.
+             And because only your project (dagster==0.1.0) is available, we can conclude that your project's requirements are unsatisfiable.
 
     hint: The package `dagster-webserver` depends on the package `dagster` but the name is shadowed by your project. Consider changing the name of the project.
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
@@ -9975,8 +9976,16 @@ fn add_shadowed_name() -> Result<()> {
     ----- stderr -----
     error: Failed to add dependencies
       cause: No solution found when resolving dependencies
-      cause: Because dagster-webserver==1.6.11 depends on your project and dagster-webserver==1.6.12 depends on your project, we can conclude that dagster-webserver>=1.6.11,<=1.6.12 depends on your project.
-             And because dagster-webserver>=1.6.13 depends on your project and your project depends on dagster-webserver>=1.6.11, we can conclude that your project's requirements are unsatisfiable.
+      cause: Because dagster-webserver==1.6.11 depends on dagster==1.6.11 and dagster-webserver==1.6.12 depends on dagster==1.6.12, we can conclude that dagster-webserver>=1.6.11,<=1.6.12 depends on one of:
+                 dagster==1.6.11
+                 dagster==1.6.12
+
+             And because dagster-webserver>=1.6.13 depends on dagster==1.6.13, we can conclude that dagster-webserver>=1.6.11 depends on one of:
+                 dagster==1.6.11
+                 dagster==1.6.12
+                 dagster==1.6.13
+
+             And because your project depends on dagster-webserver>=1.6.11 and only your project (dagster==0.1.0) is available, we can conclude that your project's requirements are unsatisfiable.
 
     hint: The package `dagster-webserver` depends on the package `dagster` but the name is shadowed by your project. Consider changing the name of the project.
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing

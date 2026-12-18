@@ -11073,7 +11073,8 @@ fn lock_conflicting_workspace_member_transitive_registry() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving dependencies for split (included: root; excluded: foo)
-      cause: Because only bar==1.0 is available and bar==1.0 depends on foo, we can conclude that all versions of bar cannot be used.
+      cause: Because there is no version of foo==2.0 and bar==1.0 depends on foo==2.0, we can conclude that bar==1.0 cannot be used.
+             And because only bar==1.0 is available, we can conclude that all versions of bar cannot be used.
              And because root depends on bar and your workspace requires root, we can conclude that your workspace's requirements are unsatisfiable.
 
     hint: The package `bar` depends on the package `foo` but the name is shadowed by one of your workspace members. Consider changing the name of the workspace member.
@@ -11203,7 +11204,8 @@ fn lock_conflicting_workspace_member_transitive_version() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving dependencies for split (included: root; excluded: foo)
-      cause: Because only bar==1.0 is available and bar==1.0 depends on foo, we can conclude that all versions of bar cannot be used.
+      cause: Because only foo<2 is available and bar==1.0 depends on foo>=2, we can conclude that bar==1.0 cannot be used.
+             And because only bar==1.0 is available, we can conclude that all versions of bar cannot be used.
              And because root depends on bar and your workspace requires root, we can conclude that your workspace's requirements are unsatisfiable.
 
     hint: The package `bar` depends on the package `foo` but the name is shadowed by one of your workspace members. Consider changing the name of the workspace member.
