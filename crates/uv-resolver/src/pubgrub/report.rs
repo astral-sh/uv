@@ -2768,11 +2768,11 @@ impl std::fmt::Display for PackageRange<'_> {
                 PackageRangeKind::Available => write!(f, "are available:")?,
             }
         }
-        for (lower, upper) in &segments {
+        for (lower_bound, upper_bound) in &segments {
             if segments.len() > 1 {
                 write!(f, "\n    ")?;
             }
-            match (lower, upper) {
+            match (lower_bound, upper_bound) {
                 (Bound::Unbounded, Bound::Unbounded) => match self.kind {
                     PackageRangeKind::Dependency => write!(f, "{package}")?,
                     PackageRangeKind::Compatibility => write!(f, "all versions of {package}")?,
@@ -2788,15 +2788,15 @@ impl std::fmt::Display for PackageRange<'_> {
                         write!(f, "{package}>={v},<={b}")?;
                     }
                 }
-                (Bound::Included(v), Bound::Excluded(b)) => {
-                    if let Some(prefix) = PrefixMatch::from_range(*lower, *upper) {
+                (Bound::Included(lower), Bound::Excluded(upper)) => {
+                    if let Some(prefix) = PrefixMatch::from_range(*lower_bound, *upper_bound) {
                         write!(f, "{package}{prefix}")?;
                     } else if self.kind == PackageRangeKind::Dependency
-                        && let Some(specifier) = compatible_release_from_range(v, b)
+                        && let Some(specifier) = compatible_release_from_range(lower, upper)
                     {
                         write!(f, "{package}{specifier}")?;
                     } else {
-                        write!(f, "{package}>={v},<{b}")?;
+                        write!(f, "{package}>={lower},<{upper}")?;
                     }
                 }
                 (Bound::Excluded(v), Bound::Unbounded) => write!(f, "{package}>{v}")?,
