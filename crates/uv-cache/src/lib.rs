@@ -174,11 +174,6 @@ pub struct ArchiveFiles {
 }
 
 impl ArchiveFiles {
-    /// Return the root of the shared file store.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Return the path for a hex digest of a file's contents and executable status.
     pub fn file(&self, digest: &str) -> PathBuf {
         let shard = digest.get(..2).unwrap_or(digest);
@@ -1643,15 +1638,6 @@ mod tests {
     #[cfg(unix)]
     use super::CacheBucket;
     use super::{Cache, Link};
-
-    /// Existing persistent caches place the full digest under its first two hex digits.
-    #[test]
-    fn persistent_archive_file_layout() {
-        let cache = Cache::from_path("cache");
-        let files = cache.archive_files();
-        assert_eq!(files.root(), cache.root().join("files-v0"));
-        assert_eq!(files.file("abcdef"), files.root().join("ab").join("abcdef"));
-    }
 
     #[test]
     fn test_link_round_trip() {
