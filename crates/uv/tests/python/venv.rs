@@ -13,11 +13,23 @@ use uv_python_discovery::{PYTHON_VERSION_FILENAME, PYTHON_VERSIONS_FILENAME};
 use uv_static::EnvVars;
 
 #[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
 use fs_err::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use std::time::Duration;
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[cfg(windows)]
 use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(unix)]
+use tokio::process::Command;
+#[cfg(unix)]
+use tokio::time::timeout;
 
 #[cfg(feature = "test-python-patch")]
 use uv_test::LATEST_PYTHON_3_12;
@@ -433,6 +445,54 @@ async fn create_venv_project_environment_lock() -> Result<()> {
         .child("foo")
         .assert(predicates::path::is_dir());
 
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn create_venv_project_environment_lock_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("staging").assert().success();
+
+    let install_path = dunce::canonicalize(context.temp_dir.path())?;
+    let lock_path = std::env::temp_dir().join(format!("uv-{}.lock", cache_digest(&install_path)));
+    let lock = LockedFile::acquire(
+        &lock_path,
+        LockedFileMode::Exclusive,
+        context.temp_dir.path().display(),
+    )
+    .await?;
+    let mut child = Command::from(context.venv())
+        .args(["--verbose", "--clear"])
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = BufReader::new(child.stderr.as_mut().expect("stderr is piped")).lines();
+    loop {
+        let line = timeout(Duration::from_secs(30), stderr.next_line())
+            .await??
+            .context("uv exited before waiting for the project lock")?;
+        if line.contains("Waiting to acquire exclusive lock") {
+            break;
+        }
+    }
+
+    // Finish recreating the environment while the other command waits for the lock.
+    fs_err::rename(
+        context.temp_dir.join("staging"),
+        context.temp_dir.join("env"),
+    )?;
+    drop(lock);
+    child.wait_with_output().await?.assert().success();
+    assert!(uv_fs::is_virtualenv_base(context.temp_dir.join("env")));
+    uv_test::assert_path_missing(context.temp_dir.child("other/env"));
     Ok(())
 }
 

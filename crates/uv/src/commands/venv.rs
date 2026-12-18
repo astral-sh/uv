@@ -199,24 +199,25 @@ pub(crate) async fn venv(
         .unwrap_or_else(|| PathBuf::from(".venv"))
     };
 
+    // Check if the discovered Python version is incompatible with the current workspace
+    if let Err(err) = project_python.check(&interpreter) {
+        err.warn_user();
+    }
+
+    // Both path selection and redirect resolution depend on which environments exist.
+    // Wait for any concurrent project command to finish recreating its environment.
+    let lock = if let Some((workspace, _)) = project_environment.as_ref() {
+        Some(lock_project_environment(ProjectEnvironmentTarget::from(*workspace)).await)
+    } else {
+        None
+    };
+
     let path = PythonEnvironmentPath::with_env_var(
         path,
         project_environment
             .as_ref()
             .and_then(|(_, selection)| selection.env_var()),
     )?;
-
-    // Check if the discovered Python version is incompatible with the current workspace
-    if let Err(err) = project_python.check(&interpreter) {
-        err.warn_user();
-    }
-
-    // Lock the project environment before resolving its redirect.
-    let lock = if let Some((workspace, _)) = project_environment.as_ref() {
-        Some(lock_project_environment(ProjectEnvironmentTarget::from(*workspace)).await)
-    } else {
-        None
-    };
 
     let root = if centralized_workspace.is_some() {
         ProjectEnvironmentRoot::Directory(path)
