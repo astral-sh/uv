@@ -566,6 +566,17 @@ pub async fn write_atomic_with_permissions(
     persist_with_retry(temp_file, path).await
 }
 
+/// Write `data` to `path` without writing through existing links.
+///
+/// Only replacement is atomic. New files are written directly, so readers can see partial contents.
+pub fn write_new_or_replace(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+    match fs_err::File::create_new(path.as_ref()) {
+        Ok(mut file) => file.write_all(data.as_ref()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => write_atomic_sync(path, data),
+        Err(err) => Err(err),
+    }
+}
+
 /// Write `data` to `path` atomically using a temporary file and atomic rename.
 pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let mut temp_file = tempfile_in(
