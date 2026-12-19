@@ -401,10 +401,12 @@ where
 
         // The ordinary path can require descriptors for a copy or link-limit recovery.
         #[cfg(target_os = "linux")]
-        handles.release();
+        handles.release(src, dst)?;
         state = link_file(path, &target, state, options)?;
     }
 
+    #[cfg(target_os = "linux")]
+    handles.release(src, dst)?;
     Ok(state.mode)
 }
 
@@ -693,13 +695,14 @@ impl HardlinkHandles {
     {
         let needs_copy = (options.needs_mutable_copy)(path);
         if needs_copy {
-            self.release();
+            self.release(src, dst)?;
         } else if let Some(roots) = self.roots(src, dst) {
             if roots.link(relative).is_ok() {
                 return Ok(state);
             }
             // Release both descriptors and retry once by full path. Keep
             // merge collisions and link-limit recovery in the ordinary strategy.
+            self.release(src, dst)?;
             *self = Self::Disabled;
         }
         hardlink_file_with_fallback(path, &dst.join(relative), state, options, needs_copy)
@@ -719,10 +722,14 @@ impl HardlinkHandles {
         }
     }
 
-    fn release(&mut self) {
-        if matches!(self, Self::Open(_)) {
+    /// When a directory is moved, relative links can still succeed at
+    /// the old location. Check both paths before continuing or reporting success.
+    fn release(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+        if let Self::Open(roots) = self {
+            roots.check_paths(src, dst)?;
             *self = Self::Closed;
         }
+        Ok(())
     }
 
     fn has_headroom() -> bool {
@@ -789,6 +796,22 @@ impl HardlinkRoots {
             src: open(src)?,
             dst: open(dst)?,
         })
+    }
+
+    fn check_paths(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        use rustix::fs::{AtFlags, CWD, fstat, statat};
+
+        for (fd, path) in [(&self.dst, dst), (&self.src, src)] {
+            let opened = fstat(fd)?;
+            let current = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+            if opened.st_dev != current.st_dev || opened.st_ino != current.st_ino {
+                return Err(io::Error::other(format!(
+                    "Directory `{}` was replaced while hardlinking files",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn link(&self, relative: &Path) -> rustix::io::Result<()> {
@@ -1238,9 +1261,21 @@ mod tests {
         fs_err::write(dst.path().join(file), b"existing").unwrap();
         link(&mut handles);
         assert_matches!(handles, HardlinkHandles::Disabled);
-        handles.release();
+        handles.release(src.path(), dst.path()).unwrap();
         assert_matches!(handles, HardlinkHandles::Disabled);
         assert!(same_file::is_same_file(src.path().join(file), dst.path().join(file)).unwrap());
+
+        // linkat can succeed inside a directory even after it was renamed.
+        let current = dst.path().join("current");
+        let moved = dst.path().join("moved");
+        fs_err::create_dir(&current).unwrap();
+        let roots = HardlinkRoots::open(src.path(), &current).unwrap();
+        fs_err::rename(&current, &moved).unwrap();
+        fs_err::create_dir(&current).unwrap();
+        fs_err::create_dir(moved.join("subdir")).unwrap();
+        roots.link(file).unwrap();
+        let mut handles = HardlinkHandles::Open(roots);
+        assert!(handles.release(src.path(), &current).is_err());
 
         let alias = dst.path().join("alias");
         create_symlink(src.path(), &alias).unwrap();
