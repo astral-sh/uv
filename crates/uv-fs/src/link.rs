@@ -363,6 +363,8 @@ where
 {
     let mut state = LinkState::new(mode);
 
+    #[cfg(target_os = "linux")]
+    let roots = std::cell::OnceCell::new();
     for entry in WalkDir::new(src) {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
@@ -381,10 +383,52 @@ where
             continue;
         }
 
+        // Wait for a successful hardlink before opening the roots. In particular, a
+        // cross-device install can switch to copying without opening either directory.
+        #[cfg(target_os = "linux")]
+        if state.mode == LinkMode::Hardlink
+            && state.attempt == LinkAttempt::Subsequent
+            && entry.file_type().is_file()
+            && let Some(roots) = roots.get_or_init(|| HardlinkRoots::open(src, dst))
+        {
+            state = hardlink_file_with_fallback(path, &target, state, options, |from, to| {
+                // Retry with the full paths to report them on error and handle link limits.
+                roots
+                    .link(relative)
+                    .or_else(|_| try_hardlink_file(from, to))
+            })?;
+            continue;
+        }
         state = link_file(path, &target, state, options)?;
     }
 
     Ok(state.mode)
+}
+
+/// Avoid resolving the cache and environment prefixes for every file in a wheel.
+#[cfg(target_os = "linux")]
+struct HardlinkRoots {
+    src: std::os::fd::OwnedFd,
+    dst: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl HardlinkRoots {
+    fn open(src: &Path, dst: &Path) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        // O_PATH does not require read access. If a root is a symlink or the
+        // descriptors are unavailable, keep using the full paths.
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH | OFlags::NOFOLLOW;
+        Some(Self {
+            src: open(src, flags, Mode::empty()).ok()?,
+            dst: open(dst, flags, Mode::empty()).ok()?,
+        })
+    }
+
+    fn link(&self, relative: &Path) -> rustix::io::Result<()> {
+        use rustix::fs::{AtFlags, linkat};
+        linkat(&self.src, relative, &self.dst, relative, AtFlags::empty())
+    }
 }
 
 fn warn_copy_fallback(link: &str) {
@@ -411,7 +455,9 @@ where
 {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
+        LinkMode::Hardlink => {
+            hardlink_file_with_fallback(path, target, state, options, try_hardlink_file)
+        }
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
             copy_file(path, target, options)?;
@@ -648,6 +694,7 @@ fn hardlink_file_with_fallback<F>(
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
+    hardlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool,
@@ -659,7 +706,7 @@ where
 
     match state.attempt {
         LinkAttempt::Initial => {
-            if let Err(err) = try_hardlink_file(path, target) {
+            if let Err(err) = hardlink(path, target) {
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
@@ -679,7 +726,7 @@ where
             }
         }
         LinkAttempt::Subsequent => {
-            if let Err(err) = try_hardlink_file(path, target) {
+            if let Err(err) = hardlink(path, target) {
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
@@ -994,13 +1041,15 @@ mod tests {
         assert!(result == LinkMode::Hardlink || result == LinkMode::Copy);
         verify_test_tree(dst_dir.path());
 
-        // If hardlink succeeded, verify files share the same inode
+        // Check every file so this covers both the initial link and the rest of the walk.
         #[cfg(unix)]
         if result == LinkMode::Hardlink {
             use std::os::unix::fs::MetadataExt;
-            let src_meta = fs_err::metadata(src_dir.path().join("file1.txt")).unwrap();
-            let dst_meta = fs_err::metadata(dst_dir.path().join("file1.txt")).unwrap();
-            assert_eq!(src_meta.ino(), dst_meta.ino());
+            for file in ["file1.txt", "file2.txt", "subdir/nested.txt"] {
+                let src_meta = fs_err::metadata(src_dir.path().join(file)).unwrap();
+                let dst_meta = fs_err::metadata(dst_dir.path().join(file)).unwrap();
+                assert_eq!(src_meta.ino(), dst_meta.ino());
+            }
         }
     }
 
