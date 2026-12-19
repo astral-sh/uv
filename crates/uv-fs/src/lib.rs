@@ -590,8 +590,37 @@ pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
 
 /// Copy `from` to `to` atomically using a temporary file and atomic rename.
 pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let temp_file = tempfile_in(to.as_ref().parent().expect("Write path must have a parent"))?;
-    fs_err::copy(from.as_ref(), &temp_file)?;
+    let parent = to.as_ref().parent().expect("Write path must have a parent");
+    #[cfg(target_os = "linux")]
+    let temp_file = {
+        let source = fs_err::File::open(from.as_ref())?;
+        let metadata = source.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Can't copy a non-regular file `{}`",
+                    from.as_ref().display()
+                ),
+            ));
+        }
+
+        // On Linux, fs::copy reopens and truncates the temporary file. Passing
+        // the underlying file handles to io::copy still allows copy_file_range.
+        let temp_file = tempfile_in_with_permissions(parent, Some(metadata.permissions()))?;
+        let mut target = temp_file.as_file();
+        // Match fs::copy even when the umask restricts the initial permissions.
+        target.set_permissions(metadata.permissions())?;
+        io::copy(&mut source.file(), &mut target)?;
+        temp_file
+    };
+    // Other platforms use specialized operations such as fcopyfile and CopyFileEx.
+    #[cfg(not(target_os = "linux"))]
+    let temp_file = {
+        let temp_file = tempfile_in(parent)?;
+        fs_err::copy(from.as_ref(), &temp_file)?;
+        temp_file
+    };
     persist_with_retry_sync(temp_file, to.as_ref())
 }
 
