@@ -290,6 +290,7 @@ impl LinkState {
 
     /// Whether workers can inherit the current strategy. A hardlink must have
     /// succeeded first, while copy is the end of the fallback chain.
+    #[cfg(feature = "rayon")]
     fn can_split(self) -> bool {
         match self.mode {
             LinkMode::Hardlink => self.attempt == LinkAttempt::Subsequent,
@@ -402,11 +403,7 @@ where
     F: Fn(&Path) -> bool + Sync,
 {
     let state = LinkState::new(mode);
-    let traversal = Traversal {
-        kind: WalkKind::Root,
-        pending: &mut Subtrees::new(),
-    };
-    link_entries(src, dst, state, options, traversal).map(|state| state.mode)
+    link_entries(src, dst, state, options, WalkKind::Root).map(|state| state.mode)
 }
 
 /// Restore the spelling of a child directory on a case-insensitive filesystem.
@@ -456,33 +453,26 @@ pub fn restore_directory_spelling(dst: &Path, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rayon")]
 type Subtrees = Vec<(PathBuf, PathBuf)>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkKind {
     Root,
-    Worker,
     Serial,
 }
 
-struct Traversal<'a> {
-    kind: WalkKind,
-    /// The root drains its own queue. Workers leave new children in the caller's queue.
-    pending: &'a mut Subtrees,
-}
-
-/// Queue independent subtrees for parallel work and leave existing trees in traversal order.
+/// The root can queue fresh subtrees. Existing subtrees are walked serially.
 fn link_entries<F>(
     src: &Path,
     dst: &Path,
     mut state: LinkState,
     options: &LinkOptions<'_, F>,
-    traversal: Traversal<'_>,
+    kind: WalkKind,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool + Sync,
 {
-    let Traversal { kind, pending } = traversal;
     let root = kind == WalkKind::Root;
     #[cfg(feature = "rayon")]
     let split_top_level = root
@@ -491,14 +481,12 @@ where
         && !options.mode.is_symlink()
         && uv_threads::has_rayon_workers();
 
-    // Only follow a symlink at the original root. A worker's destination already exists.
-    let entries = match kind {
-        WalkKind::Root => WalkDir::new(src),
-        WalkKind::Worker => WalkDir::new(src).follow_root_links(false).min_depth(1),
-        WalkKind::Serial => WalkDir::new(src).follow_root_links(false),
-    };
-    // Workers start in a fresh directory. The root decides anew for each top-level directory.
-    let mut split_directory = kind == WalkKind::Worker;
+    // Follow symlinks only at the original root.
+    let entries = WalkDir::new(src).follow_root_links(root);
+    #[cfg(feature = "rayon")]
+    let mut pending = Subtrees::new();
+    #[cfg(feature = "rayon")]
+    let mut split_directory = false;
     let mut deferred = None;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
@@ -527,6 +515,7 @@ where
         }
 
         // An existing tree could contain a symlink into a queued directory.
+        #[cfg(feature = "rayon")]
         if split_directory {
             if fs_err::create_dir(&target).is_ok() {
                 if state.can_split() {
@@ -537,15 +526,7 @@ where
             }
             // Even in a fresh package, A/ and a/ can name the same directory.
             // Finish the queue before merging and keep the existing tree serial.
-            #[cfg(feature = "rayon")]
-            if root {
-                state = link_subtrees(pending, state, options)?;
-            } else {
-                // Within a worker, avoid nesting scopes on every collision.
-                for (from, to) in pending.drain(..) {
-                    state = link_serial(&from, &to, state, options)?;
-                }
-            }
+            state = link_subtrees(&mut pending, state, options)?;
             split_directory = false;
         }
         fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
@@ -556,25 +537,18 @@ where
 
     #[cfg(feature = "rayon")]
     if root {
-        state = link_subtrees(pending, state, options)?;
+        state = link_subtrees(&mut pending, state, options)?;
     }
     if let Some(name) = deferred {
-        state = link_serial(&src.join(name), &dst.join(name), state, options)?;
+        state = link_entries(
+            &src.join(name),
+            &dst.join(name),
+            state,
+            options,
+            WalkKind::Serial,
+        )?;
     }
     Ok(state)
-}
-
-fn link_serial<F: Fn(&Path) -> bool + Sync>(
-    src: &Path,
-    dst: &Path,
-    state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError> {
-    let traversal = Traversal {
-        kind: WalkKind::Serial,
-        pending: &mut Subtrees::new(),
-    };
-    link_entries(src, dst, state, options, traversal)
 }
 
 /// Use one scope for queued subtrees so workers can share siblings at any depth
@@ -610,6 +584,49 @@ struct Workers<'a, F> {
 
 #[cfg(feature = "rayon")]
 impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
+    /// Walk one level of a fresh directory. `WalkDir` opens child directories
+    /// before yielding them, even when we immediately skip and queue them.
+    fn link_children(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mut state: LinkState,
+        pending: &mut Subtrees,
+    ) -> Result<LinkState, LinkError> {
+        // As with follow_root_links(false), a worker must not follow a
+        // directory that was replaced with a symlink while it was queued.
+        if !fs_err::symlink_metadata(src)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!(
+                    "Wheel directory `{}` changed during installation",
+                    src.display()
+                ),
+            )
+            .into());
+        }
+        let mut split = true;
+        for entry in fs_err::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if !entry.file_type()?.is_dir() {
+                state = link_file(&from, &to, state, self.options)?;
+            } else if split && fs_err::create_dir(&to).is_ok() {
+                pending.push((from, to));
+            } else {
+                // The existing directory can alias a queued sibling. Finish
+                // earlier children first and merge the rest in traversal order.
+                for (child, target) in pending.drain(..) {
+                    state = link_entries(&child, &target, state, self.options, WalkKind::Serial)?;
+                }
+                split = false;
+                state = link_entries(&from, &to, state, self.options, WalkKind::Serial)?;
+            }
+        }
+        Ok(state)
+    }
+
     fn populate<'scope>(
         &'scope self,
         scope: &rayon::Scope<'scope>,
@@ -624,11 +641,7 @@ impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
             for sibling in jobs.drain(..) {
                 scope.spawn(move |scope| self.populate(scope, &mut vec![sibling], state));
             }
-            let traversal = Traversal {
-                kind: WalkKind::Worker,
-                pending: jobs,
-            };
-            match link_entries(&from, &to, state, self.options, traversal) {
+            match self.link_children(&from, &to, state, jobs) {
                 Ok(next) if next.mode != state.mode => {
                     let _ = self.fallback.set(next);
                     state = next;
