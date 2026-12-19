@@ -79,7 +79,7 @@ mod seek;
 #[cfg(unix)]
 pub(crate) use archive::make_executable;
 pub use archive::{ArchiveDigest, FileLookup, HashedFile, UnhashedFile};
-pub(crate) use archive::{BufferedEntry, BufferedSize, ExtractedEntry, UnzipOutput};
+pub(crate) use archive::{BufferedEntry, ExtractedEntry, UnzipOutput};
 pub(crate) use archive::{create_new_file, directory_tree_from_extracted};
 pub(crate) use seek::{unzip, unzip_and_hash};
 

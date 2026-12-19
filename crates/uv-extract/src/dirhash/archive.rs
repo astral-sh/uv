@@ -55,16 +55,29 @@ impl From<ArchiveDigest> for String {
     }
 }
 
-/// The path and size of an extracted file, without a content hash.
+fn is_windows_executable(path: &Path) -> bool {
+    cfg!(windows)
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+/// An extracted file without a content hash.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UnhashedFile {
     path: PathBuf,
     size: u64,
+    executable: bool,
 }
 
 impl UnhashedFile {
-    pub(crate) fn new(path: PathBuf, size: u64) -> Self {
-        Self { path, size }
+    pub(crate) fn new(path: PathBuf, size: u64, executable: bool) -> Self {
+        let executable = executable || is_windows_executable(&path);
+        Self {
+            path,
+            size,
+            executable,
+        }
     }
 
     /// Return the path of the extracted file within the archive.
@@ -75,6 +88,11 @@ impl UnhashedFile {
     /// Return the size of the extracted file in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Return whether the archive marks this file executable, or it is a Windows executable.
+    pub fn is_executable(&self) -> bool {
+        self.executable
     }
 }
 
@@ -95,12 +113,7 @@ impl HashedFile {
         digest: blake3::Hash,
         executable: bool,
     ) -> Self {
-        let executable = executable
-            || (cfg!(windows)
-                && path
-                    .as_path()
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")));
+        let executable = executable || is_windows_executable(path.as_path());
         Self {
             path,
             size,
@@ -164,11 +177,8 @@ impl HashedFile {
             });
         }
         fs_err::remove_file(&path).map_err(Error::CachedFileDetach)?;
-        create_new_file(&path, &self.path)
-            .map_err(|err| match err {
-                Error::Io(err) => Error::CachedFileDetach(err),
-                err => err,
-            })?
+        fs_err::File::create_new(&path)
+            .map_err(Error::CachedFileDetach)?
             .write_all(buffer)
             .map_err(Error::CachedFileDetach)?;
         self.linked = false;
@@ -200,22 +210,23 @@ impl HashedFile {
 /// A successfully extracted file, or an explicit directory that can affect the digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExtractedEntry {
-    Unhashed(SanitizedArchivePath, u64),
+    Unhashed(UnhashedFile),
     Hashed(HashedFile),
     Directory(SanitizedArchivePath),
 }
 
 impl ExtractedEntry {
-    pub(crate) fn path(&self) -> &SanitizedArchivePath {
+    pub(crate) fn path(&self) -> &Path {
         match self {
-            Self::Unhashed(path, _) | Self::Directory(path) => path,
-            Self::Hashed(file) => &file.path,
+            Self::Unhashed(file) => file.path(),
+            Self::Hashed(file) => file.path(),
+            Self::Directory(path) => path.as_path(),
         }
     }
 
     pub(crate) fn size(&self) -> u64 {
         match self {
-            Self::Unhashed(_, size) => *size,
+            Self::Unhashed(file) => file.size(),
             Self::Hashed(file) => file.size(),
             Self::Directory(_) => 0,
         }
@@ -253,39 +264,64 @@ pub(super) fn validate_file_entry(
     Ok(())
 }
 
-/// An entry size that leaves room in the buffer for an extra byte.
-pub(crate) struct BufferedSize(usize);
-
-impl BufferedSize {
-    pub(crate) fn new(size: u64) -> Option<Self> {
-        let size = usize::try_from(size).ok()?;
-        (size < super::HASH_BUFFER_SIZE).then_some(Self(size))
-    }
-}
-
 /// A small ZIP entry whose uncompressed size and CRC have been verified.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> BufferedEntry<'a> {
-    pub(crate) async fn read<R: futures::AsyncBufRead + Unpin>(
+    /// Keep an extra byte to catch a ZIP header that understates the size.
+    fn buffer(size: u64, scratch: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
+        let size = usize::try_from(size).ok()?;
+        if size >= super::HASH_BUFFER_SIZE {
+            return None;
+        }
+        scratch.resize(super::HASH_BUFFER_SIZE, 0);
+        Some(&mut scratch[..=size])
+    }
+
+    /// Check the indexed entry before seeking. A large entry will use the
+    /// ordinary copy path and should only open its ZIP reader once.
+    pub(super) fn try_read_indexed<R: futures::AsyncBufRead + futures::AsyncSeek + Unpin>(
+        archive: &mut async_zip::base::read::seek::ZipFileReader<R>,
+        index: usize,
+        path: &SanitizedArchivePath,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        let size = archive.file().entries()[index].uncompressed_size();
+        let Some(buffer) = Self::buffer(size, scratch) else {
+            return Ok(None);
+        };
+        futures::executor::block_on(std::pin::pin!(async move {
+            let mut reader = archive.reader_with_entry(index).await?;
+            Self::read(&mut reader, path, buffer).await.map(Some)
+        }))
+    }
+
+    /// Leave a streamed entry untouched if it needs the ordinary copy path.
+    pub(crate) async fn try_read<R: futures::AsyncBufRead + Unpin>(
         reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
         path: &SanitizedArchivePath,
-        buffer: &'a mut Vec<u8>,
-        size: BufferedSize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(buffer) = Self::buffer(reader.entry().uncompressed_size(), scratch) else {
+            return Ok(None);
+        };
+        Self::read(reader, path, buffer).await.map(Some)
+    }
+
+    async fn read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
+        buffer: &'a mut [u8],
     ) -> Result<Self, Error> {
-        let limit = size.0 + 1;
         let size = reader.entry().uncompressed_size();
-        buffer.resize(super::HASH_BUFFER_SIZE, 0);
-        let read = super::read_exact_or_eof(
-            std::pin::pin!((&mut *reader).compat()),
-            &mut buffer[..limit],
-        )
-        .await
-        .map_err(Error::io_or_zip)?;
+        debug_assert_eq!(size, (buffer.len() - 1) as u64);
+        let read = super::read_exact_or_eof(std::pin::pin!((&mut *reader).compat()), buffer)
+            .await
+            .map_err(Error::io_or_zip)?;
         // We stopped one byte past the declared size without measuring the full entry.
-        if read == limit {
+        if read == buffer.len() {
             return Err(Error::UncompressedSizeExceeded {
                 path: path.to_path_buf(),
                 expected: size,
@@ -443,17 +479,9 @@ mod tests {
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, BufferedSize, HashedFile, digest_path,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile, digest_path,
         directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
-
-    #[test]
-    fn buffered_size_leaves_room_to_detect_overflow() {
-        let capacity = crate::dirhash::HASH_BUFFER_SIZE as u64;
-        assert!(BufferedSize::new(capacity - 1).is_some());
-        assert!(BufferedSize::new(capacity).is_none());
-        assert!(BufferedSize::new(u64::MAX).is_none());
-    }
 
     #[test]
     fn archive_digest_without_executables_is_distinct_from_dirhash() -> Result<(), Error> {
@@ -524,6 +552,8 @@ mod tests {
         expected: bool,
     ) -> Result<(), Error> {
         let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
+        let unhashed = UnhashedFile::new(path.to_path_buf(), 1, executable);
+        assert_eq!(unhashed.is_executable(), expected);
         let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
         assert_eq!(file.is_executable(), expected);
         Ok(())

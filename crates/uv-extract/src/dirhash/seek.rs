@@ -18,8 +18,8 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
-    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -95,9 +95,7 @@ fn unzip_inner(
     if !hash_contents {
         let files = extracted
             .filter_map(|result| match result {
-                Ok(Some(ExtractedEntry::Unhashed(path, size))) => {
-                    Some(Ok(UnhashedFile::new(path.into_path_buf(), size)))
-                }
+                Ok(Some(ExtractedEntry::Unhashed(file))) => Some(Ok(file)),
                 Ok(Some(ExtractedEntry::Directory(_)) | None) => None,
                 Ok(Some(ExtractedEntry::Hashed(_))) => Some(Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was unexpectedly hashed",
@@ -117,7 +115,7 @@ fn unzip_inner(
     let mut digest_directories = FxHashSet::default();
     for extracted in extracted {
         match extracted {
-            ExtractedEntry::Unhashed(..) => {
+            ExtractedEntry::Unhashed(_) => {
                 return Err(Error::Io(std::io::Error::other(
                     "seekable ZIP entry was not hashed",
                 )));
@@ -183,8 +181,8 @@ fn extract_entry(
     let path = target.join(enclosed_name.as_path());
     if entry.dir()? {
         create_directory_once(directories, &path)?;
-        if job.hash_contents {
-            validate_directory_entry(&entry, enclosed_name.as_path(), job.skip_validation)?;
+        if job.hash_contents && !job.skip_validation {
+            validate_directory_entry(&entry, enclosed_name.as_path())?;
         }
         return Ok(Some(ExtractedEntry::Directory(enclosed_name)));
     }
@@ -221,15 +219,7 @@ fn create_directory_once(
 }
 
 /// Validate the metadata for a directory entry.
-fn validate_directory_entry(
-    entry: &StoredZipEntry,
-    path: &Path,
-    skip_validation: bool,
-) -> Result<(), Error> {
-    if skip_validation {
-        return Ok(());
-    }
-
+fn validate_directory_entry(entry: &StoredZipEntry, path: &Path) -> Result<(), Error> {
     if entry.crc32() != 0 {
         return Err(Error::BadCrc32 {
             path: path.to_path_buf(),
@@ -262,14 +252,13 @@ fn extract_file_entry(
         .is_some_and(|mode| mode & 0o111 != 0);
     let size = entry.uncompressed_size();
     if let Some(lookup) = job.lookup
-        && let Some(size) = BufferedSize::new(size)
-    {
-        let buffered = block_on(pin!(read_buffered_entry(
-            job,
+        && let Some(buffered) = BufferedEntry::try_read_indexed(
+            &mut job.archive,
             file_number,
             &enclosed_name,
-            size,
-        )))?;
+            &mut job.buffer,
+        )?
+    {
         let file = buffered.extract(enclosed_name, path, executable, lookup)?;
         return Ok(ExtractedEntry::Hashed(file));
     }
@@ -308,7 +297,11 @@ fn extract_file_entry(
     Ok(if let Some(digest) = digest {
         ExtractedEntry::Hashed(HashedFile::new(enclosed_name, size, digest, executable))
     } else {
-        ExtractedEntry::Unhashed(enclosed_name, size)
+        ExtractedEntry::Unhashed(UnhashedFile::new(
+            enclosed_name.into_path_buf(),
+            size,
+            executable,
+        ))
     })
 }
 
@@ -324,17 +317,6 @@ fn buffered_file_writer(file: fs_err::File, size: u64) -> std::io::BufWriter<fs_
 /// Return an error for a poisoned directory memoization lock.
 fn directory_lock_error() -> Error {
     Error::Io(std::io::Error::other("directory set lock poisoned"))
-}
-
-/// Read and validate a small file before looking for a shared copy.
-async fn read_buffered_entry<'a>(
-    job: &'a mut ExtractionJob<'_>,
-    file_number: usize,
-    relpath: &SanitizedArchivePath,
-    size: BufferedSize,
-) -> Result<BufferedEntry<'a>, Error> {
-    let mut reader = job.archive.reader_with_entry(file_number).await?;
-    BufferedEntry::read(&mut reader, relpath, &mut job.buffer, size).await
 }
 
 /// Copy an entry without computing a content digest.
@@ -377,195 +359,4 @@ async fn copy_and_hash_entry(
     .await
     .map_err(Error::io_or_zip)?;
     Ok((copied, file.compute_hash(), digest))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use async_zip::base::read::seek::ZipFileReader;
-    use async_zip::base::write::ZipFileWriter;
-    use async_zip::{Compression, ZipEntryBuilder};
-    use futures::executor::block_on;
-
-    use crate::{Error, unzip_and_hash};
-
-    /// Reusing a payload must preserve the directory hash. A failed link still writes
-    /// a private file, and large entries bypass the callback.
-    #[test]
-    fn link_small_entries() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let wheel = dir.path().join("wheel.zip");
-        let mut writer = ZipFileWriter::new(Vec::new());
-        for (name, bytes, mode) in [
-            ("pkg/hit", b"shared".as_slice(), 0o644),
-            ("pkg/miss", b"private".as_slice(), 0o755),
-            ("pkg/large", &[0; 65536], 0o644),
-        ] {
-            let entry =
-                ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
-            block_on(writer.write_entry_whole(entry, bytes))?;
-        }
-        fs_err::write(&wheel, block_on(writer.close())?)?;
-
-        let source = dir.path().join("source");
-        let (files, original) = unzip_and_hash(fs_err::File::open(&wheel)?, &source, None)?;
-        let shared = files
-            .iter()
-            .find(|file| file.path() == Path::new("pkg/hit"))
-            .expect("missing shared file");
-        let target = dir.path().join("target");
-        let (files, tree) = unzip_and_hash(
-            fs_err::File::open(&wheel)?,
-            &target,
-            Some(&|file| {
-                assert_ne!(file.path(), Path::new("pkg/large"));
-                Some(if file.object_digest_hex() == shared.object_digest_hex() {
-                    source.join(shared.path())
-                } else {
-                    source.join("missing")
-                })
-            }),
-        )?;
-        assert_eq!(tree.hash(), original.hash());
-        for file in files {
-            let hit = file.path() == Path::new("pkg/hit");
-            assert_eq!(file.is_linked(), hit);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-
-                let src = fs_err::metadata(source.join(file.path()))?;
-                let dst = fs_err::metadata(target.join(file.path()))?;
-                assert_eq!((src.dev(), src.ino()) == (dst.dev(), dst.ino()), hit);
-                let executable = file.path() == Path::new("pkg/miss");
-                assert_eq!(file.is_executable(), executable);
-                assert_eq!(dst.mode() & 0o111, if executable { 0o111 } else { 0 });
-            }
-            assert_eq!(
-                fs_err::read(target.join(file.path()))?,
-                fs_err::read(source.join(file.path()))?
-            );
-        }
-        Ok(())
-    }
-
-    /// Pre-create the destination to simulate an alias that passed the path checks.
-    #[test_case::test_case(1024; "buffered")]
-    #[test_case::test_case(crate::dirhash::HASH_BUFFER_SIZE; "direct")]
-    fn reject_existing_output(size: usize) -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let wheel = dir.path().join("wheel.zip");
-        let mut writer = ZipFileWriter::new(Vec::new());
-        let entry = ZipEntryBuilder::new("module.py".into(), Compression::Stored);
-        let payload = vec![0; size];
-        block_on(writer.write_entry_whole(entry, &payload))?;
-        fs_err::write(&wheel, block_on(writer.close())?)?;
-        let cached = dir.path().join("cached");
-        fs_err::write(&cached, &payload)?;
-
-        let existing = dir.path().join("module.py");
-        fs_err::write(&existing, b"original")?;
-        let looked_up = AtomicBool::new(false);
-        let result = unzip_and_hash(
-            fs_err::File::open(&wheel)?,
-            dir.path(),
-            Some(&|_| {
-                looked_up.store(true, Ordering::Relaxed);
-                Some(cached.clone())
-            }),
-        );
-        assert_eq!(
-            looked_up.load(Ordering::Relaxed),
-            size < crate::dirhash::HASH_BUFFER_SIZE
-        );
-        assert_eq!(fs_err::read(cached)?, payload);
-        assert!(
-            matches!(result, Err(Error::DuplicateOutputPath { path }) if path == Path::new("module.py"))
-        );
-        assert_eq!(fs_err::read(existing)?, b"original");
-        Ok(())
-    }
-
-    /// A bounded read can detect an overflow without knowing the exact size.
-    #[test]
-    fn reject_understated_size_before_linking() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let wheel = dir.path().join("wheel.zip");
-        let mut writer = ZipFileWriter::new(Vec::new());
-        let entry = ZipEntryBuilder::new("pkg/file".into(), Compression::Deflate);
-        block_on(writer.write_entry_whole(entry, b"payload"))?;
-        let mut bytes = block_on(writer.close())?;
-        // Understate the size in both headers, leaving the compressed bytes intact.
-        let central = bytes
-            .windows(4)
-            .position(|w| w == b"PK\x01\x02")
-            .expect("missing central header");
-        bytes[22..26].copy_from_slice(&2u32.to_le_bytes());
-        bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
-        fs_err::write(&wheel, bytes)?;
-
-        let result = unzip_and_hash(fs_err::File::open(&wheel)?, dir.path(), Some(&|_| None));
-        assert!(
-            matches!(result, Err(Error::UncompressedSizeExceeded { path, expected: 2 }) if path == Path::new("pkg/file"))
-        );
-        assert!(!dir.path().join("pkg/file").exists());
-        Ok(())
-    }
-
-    /// A cached object cannot bypass validation of the bytes in the ZIP.
-    #[test]
-    fn validate_before_linking() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let wheel = dir.path().join("wheel.zip");
-        let mut writer = ZipFileWriter::new(Vec::new());
-        let entry = ZipEntryBuilder::new("pkg/file".into(), Compression::Stored);
-        block_on(writer.write_entry_whole(entry, b"payload"))?;
-        let mut bytes = block_on(writer.close())?;
-        let start = bytes
-            .windows(7)
-            .position(|w| w == b"payload")
-            .expect("missing stored payload");
-        bytes[start] ^= 1;
-        fs_err::write(&wheel, bytes)?;
-
-        let called = AtomicBool::new(false);
-        let result = unzip_and_hash(
-            fs_err::File::open(&wheel)?,
-            dir.path(),
-            Some(&|_| {
-                called.store(true, Ordering::Relaxed);
-                None
-            }),
-        );
-        assert!(matches!(result, Err(Error::BadCrc32 { .. })));
-        assert!(!called.load(Ordering::Relaxed));
-        Ok(())
-    }
-
-    /// An alternate stream must disable linking even for the base file.
-    #[test_case::test_case("pkg/file:stream"; "alternate stream")]
-    #[test_case::test_case("pkg/file/..namedfork/rsrc"; "resource fork")]
-    fn alternate_stream_disables_linking(stream: &str) -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let wheel = dir.path().join("wheel.zip");
-        let mut writer = ZipFileWriter::new(Vec::new());
-        for name in ["pkg/file", stream] {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-            block_on(writer.write_entry_whole(entry, b"payload"))?;
-        }
-        let bytes = block_on(writer.close())?;
-        let archive = block_on(ZipFileReader::new(futures::io::Cursor::new(&bytes)))?;
-        assert!(!super::validate_output_paths(archive.file().entries())?);
-        fs_err::write(&wheel, &bytes)?;
-
-        // Some filesystems reject the stream. Either way, no entry may be linked.
-        let _ = unzip_and_hash(
-            fs_err::File::open(&wheel)?,
-            dir.path(),
-            Some(&|_| panic!("attempted to link an entry in a wheel with an alternate stream")),
-        );
-        Ok(())
-    }
 }

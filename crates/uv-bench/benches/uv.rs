@@ -2,6 +2,7 @@
 // https://github.com/rust-lang/rust/issues/64402
 extern crate uv_performance_memory_allocator;
 
+use std::cell::LazyCell;
 use std::env;
 use std::fmt::Write;
 use std::hint::black_box;
@@ -392,21 +393,34 @@ fn nested_wheel(c: &mut Criterion<WallTime>) {
             .map(|file| (file.object_digest_hex(), source.path().join(file.path())))
             .collect(),
     );
+    let lookup = || -> Box<FileLookup<'static>> {
+        let objects = Arc::clone(&objects);
+        Box::new(move |file: &HashedFile| objects.get(&file.object_digest_hex()).cloned())
+    };
+    // The extractor can fall back to private files when hardlinks fail.
+    // Check the hit count once, only if the cached benchmark runs.
+    let check_hits = LazyCell::new(|| {
+        let (_, files, _) = extract(directory(), Some(lookup()));
+        let hits = files
+            .iter()
+            .filter(|file| file.path().starts_with("manyfiles") && file.is_linked())
+            .count();
+        assert_eq!(
+            hits, 512,
+            "The cached streaming benchmark requires working hardlinks and ZIP validation"
+        );
+    });
+
     for (name, cached) in [
         ("stream_nested_wheel", false),
         ("stream_nested_wheel_cached_files", true),
     ] {
         c.bench_function(name, |b| {
+            if cached {
+                LazyCell::force(&check_hits);
+            }
             b.iter_batched(
-                || {
-                    let lookup = cached.then(|| {
-                        let objects = Arc::clone(&objects);
-                        Box::new(move |file: &HashedFile| {
-                            objects.get(&file.object_digest_hex()).cloned()
-                        }) as Box<FileLookup<'static>>
-                    });
-                    (directory(), lookup)
-                },
+                || (directory(), cached.then(lookup)),
                 |(target, lookup)| black_box(extract(target, lookup)),
                 BatchSize::PerIteration,
             );
@@ -530,16 +544,14 @@ fn resolve_warm_jupyter(c: &mut Criterion<WallTime>) {
     let manifest = Manifest::simple(vec![Requirement::from(
         uv_pep508::Requirement::from_str("jupyter==1.0.0").unwrap(),
     )]);
-    let run = setup(manifest, false);
-    c.bench_function("resolve_warm_jupyter", |b| b.iter(&run));
+    bench_resolution(c, "resolve_warm_jupyter", manifest, false);
 }
 
 fn resolve_warm_jupyter_universal(c: &mut Criterion<WallTime>) {
     let manifest = Manifest::simple(vec![Requirement::from(
         uv_pep508::Requirement::from_str("jupyter==1.0.0").unwrap(),
     )]);
-    let run = setup(manifest, true);
-    c.bench_function("resolve_warm_jupyter_universal", |b| b.iter(&run));
+    bench_resolution(c, "resolve_warm_jupyter_universal", manifest, true);
 }
 
 fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
@@ -549,8 +561,7 @@ fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
             uv_pep508::Requirement::from_str("apache-airflow-providers-apache-beam>3.0.0").unwrap(),
         ),
     ]);
-    let run = setup(manifest, false);
-    c.bench_function("resolve_warm_airflow", |b| b.iter(&run));
+    bench_resolution(c, "resolve_warm_airflow", manifest, false);
 }
 
 // This takes >5m to run in CodSpeed.
@@ -561,9 +572,15 @@ fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
 //             uv_pep508::Requirement::from_str("apache-airflow-providers-apache-beam>3.0.0").unwrap(),
 //         ),
 //     ]);
-//     let run = setup(manifest, true);
-//     c.bench_function("resolve_warm_airflow_universal", |b| b.iter(&run));
+//     bench_resolution(c, "resolve_warm_airflow_universal", manifest, true);
 // }
+
+fn bench_resolution(c: &mut Criterion<WallTime>, name: &str, manifest: Manifest, universal: bool) {
+    // Warm the cache once, outside the timer. Filtering on a wheel benchmark
+    // should work offline without fetching packages for the resolver.
+    let run = LazyCell::new(|| setup(manifest, universal));
+    c.bench_function(name, |b| b.iter(LazyCell::force(&run)));
+}
 
 fn criterion_with_preview() -> Criterion<WallTime> {
     uv_preview::set(Preview::default())

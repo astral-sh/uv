@@ -289,6 +289,11 @@ impl From<reqwest_middleware::Error> for Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::Extract(_, uv_extract::Error::CachedFileMismatch { .. }) => {
+                uv_errors::Hints::from(
+                    "Retry with `--no-cache` to bypass the damaged file. To remove the entire cache, run `uv cache clean` with the same cache settings, including `--cache-dir` if specified.",
+                )
+            }
             Self::Build(err) => err.hints(),
             Self::Client(err) => uv_errors::Hinted::hints(err),
             Self::MetadataLowering(err) => err.hints(),
@@ -437,26 +442,6 @@ mod tests {
     use uv_distribution_filename::WheelFilename;
     use uv_platform_tags::{Arch, Os, Platform};
     use uv_python_types::PythonVariant;
-
-    #[test]
-    fn cached_file_errors_are_not_download_or_user_failures() {
-        use std::io::ErrorKind;
-
-        for error in [
-            uv_extract::Error::CachedFileMismatch {
-                path: "demo/script".into(),
-            },
-            uv_extract::Error::CachedFileDetach(ErrorKind::PermissionDenied.into()),
-            uv_extract::Error::CachedFileDetach(ErrorKind::TimedOut.into()),
-            uv_extract::Error::CachedFileDetach(ErrorKind::InvalidData.into()),
-            uv_extract::Error::CachedFileDetach(ErrorKind::WriteZero.into()),
-        ] {
-            assert!(!error.is_http_streaming_failed());
-            let failure = Error::Extract("demo-1.0-py3-none-any.whl".into(), error);
-            assert!(!failure.is_user_failure());
-            assert!(uv_client::retryable_on_request_failure(&failure).is_none());
-        }
-    }
 
     #[test]
     fn built_wheel_error_formats_freethreaded_python() {

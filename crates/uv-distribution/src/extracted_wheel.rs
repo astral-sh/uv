@@ -9,7 +9,7 @@ use tokio::io::AsyncRead;
 use uv_cache::{ArchiveFiles, Cache};
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
-use uv_install_wheel::validate_and_heal_record;
+use uv_install_wheel::{ArchiveFileMetadata, validate_and_heal_record};
 
 use crate::Error;
 
@@ -66,7 +66,10 @@ impl WheelExtractor {
     {
         if let Some(objects) = self.objects {
             // The streaming worker owns its lookup until it finishes reading the wheel.
-            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if objects.root().is_dir() {
+            let has_store = fs_err::tokio::metadata(objects.root())
+                .await
+                .is_ok_and(|metadata| metadata.is_dir());
+            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if has_store {
                 Some(Box::new(move |file| shared_file_path(&objects, file)))
             } else {
                 None
@@ -112,6 +115,22 @@ impl WheelExtractor {
 }
 
 impl ExtractedWheel {
+    /// Collect paths from the ZIP entries while we still have their executable bits.
+    pub(crate) fn archive_file_metadata(&self) -> ArchiveFileMetadata {
+        let files = match &self.files {
+            ExtractedFiles::Unhashed(files) => {
+                Either::Left(files.iter().map(|file| (file.path(), file.is_executable())))
+            }
+            ExtractedFiles::Hashed(wheel) => Either::Right(
+                wheel
+                    .files
+                    .iter()
+                    .map(|file| (file.path(), file.is_executable())),
+            ),
+        };
+        ArchiveFileMetadata::from_files(files)
+    }
+
     /// Return the temporary directory and optional content hashes for persistence.
     pub(crate) fn into_parts(self) -> (TempDir, Option<HashedWheel>) {
         let hashed_wheel = match self.files {

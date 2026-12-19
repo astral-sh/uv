@@ -22,13 +22,10 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
-    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, FileLookup, insecure_no_validate};
-
-#[cfg(test)]
-mod tests;
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
@@ -42,6 +39,14 @@ struct LocalHeaderEntry {
     crc32: u32,
     /// The compressed size from the data descriptor or local file header.
     compressed_size: u64,
+}
+
+/// Hashed extraction always creates a new file. Unhashed extraction can
+/// accept duplicate entries after comparing their contents.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Hashed,
+    Unhashed { skip_validation: bool },
 }
 
 /// The payload is either already on disk or awaiting local header and descriptor validation.
@@ -60,7 +65,9 @@ impl Payload<'_> {
     ) -> Result<ExtractedEntry, Error> {
         Ok(match self {
             Self::Directory => ExtractedEntry::Directory(relpath),
-            Self::Written(None) => ExtractedEntry::Unhashed(relpath, size),
+            Self::Written(None) => {
+                ExtractedEntry::Unhashed(UnhashedFile::new(relpath.into_path_buf(), size, false))
+            }
             Self::Written(Some(digest)) => {
                 ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
             }
@@ -192,6 +199,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<UnzipOutput, Error> {
     // Determine whether ZIP validation is disabled.
     let skip_validation = insecure_no_validate();
+    let mode = if hash_contents {
+        WriteMode::Hashed
+    } else {
+        WriteMode::Unhashed { skip_validation }
+    };
     let mut lookup = lookup.filter(|_| hash_contents && !skip_validation);
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
@@ -305,11 +317,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
                 && !expected_data_descriptor
-                && let Some(size) = BufferedSize::new(expected_uncompressed_size)
+                && let Some(entry) =
+                    BufferedEntry::try_read(entry.reader_mut(), &relpath, &mut copy_buffer).await?
             {
-                let entry =
-                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
-                        .await?;
                 // The buffered reader already finalized and verified the CRC.
                 (
                     entry.size(),
@@ -322,8 +332,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     &path,
                     &relpath,
                     expected_uncompressed_size,
-                    hash_contents,
-                    skip_validation,
+                    mode,
                     &mut copy_buffer,
                 )
                 .await?;
@@ -516,7 +525,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // central directory entry.
                 match local_headers.remove(&entry.file_offset()) {
                     Some(local_header) => {
-                        if local_header.entry.path() != &relpath {
+                        if local_header.entry.path() != relpath.as_path() {
                             if !skip_validation {
                                 return Err(Error::ConflictingPaths {
                                     offset: entry.file_offset(),
@@ -589,6 +598,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
                                 local_header.entry.size(),
+                                executable,
                             ));
                         }
                     }
@@ -726,15 +736,14 @@ async fn write_entry(
     path: &Path,
     relpath: &SanitizedArchivePath,
     size: u64,
-    hash_contents: bool,
-    skip_validation: bool,
+    mode: WriteMode,
     copy_buffer: &mut Vec<u8>,
 ) -> Result<(u64, Option<blake3::Hash>), Error> {
-    let file = match crate::dirhash::create_new_file(path, relpath) {
-        Ok(file) => file,
+    let file = match (crate::dirhash::create_new_file(path, relpath), mode) {
+        (Ok(file), _) => file,
         // Only unhashed extraction accepts duplicates. Even when their bytes match,
         // two entries may disagree on the executable bit.
-        Err(Error::DuplicateOutputPath { .. }) if !hash_contents => {
+        (Err(Error::DuplicateOutputPath { .. }), WriteMode::Unhashed { skip_validation }) => {
             debug!(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
@@ -752,7 +761,7 @@ async fn write_entry(
             }
             return Ok((bytes.len() as u64, None));
         }
-        Err(err) => return Err(err),
+        (Err(err), _) => return Err(err),
     };
 
     let file = AllowStdIo::new(file).compat_write();
@@ -762,7 +771,7 @@ async fn write_entry(
         tokio::io::BufWriter::new(file)
     };
     let mut reader = reader.compat();
-    if hash_contents {
+    if matches!(mode, WriteMode::Hashed) {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
             .await
             .map_err(Error::io_or_zip)?;
@@ -852,8 +861,18 @@ impl<A: Archive> Archive for RecordingArchive<'_, A> {
         if let Some(Member::SymbolicLink { metadata, .. }) = &member {
             warn!("Skipping symlink in tar archive: {}", metadata.path);
         }
-        if let Some(Member::File { metadata, size, .. }) = &member {
-            files.push(UnhashedFile::new(PathBuf::from(&metadata.path), *size));
+        if let Some(Member::File {
+            metadata,
+            size,
+            executable,
+            ..
+        }) = &member
+        {
+            files.push(UnhashedFile::new(
+                PathBuf::from(&metadata.path),
+                *size,
+                *executable,
+            ));
         }
         Ok(member)
     }

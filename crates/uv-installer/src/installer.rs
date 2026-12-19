@@ -5,9 +5,9 @@ use rustc_hash::FxHashSet;
 use tokio::sync::oneshot;
 use tracing::{instrument, warn};
 
-use uv_cache::Cache;
+use uv_cache::{Cache, CacheBucket};
 use uv_distribution_types::{CachedDist, Name, Resolution};
-use uv_install_wheel::{InstallerMetadata, Layout, LinkMode};
+use uv_install_wheel::{InstallState, InstallerMetadata, Layout, LinkMode};
 use uv_normalize::PackageName;
 use uv_preview::Preview;
 use uv_python_interpreter::PythonEnvironment;
@@ -81,8 +81,7 @@ pub struct Installer<'a> {
     reporter: Option<Arc<dyn Reporter>>,
     /// The name of the [`Installer`].
     name: Option<String>,
-    /// Preview settings for the installer.
-    preview: Preview,
+    state: InstallState,
 }
 
 impl<'a> Installer<'a> {
@@ -94,7 +93,7 @@ impl<'a> Installer<'a> {
             cache: None,
             reporter: None,
             name: Some("uv".to_string()),
-            preview,
+            state: InstallState::new(preview),
         }
     }
 
@@ -109,6 +108,9 @@ impl<'a> Installer<'a> {
     pub fn with_cache(self, cache: &'a Cache) -> Self {
         Self {
             cache: Some(cache),
+            state: self
+                .state
+                .with_archive_metadata(cache.bucket(CacheBucket::ArchiveMetadata)),
             ..self
         }
     }
@@ -144,7 +146,7 @@ impl<'a> Installer<'a> {
             link_mode,
             reporter,
             name: installer_name,
-            preview,
+            state,
         } = self;
 
         if cache.is_some_and(Cache::is_temporary)
@@ -168,7 +170,7 @@ impl<'a> Installer<'a> {
                 link_mode,
                 reporter.as_ref(),
                 relocatable,
-                preview,
+                state,
             );
 
             // This may fail if the main task was cancelled.
@@ -199,7 +201,7 @@ impl<'a> Installer<'a> {
             self.link_mode,
             self.reporter.as_ref(),
             self.venv.relocatable(),
-            self.preview,
+            self.state,
         )
     }
 }
@@ -214,11 +216,10 @@ fn install(
     link_mode: Option<LinkMode>,
     reporter: Option<&Arc<dyn Reporter>>,
     relocatable: bool,
-    preview: Preview,
+    state: InstallState,
 ) -> Result<Vec<CachedDist>, InstallError> {
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
-    let state = uv_install_wheel::InstallState::new(preview);
     wheels.par_iter().try_for_each(|wheel| {
         uv_install_wheel::install_wheel(
             layout,
