@@ -4,6 +4,8 @@ use std::time::SystemTime;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 
@@ -594,8 +596,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
 
-    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
@@ -615,8 +616,8 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
         )
     })?;
 
-    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
-    #[cfg(not(target_os = "linux"))]
+    // Keep `fs::copy` for native operations like `CopyFileEx` on Windows.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
@@ -627,7 +628,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
 }
 
 /// Copy a regular file into a new temporary file in `parent` with the source permissions.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     let source = fs_err::File::open(from)?;
     let metadata = source.metadata()?;
@@ -639,10 +640,55 @@ fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     }
 
     let temp_file = tempfile_in_with_permissions(parent, Some(metadata.permissions()))?;
-    let mut target = temp_file.as_file();
     // Match fs::copy even when the umask restricts the initial permissions.
-    target.set_permissions(metadata.permissions())?;
-    io::copy(&mut source.file(), &mut target)?;
+    temp_file
+        .as_file()
+        .set_permissions(metadata.permissions())?;
+    #[cfg(target_os = "macos")]
+    {
+        // With a null state, fcopyfile can leak its allocation if it fails to read the
+        // source ACL. Own the state so it is freed even on that early return.
+        struct CopyfileState(libc::copyfile_state_t);
+
+        impl Drop for CopyfileState {
+            fn drop(&mut self) {
+                // SAFETY: This guard owns the non-null state returned by copyfile_state_alloc.
+                #[expect(unsafe_code)]
+                unsafe {
+                    libc::copyfile_state_free(self.0);
+                }
+            }
+        }
+
+        // SAFETY: The allocator takes no arguments and we check for failure before use.
+        #[expect(unsafe_code)]
+        let state = unsafe { libc::copyfile_state_alloc() };
+        if state.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let state = CopyfileState(state);
+
+        // The temporary file already exists, so it cannot be cloned with fclonefileat.
+        // Copy the data, extended attributes, ACLs and stat information in one call.
+        // SAFETY: Both descriptors stay open and the state is exclusive to this call.
+        #[expect(unsafe_code)]
+        let result = unsafe {
+            libc::fcopyfile(
+                source.file().as_raw_fd(),
+                temp_file.as_file().as_raw_fd(),
+                state.0,
+                libc::COPYFILE_METADATA | libc::COPYFILE_DATA,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Pass the underlying files so io::copy can use copy_file_range on Linux.
+        io::copy(&mut source.file(), &mut temp_file.as_file())?;
+    }
     Ok(temp_file)
 }
 
@@ -1162,6 +1208,24 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_atomic_sync_preserves_modification_time() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("source");
+        let destination = tempdir.path().join("destination");
+        let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs_err::write(&source, "contents")?;
+        fs_err::OpenOptions::new()
+            .write(true)
+            .open(&source)?
+            .set_modified(modified)?;
+
+        copy_atomic_sync(&source, &destination)?;
+        assert_eq!(fs_err::metadata(&destination)?.modified()?, modified);
+        Ok(())
+    }
 
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]
