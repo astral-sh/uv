@@ -2823,6 +2823,7 @@ async fn run_project(
             commands::export(
                 project_dir,
                 args.format,
+                args.single_use,
                 args.all_packages,
                 args.package,
                 args.prune,
