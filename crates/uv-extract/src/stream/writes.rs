@@ -49,7 +49,7 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             tokio::select! {
                 biased;
                 Some(err) = failed.recv() => Err(err),
-                result = super::unzip_inner(reader, target, super::Extraction::Hashed(Some(writes))) => result,
+                result = super::unzip_inner(reader, target, super::Extraction::Hashed(Some(writes)), false) => result,
             }
         }))
     });
@@ -110,9 +110,9 @@ impl Writes<'_, '_> {
             .and_then(|size| usize::try_from(size).ok())
             .filter(|size| *size <= MAX_FILE_SIZE)
         else {
-            // A large entry or one with a data descriptor can take arbitrarily
-            // long to download. Start earlier writes before we wait for its bytes.
-            self.submit()?;
+            // A highly compressed entry can keep a synchronous writer busy
+            // without yielding. Surface errors before copying it.
+            self.flush()?;
             return Ok(None);
         };
         if size > BATCH_SIZE - self.current.len() {
@@ -156,11 +156,7 @@ impl Writes<'_, '_> {
         Ok(Some(digest))
     }
 
-    /// Start the partial batch before waiting on an unbuffered payload.
-    pub(super) fn submit(&mut self) -> Result<(), Error> {
-        if self.current.files.is_empty() {
-            return Ok(());
-        }
+    fn submit(&mut self) -> Result<(), Error> {
         let batch = std::mem::take(self.current);
         let target = self.target;
         let failure = self.failure;
@@ -180,11 +176,14 @@ impl Writes<'_, '_> {
         Ok(())
     }
 
-    /// Write the partial batch here and wait for all outstanding writes.
-    pub(super) fn finish(self) -> Result<(), Error> {
-        std::mem::take(self.current).write(self.target)?;
-        if let Some(receiver) = self.pending {
-            wait(&receiver)?;
+    /// Finish pending writes before processing an unbounded payload or
+    /// applying permissions. A completed batch can be reused after the flush.
+    pub(super) fn flush(&mut self) -> Result<(), Error> {
+        if !self.current.files.is_empty() {
+            *self.current = std::mem::take(self.current).write(self.target)?;
+        }
+        if let Some(receiver) = self.pending.take() {
+            *self.current = wait(&receiver)?;
         }
         Ok(())
     }

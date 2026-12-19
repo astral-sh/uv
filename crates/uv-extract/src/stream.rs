@@ -120,7 +120,8 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
     let mut extraction = tokio::task::spawn_blocking(move || {
-        let extracted = if hash_contents && !insecure_no_validate() && writes::enabled() {
+        let skip_validation = insecure_no_validate();
+        let extracted = if hash_contents && !skip_validation && writes::enabled() {
             writes::unzip(receiver, target.path())
         } else {
             let mode = if hash_contents {
@@ -128,7 +129,12 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
             } else {
                 Extraction::Unhashed
             };
-            block_on(Box::pin(unzip_inner(receiver, target.path(), mode)))
+            block_on(Box::pin(unzip_inner(
+                receiver,
+                target.path(),
+                mode,
+                skip_validation,
+            )))
         }?;
         Ok::<_, Error>((target, extracted))
     });
@@ -179,14 +185,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: &Path,
     mode: Extraction<'_, '_>,
+    skip_validation: bool,
 ) -> Result<UnzipOutput, Error> {
     let (hash_contents, mut writes) = match mode {
         Extraction::Unhashed => (false, None),
         Extraction::Hashed(writes) => (true, writes),
     };
-
-    // Determine whether ZIP validation is disabled.
-    let skip_validation = insecure_no_validate();
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
@@ -219,7 +223,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         let Some(relpath) = relpath else {
             warn!("Skipping unsafe file name: {path}");
             if let Some(writes) = &mut writes {
-                writes.submit()?;
+                writes.flush()?;
             }
 
             // Close current file prior to proceeding, as per:
@@ -234,9 +238,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Drain earlier writes before handling paths that can alias other entries.
         if writes.is_some()
             && crate::archive_path::requires_ordered_writes(path)
-            && let Some(writes) = writes.take()
+            && let Some(mut writes) = writes.take()
         {
-            writes.finish()?;
+            writes.flush()?;
         }
 
         let file_offset = zip_entry.file_offset();
@@ -252,7 +256,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             if (expected_compressed_size != 0 || expected_data_descriptor)
                 && let Some(writes) = &mut writes
             {
-                writes.submit()?;
+                writes.flush()?;
             }
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
@@ -450,8 +454,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     drop(output_paths);
 
     // The central directory sets permissions on the extracted files.
-    if let Some(writes) = writes {
-        writes.finish()?;
+    if let Some(mut writes) = writes {
+        writes.flush()?;
     }
 
     // Record the actual number of entries in the central directory.
