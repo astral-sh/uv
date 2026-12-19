@@ -64,51 +64,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          ROOSTER_NO_CACHE: "1"
 
-      - name: "Prepare Codex prompt"
-        run: |
-          {
-            printf 'Release preparation for %s: Rewrite changelog\n\n' "$(uv version --short)"
-            cat agents/prompts/editorialize-changelog.md
-          } > "$RUNNER_TEMP/editorialize-changelog-prompt.md"
-
-      - name: "Rewrite changelog"
-        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
+      - uses: astral-sh/github-actions/rewrite-changelog@ff43423cbbeb19ef26cde92fe1636bcf871232cc # 2026.12.16.0
         with:
-          codex-version: "0.172.0"
-          github-oidc: "true"
-          oidc-audience: https://api.openai.com/v1
+          prompt-file: agents/prompts/editorialize-changelog.md
           identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
           service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
           model: gpt-5.6-sol
           effort: high
-          permission-profile: ":read-only"
-          safety-strategy: drop-sudo
-          prompt-file: "${{ runner.temp }}/editorialize-changelog-prompt.md"
-          output-file: "${{ runner.temp }}/changelog-section.md"
-
-      - name: "Upload Codex thread"
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: codex-thread-release-prepare-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ~/.codex/sessions
-          if-no-files-found: warn
-
-      - name: "Apply changelog rewrite"
-        run: |
-          uv run scripts/update-latest-changelog-section.py \
-            CHANGELOG.md \
-            "$RUNNER_TEMP/changelog-section.md"
-
-      - name: "Commit changelog rewrite"
-        run: |
-          git diff --check -- CHANGELOG.md
-          if git diff --quiet -- CHANGELOG.md && git diff --cached --quiet -- CHANGELOG.md; then
-            echo "Codex left the generated changelog unchanged."
-          else
-            git -c core.hooksPath=/dev/null commit --only --message "Rewrite changelog" -- CHANGELOG.md
-          fi
 
       - name: "Bundle release commits"
         id: bundle
