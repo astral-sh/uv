@@ -26,6 +26,7 @@ use uv_normalize::DefaultGroups;
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_discovery::PythonInstallation;
+use uv_python_interpreter::PythonEnvironmentPath;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
 };
@@ -40,7 +41,7 @@ use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache, WorkspaceErrorKind};
 
 use uv_environment_operations::{
-    LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
+    EnvironmentError, LinkErrorReporting, ProjectEnvironmentRoot, ProjectEnvironmentTarget,
     centralized_environments_enabled, lock_project_environment, resolve_project_env,
     update_project_environment_link,
 };
@@ -203,7 +204,8 @@ pub(crate) async fn venv(
         err.warn_user();
     }
 
-    // Lock the project environment before resolving its redirect.
+    // Both path selection and redirect resolution depend on which environments exist.
+    // Wait for any concurrent project command to finish recreating its environment.
     let lock = if let Some((workspace, _)) = project_environment.as_ref() {
         Some(lock_project_environment(ProjectEnvironmentTarget::from(*workspace)).await)
     } else {
@@ -211,13 +213,23 @@ pub(crate) async fn venv(
     };
 
     let root = if centralized_workspace.is_some() {
-        ProjectEnvironmentRoot::Directory(path)
+        ProjectEnvironmentRoot::Directory(PythonEnvironmentPath::new(path)?)
     } else if project_environment.is_some() || path.ends_with(".venv") {
-        // Let virtual environment creation report an invalid redirect as an existing file.
-        resolve_project_env(&path, cache).unwrap_or(ProjectEnvironmentRoot::Directory(path))
+        let variable = project_environment
+            .as_ref()
+            .and_then(|(_, selection)| selection.env_var());
+        let path = PythonEnvironmentPath::for_project(path, variable)?;
+        match resolve_project_env(path.clone(), cache) {
+            Ok(root) => root,
+            // Let virtual environment creation report an invalid redirect as an existing file.
+            Err(EnvironmentError::InvalidProjectEnvironmentDir(..) | EnvironmentError::Io(_)) => {
+                ProjectEnvironmentRoot::Directory(path)
+            }
+            Err(err) => return Err(err.into()),
+        }
     } else {
         // `uv venv --clear <file>` must not clear a directory named in an unrelated file.
-        ProjectEnvironmentRoot::from_path(path, cache)
+        ProjectEnvironmentRoot::from_path(PythonEnvironmentPath::new(path)?, cache)?
     };
     let (path, cache_reference) = match root {
         ProjectEnvironmentRoot::Directory(path) => (path, false),

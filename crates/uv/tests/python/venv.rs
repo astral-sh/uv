@@ -13,11 +13,23 @@ use uv_python_discovery::{PYTHON_VERSION_FILENAME, PYTHON_VERSIONS_FILENAME};
 use uv_static::EnvVars;
 
 #[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
 use fs_err::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use std::time::Duration;
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[cfg(windows)]
 use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(unix)]
+use tokio::process::Command;
+#[cfg(unix)]
+use tokio::time::timeout;
 
 #[cfg(feature = "test-python-patch")]
 use uv_test::LATEST_PYTHON_3_12;
@@ -433,6 +445,54 @@ async fn create_venv_project_environment_lock() -> Result<()> {
         .child("foo")
         .assert(predicates::path::is_dir());
 
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn create_venv_project_environment_lock_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]")?;
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("staging").assert().success();
+
+    let install_path = dunce::canonicalize(context.temp_dir.path())?;
+    let lock_path = std::env::temp_dir().join(format!("uv-{}.lock", cache_digest(&install_path)));
+    let lock = LockedFile::acquire(
+        &lock_path,
+        LockedFileMode::Exclusive,
+        context.temp_dir.path().display(),
+    )
+    .await?;
+    let mut child = Command::from(context.venv())
+        .args(["--verbose", "--clear"])
+        .env(EnvVars::UV_PROJECT_ENVIRONMENT, "link/../env")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = BufReader::new(child.stderr.as_mut().expect("stderr is piped")).lines();
+    loop {
+        let line = timeout(Duration::from_secs(30), stderr.next_line())
+            .await??
+            .context("uv exited before waiting for the project lock")?;
+        if line.contains("Waiting to acquire exclusive lock") {
+            break;
+        }
+    }
+
+    // Finish recreating the environment while the other command waits for the lock.
+    fs_err::rename(
+        context.temp_dir.join("staging"),
+        context.temp_dir.join("env"),
+    )?;
+    drop(lock);
+    child.wait_with_output().await?.assert().success();
+    assert!(uv_fs::is_virtualenv_base(context.temp_dir.join("env")));
+    uv_test::assert_path_missing(context.temp_dir.child("other/env"));
     Ok(())
 }
 
@@ -2468,6 +2528,105 @@ fn venv_python_preference() {
     Creating virtual environment at: .venv
     Activate with: source .venv/[BIN]/activate
     ");
+}
+
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
+    let resolved_marker = context.temp_dir.child("other/env/marker");
+    resolved_marker.touch()?;
+    let normalized_marker = context.temp_dir.child("env/marker");
+    normalized_marker.touch()?;
+
+    uv_snapshot!(context.filters(), context.venv()
+        .arg("--clear")
+        .arg("link/../env"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../env` to `other/env`, but CPython would use `env` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    ");
+
+    resolved_marker.assert(predicate::path::is_file());
+    normalized_marker.assert(predicate::path::is_file());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_symlink_parent_not_directory() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other").create_dir_all()?;
+    context.temp_dir.child("other/file").touch()?;
+    symlink("other/file", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    let marker = context.temp_dir.child("other/env/marker");
+    marker.touch()?;
+
+    context
+        .venv()
+        .args(["--clear", "link/../env"])
+        .assert()
+        .failure();
+    marker.assert(predicate::path::is_file());
+    Ok(())
+}
+
+/// The symlink is in the path to the redirect, not in its contents.
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_symlink_parent_to_redirect() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.temp_dir.child("other/.venv").write_str("env\n")?;
+    let redirected = context.temp_dir.child("other/env/marker");
+    redirected.touch()?;
+    let local = context.venv.child("marker");
+    local.touch()?;
+
+    uv_snapshot!(context.filters(), context.venv().args(["--clear", "link/../.venv"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../.venv` to `other/.venv`, but CPython would use `.venv` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../.venv` with `[TEMP_DIR]/other/.venv` or `[VENV]/`
+    ");
+    redirected.assert(predicate::path::is_file());
+    local.assert(predicate::path::is_file());
+    Ok(())
+}
+
+/// A valid redirect to conflicting environments must report the conflict before clearing either one.
+#[test]
+#[cfg(unix)]
+fn create_venv_clear_redirect_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other/child").create_dir_all()?;
+    symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/env").assert().success();
+    context.venv().arg("env").assert().success();
+    context.venv.write_str("link/../env\n")?;
+
+    uv_snapshot!(context.filters(), context.venv().arg("--clear"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The filesystem resolves `link/../env` to `other/env`, but CPython would use `env` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../env` with `[TEMP_DIR]/other/env` or `[TEMP_DIR]/env`
+    ");
+    assert_eq!(context.read(".venv"), "link/../env\n");
+    Ok(())
 }
 
 #[test]

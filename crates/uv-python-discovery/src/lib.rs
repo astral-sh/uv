@@ -42,7 +42,7 @@ pub use project::{
 pub use project_environment::ProjectEnvironmentCache;
 pub use reporter::{PythonDownloadReporter, report_interpreter};
 pub use script::{
-    EnvironmentIncompatibilityError, EnvironmentKind, ScriptInterpreter,
+    EnvironmentIncompatibilityError, EnvironmentKind, ScriptEnvironmentRoot, ScriptInterpreter,
     check_environment_compatibility, init_script_python_requirement,
 };
 pub use selection_error::PythonSelectionError;
