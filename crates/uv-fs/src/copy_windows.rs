@@ -175,7 +175,7 @@ mod tests {
         // Opening the same path for DELETE requires FILE_SHARE_DELETE on the first handle.
         fs_err::OpenOptions::new()
             .access_mode(DELETE.0)
-            .open(&file)?;
+            .open(file.as_ref())?;
         Ok(())
     }
 
