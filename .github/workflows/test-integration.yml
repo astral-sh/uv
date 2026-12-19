@@ -1001,6 +1001,8 @@ jobs:
         shell: wsl-bash {0}
         run: |
           set -euxo pipefail
+          uname -r
+          ./uv --version
 
           # Put the cache on the Linux filesystem rather than the Windows mount.
           temp_dir="$(mktemp -d /tmp/uv-wheel-cache.XXXXXX)"
@@ -1013,6 +1015,7 @@ jobs:
           test -s "$temp_dir/target/maturin/__init__.py"
           test -s "$temp_dir/target/maturin/import_hook.py"
           test "$(find "$temp_dir/cache/files-v0" -type f | wc -l)" -eq 2
+          test "$(find "$temp_dir/cache/files-v0" -type f -links 2 | wc -l)" -eq 2
 
   integration-test-public-registries:
     name: "public registries"

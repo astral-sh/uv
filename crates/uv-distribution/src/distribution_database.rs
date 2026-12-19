@@ -1775,10 +1775,10 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
     // Start larger shards first so their work can overlap the remaining directory creation.
     shards.sort_unstable_by_key(|(_, files, _)| Reverse(files.len()));
 
-    // On WSL1, a directory cannot be renamed after one of its files has been
-    // hardlinked out of it, even when no file is open. Replace the extracted
-    // entry with a link from the store before publishing the directory.
-    let relink = uv_fs::is_wsl1();
+    // WSL1 can refuse to rename a directory after a file inside it has been
+    // hardlinked out of it. Publish new objects by copying on WSL1, then link
+    // from the store into the extracted directory.
+    let copy_first = uv_fs::is_wsl1();
 
     // Creating shards concurrently contends on their shared parent. Keep creation on this
     // thread, while workers link files in the shards that are already available.
@@ -1786,9 +1786,9 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
         for (parent, files, result) in &mut shards {
             fs_err::create_dir_all(parent)?;
             scope.spawn(move |_| {
-                *result = files
-                    .iter()
-                    .try_for_each(|(source, target)| persist_archive_file(source, target, relink));
+                *result = files.iter().try_for_each(|(source, target)| {
+                    persist_archive_file(source, target, copy_first)
+                });
             });
         }
         Ok(())
@@ -1798,14 +1798,33 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
 }
 
 /// Publish a shared object and retain a hardlink in the archive, with a copy fallback.
-fn persist_archive_file(src: &Path, dst: &Path, relink: bool) -> io::Result<()> {
-    // The shard already exists, and most objects are new, so try linking before checking for an
-    // existing object. This avoids an extra filesystem lookup for every new object.
-    match fs_err::hard_link(src, dst) {
-        Ok(()) if !relink => return Ok(()),
-        Ok(()) => {}
-        Err(_) if dst.try_exists()? => {}
-        Err(_) => return uv_fs::copy_atomic_sync(src, dst),
+fn persist_archive_file(src: &Path, dst: &Path, copy_first: bool) -> io::Result<()> {
+    if copy_first {
+        if !dst.try_exists()? {
+            let parent = dst.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "archive file path must have a parent directory",
+                )
+            })?;
+            // Copy into the store before linking, so the extracted directory is never the
+            // source of a hardlink. Publish without replacing an object created concurrently.
+            let temporary = uv_fs::tempfile_in(parent)?.into_temp_path();
+            fs_err::copy(src, &temporary)?;
+            match fs_err::hard_link(&temporary, dst) {
+                Ok(()) => {}
+                Err(_) if dst.try_exists()? => {}
+                Err(_) => return uv_fs::persist_path_with_retry_sync(temporary, dst),
+            }
+        }
+    } else {
+        // The shard already exists, and most objects are new, so try linking before checking for an
+        // existing object. This avoids an extra filesystem lookup for every new object.
+        match fs_err::hard_link(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(_) if dst.try_exists()? => {}
+            Err(_) => return uv_fs::copy_atomic_sync(src, dst),
+        }
     }
 
     // This archive is still private, so it is safe to replace its extracted copy before publication.
