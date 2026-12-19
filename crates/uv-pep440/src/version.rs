@@ -2779,6 +2779,14 @@ fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
+/// For a given base version, `max` sorts after every post-release, even at
+/// `u64::MAX`. Within each variant, compare the number as in [`VersionSmall`].
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum PostKey {
+    Post(u64),
+    Max(u64),
+}
+
 /// Compare the parts attached after the release, given equal release
 ///
 /// According to [a summary of permitted suffixes and relative
@@ -2794,7 +2802,7 @@ fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
 /// implementation
 ///
 /// [pep440-suffix-ordering]: https://peps.python.org/pep-0440/#summary-of-permitted-suffixes-and-relative-ordering
-fn sortable_tuple(version: &Version) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
+fn sortable_tuple(version: &Version) -> (u64, u64, Option<PostKey>, u64, LocalVersionSlice<'_>) {
     sortable_tuple_with(version, version.post(), version.dev())
 }
 
@@ -2802,12 +2810,10 @@ fn sortable_tuple_with(
     version: &Version,
     post: Option<u64>,
     dev: Option<u64>,
-) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
-    // If the version is a "max" version, use a post version larger than any possible post version.
-    let post = if version.max().is_some() {
-        Some(u64::MAX)
-    } else {
-        post
+) -> (u64, u64, Option<PostKey>, u64, LocalVersionSlice<'_>) {
+    let post = match version.max() {
+        Some(max) => Some(PostKey::Max(max)),
+        None => post.map(PostKey::Post),
     };
     match (version.pre(), post, dev, version.min()) {
         // min release
@@ -4243,6 +4249,21 @@ mod tests {
                 greater.as_bloated_debug()
             );
         }
+    }
+
+    /// The first two suffixes fit in [`VersionSmall`]. The others force a full comparison.
+    #[test]
+    fn max_version_ordering() {
+        let [first, second, large, largest] =
+            [0, 1, VersionSmall::SUFFIX_VERSION_MASK + 1, u64::MAX]
+                .map(|n| Version::new([1]).with_max(Some(n)));
+
+        assert!(Version::new([1]).with_post(Some(u64::MAX)) < first);
+        assert!(first < second);
+        assert!(second < large);
+        assert!(first < large);
+        assert!(large < largest);
+        assert_eq!(second, Version::new([1, 0, 0, 0, 0]).with_max(Some(1)));
     }
 
     // Tests our bespoke u64 decimal integer parser.
