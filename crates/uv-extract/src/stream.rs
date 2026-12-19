@@ -770,15 +770,16 @@ async fn write_entry(
     };
 
     let file = AllowStdIo::new(file).compat_write();
-    let mut writer = if hash_contents && size <= crate::dirhash::HASH_BUFFER_SIZE as u64 {
-        // Hashing already batches writes in 64 KiB chunks. A file that fits
-        // in one chunk never needs a second buffer.
-        tokio::io::BufWriter::with_capacity(0, file)
-    } else if let Ok(size) = usize::try_from(size) {
-        tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
-    } else {
-        tokio::io::BufWriter::new(file)
-    };
+    let mut writer =
+        if matches!(mode, WriteMode::Hashed) && size <= crate::dirhash::HASH_BUFFER_SIZE as u64 {
+            // Hashing already batches writes in 64 KiB chunks. A file that fits
+            // in one chunk never needs a second buffer.
+            tokio::io::BufWriter::with_capacity(0, file)
+        } else if let Ok(size) = usize::try_from(size) {
+            tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
+        } else {
+            tokio::io::BufWriter::new(file)
+        };
     let mut reader = reader.compat();
     if matches!(mode, WriteMode::Hashed) {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
